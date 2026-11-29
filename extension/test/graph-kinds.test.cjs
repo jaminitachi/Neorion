@@ -2470,7 +2470,7 @@ test('Next rewrites trace literal and parameterized requests in routing order', 
 test('Next rewrite arrays and unknown return values affect only reachable terminals', t => {
   const src = path.join(__dirname, 'fixtures/next-rewrites');
   for (const [source, expected] of [
-    ["return [{ source: '/proxy', destination: '/api/five' }]", 'static'],
+    ["return [{ source: '/proxy', destination: '/api/five' }, { source: '/legacy', destination: '/target' }]", 'static'],
     ["return [{ source: '/proxy', destination: '/api/five/' + process.env.SLUG }]", 'prefix'],
     ['return process.env.RULES ? JSON.parse(process.env.RULES) : []', 'opaque']
   ]) {
@@ -2479,9 +2479,74 @@ test('Next rewrite arrays and unknown return values affect only reachable termin
     build();
     const five = query('api_consumers', '/api/five');
     const two = query('api_consumers', '/api/two');
-    if (expected === 'static') assert.match(five, /send .* \/proxy → \/api\/five/);
-    else assert.match(five, /^# partial: rewrite next\.config\.js:/m);
-    assert.match(two, expected === 'opaque' ? /^# partial: .*dynamic rewrites\(\)/m : /^# complete:/m);
+    if (expected === 'static') {
+      assert.match(five, /send .* \/proxy → \/api\/five/);
+      assert.match(query('path', '/legacy', '/target'), /rewrite .*\(\/legacy → \/target\)/);
+    } else if (expected === 'prefix') assert.match(five, /^# partial: rewrite next\.config\.js:/m);
+    assert.match(two, /^# complete:/m);
+    if (expected === 'opaque') {
+      assert.match(five, /^# complete:/m);
+      const config = query('impact', 'next.config.js');
+      assert.match(config, /^# partial: .*dynamic next\.config rewrites: route coverage could not be scoped/m);
+      assert.equal(config.match(/\[unresolved\]/g)?.length, 1);
+    } else if (expected === 'prefix') {
+      assert.match(five, /\/proxy → unresolved destination \(prefix \/api\/five\/\)/);
+    }
+  }
+});
+
+test('Next rewrite bindings, conditional spreads and incomplete rules keep route coverage scoped', t => {
+  const { root, build, query } = fixture(t, false, path.join(__dirname, 'fixtures/next-rewrites'));
+  fs.copyFileSync(path.join(root, 'scoped-rewrites.js'), path.join(root, 'next.config.js'));
+  const index = JSON.parse(fs.readFileSync(build(), 'utf8'));
+  const five = query('api_consumers', '/api/five');
+  assert.match(five, /send .* \/proxy → \/api\/five/);
+  assert.match(five, /^# complete:/m);
+  for (const [route, detail] of [
+    ['guarded', '/conditional → /api/guarded'],
+    ['regex', '/api/regex → unresolved destination']
+  ]) {
+    for (const [kind, target] of [['api_consumers', '/api/' + route], ['impact', 'pages/api/' + route + '.ts']]) {
+      const answer = query(kind, target);
+      assert.ok(answer.includes(detail), answer);
+      assert.match(answer, /^# partial: .*rewrite next\.config\.js:/m);
+      assert.doesNotMatch(answer, /^send |^d1 fetch|→ (?:\?|$)/m);
+    }
+  }
+  const unrelated = query('api_consumers', '/api/two');
+  assert.match(unrelated, /^# complete:/m);
+  assert.doesNotMatch(unrelated, /rewrite|remote|unresolved/);
+  assert.match(query('api_consumers', '/api/items/[id]'), /^# partial: .*\/maybe-item\/:id → \/api\/items\/:id/m);
+  assert.match(query('api_consumers', '/api/[...unmatched]'), /^# complete:/m);
+  const impact = query('impact', 'pages/target.tsx');
+  assert.match(impact, /unresolved source → \/target/);
+  assert.ok(index.pagesEdges.some(edge => edge.kind === 'rewrite' && edge.detail === '/legacy → /target'));
+  assert.match(query('path', '/legacy', '/target'), /rewrite .*\(\/legacy → \/target\)/);
+  assert.match(query('path', '/target', 'Uncalled'), /^# partial: dynamic next\.config rewrites/m);
+});
+
+test('Next rewrite reassignment and splice invalidate the list while push preserves known additions', t => {
+  const src = path.join(__dirname, 'fixtures/next-rewrites');
+  for (const write of ["rules = []", "rules.splice(0, 1)", "rules.push({ source: '/maybe', destination: '/api/guarded' })"]) {
+    const { root, build, query } = fixture(t, false, src);
+    fs.writeFileSync(path.join(root, 'next.config.js'), `
+      module.exports = { rewrites() {
+        let rules = [{ source: '/proxy', destination: '/api/five' }];
+        if (process.env.FLAG) ${write};
+        return rules;
+      } };
+    `);
+    build();
+    const five = query('api_consumers', '/api/five');
+    if (write.includes('.push(')) {
+      assert.match(five, /send .* \/proxy → \/api\/five/);
+      assert.match(query('api_consumers', '/api/guarded'), /^# partial: .*\/maybe → \/api\/guarded/m);
+    } else {
+      assert.match(five, /^# partial: .*\/proxy → \/api\/five/m);
+      assert.doesNotMatch(five, /^send /m);
+      assert.match(query('impact', 'next.config.js'), /route coverage could not be scoped/);
+    }
+    assert.match(query('api_consumers', '/api/two'), /^# complete:/m);
   }
 });
 

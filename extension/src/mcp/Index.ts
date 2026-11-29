@@ -311,6 +311,7 @@ export interface QueryIndex {
   pagesWrapperIssues?: Record<number, string[]>;
   pagesApiIssues?: Record<number, string[]>;
   rewriteIssues?: Record<number, { file: string; line: number; detail: string }[]>;
+  unscopedRewrite?: { file: string; line: number; detail: string };
   pagesObservedCalls?: Record<number, [file: string, line: number, expression: string][]>;
   pagesOwnerIssues?: Record<number, string[]>;
   trpcModuleUses?: Record<number, [target: number, line: number][]>;

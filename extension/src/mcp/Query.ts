@@ -1438,6 +1438,13 @@ export class QueryEngine {
       this.checkPath(target);
       const file = path.posix.normalize(target);
       const seeds = graph.fileSeeds(file);
+      const rewrite = this.index.unscopedRewrite;
+      if (rewrite?.file === file) {
+        const result = seeds.length ? graph.impact(seeds, depth, !!includeTests, limit, expired) : { rows: [] };
+        const detail = `rewrite ${location(rewrite.file, rewrite.line)} ${rewrite.detail}`;
+        return { result: { ...result, rows: [...result.rows, row(detail + ' [unresolved]', file)], targets: [file],
+          partial: [result.partial, detail].filter(Boolean).join('; ') } };
+      }
       if (seeds.length) return { result: { ...graph.impact(seeds, depth, !!includeTests, limit, expired), targets: [file] } };
       return { result: { rows: [], notes: this.suggestions(path.posix.basename(file).split('.')[0], undefined, expired) } };
     }

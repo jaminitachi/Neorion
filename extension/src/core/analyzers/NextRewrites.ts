@@ -1,13 +1,12 @@
 import { statSync } from 'node:fs';
-import { basename, join } from 'node:path';
+import { join, relative } from 'node:path';
 import type { RouteNode } from '../types/GraphTypes';
 import type { NextConfig, RewriteRule } from './NextConfig';
-import { compileMiddlewareMatcher, matchNextRoutes, normalizeNextUrl, routeSegments, segmentRank } from './NextRouteMatch';
+import { compileMiddlewareMatcher, matchNextRoutePatterns, matchNextRoutes, normalizeNextUrl, routeSegments, segmentRank } from './NextRouteMatch';
 import { startLine } from './SourceLines';
 
 type RewriteIssue = { file: string; line: number; detail: string };
 const local = (url: string) => url.startsWith('/') && !url.startsWith('//');
-const external = (url: string | undefined) => !!url && /^(?:https?:)?\/\//i.test(url);
 const parameter = /^:(\w+)([?*+]?)$/;
 const literal = /^[\w.%~-]+$/;
 const escape = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -59,27 +58,33 @@ function destinationPath(url: string) {
   return url.replace(/(:\w+)\?(?=\/|$)/g, '$1\0').split(/[?#]/, 1)[0].replace(/\0/g, '?');
 }
 
-function compileRule(rule: RewriteRule) {
+function compileRule(root: string, rule: RewriteRule) {
   const { source, destination } = rule;
-  const out = !!destination && external(destination);
   const input = compileSource(source);
-  const output = destination && parts(destinationPath(destination));
+  const output = destination && !rule.dynamicDestination && parts(destinationPath(destination));
   const staticDestination = output && input && output.every(part => {
     const param = parameter.exec(part);
     return !param || input.names.get(param[1]) === param[2];
   }) ? output : undefined;
-  const possibleSource = source && local(source) ? compileMiddlewareMatcher(possiblePattern(source)) : undefined;
-  const file = basename(rule.site.getSourceFile().getFilePath());
+  const sourcePattern = source && local(source) ? possiblePattern(source) : undefined;
+  const possibleSource = source && sourcePattern ? compileMiddlewareMatcher(source) ??
+    (sourcePattern !== '/:rest*' ? compileMiddlewareMatcher(sourcePattern) : undefined) : undefined;
+  const file = relative(root, rule.site.getSourceFile().getFilePath()).replace(/\\/g, '/');
   const line = startLine(rule.site);
-  const detail = source || destination ? `${source ?? '?'} → ${destination ?? '?'}` : 'dynamic rewrites()';
-  return { ...rule, input, staticDestination, possibleSource, external: out, issue: { file, line, detail },
-    supported: !!input && !!(out || staticDestination) && !rule.conditional && !rule.customUrl };
+  const target = rule.dynamicDestination && destination ? `unresolved destination (prefix ${destination})` :
+    destination ?? 'unresolved destination';
+  const detail = source || destination ? `${source ?? 'unresolved source'} → ${target}` :
+    'dynamic next.config rewrites';
+  return { ...rule, input, staticDestination, possibleSource, issue: { file, line, detail },
+    supported: !!input && !!(rule.external || staticDestination) && !rule.conditional && !rule.customUrl };
 }
 
 export function nextRewrites(root: string, config: NextConfig | undefined, routes: RouteNode[]) {
-  if (!config?.rewrites?.some(rule => !external(rule.destination))) return;
-  const rules = config.rewrites.map(compileRule);
+  if (!config?.rewrites?.length) return;
+  const rules = config.rewrites.map(rule => compileRule(root, rule));
   const terminals = routes.filter(route => route.type === 'page' || route.type === 'api');
+  if (!rules.some(rule => !rule.external || rule.supported &&
+      terminals.some(route => rule.possibleSource && rule.possibleSource(route.path) !== 'no'))) return;
   const staticRoutes = terminals.filter(route => routeSegments(route.path).every(part => segmentRank(part) === '3'));
   const urlConfig = { locales: config.url.locales };
   const matches = (url: string, candidates = terminals) => {
@@ -88,17 +93,44 @@ export function nextRewrites(root: string, config: NextConfig | undefined, route
     return matchNextRoutes(url, eligible, route => route.path, urlConfig);
   };
   const issues = new Map<string, RewriteIssue[]>();
-  const issueTargets = new Map<RewriteIssue, RouteNode[]>();
+  const reported = new Set<RewriteIssue>();
+  let unscoped: RewriteIssue | undefined;
   const report = (rule: ReturnType<typeof compileRule>) => {
-    if (rule.external || issueTargets.has(rule.issue)) return;
-    const pathname = rule.destination && destinationPath(rule.destination).replace(/\/$/, '') || '/';
-    const targets = !rule.destination || pathname.startsWith('…') ? terminals : !local(pathname) ? [] :
-      parts(pathname)?.every(part => literal.test(part)) ? matches(pathname) :
-        (() => {
-          const pattern = compileMiddlewareMatcher(possiblePattern(pathname));
-          return terminals.filter(route => pattern?.(route.path) !== 'no');
-        })();
-    issueTargets.set(rule.issue, targets);
+    if (rule.external || reported.has(rule.issue)) return;
+    reported.add(rule.issue);
+    const destination = rule.destination && destinationPath(rule.destination);
+    const dynamicPath = rule.dynamicDestination && destination === rule.destination;
+    const pathname = destination && (dynamicPath ? destination + '…' : destination.replace(/\/$/, '') || '/');
+    const pattern = pathname && local(pathname) ? possiblePattern(pathname) : undefined;
+    const segments = pathname && parts(pathname);
+    const scoped = segments || (pattern && pattern !== '/:rest*' && parts(pattern));
+    let targets: RouteNode[];
+    if (pathname && segments && segments.every(part => literal.test(part))) {
+      targets = matches(pathname);
+    } else if (scoped) {
+      targets = matchNextRoutePatterns(scoped, terminals, route => route.path);
+      // If the last segment starts with literal text, keep that prefix even
+      // when the remaining characters and segment count depend on runtime.
+      if (dynamicPath && destination) {
+        const prefix = routeSegments(destination);
+        const last = prefix.at(-1);
+        if (last && prefix.every(part => literal.test(part))) {
+          targets = targets.filter(route => {
+            const segments = routeSegments(route.path);
+            if (segments.slice(0, prefix.length).some(part => segmentRank(part) < '2')) return true;
+            const segment = segments[prefix.length - 1];
+            return segment && (segmentRank(segment) !== '3' || segment.startsWith(last));
+          });
+        }
+      }
+    } else if (rule.possibleSource) {
+      const sourceParts = rule.source && parts(rule.source);
+      targets = sourceParts ? matchNextRoutePatterns(sourceParts, terminals, route => route.path) :
+        terminals.filter(route => rule.possibleSource!(route.path) !== 'no');
+    } else {
+      unscoped ??= { ...rule.issue, detail: rule.issue.detail + ': route coverage could not be scoped' };
+      return;
+    }
     for (const route of targets) {
       const reasons = issues.get(route.id) ?? [];
       if (!reasons.some(issue => issue.file === rule.issue.file && issue.line === rule.issue.line && issue.detail === rule.issue.detail)) {
@@ -140,7 +172,7 @@ export function nextRewrites(root: string, config: NextConfig | undefined, route
     const potentiallyMatches = (rule: ReturnType<typeof compileRule>, url: string) => {
       const source = rule.customUrl ? url : matchPath(url) ?? url;
       if (!dynamic && rule.input && !rule.customUrl) return !!rule.input.match(source);
-      return rule.possibleSource?.(source, !dynamic) !== 'no';
+      return !!rule.possibleSource && rule.possibleSource(source, !dynamic) !== 'no';
     };
     if (!rules.some(rule => (hasBase || rule.withoutBasePath) && potentiallyMatches(rule, concretePattern))) return;
     const evidence: string[] = [];
@@ -157,7 +189,8 @@ export function nextRewrites(root: string, config: NextConfig | undefined, route
         return;
       }
       const captures = rule.input?.match(url);
-      if (rule.input ? !captures && !rule.customUrl : rule.possibleSource?.(url, true) === 'no') return;
+      if (rule.customUrl || !rule.input ? !rule.possibleSource || rule.possibleSource(url, true) === 'no' : !captures) return;
+      if (rule.external && !rule.supported) return;
       if (!rule.supported || blocked || hasLocale || unknownUrl) {
         report(rule);
         blocked = true;
@@ -202,5 +235,5 @@ export function nextRewrites(root: string, config: NextConfig | undefined, route
     }
     return result([]);
   };
-  return { resolve, issues };
+  return { resolve, issues, unscoped };
 }
