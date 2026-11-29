@@ -4,7 +4,7 @@ import { createHash } from 'node:crypto';
 import { lstatSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import * as path from 'node:path';
 import { performance } from 'node:perf_hooks';
-import { AI_SDK_TRANSPORT, CALLBACK_QUERY_REVISION, DYNAMIC_RENDER_ISSUE, RENDER_LOOKUP_ISSUE, transportIssue, GRAPH_INDEX_REVISION, INDEX_SCHEMA, QUERY_INDEX_REVISION, ROUTER_INDEX_REVISION, TRANSPORT_QUERY_REVISION,
+import { AI_SDK_TRANSPORT, CALLBACK_QUERY_REVISION, DETAIL_QUERY_REVISION, DYNAMIC_RENDER_ISSUE, RENDER_LOOKUP_ISSUE, transportIssue, GRAPH_INDEX_REVISION, INDEX_SCHEMA, QUERY_INDEX_REVISION, REWRITE_QUERY_REVISION, ROUTER_INDEX_REVISION, TRANSPORT_QUERY_REVISION,
   advanceRenderGuards, apiCallKey, isLazyRender, isTestFile as testFile, lexicalOwner, pagesUrlIssues, renderGuardKey, renderIssue, renderSiteKey,
   type BooleanArguments, type DetailFact, type DetailFacts, type FetchEntry, type IndexedReference, type QueryIndex, type Reference, type ServerAction, type SymbolEntry } from './Index';
 import { legacyKind, legacyTargets, kinds, queryName, tools, type QueryKind } from './Tools';
@@ -384,7 +384,12 @@ export class QueryEngine {
     const exact = routes.filter(route => route.url === (text.replace(/\/$/, '') || '/'));
     if (exact.length) return exact.sort(byRoute);
     if (/\.[cm]?[jt]sx?$/.test(text) && !concrete) throw new Error('Use an app-relative route file path.');
-    return concrete ? matchNextRoutes(text, routes, route => route.url, this.index.pagesUrlConfig).sort(byRoute) : [];
+    if (!concrete) return [];
+    const config = this.index.pagesUrlConfig;
+    const pathname = normalizeNextUrl(text, config);
+    const apiPath = normalizeNextUrl(text, config, true);
+    const eligible = pathname === apiPath ? routes : routes.filter(route => route.kind !== 'api');
+    return matchNextRoutes(text, eligible, route => route.url, config).sort(byRoute);
   }
 
   private matchFrameworkRoute(text: string, kind?: string) {
@@ -1010,7 +1015,7 @@ export class QueryEngine {
         (!candidate && (fetch.partial || override) ? ' [partial url]' : '') + flagTest(fetch.file) +
         (generated ? ' [generated]' : '') +
         (fetch.possibleReconnect ? ' [possible reconnect]' : '') +
-        (fetch.evidence ? ` (${fetch.evidence})` : '');
+        [fetch.evidence, fetch.rewrite].filter(Boolean).map(evidence => ` (${evidence})`).join('');
       rows.push({ ...row(text, fetch.file, ...binding ? [binding.file] : []), pathEnd: label.length,
         candidate: candidate ? true : undefined });
       if (binding && fetch.owner !== undefined) {
@@ -1045,6 +1050,7 @@ export class QueryEngine {
       (breakdown ? `: ${breakdown}` : '') +
       (generatedFiles.size ? ` (${generatedFiles.size} generated ${generatedFiles.size === 1 ? 'file' : 'files'})` : '');
     rows.push(...propEvidence.values());
+    const callerRows = rows.length;
     const reasons = [...this.index.pagesApiIssues?.[route.id] ?? []];
     if (transportOverride || uncertainTransport) reasons.push(transportIssue(transportOverride));
     if (!reasons.length) {
@@ -1063,10 +1069,19 @@ export class QueryEngine {
       if (reason) reasons.push(reason);
     }
     reasons.push(...pagesUrlIssues(this.index, route));
+    for (const issue of this.index.rewriteIssues?.[route.id] ?? []) {
+      const detail = `rewrite ${location(issue.file, issue.line)} ${issue.detail}`;
+      reasons.push(detail);
+      rows.push(row(detail + ' [unresolved]', issue.file));
+    }
+    const legacyRewrites = !this.index.router && this.index.queryRevision !== undefined &&
+      this.index.queryRevision < REWRITE_QUERY_REVISION;
+    if (legacyRewrites) reasons.push('regenerate index for Next.js rewrite coverage');
     return {
       title: `${route.url} -> ${location(route.file, route.line ?? 1)}`, rows, targets: [route.file],
       evidence: [...callers?.evidence ?? [], ...urlCandidates.values()],
-      count: rows.length ? count : undefined,
+      count: callerRows ? count : rows.length ? '0 sites' : undefined,
+      regenerate: legacyRewrites,
       partial: this.index.coverage !== 2 ? 'regenerate legacy index' : [...new Set(reasons)].join('; ') || undefined,
       notes: [
         ...(moreCallers && levels < 6 ? [row(retryHint(cli, 'api_consumers', route.url, { depth: levels + 1, includeTests }))] : []),
@@ -1316,11 +1331,11 @@ export class QueryEngine {
   private detailQuery(target: string, cli: CliReplay | undefined, expired: () => boolean): { result: Result; ambiguous?: boolean } {
     if (this.details === undefined) {
       const revision = this.index.queryRevision;
-      this.details = revision !== undefined && revision < QUERY_INDEX_REVISION ? null : readDetailFacts(this.index) ?? null;
+      this.details = revision !== undefined && revision < DETAIL_QUERY_REVISION ? null : readDetailFacts(this.index) ?? null;
     }
     const details = this.details;
     if (!details || !Array.isArray(details.requests)) {
-      return { result: { rows: [], partial: 'regenerate index for handler and state facts' } };
+      return { result: { rows: [], partial: 'regenerate index for handler and state facts', regenerate: true } };
     }
     const methodTarget = /^(GET|HEAD|POST|PUT|PATCH|DELETE|OPTIONS)\s+(.+)$/i.exec(target);
     const routeTarget = methodTarget?.[2] ?? target;
@@ -1423,6 +1438,13 @@ export class QueryEngine {
       this.checkPath(target);
       const file = path.posix.normalize(target);
       const seeds = graph.fileSeeds(file);
+      const rewrite = this.index.unscopedRewrite;
+      if (rewrite?.file === file) {
+        const result = seeds.length ? graph.impact(seeds, depth, !!includeTests, limit, expired) : { rows: [] };
+        const detail = `rewrite ${location(rewrite.file, rewrite.line)} ${rewrite.detail}`;
+        return { result: { ...result, rows: [...result.rows, row(detail + ' [unresolved]', file)], targets: [file],
+          partial: [result.partial, detail].filter(Boolean).join('; ') } };
+      }
       if (seeds.length) return { result: { ...graph.impact(seeds, depth, !!includeTests, limit, expired), targets: [file] } };
       return { result: { rows: [], notes: this.suggestions(path.posix.basename(file).split('.')[0], undefined, expired) } };
     }
@@ -1462,7 +1484,7 @@ export class QueryEngine {
       if (endpoint.candidates.length > 1) return { ambiguous: true, result: { title, rows: endpoint.candidates, limit: 10 } };
       if (!endpoint.file) return { result: { title, rows: [], notes: endpoint.notes() } };
     }
-    const pathname = source.route?.pages && normalizeNextUrl(from, this.index.pagesUrlConfig) || undefined;
+    const pathname = source.route?.pages && normalizeNextUrl(from, this.index.pagesUrlConfig, source.route.kind === 'api') || undefined;
     const concrete = pathname && routeSegments(pathname).every(part => segmentRank(part) === '3') ? pathname : undefined;
     const result = graph.path(source.ids, destination.ids, expired, source.route, concrete);
     return { result: { ...result, title, targets: [source.file!, destination.file!] } };
@@ -1655,7 +1677,7 @@ export class QueryEngine {
       const extras = notes.slice(0, noteCount);
       const staleCount = new Set([...result.targets ?? [], ...[...visible, ...extras].flatMap(entry => entry.files)]
         .filter(stale)).size;
-      const freshness = staleCount ? `stale ${staleCount} files; regenerate the index` : 'fresh';
+      const freshness = staleCount ? `stale ${staleCount} files; regenerate the index` : result.regenerate ? 'stale; regenerate the index' : 'fresh';
       const omitted = confirmedTotal - confirmedShown;
       const count = result.count ?? `${result.rows.length} results`;
       const title = result.title ?? target;

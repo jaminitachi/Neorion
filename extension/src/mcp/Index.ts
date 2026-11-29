@@ -6,7 +6,9 @@ import type { NextUrlConfig } from '../core/analyzers/NextRouteMatch';
 export const WRAPPER_INDEX_REVISION = 11;
 export const TRANSPORT_QUERY_REVISION = 9;
 export const CALLBACK_QUERY_REVISION = 17;
-export const QUERY_INDEX_REVISION = 20;
+export const DETAIL_QUERY_REVISION = 20;
+export const REWRITE_QUERY_REVISION = 21;
+export const QUERY_INDEX_REVISION = REWRITE_QUERY_REVISION;
 export const GRAPH_INDEX_REVISION = 25;
 export const ROUTER_INDEX_REVISION = 2;
 export const INDEX_SCHEMA = 2;
@@ -18,8 +20,12 @@ export const CALLABLE_WRITE_ISSUE = 'callable binding or member written';
 export const RENDER_LOOKUP_ISSUE = 'component lookup key untraced';
 export const DYNAMIC_RENDER_ISSUE = 'rendered through a dynamic reference';
 export function pagesUrlIssues(index: QueryIndex, route: QueryIndex['routes'][number]) {
-  return index.pagesIssues?.[route.id]?.filter(reason =>
-    reason === 'dynamic next.config basePath' || route.kind === 'page' && reason === 'dynamic next.config locales') ?? [];
+  return pagesRouteIssues(index, route).filter(reason =>
+    reason === 'dynamic next.config basePath' || reason === 'dynamic next.config locales');
+}
+export function pagesRouteIssues(index: QueryIndex, route: QueryIndex['routes'][number]) {
+  const issues = index.pagesIssues?.[route.id] ?? [];
+  return route.kind === 'api' ? issues.filter(reason => reason !== 'dynamic next.config locales') : issues;
 }
 export const isLazyRender = (detail: string | undefined) => !!detail &&
   (detail.startsWith('imported via ') || detail.startsWith('loaded via '));
@@ -85,6 +91,7 @@ export interface FetchEntry {
   line: number;
   fn: string | null;
   evidence?: string;
+  rewrite?: string;
   method: string;
   url: string;
   via: string;
@@ -303,6 +310,8 @@ export interface QueryIndex {
   pagesRenderConditions?: Record<number, Record<string, PageRenderCondition>>;
   pagesWrapperIssues?: Record<number, string[]>;
   pagesApiIssues?: Record<number, string[]>;
+  rewriteIssues?: Record<number, { file: string; line: number; detail: string }[]>;
+  unscopedRewrite?: { file: string; line: number; detail: string };
   pagesObservedCalls?: Record<number, [file: string, line: number, expression: string][]>;
   pagesOwnerIssues?: Record<number, string[]>;
   trpcModuleUses?: Record<number, [target: number, line: number][]>;

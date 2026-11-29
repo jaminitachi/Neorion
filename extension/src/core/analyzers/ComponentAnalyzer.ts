@@ -1,3 +1,4 @@
+import { nextRewrites } from './NextRewrites';
 import type { NextConfig } from './NextConfig';
 import type { WorkspaceBindings } from './WorkspaceBindings';
 import { Node, SourceFile, SyntaxKind, ts, type Symbol } from 'ts-morph';
@@ -834,6 +835,7 @@ export class ComponentAnalyzer {
     }
 
     const facts: DetailFacts = new Map();
+    const rewrites = includeFacts && !router ? nextRewrites(this.root, appConfig, routes) : undefined;
     if (includeFacts) {
       const symbols = new Map<Node, string>();
       for (const [node, id] of actionIds) symbols.set(node, id.slice('action:'.length));
@@ -847,8 +849,8 @@ export class ComponentAnalyzer {
       }
       if (!historyOnly) collectRenameFacts(files, relativePath, symbols, facts, exportsOf, node => flow.declarations(node));
       collectRenderFacts(this.root, routes, [...components.values()], [...edges.values()], files, bodies, relativePath, historyOnly ? undefined : facts, index, this.config, this.workspace);
-      if (!router) collectApiFacts(this.root, files, routes, relativePath, actionIds, historyOnly ? undefined : facts, callable, index, this.config, this.workspace, flow, appConfig);
+      if (!router) collectApiFacts(this.root, files, routes, relativePath, actionIds, historyOnly ? undefined : facts, callable, index, this.config, this.workspace, flow, appConfig, undefined, rewrites);
     }
-    return { index: index?.build(files, routes, components, aliases, relativePath, actionIds, this.root, this.config, this.workspace, flow, historyOnly, router), facts, components: [...components.values()], hooks: [...hooks.values()], edges: [...edges.values()], actions: [...actions], fileHooks, pagesApps };
+    return { index: index?.build(files, routes, components, aliases, relativePath, actionIds, this.root, this.config, this.workspace, flow, historyOnly, router, rewrites), facts, components: [...components.values()], hooks: [...hooks.values()], edges: [...edges.values()], actions: [...actions], fileHooks, pagesApps };
   }
 }

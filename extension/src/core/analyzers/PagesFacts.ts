@@ -1,3 +1,4 @@
+import type { nextRewrites } from './NextRewrites';
 import { Node, SourceFile, SyntaxKind } from 'ts-morph';
 import type { RouteNode } from '../types/GraphTypes';
 import type { PagesEdge } from '../../mcp/Index';
@@ -203,7 +204,7 @@ function nextRouter(node: Node, seen = new Set<Node>()): boolean {
 }
 
 export function collectPagesFacts(files: SourceFile[], routes: RouteNode[], config: NextConfig,
-  relative: (file: SourceFile) => string, workspace?: WorkspaceBindings, applications = new Map<string, Node | undefined>()) {
+  relative: (file: SourceFile) => string, workspace?: WorkspaceBindings, applications = new Map<string, Node | undefined>(), rewrites?: ReturnType<typeof nextRewrites>) {
   const byFile = new Map(files.map(file => [relative(file), file]));
   const fileSet = new Set(files);
   const pages = routes.filter(route => route.pages);
@@ -226,12 +227,15 @@ export function collectPagesFacts(files: SourceFile[], routes: RouteNode[], conf
     for (const value of values) {
       const wildcard = /[\0\x01]/.test(value.text);
       const urls = wildcard ? value.text.replace(/[\0\x01]/g, '\0') : value.text;
-      const matches = matchNextRoutes(urls, routes, route => route.path, config.url,
+      const rewritten = kind === 'navigate' ? rewrites?.resolve(value.text) : undefined;
+      const eligible = normalizeNextUrl(urls, config.url) === normalizeNextUrl(urls, config.url, true) ? routes :
+        routes.filter(route => route.type !== 'api');
+      const matches = rewritten?.routes ?? matchNextRoutes(urls, eligible, route => route.path, config.url,
         (part, segment) => segmentRank(part) !== '3' || (!segment.includes('\0') && part === segment));
       for (const match of matches) {
         if (!match.pages && !pages.some(route => route.file === where(site))) continue;
         dependencies.push({ owner, destination: match.id, kind, site,
-          possible: wildcard || value.partial, detail: [value.text.replace(/[\0\x01]/g, '${…}'), displayed && 'as ' + displayed].filter(Boolean).join(' ') });
+          possible: wildcard || value.partial, detail: [value.text.replace(/[\0\x01]/g, '${…}'), displayed && 'as ' + displayed, rewritten?.evidence].filter(Boolean).join(' ') });
       }
     }
     return dependencies.some(edge => edge.site === site && edge.kind === kind);
@@ -407,18 +411,23 @@ export function collectPagesFacts(files: SourceFile[], routes: RouteNode[], conf
   }
 
   for (const rule of config.rules) {
-    const matched = matchNextRoutes(rule.destination, routes, route => route.path, config.url)?.filter(route => route.pages);
+    const matched = matchNextRoutes(rule.destination, routes, route => route.path, config.url)
+      .filter(route => route.pages && (rule.kind === 'redirect' || route.type === 'page'));
     if (!matched.length) continue;
     const matchRoute = compileMiddlewareMatcher(rule.source);
     if (!matchRoute) continue;
     for (const route of pages) {
+      if (rule.kind === 'rewrite' && route.type !== 'page') continue;
       const membership = matchRoute(route.path);
       if (membership !== 'yes' && membership !== 'possible') continue;
       for (const destination of matched) dependencies.push({ route: route.id, destination: destination.id, kind: rule.kind,
         site: rule.site, possible: membership === 'possible' || rule.conditional, detail: rule.source + ' → ' + rule.destination });
     }
   }
-  for (const route of pages) for (const reason of config.issues) report(issues, route.id, reason);
+  for (const route of pages) {
+    for (const reason of config.issues) report(issues, route.id, reason);
+    if (route.type === 'page' && rewrites?.issues.has(route.id)) report(issues, route.id, 'dynamic next.config rewrites');
+  }
 
   const navKinds = new Set([SyntaxKind.JsxOpeningElement, SyntaxKind.JsxSelfClosingElement, SyntaxKind.CallExpression]);
   for (const file of files) {
