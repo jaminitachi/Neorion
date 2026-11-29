@@ -1,11 +1,11 @@
 import { statSync } from 'node:fs';
 import { join, relative } from 'node:path';
+import type { RewriteIssue } from '../../mcp/Index';
 import type { RouteNode } from '../types/GraphTypes';
 import type { NextConfig, RewriteRule } from './NextConfig';
 import { compileMiddlewareMatcher, matchNextRoutePatterns, matchNextRoutes, normalizeNextUrl, routeSegments, segmentRank } from './NextRouteMatch';
 import { startLine } from './SourceLines';
 
-type RewriteIssue = { file: string; line: number; detail: string };
 const local = (url: string) => url.startsWith('/') && !url.startsWith('//');
 const parameter = /^:(\w+)([?*+]?)$/;
 const literal = /^[\w.%~-]+$/;
@@ -75,7 +75,8 @@ function compileRule(root: string, rule: RewriteRule) {
     destination ?? 'unresolved destination';
   const detail = source || destination ? `${source ?? 'unresolved source'} → ${target}` :
     'dynamic next.config rewrites';
-  return { ...rule, input, staticDestination, possibleSource, issue: { file, line, detail },
+  const issue: RewriteIssue = { file, line, detail, pathCoverage: rule.mutation || rule.dynamicDestination && !!destination ? true : undefined };
+  return { ...rule, input, staticDestination, possibleSource, issue,
     supported: !!input && !!(rule.external || staticDestination) && !rule.conditional && !rule.customUrl };
 }
 
@@ -94,7 +95,7 @@ export function nextRewrites(root: string, config: NextConfig | undefined, route
   };
   const issues = new Map<string, RewriteIssue[]>();
   const reported = new Set<RewriteIssue>();
-  let unscoped: RewriteIssue | undefined;
+  const unscoped: RewriteIssue[] = [];
   const report = (rule: ReturnType<typeof compileRule>) => {
     if (rule.external || reported.has(rule.issue)) return;
     reported.add(rule.issue);
@@ -103,32 +104,32 @@ export function nextRewrites(root: string, config: NextConfig | undefined, route
     const pathname = destination && (dynamicPath ? destination + '…' : destination.replace(/\/$/, '') || '/');
     const pattern = pathname && local(pathname) ? possiblePattern(pathname) : undefined;
     const segments = pathname && parts(pathname);
-    const scoped = segments || (pattern && pattern !== '/:rest*' && parts(pattern));
+    const prefix = dynamicPath && destination ? routeSegments(destination) : undefined;
+    const last = prefix?.at(-1);
+    const literalTail = last && prefix?.every(part => literal.test(part)) ? last : undefined;
+    const scoped = segments || (pattern && (pattern !== '/:rest*' || literalTail) && parts(pattern));
     let targets: RouteNode[];
     if (pathname && segments && segments.every(part => literal.test(part))) {
       targets = matches(pathname);
     } else if (scoped) {
-      targets = matchNextRoutePatterns(scoped, terminals, route => route.path);
-      // If the last segment starts with literal text, keep that prefix even
-      // when the remaining characters and segment count depend on runtime.
-      if (dynamicPath && destination) {
-        const prefix = routeSegments(destination);
-        const last = prefix.at(-1);
-        if (last && prefix.every(part => literal.test(part))) {
-          targets = targets.filter(route => {
-            const segments = routeSegments(route.path);
-            if (segments.slice(0, prefix.length).some(part => segmentRank(part) < '2')) return true;
-            const segment = segments[prefix.length - 1];
-            return segment && (segmentRank(segment) !== '3' || segment.startsWith(last));
-          });
-        }
-      }
-    } else if (rule.possibleSource) {
+      // A dynamic value can finish a segment that already starts with literal
+      // text. Apply that constraint even if this is the first segment.
+      const candidates = literalTail && prefix ? terminals.filter(route => {
+        const segments = routeSegments(route.path);
+        if (segments.slice(0, prefix.length).some(part => segmentRank(part) < '2')) return true;
+        const segment = segments[prefix.length - 1];
+        return segment && (segmentRank(segment) !== '3' || segment.startsWith(literalTail));
+      }) : terminals;
+      targets = matchNextRoutePatterns(scoped, candidates, route => route.path);
+    } else if (!destination && !rule.mutation && rule.possibleSource) {
       const sourceParts = rule.source && parts(rule.source);
       targets = sourceParts ? matchNextRoutePatterns(sourceParts, terminals, route => route.path) :
         terminals.filter(route => rule.possibleSource!(route.path) !== 'no');
     } else {
-      unscoped ??= { ...rule.issue, detail: rule.issue.detail + ': route coverage could not be scoped' };
+      const detail = rule.issue.detail + ': route coverage could not be scoped';
+      if (!unscoped.some(issue => issue.file === rule.issue.file && issue.line === rule.issue.line && issue.detail === detail)) {
+        unscoped.push({ ...rule.issue, detail, pathCoverage: true });
+      }
       return;
     }
     for (const route of targets) {
@@ -154,7 +155,7 @@ export function nextRewrites(root: string, config: NextConfig | undefined, route
     }
     return publicFiles.get(url);
   };
-  type Match = { evidence: string; routes: RouteNode[] };
+  type Match = { evidence: string; routes: RouteNode[]; possible: boolean };
   const resolve = (raw: string): Match | undefined => {
     if (!local(raw) || raw.includes('\\')) return;
     const { basePath } = config.url;
@@ -179,7 +180,7 @@ export function nextRewrites(root: string, config: NextConfig | undefined, route
     let blocked = false;
     let proxied = false;
     const result = (reached: RouteNode[]) => !blocked && (evidence.length || proxied) ?
-      { evidence: evidence.join(' then '), routes: reached } : undefined;
+      { evidence: evidence.join(' then '), routes: reached, possible: !!unscoped.length } : undefined;
     const [before, after, fallback] = groups;
     const apply = (rule: ReturnType<typeof compileRule>) => {
       if (!pathname || !hasBase && !rule.withoutBasePath) return;

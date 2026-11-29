@@ -1,5 +1,5 @@
 import { compileMiddlewareMatcher, middlewareMatcher } from '../core/analyzers/NextRouteMatch';
-import { AI_SDK_TRANSPORT, AI_SDK_URL_OVERRIDE, transportIssue, advanceRenderGuards, CALLABLE_WRITE_ISSUE, GRAPH_INDEX_REVISION, GraphReferenceKind, isTestFile, lexicalOwner, pagesRouteIssues, pagesUrlIssues, REWRITE_QUERY_REVISION, renderGuardKey, renderIssue, renderSiteKey,
+import { AI_SDK_TRANSPORT, AI_SDK_URL_OVERRIDE, transportIssue, advanceRenderGuards, CALLABLE_WRITE_ISSUE, GRAPH_INDEX_REVISION, GraphReferenceKind, isTestFile, lexicalOwner, pagesRouteIssues, pagesUrlIssues, routeRewriteIssues, REWRITE_QUERY_REVISION, renderGuardKey, renderIssue, renderSiteKey,
   type ExternalCall, type FetchEntry, type FlowGate, type ModuleImport, type PageRenderCondition, type QueryIndex,
   type RuntimeExportState, type ServerAction, type SymbolEntry, type TrpcUse } from './Index';
 
@@ -1011,7 +1011,7 @@ export class DependencyGraph {
     let layouts = 0;
     let other = 0;
     for (const { terminal } of trace.terminals) {
-      if (terminal.route) for (const issue of this.index.rewriteIssues?.[terminal.route.id] ?? []) {
+      if (terminal.route) for (const issue of routeRewriteIssues(this.index, terminal.route)) {
         const detail = `rewrite ${location(issue.file, issue.line)} ${issue.detail}`;
         rewriteIssues.set(detail, graphRow(detail + ' [unresolved]', issue.file));
       }

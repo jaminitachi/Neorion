@@ -2483,14 +2483,15 @@ test('Next rewrite arrays and unknown return values affect only reachable termin
       assert.match(five, /send .* \/proxy → \/api\/five/);
       assert.match(query('path', '/legacy', '/target'), /rewrite .*\(\/legacy → \/target\)/);
     } else if (expected === 'prefix') assert.match(five, /^# partial: rewrite next\.config\.js:/m);
-    assert.match(two, /^# complete:/m);
     if (expected === 'opaque') {
-      assert.match(five, /^# complete:/m);
+      assert.match(two, /^# partial: .*dynamic next\.config rewrites/m);
+      assert.match(five, /^# partial: .*dynamic next\.config rewrites/m);
       const config = query('impact', 'next.config.js');
       assert.match(config, /^# partial: .*dynamic next\.config rewrites: route coverage could not be scoped/m);
       assert.equal(config.match(/\[unresolved\]/g)?.length, 1);
-    } else if (expected === 'prefix') {
-      assert.match(five, /\/proxy → unresolved destination \(prefix \/api\/five\/\)/);
+    } else {
+      assert.match(two, /^# complete:/m);
+      if (expected === 'prefix') assert.match(five, /\/proxy → unresolved destination \(prefix \/api\/five\/\)/);
     }
   }
 });
@@ -2544,7 +2545,6 @@ test('Next rewrite reassignment and splice invalidate the list while push preser
     } else {
       assert.match(five, /^# partial: .*\/proxy → \/api\/five/m);
       assert.doesNotMatch(five, /^send /m);
-      assert.match(query('impact', 'next.config.js'), /route coverage could not be scoped/);
     }
     assert.match(query('api_consumers', '/api/two'), /^# complete:/m);
   }
@@ -4791,4 +4791,127 @@ test('runtime route configuration and unresolved imports surface partials throug
   const vite = path.join(remix.root, 'vite.config.ts');
   fs.writeFileSync(vite, fs.readFileSync(vite, 'utf8').replace("ignoredRouteFiles:", "routes() { return []; }, ignoredRouteFiles:"));
   assert.match(remix.run(['query', 'search', '/', '--kind', 'route']), /^# partial: unsupported Remix custom route registry/m);
+});
+
+test('rolling 5: opaque rewrites reach Pages and App route coverage', t => {
+  const { root, build, query } = fixture(t, false, path.join(__dirname, 'fixtures/next-rewrites'));
+  fs.writeFileSync(path.join(root, 'next.config.js'), 'module.exports = { async rewrites() { return getRewrites(); } };');
+  fs.writeFileSync(path.join(root, 'tsconfig.json'), JSON.stringify({ include: ['pages/**/*', 'app/**/*'] }));
+  fs.mkdirSync(path.join(root, 'app/api/app-only'), { recursive: true });
+  fs.mkdirSync(path.join(root, 'pages/team'), { recursive: true });
+  fs.writeFileSync(path.join(root, 'app/api/app-only/route.ts'), 'export function GET() { return Response.json({}); }');
+  fs.writeFileSync(path.join(root, 'pages/team/[slug].tsx'), 'export default function Team() { return null; }');
+  build();
+  for (const args of [
+    ['path', '/', 'Legacy'], ['path', '/legacy', 'Home'], ['path', '/team/[slug]', 'Home'],
+    ['path', 'Home', '/api/app-only'], ['path', '/api/five', 'Home'],
+    ['path', '/legacy', '/'],
+    ['api_consumers', '/api/five'], ['api_consumers', '/api/app-only'],
+    ['impact', 'pages/index.tsx'], ['impact', 'pages/legacy.tsx'],
+    ['impact', 'pages/api/five.ts'], ['impact', 'app/api/app-only/route.ts']
+  ]) {
+    const answer = query(...args);
+    assert.match(answer, /^# partial: .*dynamic next\.config rewrites/m, args.join(' ') + '\n' + answer);
+    assert.doesNotMatch(answer, /^send .*rewrite |^\d+ rewrite |^d\d+ fetch .*rewrite /m);
+  }
+});
+
+test('rolling 5: slash-led rewrite destinations retain only their known scope', t => {
+  const { root, build, query } = fixture(t, false, path.join(__dirname, 'fixtures/next-rewrites'));
+  const write = destination => fs.writeFileSync(path.join(root, 'next.config.js'),
+    "module.exports = { rewrites() { return [{ source: '/elsewhere', destination: " + destination + ' }]; } };');
+  write('`/${process.env.PREFIX}/avatar`');
+  build();
+  assert.match(query('api_consumers', '/api/five'), /^# partial: .*\/elsewhere → unresolved destination/m);
+  write("'/' + value + '/y'");
+  build();
+  assert.match(query('impact', 'pages/index.tsx'), /^# partial: .*\/elsewhere → unresolved destination/m);
+  write('`/api/f${value}/avatar`');
+  build();
+  assert.match(query('api_consumers', '/api/five'), /^# partial: .*\/elsewhere → unresolved destination \(prefix \/api\/f\)/m);
+  assert.match(query('api_consumers', '/api/two'), /^# complete:/m);
+  assert.match(query('impact', 'pages/index.tsx'), /^# complete:/m);
+  write("'/' + 'tar' + value");
+  build();
+  assert.match(query('impact', 'pages/target.tsx'), /^# partial: .*\/elsewhere → unresolved destination \(prefix \/tar\)/m);
+  assert.match(query('impact', 'pages/legacy.tsx'), /^# complete:/m);
+  assert.match(query('api_consumers', '/api/five'), /^# complete:/m);
+  assert.match(query('path', '/target', 'Legacy'), /^# partial: .*\/elsewhere → unresolved destination/m);
+  assert.match(query('path', '/legacy', 'Home'), /^# complete:/m);
+});
+
+for (const [label, write] of [
+  ['index assignment', 'rules[0] = extra'],
+  ['splice', 'rules.splice(0, 1, extra)'],
+  ['unshift', 'rules.unshift(extra)'],
+  ['aliased push', 'const alias = rules; alias.push(extra)'],
+  ['aliased opaque write', 'const alias = rules; alias[0] = runtimeRule()']
+]) {
+  test('rolling 5: rewrite list ' + label, t => {
+    const { root, build, query } = fixture(t, false, path.join(__dirname, 'fixtures/next-rewrites'));
+    fs.writeFileSync(path.join(root, 'next.config.js'), `
+      module.exports = { rewrites() {
+        let rules = [{ source: '/proxy', destination: '/api/five' }];
+        const extra = { source: '/new', destination: '/api/two' };
+        ${write};
+        return rules;
+      } };
+    `);
+    build();
+    const answer = query('api_consumers', '/api/two');
+    assert.match(answer, label.includes('opaque')
+      ? /^# partial: .*dynamic next\.config rewrites/m : /^# partial: .*\/new → \/api\/two/m);
+    assert.doesNotMatch(answer, /^send /m);
+    if (!label.includes('opaque')) assert.match(query('api_consumers', '/api/guarded'), /^# complete:/m);
+  });
+}
+
+test('rolling 5: runtime origins on rewrite sources give possible callers', t => {
+  const { root, build, query } = fixture(t, false, path.join(__dirname, 'fixtures/next-rewrites'));
+  fs.writeFileSync(path.join(root, 'next.config.js'), `
+    module.exports = { rewrites() { return [{ source: '/mcp', destination: '/api/five' }]; } };
+  `);
+  fs.appendFileSync(path.join(root, 'pages/index.tsx'), [
+    '',
+    'export function template() { return fetch(`${process.env.NEXT_PUBLIC_URL}/mcp`); }',
+    "export function concat() { return fetch(process.env.X + '/mcp'); }",
+    "export function constructor() { return fetch(new URL('/mcp', process.env.X)); }",
+    "export function external() { return fetch('https://elsewhere.invalid/mcp'); }",
+    "export function control() { return fetch(`${process.env.X}/api/two`); }"
+  ].join('\n'));
+  build();
+  const answer = query('api_consumers', '/api/five');
+  for (const name of ['template', 'concat', 'constructor']) {
+    const evidence = answer.split('\n').find(line => line.startsWith('send ') && line.includes(' ' + name + ' '));
+    assert.match(evidence ?? '', /\[partial url\].*rewrite .* \/mcp → \/api\/five/, answer);
+  }
+  assert.doesNotMatch(answer, /^send .* external /m);
+  assert.match(answer, /^# partial: .*uncertain request origin/m);
+  assert.match(query('api_consumers', '/api/two'), /^send .* control .*\[partial url\]/m);
+});
+
+test('rolling 5: offline regeneration is stale across query kinds', t => {
+  const { build, query } = fixture(t);
+  const file = build();
+  const index = JSON.parse(fs.readFileSync(file, 'utf8'));
+  fs.writeFileSync(file, JSON.stringify({ ...index, queryRevision: 19 }));
+  const legacy = query('who_renders', 'Dialog');
+  assert.match(legacy, /^# partial: regenerate legacy index/m);
+  assert.match(legacy, /\(index [^,]+, stale; regenerate the index\)$/m);
+
+  fs.writeFileSync(file, JSON.stringify({ ...index, graphRevision: 0 }));
+  const lookup = query('who_renders', 'Dialog');
+  assert.match(lookup, /^# partial: regenerate index for component lookup coverage/m);
+  assert.match(lookup, /\(index [^,]+, stale; regenerate the index\)$/m);
+
+  fs.writeFileSync(file, JSON.stringify({ ...index, queryRevision: 19 }));
+  for (const args of [
+    ['who_renders', 'Dialog'], ['wrappers', '/'], ['rename_impact', 'Dialog'],
+    ['api_consumers', '/api/items'], ['search', 'Dialog'], ['impact', 'Dialog'],
+    ['callees', 'Dialog'], ['path', '/', 'Dialog'], ['changes', '--unstaged'], ['facts', 'Dialog']
+  ]) {
+    const answer = query(...args);
+    assert.match(answer, /\(index [^,]+, stale; regenerate the index\)$/m, args.join(' ') + '\n' + answer);
+    assert.match(answer, /^# partial:/m);
+  }
 });

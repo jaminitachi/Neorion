@@ -1266,7 +1266,7 @@ export class QueryIndexBuilder {
       const id = routeIds.get(route);
       return id === undefined ? [] : [[id, reasons]];
     }));
-    if (rewrites?.unscoped) index.unscopedRewrite = rewrites.unscoped;
+    if (rewrites?.unscoped.length) index.unscopedRewrites = rewrites.unscoped;
     if (this.wrapperProblems.size) index.pagesWrapperIssues = issues(this.wrapperProblems);
     if (pages && config) {
       const routeEntries = new Map(index.routes.map(route => [route.id, route]));
