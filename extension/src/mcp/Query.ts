@@ -5,7 +5,7 @@ import { lstatSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import * as path from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { AI_SDK_TRANSPORT, CALLBACK_QUERY_REVISION, DETAIL_QUERY_REVISION, DYNAMIC_RENDER_ISSUE, RENDER_LOOKUP_ISSUE, transportIssue, GRAPH_INDEX_REVISION, INDEX_SCHEMA, QUERY_INDEX_REVISION, REWRITE_QUERY_REVISION, ROUTER_INDEX_REVISION, TRANSPORT_QUERY_REVISION,
-  advanceRenderGuards, apiCallKey, isLazyRender, isTestFile as testFile, lexicalOwner, pagesUrlIssues, renderGuardKey, renderIssue, renderSiteKey,
+  advanceRenderGuards, apiCallKey, isLazyRender, isTestFile as testFile, lexicalOwner, pagesUrlIssues, routeRewriteIssues, renderGuardKey, renderIssue, renderSiteKey,
   type BooleanArguments, type DetailFact, type DetailFacts, type FetchEntry, type IndexedReference, type QueryIndex, type Reference, type ServerAction, type SymbolEntry } from './Index';
 import { legacyKind, legacyTargets, kinds, queryName, tools, type QueryKind } from './Tools';
 import { DependencyGraph, annotatedRow, renderSuffix, hasGraph, type QueryResult as Result, type QueryRow as Row } from './Graph';
@@ -1069,7 +1069,7 @@ export class QueryEngine {
       if (reason) reasons.push(reason);
     }
     reasons.push(...pagesUrlIssues(this.index, route));
-    for (const issue of this.index.rewriteIssues?.[route.id] ?? []) {
+    for (const issue of routeRewriteIssues(this.index, route)) {
       const detail = `rewrite ${location(issue.file, issue.line)} ${issue.detail}`;
       reasons.push(detail);
       rows.push(row(detail + ' [unresolved]', issue.file));
@@ -1438,12 +1438,13 @@ export class QueryEngine {
       this.checkPath(target);
       const file = path.posix.normalize(target);
       const seeds = graph.fileSeeds(file);
-      const rewrite = this.index.unscopedRewrite;
-      if (rewrite?.file === file) {
+      const rewrites = this.index.unscopedRewrites ?? (this.index.unscopedRewrite ? [this.index.unscopedRewrite] : []);
+      const rewriteDetails = rewrites.filter(issue => issue.file === file)
+        .map(issue => `rewrite ${location(file, issue.line)} ${issue.detail}`);
+      if (rewriteDetails.length) {
         const result = seeds.length ? graph.impact(seeds, depth, !!includeTests, limit, expired) : { rows: [] };
-        const detail = `rewrite ${location(rewrite.file, rewrite.line)} ${rewrite.detail}`;
-        return { result: { ...result, rows: [...result.rows, row(detail + ' [unresolved]', file)], targets: [file],
-          partial: [result.partial, detail].filter(Boolean).join('; ') } };
+        return { result: { ...result, rows: [...result.rows, ...rewriteDetails.map(detail => row(detail + ' [unresolved]', file))],
+          targets: [file], partial: [result.partial, ...rewriteDetails].filter(Boolean).join('; ') } };
       }
       if (seeds.length) return { result: { ...graph.impact(seeds, depth, !!includeTests, limit, expired), targets: [file] } };
       return { result: { rows: [], notes: this.suggestions(path.posix.basename(file).split('.')[0], undefined, expired) } };
@@ -1487,6 +1488,20 @@ export class QueryEngine {
     const pathname = source.route?.pages && normalizeNextUrl(from, this.index.pagesUrlConfig, source.route.kind === 'api') || undefined;
     const concrete = pathname && routeSegments(pathname).every(part => segmentRank(part) === '3') ? pathname : undefined;
     const result = graph.path(source.ids, destination.ids, expired, source.route, concrete);
+    const rewriteNotes = new Map<string, Row>();
+    for (const route of [source.route, destination.route]) if (route) {
+      for (const issue of routeRewriteIssues(this.index, route)) {
+        if (!issue.pathCoverage) continue;
+        const detail = `rewrite ${location(issue.file, issue.line)} ${issue.detail}`;
+        rewriteNotes.set(detail, row(detail + ' [unresolved]', issue.file));
+      }
+    }
+    if (rewriteNotes.size) {
+      const opaque = this.index.unscopedRewrites?.some(issue => issue.detail.startsWith('dynamic next.config rewrites:'));
+      result.partial = [...new Set([opaque ? 'dynamic next.config rewrites' : undefined, result.partial, ...rewriteNotes.keys()]
+        .filter(Boolean))].join('; ');
+      result.notes = [...result.notes ?? [], ...rewriteNotes.values()];
+    }
     return { result: { ...result, title, targets: [source.file!, destination.file!] } };
   }
 
@@ -1589,6 +1604,10 @@ export class QueryEngine {
     }
     if (this.index.router) result.partial = this.frameworkCoverage(args, result);
 
+    const legacy = !this.index.coverage || this.index.queryRevision !== undefined && this.index.queryRevision < QUERY_INDEX_REVISION ||
+      this.index.graphRevision !== undefined && this.index.graphRevision < GRAPH_INDEX_REVISION ||
+      !!this.index.router && this.index.router.revision !== ROUTER_INDEX_REVISION;
+    const regenerate = legacy || result.regenerate || result.partial?.split('; ').some(reason => reason.startsWith('regenerate '));
     const timestamp = this.index.generatedAt.slice(0, 16) + 'Z';
     const status = new Map<string, boolean>();
     const stale = (file: string) => {
@@ -1677,7 +1696,7 @@ export class QueryEngine {
       const extras = notes.slice(0, noteCount);
       const staleCount = new Set([...result.targets ?? [], ...[...visible, ...extras].flatMap(entry => entry.files)]
         .filter(stale)).size;
-      const freshness = staleCount ? `stale ${staleCount} files; regenerate the index` : result.regenerate ? 'stale; regenerate the index' : 'fresh';
+      const freshness = staleCount ? `stale ${staleCount} files; regenerate the index` : regenerate || snapshotStale ? 'stale; regenerate the index' : 'fresh';
       const omitted = confirmedTotal - confirmedShown;
       const count = result.count ?? `${result.rows.length} results`;
       const title = result.title ?? target;
@@ -1691,7 +1710,7 @@ export class QueryEngine {
       const reason = expired() ? cliPath ? `timed out (${timeoutMs} ms budget)` : 'timed out' : ambiguous ? 'ambiguous target' :
         staleCount || snapshotStale ? 'stale index' : truncated ? truncationWithReason :
         !this.index.coverage ? 'regenerate legacy index' : [
-          result.partial ?? (tool !== 'search' && !result.targets ? 'target unresolved' : undefined), workspaceIssue
+          result.partial ?? (legacy ? 'regenerate legacy index' : tool !== 'search' && !result.targets ? 'target unresolved' : undefined), workspaceIssue
         ].filter(Boolean).join('; ') || undefined;
       const scope = result.scope ?? {
         who_renders: 'indexed JSX paths', wrappers: 'indexed wrapper chains',

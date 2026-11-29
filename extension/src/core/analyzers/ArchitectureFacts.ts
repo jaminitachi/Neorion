@@ -1707,7 +1707,22 @@ function aiSdkRequests(
 const slot = '\0';
 const spanningSlot = '\x01';
 const unknownSlot = /[\0\x01]/;
-type UrlText = { text: string; dynamic?: boolean; partial?: boolean };
+type UrlText = { text: string; dynamic?: boolean; partial?: boolean; rewriteOnly?: boolean };
+
+function runtimeOriginUrl(input: Node): UrlText[] {
+  const expression = unwrap(input);
+  if (!Node.isNewExpression(expression)) return [];
+  const constructor = expression.getExpression();
+  if (!Node.isIdentifier(constructor) || constructor.getText() !== 'URL' ||
+      optionValueDeclarations(constructor).some(declaration => !declaration.getSourceFile().isDeclarationFile())) return [];
+  const [path, base] = expression.getArguments();
+  if (!path || !base) return [];
+  const pathname = literalUrl(path);
+  if (!pathname || !/^\/(?!\/)/.test(pathname)) return [];
+  const origins = urlTexts(base);
+  return !origins || origins.some(({ text }) => unknownSlot.test(text) && !/^[^\0\x01]*:\/\//.test(text))
+    ? [{ text: slot + pathname, rewriteOnly: true }] : [];
+}
 
 export function urlTexts(node: Node, seen = new Set<Node>(), expandConditional = true, wholeUrl = true,
   substitute?: (node: Node) => UrlText[] | undefined): UrlText[] | undefined {
@@ -2052,16 +2067,25 @@ export function collectApiFacts(root: string, files: SourceFile[], routes: Route
     return matches;
   };
   const matchValues = (values: UrlText[], requestPath = false, rewriteRequest = false) => {
-    let matches: Map<string, ReturnType<typeof urlMatches>[number] & { rewrite?: string }> | undefined;
+    let matches: Map<string, ReturnType<typeof urlMatches>[number] & { rewrite?: string; uncertainty?: string }> | undefined;
     for (const value of values) {
-      const rewritten = rewriteRequest && rewrites?.resolve(value.text);
+      const origin = rewriteRequest && rewrites && /^[\0\x01]+(?=\/(?!\/))/.exec(value.text)?.[0];
+      const path = origin ? value.text.slice(origin.length) : value.text;
+      const possibleOrigin = !!origin && !unknownSlot.test(path.split(/[?#]/, 1)[0]);
+      const rewritten = rewriteRequest && rewrites?.resolve(possibleOrigin ? path : value.text);
       if (rewritten) {
         matches ??= new Map();
-        for (const route of rewritten.routes) if (!matches.has(route.id)) {
-          matches.set(route.id, { route, rewrite: rewritten.evidence, partial: !!value.partial, markdown: !value.partial });
+        const partial = !!value.partial || possibleOrigin || rewritten.possible;
+        const uncertainty = possibleOrigin ? 'uncertain request origin' : undefined;
+        for (const route of rewritten.routes) {
+          const previous = matches.get(route.id);
+          if (!previous || previous.partial && !partial) {
+            matches.set(route.id, { route, rewrite: rewritten.evidence, partial, markdown: !partial, uncertainty });
+          }
         }
         continue;
       }
+      if (value.rewriteOnly) continue;
       const parsed = apiSegments(value, config) ??
         (requestPath && (hasNonApiEndpoints || appConfig?.url.basePath) ? apiSegments(value, appConfig ?? config, true) : undefined);
       if (!parsed) continue;
@@ -2186,9 +2210,9 @@ export function collectApiFacts(root: string, files: SourceFile[], routes: Route
           const matches = matchValues(values, false, true);
           if (!matches?.size) continue;
           classify(request.url);
-          for (const { route, partial, dynamic, markdown, rewrite } of matches.values()) {
+          for (const { route, partial, dynamic, markdown, rewrite, uncertainty } of matches.values()) {
             index?.fetch({ file: source, line: startLine(node), node, route: route.id, method: request.method, url: route.path,
-              via: request.via, partial: partial || undefined, dynamic, evidence: request.evidence, rewrite });
+              via: request.via, partial: partial || undefined, dynamic, evidence: request.evidence, rewrite, uncertainty });
             if (facts && markdown) addFact(facts, source, `fetch ${source} -> ${route.file} ${route.path} (${request.via})`);
           }
         }
@@ -2254,7 +2278,7 @@ export function collectApiFacts(root: string, files: SourceFile[], routes: Route
             }
             if (!bounded.length) return entry;
             return [...entry, { values: bounded, binding: undefined, gates: binding.gates, unknown: true }];
-          }) : [{ values: typeof input === 'string' ? [{ text: input }] : urlTexts(input) ?? [],
+          }) : [{ values: typeof input === 'string' ? [{ text: input }] : urlTexts(input) ?? (rewrites ? runtimeOriginUrl(input) : []),
             binding: undefined, gates: [], unknown: false }];
           for (const { values, binding, gates, unknown } of candidates) {
             const matches = matchValues(defaultReconnect ? values.map(value => ({
@@ -2264,7 +2288,7 @@ export function collectApiFacts(root: string, files: SourceFile[], routes: Route
             const url = binding?.value ?? input;
             if (typeof url !== 'string' && (url.getSourceFile() === file || binding)) classify(url);
             const line = startLine(sdkRequests && typeof url !== 'string' && url.getSourceFile() === file ? url : node);
-            for (const { route, partial, markdown, dynamic, rewrite } of matches.values()) {
+            for (const { route, partial, markdown, dynamic, rewrite, uncertainty } of matches.values()) {
               const matchesMethod = !method || !route.methods?.length || route.methods.some(value =>
                 value === method || value === 'ALL' || (method === 'HEAD' && value === 'GET'));
               if (unknown && !binding && (!route.pages || route.methodBasis === 'enforced') && !matchesMethod) continue;
@@ -2286,7 +2310,7 @@ export function collectApiFacts(root: string, files: SourceFile[], routes: Route
               index?.fetch({
                 file: source, line, node, route: route.id,
                 method: method ?? (isSwr && !isSwrMutate ? 'GET' : '?'), url: route.path, via,
-                partial: partial || request.partial || unknown || undefined, dynamic, rewrite, prop: binding,
+                partial: partial || request.partial || unknown || undefined, dynamic, rewrite, uncertainty, prop: binding,
                 propUrlUnknown: unknown && !binding ? true : undefined, propGates: gates,
                 // If the fixed path identifies a different endpoint, keep this
                 // wider prop match as URL evidence rather than a request.

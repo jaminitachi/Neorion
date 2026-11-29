@@ -235,7 +235,7 @@ export function collectPagesFacts(files: SourceFile[], routes: RouteNode[], conf
       for (const match of matches) {
         if (!match.pages && !pages.some(route => route.file === where(site))) continue;
         dependencies.push({ owner, destination: match.id, kind, site,
-          possible: wildcard || value.partial, detail: [value.text.replace(/[\0\x01]/g, '${…}'), displayed && 'as ' + displayed, rewritten?.evidence].filter(Boolean).join(' ') });
+          possible: wildcard || value.partial || rewritten?.possible, detail: [value.text.replace(/[\0\x01]/g, '${…}'), displayed && 'as ' + displayed, rewritten?.evidence].filter(Boolean).join(' ') });
       }
     }
     return dependencies.some(edge => edge.site === site && edge.kind === kind);
@@ -421,12 +421,15 @@ export function collectPagesFacts(files: SourceFile[], routes: RouteNode[], conf
       const membership = matchRoute(route.path);
       if (membership !== 'yes' && membership !== 'possible') continue;
       for (const destination of matched) dependencies.push({ route: route.id, destination: destination.id, kind: rule.kind,
-        site: rule.site, possible: membership === 'possible' || rule.conditional, detail: rule.source + ' → ' + rule.destination });
+        site: rule.site, possible: membership === 'possible' || rule.conditional || rule.kind === 'rewrite' && !!rewrites?.unscoped.length,
+        detail: rule.source + ' → ' + rule.destination });
     }
   }
   for (const route of pages) {
     for (const reason of config.issues) report(issues, route.id, reason);
-    if (route.type === 'page' && rewrites?.issues.has(route.id)) report(issues, route.id, 'dynamic next.config rewrites');
+    if (rewrites?.unscoped.length || route.type === 'page' && rewrites?.issues.has(route.id)) {
+      report(issues, route.id, 'dynamic next.config rewrites');
+    }
   }
 
   const navKinds = new Set([SyntaxKind.JsxOpeningElement, SyntaxKind.JsxSelfClosingElement, SyntaxKind.CallExpression]);

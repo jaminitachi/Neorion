@@ -7,7 +7,7 @@ export const WRAPPER_INDEX_REVISION = 11;
 export const TRANSPORT_QUERY_REVISION = 9;
 export const CALLBACK_QUERY_REVISION = 17;
 export const DETAIL_QUERY_REVISION = 20;
-export const REWRITE_QUERY_REVISION = 21;
+export const REWRITE_QUERY_REVISION = 22;
 export const QUERY_INDEX_REVISION = REWRITE_QUERY_REVISION;
 export const GRAPH_INDEX_REVISION = 25;
 export const ROUTER_INDEX_REVISION = 2;
@@ -26,6 +26,13 @@ export function pagesUrlIssues(index: QueryIndex, route: QueryIndex['routes'][nu
 export function pagesRouteIssues(index: QueryIndex, route: QueryIndex['routes'][number]) {
   const issues = index.pagesIssues?.[route.id] ?? [];
   return route.kind === 'api' ? issues.filter(reason => reason !== 'dynamic next.config locales') : issues;
+}
+export type RewriteIssue = { file: string; line: number; detail: string; pathCoverage?: true };
+
+export function routeRewriteIssues(index: QueryIndex, route: QueryIndex['routes'][number]) {
+  const scoped = index.rewriteIssues?.[route.id];
+  const unscoped = index.unscopedRewrites;
+  return scoped && unscoped ? [...scoped, ...unscoped] : scoped ?? unscoped ?? [];
 }
 export const isLazyRender = (detail: string | undefined) => !!detail &&
   (detail.startsWith('imported via ') || detail.startsWith('loaded via '));
@@ -310,8 +317,9 @@ export interface QueryIndex {
   pagesRenderConditions?: Record<number, Record<string, PageRenderCondition>>;
   pagesWrapperIssues?: Record<number, string[]>;
   pagesApiIssues?: Record<number, string[]>;
-  rewriteIssues?: Record<number, { file: string; line: number; detail: string }[]>;
-  unscopedRewrite?: { file: string; line: number; detail: string };
+  rewriteIssues?: Record<number, RewriteIssue[]>;
+  unscopedRewrite?: RewriteIssue;
+  unscopedRewrites?: RewriteIssue[];
   pagesObservedCalls?: Record<number, [file: string, line: number, expression: string][]>;
   pagesOwnerIssues?: Record<number, string[]>;
   trpcModuleUses?: Record<number, [target: number, line: number][]>;

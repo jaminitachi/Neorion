@@ -21,6 +21,7 @@ export type RewriteRule = {
   conditional: boolean;
   external?: boolean;
   dynamicDestination?: boolean;
+  mutation?: boolean;
   customUrl?: boolean;
   withoutBasePath?: boolean;
 };
@@ -175,34 +176,40 @@ function readRewrites(member: Node): RewriteRule[] {
   const returned = returns(body);
   const rules: RewriteRule[] = [];
   const unknown = (site: Node, phase: RewritePhase = 'beforeFiles') => { rules.push({ site, phase, conditional: true }); };
-  const destinationPrefix = (node: Node | undefined): string | undefined => {
+  const destinationPrefix = (node: Node | undefined, depth = 0): { text: string; complete?: boolean } | undefined => {
     const value = valueNode(node);
-    if (Node.isTemplateExpression(value)) return value.getHead().getLiteralText();
-    if (Node.isBinaryExpression(value) && value.getOperatorToken().getKind() === SyntaxKind.PlusToken) {
-      return textValue(value.getLeft()) ?? destinationPrefix(value.getLeft()) ?? '';
+    if (Node.isStringLiteral(value) || Node.isNoSubstitutionTemplateLiteral(value)) {
+      return { text: value.getLiteralText(), complete: true };
+    }
+    if (Node.isTemplateExpression(value)) return { text: value.getHead().getLiteralText() };
+    if (depth < 16 && Node.isBinaryExpression(value) && value.getOperatorToken().getKind() === SyntaxKind.PlusToken) {
+      const left = destinationPrefix(value.getLeft(), depth + 1);
+      if (!left?.complete) return { text: left?.text ?? '' };
+      const right = destinationPrefix(value.getRight(), depth + 1);
+      return { text: left.text + (right?.text ?? ''), complete: right?.complete };
     }
   };
-  const addRow = (input: Node, phase: RewritePhase, conditional: boolean) => {
+  const addRow = (input: Node, phase: RewritePhase, conditional: boolean, mutation = false) => {
     const row = valueNode(input);
     const source = textValue(rewriteProperty(row, 'source')) || undefined;
     const target = rewriteProperty(row, 'destination');
     const destination = textValue(target) || undefined;
-    const prefix = destination ?? destinationPrefix(target);
+    const prefix = destination ?? destinationPrefix(target)?.text;
     const external = prefix !== undefined && (!prefix.startsWith('/') || prefix.startsWith('//'));
     const basePath = valueNode(rewriteProperty(row, 'basePath'));
     rules.push({ source, destination: external ? undefined : prefix, external, dynamicDestination: !destination,
-      phase, site: input,
+      phase, site: input, mutation,
       conditional: conditional || !destination && !external || !!(rewriteProperty(row, 'has') || rewriteProperty(row, 'missing')) ||
         !Node.isObjectLiteralExpression(row) || row.getProperties().some(Node.isSpreadAssignment),
       customUrl: !!(basePath || rewriteProperty(row, 'locale')), withoutBasePath: Node.isFalseLiteral(basePath) || undefined });
   };
   const consumed = new Set<Node>();
   const lists = new Map<Node, { phases: Set<RewritePhase>; rules: Set<RewriteRule> }>();
-  const read = (input: Node, phase: RewritePhase, conditional: boolean, depth: number) => {
+  const read = (input: Node, phase: RewritePhase, conditional: boolean, depth: number, mutation = false) => {
     if (depth > 16) return unknown(input, phase);
     if (Node.isParenthesizedExpression(input) || Node.isAsExpression(input) || Node.isSatisfiesExpression(input) ||
         Node.isTypeAssertion(input) || Node.isNonNullExpression(input)) {
-      return read(input.getExpression(), phase, conditional, depth + 1);
+      return read(input.getExpression(), phase, conditional, depth + 1, mutation);
     }
     if (Node.isIdentifier(input)) {
       const parent = input.getParent();
@@ -217,19 +224,19 @@ function readRewrites(member: Node): RewriteRule[] {
         lists.set(declaration, list);
         consumed.add(input);
         const start = rules.length;
-        read(initializer, phase, conditional, depth + 1);
+        read(initializer, phase, conditional, depth + 1, mutation);
         for (let i = start; i < rules.length; i++) list.rules.add(rules[i]);
         return;
       }
     }
     const value = valueNode(input);
     if (Node.isConditionalExpression(value)) {
-      read(value.getWhenTrue(), phase, true, depth + 1);
-      read(value.getWhenFalse(), phase, true, depth + 1);
+      read(value.getWhenTrue(), phase, true, depth + 1, mutation);
+      read(value.getWhenFalse(), phase, true, depth + 1, mutation);
     } else if (Node.isArrayLiteralExpression(value)) {
       for (const row of value.getElements()) {
-        if (Node.isSpreadElement(row)) read(row.getExpression(), phase, conditional, depth + 1);
-        else addRow(row, phase, conditional);
+        if (Node.isSpreadElement(row)) read(row.getExpression(), phase, conditional, depth + 1, mutation);
+        else addRow(row, phase, conditional, mutation);
       }
     } else unknown(input, phase);
   };
@@ -257,13 +264,15 @@ function readRewrites(member: Node): RewriteRule[] {
   // Other writes or escapes can change the list in ways this scan cannot resolve.
   if (lists.size && body) {
     const names = new Set([...lists.keys()].flatMap(node => Node.isVariableDeclaration(node) ? [node.getName()] : []));
-    const invalidate = (list: { rules: Set<RewriteRule> }, site: Node, phase: RewritePhase) => {
+    const invalidate = (list: { rules: Set<RewriteRule> }, phase: RewritePhase) => {
       for (const rule of list.rules) if (rule.phase === phase) rule.conditional = true;
-      unknown(site, phase);
     };
     for (const [declaration, list] of lists) {
       if (!declaration.getAncestors().includes(body)) {
-        for (const phase of list.phases) invalidate(list, declaration, phase);
+        for (const phase of list.phases) {
+          invalidate(list, phase);
+          unknown(declaration, phase);
+        }
       }
     }
     body.forEachDescendant(node => {
@@ -279,14 +288,32 @@ function readRewrites(member: Node): RewriteRule[] {
         const unary = (Node.isPostfixUnaryExpression(call) || Node.isPrefixUnaryExpression(call)) && call.getOperatorToken();
         if (!assignment && unary !== SyntaxKind.PlusPlusToken && unary !== SyntaxKind.MinusMinusToken && !Node.isDeleteExpression(call)) return;
       }
+      if (Node.isVariableDeclaration(access) && access.getInitializer() === node &&
+          access.getVariableStatement()?.getDeclarationKind() === 'const' && Node.isIdentifier(access.getNameNode())) {
+        names.add(access.getName());
+        lists.set(access, list);
+        return;
+      }
+      const assignment = (target: Node, parent: Node | undefined) =>
+        Node.isBinaryExpression(parent) && parent.getLeft() === target && parent.getOperatorToken().getKind() === SyntaxKind.EqualsToken
+          ? parent.getRight() : undefined;
+      const replacement = assignment(node, access);
+      const element = Node.isElementAccessExpression(access) && access.getExpression() === node ? assignment(access, call) : undefined;
+      const method = Node.isPropertyAccessExpression(access) && access.getExpression() === node &&
+        Node.isCallExpression(call) && call.getExpression() === access ? access.getName() : undefined;
+      const additions = element ? [element] : method && Node.isCallExpression(call) ?
+        method === 'splice' ? call.getArguments().slice(2) :
+          method === 'push' || method === 'unshift' ? call.getArguments() : undefined : undefined;
       for (const phase of list.phases) {
-        if (Node.isPropertyAccessExpression(access) && access.getExpression() === node &&
-            access.getName() === 'push' && Node.isCallExpression(call) && call.getExpression() === access) {
-          for (const arg of call.getArguments()) {
-            addRow(arg, phase, true);
-            list.rules.add(rules[rules.length - 1]);
-          }
-        } else invalidate(list, node, phase);
+        if (method !== 'push') invalidate(list, phase);
+        const start = rules.length;
+        if (replacement) read(replacement, phase, true, 0, true);
+        else if (additions) for (const row of additions) {
+          if (Node.isSpreadElement(row)) read(row.getExpression(), phase, true, 0, true);
+          else addRow(row, phase, true, true);
+        }
+        else unknown(node, phase);
+        for (let i = start; i < rules.length; i++) list.rules.add(rules[i]);
       }
     });
   }
