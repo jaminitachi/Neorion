@@ -12,14 +12,16 @@ export const segmentRank = (segment: string) =>
 
 export const patternRank = (segments: string[]) => segments.map(segmentRank).join('');
 
-export function normalizeNextUrl(url: string, config?: NextUrlConfig) {
+export function normalizeNextUrl(url: string, config?: NextUrlConfig, api = false) {
   if (!url.startsWith('/') || url.startsWith('//') || url.includes('\\')) return;
   let pathname = url.split(/[?#]/, 1)[0];
   if (config?.basePath && (pathname === config.basePath || pathname.startsWith(config.basePath + '/'))) {
     pathname = pathname.slice(config.basePath.length) || '/';
   }
   const locale = pathname.split('/')[1];
-  if (config?.locales?.includes(locale)) pathname = pathname.slice(locale.length + 1) || '/';
+  if (!api && config?.locales?.includes(locale)) {
+    pathname = pathname.slice(locale.length + 1) || '/';
+  }
   return pathname.replace(/\/$/, '') || '/';
 }
 

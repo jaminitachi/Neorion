@@ -138,6 +138,7 @@ test('facts reject revision 19 offline and rebuild normalized JSX labels with au
   fs.writeFileSync(file, JSON.stringify(index));
 
   const offline = query('facts', 'Dialog');
+  assert.match(offline, /\(index [^,]+, stale; regenerate the index\)$/m);
   assert.match(offline, /^# partial: regenerate index for handler and state facts$/m);
   assert.equal(JSON.parse(fs.readFileSync(file, 'utf8')).queryRevision, 19);
 
@@ -2431,6 +2432,90 @@ test('Pages lifecycle callbacks need reachable invocation or forwarding', t => {
   assert.match(uncertain, /# partial:.*callback invocation/);
 });
 
+test('Next rewrites trace literal and parameterized requests in routing order', t => {
+  const { build, query } = fixture(t, false, path.join(__dirname, 'fixtures/next-rewrites'));
+  build();
+  const consumers = query('api_consumers', '/api/five');
+  assert.match(consumers, /send +pages\/index\.tsx:4 Home GET fetch \(rewrite next\.config\.js:\d+ \/proxy → \/api\/five\)/);
+  assert.match(consumers, /\/first → \/second then rewrite .* \/second → \/api\/five/);
+  assert.match(consumers, /\/last → \/api\/five/);
+  assert.match(consumers, /^# complete:/m);
+  const apiImpact = query('impact', 'pages/api/five.ts');
+  assert.match(apiImpact, /^page \/  pages\/index\.tsx:/m);
+  assert.match(apiImpact, /rewrite next\.config\.js:\d+ \/proxy → \/api\/five/);
+  const paths = query('api_consumers', '/api/paths/[[...slug]]');
+  assert.match(paths, /2 sites.*2 requests/);
+  assert.match(paths, /\/paths\/:path\* → \/api\/paths\/:path\*/);
+  const items = query('api_consumers', '/api/items/[id]');
+  assert.match(items, /2 sites.*2 requests/);
+  assert.match(items, /\/item\/:id → \/api\/items\/:id/);
+  const page = query('impact', '/target');
+  assert.match(page, /d1 fetch pages\/index\.tsx:17 Home/);
+  assert.match(page, /rewrite next\.config\.js:\d+ \/landing → \/target/);
+  assert.match(query('path', '/fr/target', 'Uncalled'), /^# path \/target -> /m);
+
+  for (const kind of ['api_consumers', 'impact']) {
+    const target = name => kind === 'impact' ? 'pages/api/' + name + '.ts' : '/api/' + name;
+    for (const name of ['guarded', 'regex']) {
+      const answer = query(kind, target(name));
+      assert.match(answer, /^# partial: .*rewrite next\.config\.js:/m);
+      assert.doesNotMatch(answer, /^send |^d1 fetch/m);
+    }
+    const unaffected = query(kind, target('two'));
+    assert.match(unaffected, /^# complete:/m);
+    assert.doesNotMatch(unaffected, /^send |^d1 fetch|\[unresolved\]/m);
+  }
+});
+
+test('Next rewrite arrays and unknown return values affect only reachable terminals', t => {
+  const src = path.join(__dirname, 'fixtures/next-rewrites');
+  for (const [source, expected] of [
+    ["return [{ source: '/proxy', destination: '/api/five' }]", 'static'],
+    ["return [{ source: '/proxy', destination: '/api/five/' + process.env.SLUG }]", 'prefix'],
+    ['return process.env.RULES ? JSON.parse(process.env.RULES) : []', 'opaque']
+  ]) {
+    const { root, build, query } = fixture(t, false, src);
+    fs.writeFileSync(path.join(root, 'next.config.js'), `module.exports = { rewrites() { ${source}; } };`);
+    build();
+    const five = query('api_consumers', '/api/five');
+    const two = query('api_consumers', '/api/two');
+    if (expected === 'static') assert.match(five, /send .* \/proxy → \/api\/five/);
+    else assert.match(five, /^# partial: rewrite next\.config\.js:/m);
+    assert.match(two, expected === 'opaque' ? /^# partial: .*dynamic rewrites\(\)/m : /^# complete:/m);
+  }
+});
+
+test('App Router config rewrites work through plugin wrappers and ignore external spreads', t => {
+  const { root, build, query } = fixture(t, false, path.join(__dirname, 'fixtures/detail-facts'));
+  fs.writeFileSync(path.join(root, 'next.config.ts'), `
+    const wrap = (value: unknown) => value;
+    const config = {
+      async rewrites() {
+        const external = process.env.KEY ? [
+          { source: '/out/:path*', destination: 'https://elsewhere.invalid/:path*' }
+        ] : [];
+        return [...external, { source: '/proxy/:slug', destination: '/api/rewritten/:slug' }];
+      }
+    };
+    export default process.env.KEY ? wrap(config) : config;
+  `);
+  fs.writeFileSync(path.join(root, 'app/page.tsx'), `
+    export default function Home() {
+      fetch('/proxy/one', { method: 'PATCH' });
+      fetch('/out/api/media', { method: 'GET' });
+      return <main/>;
+    }
+  `);
+  const route = path.join(root, 'app/api/rewritten/[slug]');
+  fs.mkdirSync(route, { recursive: true });
+  fs.writeFileSync(path.join(route, 'route.ts'), 'export function PATCH() { return Response.json({}); }');
+  build();
+  const consumers = query('api_consumers', '/api/rewritten/[slug]');
+  assert.match(consumers, /PATCH fetch \(rewrite next\.config\.ts:8 \/proxy\/:slug → \/api\/rewritten\/:slug\)/);
+  assert.match(consumers, /^# complete:/m);
+  assert.doesNotMatch(query('api_consumers', '/api/media'), /rewrite next\.config/);
+});
+
 test('Pages API queries reflect dynamic or lib-typed Next URL settings', t => {
   for (const [config, issue] of [
     ["export default { basePath: process.env.BASE_PATH ?? '/lf' };", 'basePath'],
@@ -2463,6 +2548,15 @@ test('Pages API queries reflect dynamic or lib-typed Next URL settings', t => {
       assert.match(impact, /^page \/  pages\/index\.tsx:/m);
       assert.match(impact, /^d1 fetch pages\/index\.tsx:2 Home/m);
       for (const result of [consumers, impact]) assert.match(result, /^# complete:/m);
+    }
+    if (issue) {
+      const noPath = project.query('path', '/api/hello', 'Uncalled');
+      const callees = project.query('callees', '/api/hello');
+      assert.match(noPath, /: no directed path/);
+      if (issue === 'basePath') for (const answer of [noPath, callees]) {
+        assert.match(answer, /^# partial: .*dynamic next.config basePath/m);
+      }
+      else for (const answer of [noPath, callees]) assert.doesNotMatch(answer, /dynamic next.config locales/);
     }
     if (issue === 'locales') {
       const page = project.query('path', '/', 'Uncalled');

@@ -1,5 +1,5 @@
 import { compileMiddlewareMatcher, middlewareMatcher } from '../core/analyzers/NextRouteMatch';
-import { AI_SDK_TRANSPORT, AI_SDK_URL_OVERRIDE, transportIssue, advanceRenderGuards, CALLABLE_WRITE_ISSUE, GRAPH_INDEX_REVISION, GraphReferenceKind, isTestFile, lexicalOwner, pagesUrlIssues, renderGuardKey, renderIssue, renderSiteKey,
+import { AI_SDK_TRANSPORT, AI_SDK_URL_OVERRIDE, transportIssue, advanceRenderGuards, CALLABLE_WRITE_ISSUE, GRAPH_INDEX_REVISION, GraphReferenceKind, isTestFile, lexicalOwner, pagesRouteIssues, pagesUrlIssues, REWRITE_QUERY_REVISION, renderGuardKey, renderIssue, renderSiteKey,
   type ExternalCall, type FetchEntry, type FlowGate, type ModuleImport, type PageRenderCondition, type QueryIndex,
   type RuntimeExportState, type ServerAction, type SymbolEntry, type TrpcUse } from './Index';
 
@@ -14,6 +14,7 @@ type Edge = {
   site?: string; gates?: FlowGate[]; render?: RenderEvidence; literals?: string; args?: string[]; transport?: string;
   local?: boolean;
   returnedValue?: boolean;
+  rewrite?: string;
   matcher?: NonNullable<QueryIndex['pagesEdges']>[number]['matcher'];
   detail?: string; destination?: Route; sourceRoute?: number; conditional?: boolean; partial?: boolean; url?: string; method?: string; uncertainty?: string; transportIssue?: string; typeOnly?: true;
   possibleReconnect?: true;
@@ -42,6 +43,7 @@ export type QueryResult = {
   unresolvedWorkspace?: Iterable<string>;
   notes?: QueryRow[]; evidence?: QueryRow[]; limit?: number; suggestedFilter?: string; partial?: string; scope?: string;
   routerTraversal?: ReadonlySet<number>;
+  regenerate?: boolean;
 };
 export type ChangeOrigin = { file: string; name: string; ids: NodeId[]; removed?: boolean; startsAt?: number;
   renamed?: boolean; externalOnly?: boolean; importFiles?: ReadonlySet<string> };
@@ -400,19 +402,21 @@ export class DependencyGraph {
   private addFetches(fetches: FetchEntry[], routes: Map<number, Route>, add: (edge: Edge) => void) {
     for (const fetch of fetches) {
       const route = routes.get(fetch.route);
-      if (!route || route.kind !== 'api') continue;
-      append(this.fetches, route.file, fetch);
+      if (!route || route.kind !== 'api' && !fetch.rewrite) continue;
+      if (route.kind === 'api') append(this.fetches, route.file, fetch);
       if (!fetchTypes.has(fetch.via) || fetch.method === '?' ||
           (route.methods?.length && !route.methods.includes(fetch.method) && !route.methods.includes('ALL') &&
             !(!route.pages && fetch.method === 'HEAD' && route.methods.includes('GET')))) continue;
       const method = route.methods?.includes('ALL') ? 'ALL' : route.methods?.length ? fetch.method === 'HEAD' && !route.methods.includes('HEAD') ? 'GET' : fetch.method : '?';
-      const to = this.apiId(route, method);
+      const to = route.kind === 'api' ? this.apiId(route, method) : route.fileSymbol;
+      if (to === undefined) continue;
       const from = fetch.graphOwner ?? fetch.owner ?? this.fileNode(fetch.file);
       const uncertainty = fetch.uncertainty ?? (fetch.propUrlUnknown ? propUrlIssue : undefined) ??
         (fetch.lifecyclePossible ? this.coverageIssue(from) ?? 'possible lifecycle callback' : undefined) ??
         this.index.pagesApiIssues?.[route.id]?.[0];
       add({ from, to, label: 'fetch', file: fetch.file,
         line: fetch.line, detail: fetch.binding ? `${fetch.via} via prop ${fetch.binding.name} at ${location(fetch.binding.file, fetch.binding.line)}` : fetch.via,
+        rewrite: fetch.rewrite, destination: fetch.rewrite ? route : undefined,
         gates: fetch.gates, url: route.url, method: fetch.method, partial: fetch.partial || fetch.dynamic || !!uncertainty, uncertainty,
         possibleReconnect: fetch.possibleReconnect,
         transportIssue: fetch.via === AI_SDK_TRANSPORT && (fetch.partial || fetch.dynamic) ?
@@ -1003,9 +1007,14 @@ export class DependencyGraph {
     const pageIds = new Set<number>();
     const apiFiles = new Set<string>();
     const urlIssues = new Set<string>();
+    const rewriteIssues = new Map<string, QueryRow>();
     let layouts = 0;
     let other = 0;
     for (const { terminal } of trace.terminals) {
+      if (terminal.route) for (const issue of this.index.rewriteIssues?.[terminal.route.id] ?? []) {
+        const detail = `rewrite ${location(issue.file, issue.line)} ${issue.detail}`;
+        rewriteIssues.set(detail, graphRow(detail + ' [unresolved]', issue.file));
+      }
       if (terminal.kind === 'api') {
         apiFiles.add(terminal.route?.router?.id ?? terminal.file);
         if (terminal.route) for (const issue of pagesUrlIssues(this.index, terminal.route)) urlIssues.add(issue);
@@ -1069,7 +1078,7 @@ export class DependencyGraph {
         `${lines.length > 5 ? '+' + (lines.length - 5) : ''} ${names.join(', ')}${chain}${flags}`, edge.file);
       rows.push(graph);
       for (const { id } of items) for (const site of incomingEvidence.get(id) ?? []) {
-        const detail = site.label === 'fetch' ? `${site.method} ${site.url} (${site.detail})${site.partial ? ' [possible]' : ''}` : this.name(site.to);
+        const detail = site.label === 'fetch' ? `${site.method} ${site.url} (${[site.detail, site.rewrite].filter(Boolean).join('; ')})${site.partial ? ' [possible]' : ''}` : this.name(site.to);
         const text = `  ${site.label} ${location(site.file, site.line)} ${detail}${evidenceSuffix(site)}`;
         if (!shownEvidence.has(text)) {
           shownEvidence.add(text);
@@ -1127,11 +1136,15 @@ export class DependencyGraph {
       const issue = typeof id === 'number' && this.index.scopedRenderValueIssues?.[id];
       return issue && (includeTests || !isTestFile(issue.valueFile) && !isTestFile(issue.file)) ? [issue.reason] : [];
     })[0];
-    return { rows, notes, count: `${quantity(routeCount, 'route')}, ${quantity(actions.length, 'action')}, ${quantity(symbols, 'symbol')}, depth ${used}` +
+    rows.push(...rewriteIssues.values());
+    const legacyRewrites = (apiFiles.size || pageIds.size) && !this.index.router &&
+      this.index.queryRevision !== undefined && this.index.queryRevision < REWRITE_QUERY_REVISION ?
+      'regenerate index for Next.js rewrite coverage' : undefined;
+    return { rows, notes, regenerate: !!legacyRewrites, count: `${quantity(routeCount, 'route')}, ${quantity(actions.length, 'action')}, ${quantity(symbols, 'symbol')}, depth ${used}` +
       (used > depth ? ` (limit ${depth} + renders/events${[...trace.visited.values()].some(visits =>
         visits.some(visit => visit.depth > depth && visit.edge?.label === 'fetch')) ? '/HTTP' : ''}${trace.localCallbackUsed ? '/callbacks' : ''})` : '') +
       (trace.hubs.length ? ', hub collapsed' : ''),
-      partial: [...middlewareReasons, ...urlIssues, trace.partial ?? scopedLookup, unknownMiddleware ? 'middleware matcher coverage not enumerated' : undefined]
+      partial: [...middlewareReasons, ...urlIssues, ...rewriteIssues.keys(), legacyRewrites, trace.partial ?? scopedLookup, unknownMiddleware ? 'middleware matcher coverage not enumerated' : undefined]
         .filter(Boolean).join('; ') || undefined,
       scope: 'indexed call, event, render, action, use, dyn, fetch edges' +
         ([...trace.visited.values()].some(visits => visits.some(visit => visit.edge?.label === 'trpc')) ? ', including tRPC' : '') };
@@ -1308,7 +1321,7 @@ export class DependencyGraph {
     return (typeof id === 'number' ? this.index.renderLookupIssues?.[id] ??
       (includeOpaqueLookup ? this.index.opaqueRenderLookupIssues?.[id] : undefined) ?? this.index.pagesOwnerIssues?.[id]?.[0] : undefined) ??
       (route ? this.index.pagesWrapperIssues?.[route.id]?.[0] ??
-        (includeRoute ? this.index.pagesIssues?.[route.id]?.[0] ?? this.index.pagesApiIssues?.[route.id]?.[0] : undefined) : undefined);
+        (includeRoute ? pagesRouteIssues(this.index, route)[0] ?? this.index.pagesApiIssues?.[route.id]?.[0] : undefined) : undefined);
   }
 
   private pageRenderEdge(edge: Edge, conditions: Record<string, PageRenderCondition> | undefined, route?: Route) {
@@ -1454,7 +1467,7 @@ export class DependencyGraph {
       const notes = [graphRow(`# from reaches ${seen.size} nodes` +
         (pages.size ? `; to is reached from routes: ${[...pages].slice(0, 5).join(', ')}${pages.size > 5 ? ', +' + (pages.size - 5) : ''}` : ''))];
       return { rows: [], notes, unresolvedWorkspace, count: 'no directed path', routerTraversal,
-        partial: coverage(partial ?? (route && this.index.pagesIssues?.[route.id]?.[0]) ?? trpc) ?? flowIssue ?? trace.trpc,
+        partial: coverage(partial ?? (route && pagesRouteIssues(this.index, route)[0]) ?? trpc) ?? flowIssue ?? trace.trpc,
         scope: 'no directed path ' + scope };
     }
 

@@ -11,6 +11,7 @@ import { visitKinds } from './CompilerWalk';
 import { bindingOf, functionNode, importBinding, returns, valueNode } from './StaticBindings';
 import { property, textValue, type NextConfig } from './NextConfig';
 import { matchNextRoutes, normalizeNextUrl, patternRank, routeSegments } from './NextRouteMatch';
+import type { nextRewrites } from './NextRewrites';
 import type { WorkspaceBindings } from './WorkspaceBindings';
 import { startLine } from './SourceLines';
 import { renderEvidence } from './RenderEvidence';
@@ -1803,7 +1804,7 @@ function apiSegments(url: UrlText, config?: NextConfig, requestPath = false) {
   const origin = /^(?:[\0\x01]+|https?:\/\/[^/?#]+)(?=\/(?!\/))/.exec(url.text)?.[0];
   const prefix = requestPath || origin && localApi.test(url.text.slice(origin.length)) ? origin : undefined;
   const raw = prefix ? url.text.slice(prefix.length) : url.text;
-  const local = config ? (normalizeNextUrl(raw, config.url) ?? raw) + (/[?#].*$/.exec(raw)?.[0] ?? '') : raw;
+  const local = config ? (normalizeNextUrl(raw, config.url, true) ?? raw) + (/[?#].*$/.exec(raw)?.[0] ?? '') : raw;
   if (!localApi.test(local) && (!requestPath || !/^\/(?!\/)/.test(local))) return;
   const [pathname] = local.split(/[?#]/, 1);
   const spanning = pathname.includes(spanningSlot);
@@ -2007,12 +2008,12 @@ const API_REFERENCE_KINDS = new Set([
 
 export function collectApiFacts(root: string, files: SourceFile[], routes: RouteNode[], relativePath: RelativePath,
   actionIds: Map<Node, string>, facts: DetailFacts | undefined, callable: (node: Node) => Node | undefined, index?: QueryIndexBuilder, config?: NextConfig, workspace?: WorkspaceBindings, flow?: PropFlow,
-  appConfig?: NextConfig, excludedRequest?: (entry: FetchEntry) => void) {
+  appConfig?: NextConfig, excludedRequest?: (entry: FetchEntry) => void, rewrites?: ReturnType<typeof nextRewrites>) {
   const endpoints = routes.filter(route => route.type === 'api').map(route => ({
     route,
     segments: routeSegments(route.path)
   })).map(endpoint => ({ ...endpoint, rank: patternRank(endpoint.segments) }));
-  if (!endpoints.length) return;
+  if (!endpoints.length && !rewrites) return;
   endpoints.sort((a, b) => b.rank.localeCompare(a.rank));
   const hasNonApiEndpoints = endpoints.some(({ route }) => !localApi.test(route.path));
   const urlMatches = (parsed: NonNullable<ReturnType<typeof apiSegments>>) => {
@@ -2050,9 +2051,17 @@ export function collectApiFacts(root: string, files: SourceFile[], routes: Route
     }
     return matches;
   };
-  const matchValues = (values: UrlText[], requestPath = false) => {
-    let matches: Map<string, ReturnType<typeof urlMatches>[number]> | undefined;
+  const matchValues = (values: UrlText[], requestPath = false, rewriteRequest = false) => {
+    let matches: Map<string, ReturnType<typeof urlMatches>[number] & { rewrite?: string }> | undefined;
     for (const value of values) {
+      const rewritten = rewriteRequest && rewrites?.resolve(value.text);
+      if (rewritten) {
+        matches ??= new Map();
+        for (const route of rewritten.routes) if (!matches.has(route.id)) {
+          matches.set(route.id, { route, rewrite: rewritten.evidence, partial: !!value.partial, markdown: !value.partial });
+        }
+        continue;
+      }
       const parsed = apiSegments(value, config) ??
         (requestPath && (hasNonApiEndpoints || appConfig?.url.basePath) ? apiSegments(value, appConfig ?? config, true) : undefined);
       if (!parsed) continue;
@@ -2174,12 +2183,12 @@ export function collectApiFacts(root: string, files: SourceFile[], routes: Route
           const base = 'base' in request ? request.base : undefined;
           const values = request.text ? [{ text: request.text, partial: 'partial' in request && request.partial }] : (urlTexts(request.url) ?? []).map(value =>
             base && !/^https?:/.test(value.text) ? { ...value, text: base.replace(/\/$/, '') + '/' + value.text.replace(/^\//, '') } : value);
-          const matches = matchValues(values);
+          const matches = matchValues(values, false, true);
           if (!matches?.size) continue;
           classify(request.url);
-          for (const { route, partial, dynamic, markdown } of matches.values()) {
+          for (const { route, partial, dynamic, markdown, rewrite } of matches.values()) {
             index?.fetch({ file: source, line: startLine(node), node, route: route.id, method: request.method, url: route.path,
-              via: request.via, partial: partial || undefined, dynamic, evidence: request.evidence });
+              via: request.via, partial: partial || undefined, dynamic, evidence: request.evidence, rewrite });
             if (facts && markdown) addFact(facts, source, `fetch ${source} -> ${route.file} ${route.path} (${request.via})`);
           }
         }
@@ -2250,12 +2259,12 @@ export function collectApiFacts(root: string, files: SourceFile[], routes: Route
           for (const { values, binding, gates, unknown } of candidates) {
             const matches = matchValues(defaultReconnect ? values.map(value => ({
               ...value, text: value.text + '/' + slot + '/stream', partial: true
-            })) : values, isFetch || !!axiosMethod || !!nodeHttp);
+            })) : values, isFetch || !!axiosMethod || !!nodeHttp, true);
             if (!matches) continue;
             const url = binding?.value ?? input;
             if (typeof url !== 'string' && (url.getSourceFile() === file || binding)) classify(url);
             const line = startLine(sdkRequests && typeof url !== 'string' && url.getSourceFile() === file ? url : node);
-            for (const { route, partial, markdown, dynamic } of matches.values()) {
+            for (const { route, partial, markdown, dynamic, rewrite } of matches.values()) {
               const matchesMethod = !method || !route.methods?.length || route.methods.some(value =>
                 value === method || value === 'ALL' || (method === 'HEAD' && value === 'GET'));
               if (unknown && !binding && (!route.pages || route.methodBasis === 'enforced') && !matchesMethod) continue;
@@ -2277,7 +2286,7 @@ export function collectApiFacts(root: string, files: SourceFile[], routes: Route
               index?.fetch({
                 file: source, line, node, route: route.id,
                 method: method ?? (isSwr && !isSwrMutate ? 'GET' : '?'), url: route.path, via,
-                partial: partial || request.partial || unknown || undefined, dynamic, prop: binding,
+                partial: partial || request.partial || unknown || undefined, dynamic, rewrite, prop: binding,
                 propUrlUnknown: unknown && !binding ? true : undefined, propGates: gates,
                 // If the fixed path identifies a different endpoint, keep this
                 // wider prop match as URL evidence rather than a request.

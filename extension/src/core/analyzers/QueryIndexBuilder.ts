@@ -1,3 +1,4 @@
+import type { nextRewrites } from './NextRewrites';
 import { createHash } from 'node:crypto';
 import { readFileSync, statSync } from 'node:fs';
 import * as path from 'node:path';
@@ -525,9 +526,9 @@ export class QueryIndexBuilder {
   }
 
   build(files: SourceFile[], routes: RouteNode[], components: Map<Node, ComponentNode>,
-    aliases: Map<Node, Node[]>, relativePath: RelativePath, actions: Map<Node, string>, root: string, config: NextConfig | undefined, workspace: WorkspaceBindings | undefined, flow: PropFlow, historyOnly = false, router?: RouterProject): QueryIndex {
+    aliases: Map<Node, Node[]>, relativePath: RelativePath, actions: Map<Node, string>, root: string, config: NextConfig | undefined, workspace: WorkspaceBindings | undefined, flow: PropFlow, historyOnly = false, router?: RouterProject, rewrites?: ReturnType<typeof nextRewrites>): QueryIndex {
     const declarationsOf = (node: Node) => flow.declarations(node);
-    const pages = config && collectPagesFacts(files, routes, config, relativePath, workspace, this.shells);
+    const pages = config && collectPagesFacts(files, routes, config, relativePath, workspace, this.shells, rewrites);
     const index: QueryIndex = {
       schema: INDEX_SCHEMA, coverage: 2, generator: VERSION, generatedAt: new Date().toISOString(), root: '.',
       wrapperRevision: WRAPPER_INDEX_REVISION, queryRevision: QUERY_INDEX_REVISION,
@@ -1260,6 +1261,10 @@ export class QueryIndexBuilder {
     const issues = (source: Map<string, Iterable<string>>) => Object.fromEntries([...source].flatMap(([route, reasons]) => {
       const id = routeIds.get(route);
       return id === undefined ? [] : [[id, [...reasons]]];
+    }));
+    if (rewrites?.issues.size) index.rewriteIssues = Object.fromEntries([...rewrites.issues].flatMap(([route, reasons]) => {
+      const id = routeIds.get(route);
+      return id === undefined ? [] : [[id, reasons]];
     }));
     if (this.wrapperProblems.size) index.pagesWrapperIssues = issues(this.wrapperProblems);
     if (pages && config) {
