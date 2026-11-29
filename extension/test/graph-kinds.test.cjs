@@ -117,6 +117,74 @@ test('facts collapse source comments without cutting identifiers or hiding trail
   assert.match(long, /^# partial: output truncated/m);
 });
 
+test('facts reject revision 19 offline and rebuild normalized JSX labels with autobuild', t => {
+  const { root, build, query, run } = fixture(t, false, path.join(__dirname, 'fixtures/detail-facts'));
+  fs.writeFileSync(path.join(root, 'dialog.tsx'), 'export function Dialog(props) { return <main/>; }');
+  fs.writeFileSync(path.join(root, 'app/page.tsx'), [
+    'import { Dialog } from "../dialog";',
+    'export default function Page({ready}) {',
+    '  return <Dialog open={ready && // old label',
+    '    true} />;',
+    '}'
+  ].join('\n'));
+
+  const file = build();
+  const index = JSON.parse(fs.readFileSync(file, 'utf8'));
+  const dialog = index.symbols.find(symbol => symbol.name === 'Dialog');
+  const [fact] = index.detailFacts.renders[dialog.id];
+  assert.equal(fact[2], '<Dialog> in Page open={ready && true}');
+  index.queryRevision = 19;
+  fact[2] = '<Dialog> in Page open={ready && // old label\n    true}';
+  fs.writeFileSync(file, JSON.stringify(index));
+
+  const offline = query('facts', 'Dialog');
+  assert.match(offline, /^# partial: regenerate index for handler and state facts$/m);
+  assert.equal(JSON.parse(fs.readFileSync(file, 'utf8')).queryRevision, 19);
+
+  const rebuilt = run(['query', 'facts', 'Dialog'], { NEORION_AUTOBUILD: '1' });
+  assert.match(rebuilt, /open=\{ready && true\}/);
+  assert.doesNotMatch(rebuilt, /old label|regenerate index/);
+  assert.ok(JSON.parse(fs.readFileSync(file, 'utf8')).queryRevision > 19);
+});
+
+test('facts retain locations and exact counts when paths consume the row budget', t => {
+  const { root, build, query } = fixture(t, false, path.join(__dirname, 'fixtures/detail-facts'));
+  const routes = [
+    ['distant', 161],
+    ['farther', 190]
+  ].map(([name, length]) => {
+    const file = 'app/(' + 'a'.repeat(200) + ')/(' + 'b'.repeat(length) + ')/api/' + name + '/route.ts';
+    fs.mkdirSync(path.join(root, path.dirname(file)), { recursive: true });
+    fs.writeFileSync(path.join(root, file), 'export function GET() {\n  return Response.json({ ok: true });\n}\n');
+    return { name, file };
+  });
+  build();
+  for (const { name, file } of routes) {
+    const target = 'GET /api/' + name;
+    const full = query('facts', target);
+    const rows = full.split('\n').filter(line => line.startsWith('app/'));
+    assert.equal(rows.length, 2);
+    for (const [offset, row] of rows.entries()) {
+      const line = offset + 1;
+      assert.ok(Buffer.byteLength(row) <= 400);
+      if (Buffer.byteLength(file) < 400) assert.equal(row, file + ':' + line + ' ...');
+      else {
+        assert.match(row, /\.\.\./);
+        assert.ok(row.endsWith('/api/' + name + '/route.ts:' + line));
+      }
+    }
+    assert.match(full, /: 2 results \(index /);
+    assert.doesNotMatch(full, /^# more:/m);
+    assert.match(full, /^# partial: output truncated$/m);
+
+    const limited = query('facts', target, '--limit', '1');
+    assert.match(limited, /: 2 results, showing 1 \(index /);
+    assert.ok(limited.split('\n').includes(rows[0]));
+    assert.match(limited, /^# more: 1 \(/m);
+    assert.match(limited, /^# partial: output truncated$/m);
+  }
+});
+
 test('facts reads a compressed section without rebuilding the index', t => {
   const { deflateRawSync } = require('node:zlib');
   const project = fixture(t, false, path.join(__dirname, 'fixtures/detail-facts'));
@@ -2375,23 +2443,31 @@ test('Pages API queries reflect dynamic or lib-typed Next URL settings', t => {
     fs.writeFileSync(path.join(project.root, 'next.config.ts'), config);
     fs.mkdirSync(path.join(project.root, 'pages/api'), { recursive: true });
     fs.writeFileSync(path.join(project.root, 'pages/api/hello.ts'), 'export default function Hello(req, res) { res.end("hello"); }');
+    const url = issue === 'locales' ? '/api/hello' : '/lf/api/hello';
     fs.writeFileSync(path.join(project.root, 'pages/index.tsx'), [
       'export default function Home() {',
-      '  fetch("/lf/api/hello");',
+      '  fetch(' + JSON.stringify(url) + ');',
       '  return <main/>;',
-      '}'
+      '}',
+      'export function Uncalled() {}'
     ].join('\n'));
     project.build();
     const consumers = project.query('api_consumers', '/api/hello');
     const impact = project.query('impact', 'pages/api/hello.ts');
-    if (issue) {
-      for (const result of [consumers, impact]) assert.match(result, new RegExp(`^# partial: .*dynamic next.config ${issue}`, 'm'));
+    if (issue === 'basePath') {
+      for (const result of [consumers, impact]) assert.match(result, /^# partial: dynamic next.config basePath$/m);
       assert.doesNotMatch(consumers, /^send /m);
       assert.match(project.query('impact', 'Home'), /^# complete:/m);
     } else {
       assert.match(consumers, /^send +pages\/index\.tsx:2 Home GET fetch/m);
       assert.match(impact, /^page \/  pages\/index\.tsx:/m);
+      assert.match(impact, /^d1 fetch pages\/index\.tsx:2 Home/m);
       for (const result of [consumers, impact]) assert.match(result, /^# complete:/m);
+    }
+    if (issue === 'locales') {
+      const page = project.query('path', '/', 'Uncalled');
+      assert.match(page, /: no directed path/);
+      assert.match(page, /^# partial: dynamic next.config locales$/m);
     }
   }
 });
