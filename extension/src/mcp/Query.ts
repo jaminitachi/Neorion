@@ -1314,7 +1314,10 @@ export class QueryEngine {
   }
 
   private detailQuery(target: string, cli: CliReplay | undefined, expired: () => boolean): { result: Result; ambiguous?: boolean } {
-    if (this.details === undefined) this.details = readDetailFacts(this.index) ?? null;
+    if (this.details === undefined) {
+      const revision = this.index.queryRevision;
+      this.details = revision !== undefined && revision < QUERY_INDEX_REVISION ? null : readDetailFacts(this.index) ?? null;
+    }
     const details = this.details;
     if (!details || !Array.isArray(details.requests)) {
       return { result: { rows: [], partial: 'regenerate index for handler and state facts' } };
@@ -1325,8 +1328,9 @@ export class QueryEngine {
     const rows: Row[] = [];
     const append = (facts: DetailFact[], label = '') => {
       for (const [file, line, evidence, partial] of facts) {
-        const site = location(file, line) + ' ' + label;
-        rows.push({ ...row(site + evidence, file), pathEnd: site.length });
+        const site = location(file, line);
+        const prefix = site + ' ' + label;
+        rows.push({ ...row(prefix + evidence, file), pathEnd: prefix.length, locationEnd: site.length });
         if (partial) notes.add(partial);
       }
     };
@@ -1588,7 +1592,11 @@ export class QueryEngine {
     const renderRow = (entry: Row, evidence = false) => {
       const suffix = (entry.suffix ?? '') + (entry.files.some(stale) ? ' [stale]' : '');
       const cap = 400 - bytes(suffix);
-      const text = shorten(entry.text, entry.pathEnd ?? 0, cap, tool === 'facts');
+      let text = shorten(entry.text, entry.pathEnd ?? 0, cap, tool === 'facts');
+      if (text === undefined && entry.locationEnd !== undefined) {
+        const site = oneLine(entry.text.slice(0, entry.locationEnd));
+        text = bytes(site) + 4 <= cap ? site + ' ...' : shorten(site, 0, cap);
+      }
       const intact = text === oneLine(entry.text);
       if (!evidence) shortened ||= !intact;
       if (text === undefined) return [];

@@ -34,6 +34,7 @@ function evidenceSuffix(edge: Edge) {
 export type QueryRow = {
   candidate?: true;
   text: string; files: string[]; pathEnd?: number; context?: string; suffix?: string; evidence?: QueryRow[];
+  locationEnd?: number;
   annotation?: { offset: number; text: string };
 };
 export type QueryResult = {
