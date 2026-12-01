@@ -405,6 +405,8 @@ test('Gin keeps Go struct copies separate and treats opaque factory effects as u
   edit('main.go', source => source.replace('"net/http"', '"net/http"\n "fmt"')
     .replace('func main() {', `type Settings struct { Prefix string }
 type Holder struct { Group g.RouterGroup }
+var Returned = Settings{Prefix: "/returned"}
+func ReadSettings() Settings { return Returned }
 func Factory(settings *Settings) g.HandlerFunc {
   settings.Prefix = "/applied"
   return Audit
@@ -420,6 +422,9 @@ func main() {`)
       dereferenced := *pointer
       dereferenced.Prefix = "/changed"
       plain.Group(pointer.Prefix).GET("/copy", Endpoint)
+      fromReturn := ReadSettings()
+      fromReturn.Prefix = "/changed"
+      plain.Group(Returned.Prefix).GET("/copy", Endpoint)
       base := plain.Group("/holder")
       holder := Holder{Group: *base}
       holder.Group.Use(Late)
@@ -428,7 +433,7 @@ func main() {`)
       plain.Use(Factory(&dynamic))
       plain.Group(dynamic.Prefix).GET("/factory", Endpoint)
     `));
-  for (const path of ['/initial/copy', '/pointer/copy']) {
+  for (const path of ['/initial/copy', '/pointer/copy', '/returned/copy']) {
     assert.match(query(`GET ${path}`), /# complete: indexed backend chains/);
   }
   const base = query('GET /holder/base');

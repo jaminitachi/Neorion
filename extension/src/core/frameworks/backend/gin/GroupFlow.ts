@@ -442,7 +442,7 @@ export class GroupFlow {
         return;
       case 'return_statement': {
         const value = children(children(node)[0])[0];
-        return { value: value && this.evaluate(value, frame) };
+        return { value: value && this.assignmentValue(value, frame) };
       }
       case 'if_statement':
       case 'for_statement':
