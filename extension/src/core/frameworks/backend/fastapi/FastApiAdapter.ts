@@ -229,11 +229,11 @@ class Registration {
         const returnedValue = ref(local, returned);
         const bodyNode = field(target.node, 'body') ?? target.node;
         const result = this.router(returnedValue);
-        if (result || body.some(statement => children(statement)[0]?.type === 'assignment')) {
+        if (result || returned.type === 'call' || body.some(statement => children(statement)[0]?.type === 'assignment')) {
           if (result) this.routers.set(key, result);
           for (const dependency of this.modules.importsOf(local)) this.module(dependency);
           this.scan(local, bodyNode, false);
-          const wrapped = this.wrapped(returnedValue);
+          const wrapped = this.wrapped(returnedValue) ?? this.applicationWrapper(returnedValue);
           if (wrapped) this.wrappedCalls.set(key, wrapped);
           const app = wrapped ?? this.router(returnedValue);
           if (app) this.routers.set(key, app);
@@ -388,10 +388,13 @@ class Registration {
     }
   }
 
-  private appArguments(binding: Ref) {
+  private appArguments(binding: Ref, depth = 0): Router[] {
     return argumentsOf(binding.node).flatMap(arg => {
       const value = arg.type === 'keyword_argument' ? field(arg, 'value') : arg;
-      const target = value && (this.wrapped(ref(binding.scope, value)) ?? this.router(ref(binding.scope, value)));
+      if (!value) return [];
+      const argument = ref(binding.scope, value);
+      const target = this.wrapped(argument) ?? this.router(argument) ??
+        (depth < 12 ? this.applicationWrapper(argument, depth + 1) : undefined);
       return target ? [target] : [];
     });
   }
@@ -409,28 +412,38 @@ class Registration {
     if (resolved) return this.wrappedCalls.get(identity(resolved));
   }
 
+  private applicationWrapper(binding: Ref, depth = 0): Router | undefined {
+    const { node } = binding;
+    if (node.type !== 'call') return;
+    const constructor = this.modules.constructorName(binding);
+    if (constructor === 'fastapi.testclient.TestClient' || constructor === 'starlette.testclient.TestClient') return;
+    const apps = new Set<Router>();
+    for (const target of new Set(this.appArguments(binding, depth))) {
+      if (!target.app) {
+        this.issue(target.issues, 'router passed to an unresolved call', binding);
+        continue;
+      }
+      apps.add(target);
+      const issues = this.wrappers.get(target) ?? [];
+      this.issue(issues, `ASGI wrapper ${callee(node)?.text ?? node.text} not resolved`, binding);
+      this.wrappers.set(target, issues);
+    }
+    if (apps.size === 1) {
+      const [app] = apps;
+      this.wrappedCalls.set(identity(binding), app);
+      return app;
+    }
+  }
+
   private assignment(scope: Scope, left: PyNode | undefined, value: PyNode, conditional: boolean) {
     const binding = ref(scope, value);
     const router = conditional ? undefined : this.router(binding);
-    const targets = value.type === 'call' ? this.appArguments(binding) : [];
-    const apps = [...new Set(targets.filter(target => target.app))];
-    for (const target of targets) {
-      if (!target.app) this.issue(target.issues, 'router passed to an unresolved call', binding);
-    }
-    for (const target of apps) {
-      const issues = this.wrappers.get(target) ?? [];
-      this.issue(issues, `ASGI wrapper ${callee(value)?.text ?? value.text} not resolved`, binding);
-      this.wrappers.set(target, issues);
-    }
+    const wrapped = this.wrapped(binding) ?? this.applicationWrapper(binding);
     if (left?.type !== 'identifier' || conditional) return;
     if (!this.bindings.has(scope)) this.bindings.set(scope, new Map());
     if (!this.wrappedBindings.has(scope)) this.wrappedBindings.set(scope, new Map());
-    const wrapped = apps.length === 1 ? apps[0] : this.wrapped(binding);
     this.bindings.get(scope)?.set(left.text, wrapped ? undefined : router);
-    if (wrapped) {
-      this.wrappedBindings.get(scope)?.set(left.text, wrapped);
-      if (value.type === 'call') this.wrappedCalls.set(identity(binding), wrapped);
-    }
+    if (wrapped) this.wrappedBindings.get(scope)?.set(left.text, wrapped);
     else this.wrappedBindings.get(scope)?.delete(left.text);
   }
 

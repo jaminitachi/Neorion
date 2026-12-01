@@ -468,6 +468,17 @@ test('FastAPI keeps the inner chain and reports outer ASGI wrapper assignments',
   assert.match(factory, /^handler main.py:\d+ w$/m);
 });
 
+test('FastAPI reports an ASGI wrapper returned directly from an app factory', t => {
+  const { edit, query } = wasmProject(t, 'fastapi-review/factory');
+  golden('fastapi-review-factory', query('GET /w'));
+  edit('main.py', content => content.replace('return Outer(fa)', 'return Outer(app=fa)'));
+  golden('fastapi-review-factory', query('GET /w'));
+  edit('main.py', content => content.replace('return Outer(app=fa)', 'return Outer(Outer(fa))'));
+  const nested = query('GET /w');
+  assert.match(nested, /^# partial: ASGI wrapper Outer not resolved/m);
+  assert.match(nested, /^handler main.py:\d+ w$/m);
+});
+
 test('FastAPI names dotenv files that can override a settings-derived prefix', t => {
   const { cwd, edit, query } = wasmProject(t, 'fastapi-review/settings');
   golden('fastapi-review-settings', query('GET /api/ping'));
