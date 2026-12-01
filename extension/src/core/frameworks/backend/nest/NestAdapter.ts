@@ -32,7 +32,7 @@ export function analyzeNest(root: string, project: Project): BackendIndex {
     ? `semantics not verified for @nestjs/core ${/^\D*(\d+)/.exec(version.value)?.[1] ?? version.value}`
     : '@nestjs/core version unknown', packageSite);
   if (!verified && !version.value) model.issue('HTTP adapter semantics unresolved', packageSite);
-  const app = nestApplication(files, model);
+  const app = nestApplication(root, files, model);
   const modules = nestModules(app.root, model);
   const endpoints: BackendEndpoint[] = [];
   const methods = new Map<number, { local: Record<Enhancer, number[]>; parameterPipes: number[]; pipeableArgs: number }>();

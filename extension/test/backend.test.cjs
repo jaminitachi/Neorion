@@ -21,7 +21,7 @@ function project(t) {
   };
   const query = target => run('query', 'wrappers', target)
     .replace(/^Project: .*\n/m, '').replace(/\(index \d{4}-\d{2}-\d{2}T\d{2}:\d{2}Z, /, '(index <timestamp>, ');
-  return { run, edit, query };
+  return { cwd, run, edit, query };
 }
 
 function golden(name, output) {
@@ -91,4 +91,76 @@ test('Nest static URI versions and prefix exclusions retain source evidence', t 
     .replace("app.setGlobalPrefix('api');", "app.setGlobalPrefix('api', {exclude: ['records/open']});\n  app.enableVersioning({type: VersioningType.URI});"));
   assert.match(query('GET /v2/records/open'), /handler main.ts:\d+ Records.open/);
   assert.doesNotMatch(query('GET /api/v2/records/open'), /handler main.ts:/);
+});
+
+test('Nest preserves plain fluent registrations and applies object CORS options at init', t => {
+  const { edit, query } = project(t);
+  edit('main.ts', content => content
+    .replace(".exclude('/api/records/member/exempt')", '')
+    .replace(".exclude('/api/records/open')", '')
+    .replace('cors: true', "cors: { origin: 'https://example.com' }")
+    .replace('await app.listen(3000);', 'await app.init();'));
+  golden('nest-fluent', query('GET /api/records/member/read'));
+});
+
+test('Nest reports middleware on a supplied HTTP instance as unresolved', t => {
+  const { edit, query } = project(t);
+  edit('main.ts', content => content
+    .replace('import {', "import express from 'express';\nimport { ExpressAdapter } from '@nestjs/platform-express';\nimport {")
+    .replace('const app = await NestFactory.create(Root, appOptions);',
+      'const server = express();\n  server.use(startup);\n  const app = await NestFactory.create(Root, new ExpressAdapter(server), appOptions);'));
+  const target = 'GET /api/records/member/read';
+  golden('nest-external-server', query(target));
+  edit('main.ts', content => content.replace('new ExpressAdapter(server)', 'new ExpressAdapter()'));
+  assert.match(query(target), /# complete:/);
+  edit('main.ts', content => content.replace('const server = express();', 'const server = new ExpressAdapter();')
+    .replace('new ExpressAdapter(), appOptions', 'server, appOptions'));
+  assert.match(query(target), /# partial: pre-configured HTTP server unresolved/);
+});
+
+test('Nest reports unresolved fluent consumer calls and configure properties', t => {
+  const { edit, query } = project(t);
+  edit('main.ts', content => content.replace(".forRoutes('records/wild/*');",
+    ".forRoutes('records/wild/*').unknown().apply(NeverMiddleware).forRoutes('records/member');"));
+  const unresolved = query('GET /api/records/member/read');
+  assert.match(unresolved, /middleware consumer call unresolved \(main.ts:\d+\)/);
+  assert.doesNotMatch(unresolved, /NeverMiddleware|# complete:/);
+  edit('main.ts', content => content.replace('class Feature {\n  configure(consumer) {',
+    'class Feature {\n  configure = (consumer) => {'));
+  const property = query('GET /api/records/member/read');
+  assert.match(property, /middleware configure property unresolved \(main.ts:\d+\)/);
+  assert.doesNotMatch(property, /# complete:/);
+});
+
+test('Nest prefers the application selected by startup metadata', t => {
+  const { cwd, edit, query } = project(t);
+  fs.writeFileSync(path.join(cwd, 'admin.ts'), `
+    import { Module } from '@nestjs/common';
+    import { NestFactory } from '@nestjs/core';
+    @Module({}) class Admin {}
+    const app = NestFactory.create(Admin);
+  `);
+  const target = 'GET /api/records/member/read';
+  assert.match(query(target), /multiple Nest applications/);
+  fs.writeFileSync(path.join(cwd, 'nest-cli.json'), '{"sourceRoot":".","entryFile":"main"}');
+  assert.match(query(target), /# complete:/);
+  edit('nest-cli.json', () => '{}');
+  edit('package.json', content => JSON.stringify({ ...JSON.parse(content), main: 'dist/main.js' }));
+  assert.match(query(target), /# complete:/);
+  edit('package.json', content => JSON.stringify({ ...JSON.parse(content), main: 'dist/admin.js', scripts: { start: 'node main.js' } }));
+  assert.match(query(target), /# complete:/);
+});
+
+test('Nest dependency at a workspace root without a bootstrap yields partial coverage', t => {
+  const { cwd, run, query } = project(t);
+  fs.unlinkSync(path.join(cwd, 'main.ts'));
+  fs.mkdirSync(path.join(cwd, 'apps/web/src'), { recursive: true });
+  fs.writeFileSync(path.join(cwd, 'apps/web/package.json'), '{"name":"web","dependencies":{"vite":"^5"}}');
+  fs.writeFileSync(path.join(cwd, 'apps/web/src/main.tsx'), 'export const Web = () => <main />;');
+  fs.writeFileSync(path.join(cwd, 'package.json'),
+    '{"name":"workspace","workspaces":["apps/*"],"dependencies":{"@nestjs/core":"^7.6.18"}}');
+  assert.match(run('graph'), /nestjs router/);
+  const result = query('GET /');
+  assert.match(result, /NestFactory.create unresolved \(package.json:1\)/);
+  assert.doesNotMatch(result, /# complete:/);
 });
