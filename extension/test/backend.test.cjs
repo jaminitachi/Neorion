@@ -328,6 +328,9 @@ test('FastAPI keeps the inner chain for wrappers returned by app factories', asy
 
 test('FastAPI reports opaque or conditional served app expressions', t => {
   const { edit, query } = pythonProject(t, 'fastapi-review/factory');
+  edit('main.py', content => content.replace('return Outer(fa)', 'return Outer(\n        Outer(fa)\n    )'));
+  assert.equal(query('GET /w').match(/^# partial: ASGI wrapper Outer not resolved/gm)?.length, 2);
+  edit('main.py', content => content.replace('return Outer(\n        Outer(fa)\n    )', 'return Outer(fa)'));
   edit('main.py', content => content.replace('return Outer(fa)', 'return Outer(fa) if flag else fa'));
   assert.match(query('GET /w'), /^# partial: .*conditional app expression unresolved/m);
   edit('main.py', content => content.replace('return Outer(fa) if flag else fa', 'if flag:\n        return Outer(fa)\n    return fa'));

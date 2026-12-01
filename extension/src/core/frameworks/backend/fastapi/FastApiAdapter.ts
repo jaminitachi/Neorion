@@ -409,10 +409,13 @@ class Registration {
     }
   }
 
-  private appArguments(binding: Ref) {
+  private appArguments(binding: Ref, depth = 0): Router[] {
     return argumentsOf(binding.node).flatMap(arg => {
       const value = arg.type === 'keyword_argument' ? field(arg, 'value') : arg;
-      const target = value && (this.wrapped(ref(binding.scope, value)) ?? this.router(ref(binding.scope, value)));
+      if (!value) return [];
+      const argument = ref(binding.scope, value);
+      const target = this.wrapped(argument) ?? this.router(argument) ??
+        (depth < 12 ? this.wrapperArgument(this.value(argument) ?? argument, depth + 1) : undefined);
       return target ? [target] : [];
     });
   }
@@ -430,9 +433,11 @@ class Registration {
     if (resolved) return this.wrappedCalls.get(identity(resolved));
   }
 
-  private wrapperArgument(binding: Ref) {
+  private wrapperArgument(binding: Ref, depth = 0): Router | undefined {
     if (binding.node.type !== 'call') return;
-    const targets = new Set(this.appArguments(binding));
+    const name = this.modules.constructorName(binding);
+    if (name === 'fastapi.testclient.TestClient' || name === 'starlette.testclient.TestClient') return;
+    const targets = new Set(this.appArguments(binding, depth));
     const apps = [...targets].filter(target => target.app);
     for (const target of targets) {
       if (!target.app) this.issue(target.issues, 'router passed to an unresolved call', binding);
