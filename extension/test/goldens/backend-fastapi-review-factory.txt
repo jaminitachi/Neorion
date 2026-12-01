@@ -1,8 +1,0 @@
-# wrappers GET /w : 2 layers, 1 files (index <timestamp>, fresh)
-# route: main.py:34 GET /w
-# framework: fastapi 0.79.1 (manifest-range)
-# not shown: ServerErrorMiddleware, ExceptionMiddleware, AsyncExitStackMiddleware (FastAPI), exception handlers
-1 main.py:42 middleware Inner [app; add_middleware; def main.py:17]
-2 main.py:35 dependency dep [param; via w.d; def main.py:27]
-handler main.py:35 w
-# partial: ASGI wrapper Outer not resolved (main.py:44)

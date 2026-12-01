@@ -468,15 +468,33 @@ test('FastAPI keeps the inner chain and reports outer ASGI wrapper assignments',
   assert.match(factory, /^handler main.py:\d+ w$/m);
 });
 
-test('FastAPI reports an ASGI wrapper returned directly from an app factory', t => {
+test('FastAPI keeps the inner chain for wrappers returned by app factories', async t => {
+  for (const [form, result] of [
+    ['positional', 'return Outer(fa)'],
+    ['keyword', 'return Outer(app=fa)'],
+    ['local', 'wrapped = Outer(fa)\n    return wrapped']
+  ]) {
+    await t.test(form, t => {
+      const { edit, query } = wasmProject(t, 'fastapi-review/factory');
+      edit('main.py', content => content.replace('return Outer(fa)', result));
+      golden(`fastapi-review-factory-${form}`, query('GET /w'));
+    });
+  }
+});
+
+test('FastAPI reports opaque or conditional served app expressions', t => {
   const { edit, query } = wasmProject(t, 'fastapi-review/factory');
-  golden('fastapi-review-factory', query('GET /w'));
-  edit('main.py', content => content.replace('return Outer(fa)', 'return Outer(app=fa)'));
-  golden('fastapi-review-factory', query('GET /w'));
-  edit('main.py', content => content.replace('return Outer(app=fa)', 'return Outer(Outer(fa))'));
-  const nested = query('GET /w');
-  assert.match(nested, /^# partial: ASGI wrapper Outer not resolved/m);
-  assert.match(nested, /^handler main.py:\d+ w$/m);
+  edit('main.py', content => content.replace('return Outer(fa)', 'return Outer(\n        Outer(fa)\n    )'));
+  assert.equal(query('GET /w').match(/^# partial: ASGI wrapper Outer not resolved/gm)?.length, 2);
+  edit('main.py', content => content.replace('return Outer(\n        Outer(fa)\n    )', 'return Outer(fa)'));
+  edit('main.py', content => content.replace('return Outer(fa)', 'return Outer(fa) if flag else fa'));
+  assert.match(query('GET /w'), /^# partial: .*conditional app expression unresolved/m);
+  edit('main.py', content => content.replace('return Outer(fa) if flag else fa', 'if flag:\n        return Outer(fa)\n    return fa'));
+  assert.match(query('GET /w'), /^# partial: .*conditional factory return unresolved/m);
+  edit('main.py', content => content
+    .replace('    if flag:\n        return Outer(fa)\n    return fa', '    return fa')
+    .replace('app = create_app()', 'serve = lambda: Outer(app=create_app())\napp = serve()'));
+  assert.match(query('GET /w'), /^# partial: .*ASGI wrapper Outer not resolved/m);
 });
 
 test('FastAPI names dotenv files that can override a settings-derived prefix', t => {
