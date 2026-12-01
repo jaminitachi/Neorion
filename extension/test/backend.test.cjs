@@ -36,7 +36,7 @@ test('Nest chains preserve route, middleware, decorator and enhancer order', t =
   assert.doesNotMatch(read, /NeverMiddleware|WildcardMiddleware/);
   const write = query('POST /api/records/member/read');
   golden('nest-write', write);
-  assert.doesNotMatch(write, /MemberMiddleware|SecondMiddleware|LastGuard|MethodPipe|InputPipe/);
+  assert.doesNotMatch(write, /MemberMiddleware|SecondMiddleware|LastGuard|MethodPipe|InputPipe|ProviderPipe|StartupPipe|ClassPipe/);
   const exempt = query('GET /api/records/member/exempt');
   assert.doesNotMatch(exempt, /MemberMiddleware|SecondMiddleware/);
   const open = query('GET /api/records/open');
@@ -49,12 +49,29 @@ test('Nest chains preserve route, middleware, decorator and enhancer order', t =
   assert.match(run('query', 'impact', 'MemberMiddleware'), /GET \/api\/records\/member\/read wrapper 5\//);
 });
 
+test('Nest pipes run only for eligible handler arguments', t => {
+  const { query } = project(t);
+  for (const route of ['request', 'headers']) {
+    const output = query(`GET /api/records/${route}`);
+    assert.match(output, /# complete:/);
+    assert.doesNotMatch(output, /^\d+ .* pipe /m);
+  }
+  golden('nest-body', query('POST /api/records/body'));
+  const custom = query('GET /api/records/custom');
+  assert.match(custom, /pipe ClassPipe .*\n\d+ .* pipe InputPipe \[param; @Custom value/);
+  assert.match(custom, /# complete:/);
+  golden('nest-mixed', query('POST /api/records/mixed'));
+  const unknown = query('GET /api/records/unknown-parameter');
+  assert.doesNotMatch(unknown, /^\d+ .* pipe |^# complete:/m);
+  assert.match(unknown, /# partial: parameter decorator unresolved \(main.ts:\d+\)/);
+});
+
 test('Nest version, prefix and unsafe bootstrap inputs refresh and report partial answers', t => {
   const { query, edit } = project(t);
   assert.match(query('GET /api/records/wild/example'), /middleware WildcardMiddleware /);
   edit('package-lock.json', content => content.replace('7.6.18', '11.1.18'));
   const wildcard = query('GET /api/records/wild/example');
-  assert.match(wildcard, /# partial: semantics not verified for @nestjs\/core 11/);
+  assert.equal(wildcard.match(/# partial: semantics not verified for @nestjs\/core 11/g)?.length, 1);
   assert.match(wildcard, /# partial: path match uncertain in middleware forRoutes/);
   assert.doesNotMatch(wildcard, /^\d+ .* WildcardMiddleware |^# complete:/m);
   edit('main.ts', content => content

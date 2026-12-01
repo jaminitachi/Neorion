@@ -14,10 +14,9 @@ const verbs: Record<string, string> = {
   Get: 'GET', Post: 'POST', Put: 'PUT', Delete: 'DELETE', Patch: 'PATCH', Options: 'OPTIONS',
   Head: 'HEAD', Search: 'SEARCH', All: '*', Sse: 'GET'
 };
-const params = new Set(['Request', 'Req', 'Response', 'Res', 'Next', 'Body', 'Query', 'Param', 'Headers',
-  'Session', 'Ip', 'HostParam', 'UploadedFile', 'UploadedFiles', 'RawBody']);
-const pipeParams = new Set(['Body', 'Query', 'Param', 'UploadedFile', 'UploadedFiles', 'RawBody']);
-const kinds: Enhancer[] = ['guard', 'interceptor', 'pipe'];
+const nonPipeParams = new Set(['Request', 'Req', 'Response', 'Res', 'Next', 'Headers', 'Session', 'Ip', 'HostParam']);
+const pipeParams = new Set(['Body', 'Query', 'Param', 'UploadedFile', 'UploadedFiles']);
+const kinds = ['guard', 'interceptor'] as const;
 const complexPath = (path: string) => /[()+?*{}\[\]]/.test(path);
 
 export function analyzeNest(root: string, project: Project): BackendIndex {
@@ -36,7 +35,7 @@ export function analyzeNest(root: string, project: Project): BackendIndex {
   const app = nestApplication(files, model);
   const modules = nestModules(app.root, model);
   const endpoints: BackendEndpoint[] = [];
-  const methods = new Map<number, { local: Record<Enhancer, number[]>; parameterPipes: number[] }>();
+  const methods = new Map<number, { local: Record<Enhancer, number[]>; parameterPipes: number[]; pipeableArgs: number }>();
   const classes = new Map<number, Record<Enhancer, number[]>>();
   const controllerRoutes = new Map<ClassDeclaration, BackendEndpoint[]>();
   if (verified && app.excludes.length) model.issue('global prefix exclusions require a newer Nest major', app.prefixSite!);
@@ -130,36 +129,52 @@ export function analyzeNest(root: string, project: Project): BackendIndex {
         if (!own.length) continue;
         const local = model.decorators(method, 'method', ids);
         const parameterPipes: number[] = [];
-        const pipedParameters = method.getParameters().reverse().filter(parameter => {
-          const before = parameterPipes.length;
-          for (const decorator of parameter.getDecorators()) {
-            const call = decorator.getCallExpression();
-            const callee = call?.getExpression() ?? decorator.getExpression();
-            const name = common(callee);
-            const decl = definition(callee);
-            const init = Node.isVariableDeclaration(decl) ? value(decl.getInitializer()) : undefined;
-            const custom = Node.isCallExpression(init) && common(init.getExpression()) === 'createParamDecorator';
-            if (!custom && (!name || !params.has(name))) {
-              if (!imported(callee, '@nestjs/swagger')) model.issue('parameter decorator unresolved', decorator, ids);
-              continue;
-            }
-            if (!call || !custom && !pipeParams.has(name!)) continue;
-            const args = call.getArguments();
-            const first = value(args[0]);
-            const hasData = !first || Node.isStringLiteral(first) || Node.isNoSubstitutionTemplateLiteral(first) ||
-              custom && (Node.isObjectLiteralExpression(first) || Node.isNumericLiteral(first)) || first.getText() === 'undefined';
-            if (!hasData && !Node.isNewExpression(first) && !Node.isCallExpression(first) &&
-                !Node.isClassDeclaration(definition(first))) {
-              model.issue('parameter data or pipe unresolved', decorator, ids);
-              continue;
-            }
-            parameterPipes.push(...model.bind(hasData ? args.slice(1) : args, 'pipe', 'param', decorator,
-              [`@${decorator.getName()} ${parameter.getName()}`], { ids }, false));
+        let pipeableArgs = 0;
+        for (const parameter of method.getParameters()) {
+          const routeDecorators = parameter.getDecorators().filter(decorator =>
+            !imported(decorator.getCallExpression()?.getExpression() ?? decorator.getExpression(), '@nestjs/swagger'));
+          if (routeDecorators.length > 1) {
+            model.issue('stacked parameter decorators unresolved', parameter, ids);
+            continue;
           }
-          return parameterPipes.length > before;
-        });
-        if (pipedParameters.length > 1) model.issue('parameter pipes can interleave across arguments', method, ids);
-        for (const endpoint of own) methods.set(endpoint.id, { local, parameterPipes });
+          const [decorator] = routeDecorators;
+          if (!decorator) continue;
+          const call = decorator.getCallExpression();
+          const callee = call?.getExpression();
+          const name = common(callee);
+          const decl = definition(callee);
+          const init = Node.isVariableDeclaration(decl) ? value(decl.getInitializer()) : undefined;
+          const custom = Node.isCallExpression(init) && common(init.getExpression()) === 'createParamDecorator';
+          if (call && name && nonPipeParams.has(name)) continue;
+          const pipeable = name && (pipeParams.has(name) || name === 'RawBody' && !verified);
+          if (!call || !custom && !pipeable) {
+            model.issue('parameter decorator unresolved', decorator, ids);
+            continue;
+          }
+          pipeableArgs++;
+
+          if (custom && init.getArguments().length > 1) {
+            model.issue('custom parameter decorator enhancers unresolved', decorator, ids);
+          }
+          const args = call.getArguments();
+          // UploadedFiles passes undefined as the data slot, followed by all caller arguments.
+          const first = name === 'UploadedFiles' ? undefined : value(args[0]);
+          const nil = !first || Node.isNullLiteral(first) || first.getText() === 'undefined';
+          const pipeType = custom && first ? definition(Node.isNewExpression(first) ? first.getExpression() : first) : undefined;
+          const customPipe = Node.isClassDeclaration(pipeType) && !!pipeType.getInstanceMethod('transform');
+          const hasData = nil || Node.isStringLiteral(first) || Node.isNoSubstitutionTemplateLiteral(first) ||
+            custom && (Node.isNumericLiteral(first) || Node.isTrueLiteral(first) || Node.isFalseLiteral(first) ||
+              Node.isArrayLiteralExpression(first) || Node.isObjectLiteralExpression(first) && !opaqueObject(first) && !prop(first, 'transform'));
+          const builtinPipe = !custom && (Node.isNewExpression(first) || Node.isCallExpression(first) ||
+            Node.isClassDeclaration(definition(first)));
+          if (!hasData && !customPipe && !builtinPipe) {
+            model.issue('parameter data or pipe unresolved', decorator, ids);
+            continue;
+          }
+          parameterPipes.push(...model.bind(hasData && name !== 'UploadedFiles' ? args.slice(1) : args, 'pipe', 'param', decorator,
+            [`@${decorator.getName()} ${parameter.getName()}`], { ids }, false));
+        }
+        for (const endpoint of own) methods.set(endpoint.id, { local, parameterPipes, pipeableArgs });
       }
       const ids = endpoints.slice(controllerStart).map(endpoint => endpoint.id);
       for (const issue of controllerIssues) if (!issue.endpoints?.length) issue.endpoints = ids;
@@ -171,6 +186,13 @@ export function analyzeNest(root: string, project: Project): BackendIndex {
   const middlewareBindings = nestMiddleware(modules.modules, controllerRoutes, app, version, model);
   for (const endpoint of endpoints) {
     const method = methods.get(endpoint.id)!;
+    const controller = classes.get(endpoint.id)!;
+    const routePipes = method.pipeableArgs
+      ? [...modules.globals.pipe, ...app.globals.pipe, ...modules.scoped.pipe, ...controller.pipe, ...method.local.pipe]
+      : [];
+    if (method.pipeableArgs > 1 && (routePipes.length || method.parameterPipes.length)) {
+      endpoint.notes = ['# pipes: route-level pipes are listed once and run for each pipeable argument. Argument pipelines can interleave.'];
+    }
     endpoint.chain = [
       ...app.mounted.flatMap(mount => {
         if (!mount.path || !endpoint.path.includes('<?>') && matchPath(mount.path, endpoint.path, true, true)) return mount.ids;
@@ -182,7 +204,8 @@ export function analyzeNest(root: string, project: Project): BackendIndex {
       }),
       ...middlewareBindings.forEndpoint(endpoint),
       ...kinds.flatMap(kind => [...modules.globals[kind], ...app.globals[kind], ...modules.scoped[kind],
-        ...classes.get(endpoint.id)![kind], ...method.local[kind]]),
+        ...controller[kind], ...method.local[kind]]),
+      ...routePipes,
       ...method.parameterPipes
     ];
   }

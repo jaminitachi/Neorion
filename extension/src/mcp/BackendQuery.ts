@@ -25,10 +25,15 @@ export function backendWrappers(index: BackendIndex, target: string, expired: ()
     endpoints.some(endpoint => endpoint.path.includes('<?>')));
   const endpoint = (ambiguous ? undefined : (method && !/[:{}\[\]]/.test(path) ? endpoints : matches)[0]);
   const issues = index.issues.filter(issue => !issue.endpoints || endpoint && issue.endpoints.includes(endpoint.id));
+  const issueRows = [...new Map(issues.map(issue => [
+    `${issue.reason} (${issue.file}:${issue.line})`, issue.file
+  ])).entries()];
+  const partial = endpoint ? issueRows.shift()?.[0] : undefined;
   const notes = [
     row(`# framework: ${index.framework}${index.version.value ? ' ' + index.version.value : ''} (${index.version.basis})`),
     ...index.notes?.map(note => row(note)) ?? [],
-    ...issues.map(issue => row(`# partial: ${issue.reason} (${issue.file}:${issue.line})`, issue.file))
+    ...endpoint?.notes?.map(note => row(note)) ?? [],
+    ...issueRows.map(([reason, file]) => row(`# partial: ${reason}`, file))
   ];
   if (!endpoint) return { ambiguous, result: {
     rows: matches.map(match => row(`route ${match.site.file}:${match.site.line} ${label(match.method, match.path)}`, match.site.file)),
@@ -47,7 +52,7 @@ export function backendWrappers(index: BackendIndex, target: string, expired: ()
   return { result: {
     rows, notes, title: label(method ?? endpoint.method, endpoint.path), targets: [handler.file],
     count: `${endpoint.chain.length} layers, ${new Set(rows.flatMap(entry => entry.files)).size} files`,
-    partial: issues.length ? `${issues[0].reason} (${issues[0].file}:${issues[0].line})` : undefined,
+    partial,
     scope: 'indexed backend chains'
   } satisfies QueryResult };
 }

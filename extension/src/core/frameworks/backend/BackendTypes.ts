@@ -18,6 +18,7 @@ export type BackendEndpoint = {
   handler: Site & { name: string };
   site: Site;
   chain: number[];
+  notes?: string[];
   flags?: ('cond')[];
 };
 export type BackendIssue = Site & { reason: string; endpoints?: number[] };
