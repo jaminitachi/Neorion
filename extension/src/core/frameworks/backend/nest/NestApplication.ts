@@ -1,3 +1,5 @@
+import { readFileSync } from 'node:fs';
+import { join, relative } from 'node:path';
 import { Node, SyntaxKind, type CallExpression, type SourceFile } from 'ts-morph';
 import { array, common, conditional, core, definition, imported, literal, member, opaqueObject, prop, value } from './NestSyntax';
 import { NestModel, type Enhancer } from './NestModel';
@@ -6,7 +8,32 @@ const globalKinds: Record<string, Enhancer> = { useGlobalGuards: 'guard', useGlo
 const inertCalls = new Set(['get', 'select', 'getUrl', 'useLogger',
   'flushLogs', 'enableShutdownHooks', 'connectMicroservice', 'startAllMicroservices', 'startAllMicroservicesAsync', 'setViewEngine', 'setBaseViewsDir']);
 
-export function nestApplication(files: SourceFile[], model: NestModel) {
+const normalizeEntry = (file: string) => file.replace(/\\/g, '/').replace(/^\.\//, '').replace(/\.[cm]?[jt]sx?$/, '');
+
+function applicationEntryPoints(root: string): string[][] {
+  const read = (file: string) => {
+    try {
+      return JSON.parse(readFileSync(join(root, file), 'utf8'));
+    } catch {
+      return {};
+    }
+  };
+  const pkg = read('package.json');
+  const cli = read('nest-cli.json');
+  const paths = (file: unknown) => {
+    if (typeof file !== 'string') return [];
+    const name = normalizeEntry(file);
+    return name.startsWith('dist/') ? [name, `src/${name.slice(5)}`, name.slice(5)] : [name];
+  };
+  const start = typeof pkg?.scripts?.start === 'string' ? pkg.scripts.start : '';
+  const target = start.match(/^\s*(?:node|ts-node|tsx)\s+["']?([\w./-]+)["']?(?:\s|$)/)?.[1];
+  const source = typeof cli?.sourceRoot === 'string' ? cli.sourceRoot : 'src';
+  const entry = typeof cli?.entryFile === 'string' ? cli.entryFile : 'main';
+  return [paths(target), paths(pkg?.main), cli?.sourceRoot || cli?.entryFile || /^\s*nest start\b/.test(start)
+    ? [normalizeEntry(join(source, entry))] : []];
+}
+
+export function nestApplication(projectRoot: string, files: SourceFile[], model: NestModel) {
   const calls = files.flatMap(file => file.getDescendantsOfKind(SyntaxKind.CallExpression));
   const factories = calls.filter(call => {
     const access = member(call.getExpression());
@@ -21,18 +48,39 @@ export function nestApplication(files: SourceFile[], model: NestModel) {
   let defaultVersion: Node | undefined;
   let uriVersioning = false;
   let versionPrefix = 'v';
-  const factory = factories[0];
+  let factory = factories[0];
+  let alternatives = factories.slice(1);
+  if (alternatives.length) {
+    for (const entries of applicationEntryPoints(projectRoot)) {
+      const candidates = factories.filter(call => entries.includes(
+        normalizeEntry(relative(projectRoot, call.getSourceFile().getFilePath()))));
+      if (!candidates.length) continue;
+      if (candidates.length === 1) {
+        factory = candidates[0];
+        alternatives = [];
+      }
+      break;
+    }
+  }
   if (!factory) {
     model.issue('NestFactory.create unresolved', files.find(file => /\/main\.[^/]+$/.test(file.getFilePath())) ?? files[0] ?? { file: 'package.json', line: 1 });
     return { globals, mounted, excludes, prefix, prefixSite, versioning, defaultVersion, versionPrefix, uriVersioning };
   }
-  if (factories.length > 1) model.issue('multiple Nest applications', factories[1]);
+  if (alternatives.length) model.issue('multiple Nest applications', alternatives[0]);
   const [root, second, third] = factory.getArguments();
   const adapter = value(second);
   const adapterName = Node.isNewExpression(adapter) && imported(adapter.getExpression(), '@nestjs/platform-express');
   if (third || Node.isNewExpression(adapter)) {
     if (adapterName !== 'ExpressAdapter') model.issue('custom or Fastify HTTP adapter', second ?? factory);
+    if (Node.isNewExpression(adapter)) {
+      const instance = adapter.getArguments()[0];
+      // A separately constructed adapter may already have middleware on its instance.
+      if (instance || second !== adapter && !adapter.getAncestors().some(ancestor => ancestor === second)) {
+        model.issue('pre-configured HTTP server unresolved', instance ?? second ?? factory);
+      }
+    }
   }
+  let optionCors: Node | undefined;
   const options = value(third ?? (Node.isNewExpression(adapter) ? undefined : second));
   if (options && options.getKind() !== SyntaxKind.UndefinedKeyword && options.getText() !== 'undefined') {
     if (opaqueObject(options)) model.issue('application options unresolved', options);
@@ -40,8 +88,7 @@ export function nestApplication(files: SourceFile[], model: NestModel) {
     const enable = value(cors);
     if (enable?.getKind() === SyntaxKind.TrueKeyword || Node.isObjectLiteralExpression(enable) ||
         Node.isArrowFunction(enable) || Node.isFunctionExpression(enable)) {
-      mounted.push({ ids: [model.add({ ...model.site(cors!.getParent() ?? cors!), scope: 'app', kind: 'middleware',
-        name: 'cors', via: [`app option cors: ${cors!.getText()}`] })] });
+      optionCors = cors;
     } else if (cors && enable?.getKind() !== SyntaxKind.FalseKeyword) model.issue('CORS option unresolved', cors);
   }
 
@@ -129,6 +176,11 @@ export function nestApplication(files: SourceFile[], model: NestModel) {
       globals[kind].push(...model.bind(args, kind, 'app', call, [name], { conditional: cond }, false));
     } else if (name === 'useGlobalFilters') model.notes.add('# not shown: exception filters (error path)');
     else model.issue(`unrecognized app call ${name}`, call);
+  }
+  // Nest applies the CORS option during init, before parser and module middleware registration.
+  if (optionCors) {
+    mounted.push({ ids: [model.add({ ...model.site(optionCors.getParent() ?? optionCors), scope: 'app',
+      kind: 'middleware', name: 'cors', via: [`app option cors: ${optionCors.getText()}`] })] });
   }
   return { root, globals, mounted, excludes, prefix, prefixSite, versioning, defaultVersion, versionPrefix, uriVersioning };
 }

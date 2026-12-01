@@ -102,9 +102,9 @@ const stack = [MemberMiddleware, SecondMiddleware];
 })
 class Feature {
   configure(consumer) {
-    consumer.apply(...stack).exclude('/api/records/member/exempt').forRoutes(route);
-    consumer.apply(ControllerMiddleware).exclude('/api/records/open').forRoutes(Records);
-    consumer.apply(WildcardMiddleware).forRoutes('records/wild/*');
+    consumer.apply(...stack).exclude('/api/records/member/exempt').forRoutes(route)
+      .apply(ControllerMiddleware).exclude('/api/records/open').forRoutes(Records)
+      .apply(WildcardMiddleware).forRoutes('records/wild/*');
   }
 }
 

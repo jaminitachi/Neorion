@@ -22,7 +22,7 @@ export function routeInfo(node: Node): Route | undefined {
 }
 
 type Registration = {
-  module: ClassDeclaration; apply: CallExpression; routes: { route: Route; node: Node }[]; excludes: Route[];
+  module: ClassDeclaration; apply: CallExpression; applySite: Node; routes: { route: Route; node: Node }[]; excludes: Route[];
   uncertainExclude: boolean; cond: boolean;
 };
 
@@ -34,7 +34,11 @@ export function nestMiddleware(modules: { type: ClassDeclaration }[], controller
   const registrations: Registration[] = [];
   for (const { type } of modules) {
     const configure = type.getInstanceMethod('configure');
-    if (!configure) continue;
+    if (!configure) {
+      const property = type.getInstanceProperty('configure');
+      if (property) model.issue('middleware configure property unresolved', property);
+      continue;
+    }
     const consumer = configure.getParameters()[0];
     const body = configure.getBody();
     if (!consumer || !body) {
@@ -43,7 +47,18 @@ export function nestMiddleware(modules: { type: ClassDeclaration }[], controller
     }
     const recognized = new Set<CallExpression>();
     const receiver = (node: Node) => definition(value(node)) === consumer;
-    const calls = body.getDescendantsOfKind(SyntaxKind.CallExpression);
+    const consumerResults = new Set<CallExpression>();
+    const rootedInConsumer = (node: Node, seen = new Set<Node>()): boolean => {
+      const resolved = value(node);
+      if (receiver(node)) return true;
+      if (!Node.isCallExpression(resolved) || seen.has(resolved)) return false;
+      seen.add(resolved);
+      const access = resolved.getExpression();
+      return (Node.isPropertyAccessExpression(access) || Node.isElementAccessExpression(access)) &&
+        rootedInConsumer(access.getExpression(), seen);
+    };
+    // A receiver call evaluates before the call that uses its result.
+    const calls = body.getDescendantsOfKind(SyntaxKind.CallExpression).sort((a, b) => a.getEnd() - b.getEnd());
     const read = (node: Node, allowClass: boolean, unresolved: (node: Node) => void): Route[] => {
       const info = routeInfo(node);
       if (info) return [info];
@@ -70,7 +85,10 @@ export function nestMiddleware(modules: { type: ClassDeclaration }[], controller
         if (!Node.isCallExpression(previous)) continue;
         access = member(previous.getExpression());
       }
-      if (!access || access.getName() !== 'apply' || !receiver(access.getExpression())) continue;
+      if (!access || access.getName() !== 'apply') continue;
+      const input = value(access.getExpression());
+      if (!receiver(access.getExpression()) && !(Node.isCallExpression(input) && consumerResults.has(input))) continue;
+      consumerResults.add(call);
       recognized.add(previous);
       recognized.add(call);
       if (exclude) recognized.add(exclude);
@@ -85,13 +103,14 @@ export function nestMiddleware(modules: { type: ClassDeclaration }[], controller
         model.issue('middleware exclude unresolved', node);
       };
       const excludes = elements(exclude?.getArguments() ?? [], unknownExclude).flatMap(node => read(node, true, unknownExclude));
-      registrations.push({ module: type, apply: previous, routes, excludes, uncertainExclude, cond });
+      registrations.push({ module: type, apply: previous, applySite: access.getNameNode(), routes, excludes, uncertainExclude, cond });
     }
     for (const call of calls) {
       if (recognized.has(call)) continue;
-      const access = member(call.getExpression());
-      if (access && receiver(access.getExpression()) || call.getArguments().some(receiver)) {
-        model.issue('middleware consumer call unresolved', call);
+      const access = call.getExpression();
+      if ((Node.isPropertyAccessExpression(access) || Node.isElementAccessExpression(access)) &&
+          rootedInConsumer(access.getExpression()) || call.getArguments().some(arg => rootedInConsumer(arg))) {
+        model.issue('middleware consumer call unresolved', Node.isPropertyAccessExpression(access) ? access.getNameNode() : call);
       }
     }
   }
@@ -141,14 +160,14 @@ export function nestMiddleware(modules: { type: ClassDeclaration }[], controller
             if (!methodMatches(route)) return false;
             if (wildcard(route.path) && (!version.verified || !simpleWildcard(route.path))) {
               exclusionUncertain = true;
-              model.issue('path match uncertain in middleware exclude', registration.apply, ids);
+              model.issue('path match uncertain in middleware exclude', registration.applySite, ids);
               return false;
             }
             const path = version.verified ? endpoint.path : endpoint.rawPath;
             if (path.includes('<?>') || !matchPath(route.path, path, false, true) &&
                 matchPath(path, route.path, false, true)) {
               exclusionUncertain = true;
-              model.issue('path match uncertain in middleware exclude', registration.apply, ids);
+              model.issue('path match uncertain in middleware exclude', registration.applySite, ids);
             }
             return matchPath(route.path, path, false, true);
           });
@@ -157,7 +176,7 @@ export function nestMiddleware(modules: { type: ClassDeclaration }[], controller
           const prefixSite = app.prefixSite && model.site(app.prefixSite);
           matchingModules.add(registration.module);
           result.push(...model.bind(registration.apply.getArguments(), 'middleware', 'module',
-            registration.apply, [`forRoutes ${node.getText()} at ${site.file}:${site.line}`,
+            registration.applySite, [`forRoutes ${node.getText()} at ${site.file}:${site.line}`,
               ...prefixSite ? [`prefix ${JSON.stringify(prefix)} at ${prefixSite.file}:${prefixSite.line}`] : []],
             { ids, conditional: registration.cond }));
         }
