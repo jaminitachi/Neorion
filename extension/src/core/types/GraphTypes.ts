@@ -66,7 +66,7 @@ export type DetailFacts = Map<string, Map<string, FactValue>>;
 export interface CodebaseGraph {
   metadata: {
     name: string;
-    router: 'app' | 'pages' | 'mixed' | 'none' | 'react-router' | 'remix';
+    router: 'app' | 'pages' | 'mixed' | 'none' | 'react-router' | 'remix' | 'nestjs';
     directories: DirectoryMetadata[];
   };
   routes: RouteNode[];

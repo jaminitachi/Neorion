@@ -11,7 +11,7 @@ const help = `Usage:
   neorion graph [dir] [--app name | --all-apps] [--mcp-config]
   neorion query <kind> <target> [--limit n] [--root dir] [--app name]
   neorion query search <text> [--kind filter] [--limit n]
-  neorion query wrappers <route> [--no-external | --include-external]
+  neorion query wrappers <route | 'METHOD /path'> [--no-external | --include-external]
   neorion query who_renders <component> [--direct]
   neorion query api_consumers <route> [--depth n]
   neorion query impact <symbol|file> [--depth n] [--include-tests]

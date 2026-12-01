@@ -18,7 +18,7 @@ export function backendWrappers(index: BackendIndex, target: string, expired: ()
   }
   const exact = endpoints.filter(endpoint => endpoint.path === path ||
     /[:{}\[\]]/.test(path) && matchPath(path, endpoint.path));
-  const matches = exact.length ? exact : endpoints;
+  const matches = method && exact.length ? exact : endpoints;
   // A path-only lookup can refer to different requests. A concrete Nest
   // request uses registration order. Unknown paths may change the winner.
   const ambiguous = matches.length > 1 && (!method || /[:{}\[\]]/.test(path) ||
