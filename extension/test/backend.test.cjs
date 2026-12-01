@@ -399,3 +399,42 @@ test('Gin isolates by-value copies of a RouterGroup', t => {
   assert.match(query('GET /copy/copy'), /group-middleware Late/);
   assert.match(query('GET /copy/by-value'), /group-middleware Before/);
 });
+
+test('Gin keeps Go struct copies separate and treats opaque factory effects as unresolved', t => {
+  const { query, edit } = wasmProject(t, 'gin-chain');
+  edit('main.go', source => source.replace('"net/http"', '"net/http"\n "fmt"')
+    .replace('func main() {', `type Settings struct { Prefix string }
+type Holder struct { Group g.RouterGroup }
+func Factory(settings *Settings) g.HandlerFunc {
+  settings.Prefix = "/applied"
+  return Audit
+}
+func main() {`)
+    .replace('plain.GET("/plain", Endpoint)', `
+      cfg := Settings{Prefix: "/initial"}
+      other := cfg
+      other.Prefix = "/changed"
+      fmt.Println(cfg)
+      plain.Group(cfg.Prefix).GET("/copy", Endpoint)
+      pointer := &Settings{Prefix: "/pointer"}
+      dereferenced := *pointer
+      dereferenced.Prefix = "/changed"
+      plain.Group(pointer.Prefix).GET("/copy", Endpoint)
+      base := plain.Group("/holder")
+      holder := Holder{Group: *base}
+      holder.Group.Use(Late)
+      base.GET("/base", Endpoint)
+      dynamic := Settings{Prefix: "/default"}
+      plain.Use(Factory(&dynamic))
+      plain.Group(dynamic.Prefix).GET("/factory", Endpoint)
+    `));
+  for (const path of ['/initial/copy', '/pointer/copy']) {
+    assert.match(query(`GET ${path}`), /# complete: indexed backend chains/);
+  }
+  const base = query('GET /holder/base');
+  assert.match(base, /# complete: indexed backend chains/);
+  assert.doesNotMatch(base, /group-middleware Late/);
+  const dynamic = query('GET /applied/factory');
+  assert.match(dynamic, /engine-middleware Factory\(&dynamic\)/);
+  assert.match(dynamic, /# partial: prefix unresolved/);
+});

@@ -9,7 +9,7 @@ type Group = {
   kind: 'group'; path: string; engine: boolean; layers: number[]; issues: BackendIssue[]; routes: BackendEndpoint[];
   byValue?: boolean;
 };
-type ObjectValue = { kind: 'object'; type: string; members: Map<string, Value> };
+type ObjectValue = { kind: 'object'; type: string; members: Map<string, Value>; pointer?: boolean };
 type Reference = {
   kind: 'reference'; name: string; def?: Declaration; receiver?: Value; call?: string;
   closure?: Map<string, Value>;
@@ -165,10 +165,28 @@ export class GroupFlow {
     return typeof value === 'object' && value.kind === 'address' ? this.evaluate(value.target, value.frame) : value;
   }
 
+  private copyObject(object: ObjectValue): ObjectValue {
+    const members = new Map<string, Value>();
+    for (const [name, value] of object.members) {
+      if (typeof value === 'object' && value.kind === 'object' && !value.pointer) {
+        members.set(name, this.copyObject(value));
+      } else members.set(name, isGroup(value) && value.byValue ? copyGroup(value) : value);
+    }
+    return { ...object, members, pointer: false };
+  }
+
   private assignmentValue(node: Node, frame: Frame): Value {
+    if (node.type === 'literal_element' || node.type === 'parenthesized_expression') {
+      const inner = children(node)[0];
+      return inner && this.assignmentValue(inner, frame);
+    }
     const value = this.evaluate(node, frame);
-    if (isGroup(value) && (value.byValue && ['identifier', 'selector_expression'].includes(node.type) ||
-      node.type === 'unary_expression' && goOperator(node) === '*')) return copyGroup(value);
+    const loaded = node.type === 'identifier' || node.type === 'selector_expression';
+    const dereferenced = node.type === 'unary_expression' && goOperator(node) === '*';
+    if (isGroup(value) && (dereferenced || loaded && value.byValue)) return copyGroup(value);
+    if (typeof value === 'object' && value.kind === 'object' && (dereferenced || loaded && !value.pointer)) {
+      return this.copyObject(value);
+    }
     return value;
   }
 
@@ -189,7 +207,9 @@ export class GroupFlow {
           if (['identifier', 'selector_expression', 'index_expression'].includes(operand.type)) {
             return { kind: 'address', target: operand, frame };
           }
-          return this.evaluate(operand, frame);
+          const value = this.evaluate(operand, frame);
+          if (typeof value === 'object' && value.kind === 'object') value.pointer = true;
+          return value;
         }
         if (operator === '*') return this.dereference(this.evaluate(operand, frame));
         return;
@@ -239,7 +259,7 @@ export class GroupFlow {
         members.forEach((member, index) => {
           const key = children(field(member, 'key'))[0]?.text ?? keys[index];
           const value = field(member, 'value') ?? member;
-          if (key) object.members.set(key, this.evaluate(value, frame));
+          if (key) object.members.set(key, this.assignmentValue(value, frame));
         });
         return object;
       }
@@ -253,7 +273,7 @@ export class GroupFlow {
       this.dereference(this.evaluate(field(callee, 'operand')!, frame)) : undefined;
     const args = children(field(node, 'arguments')).map(arg => {
       const spread = arg.type === 'variadic_argument';
-      return { node: arg, spread, value: this.evaluate(spread ? children(arg)[0] : arg, frame) };
+      return { node: arg, spread, value: this.assignmentValue(spread ? children(arg)[0] : arg, frame) };
     });
     let target: Value;
     let method = '';
@@ -282,7 +302,9 @@ export class GroupFlow {
     } else {
       target = this.evaluate(callee, frame);
       if (callee.type === 'identifier' && callee.text === 'new' && args.length === 1) {
-        return this.object(this.packages.typeKey(frame.file, args[0].node));
+        const object = this.object(this.packages.typeKey(frame.file, args[0].node));
+        if (object) object.pointer = true;
+        return object;
       }
     }
     const groups = args.map(arg => arg.value).filter(isGroup);
@@ -293,7 +315,7 @@ export class GroupFlow {
         const via = [...frame.via, `${text(node)} at ${frame.file.path}:${site(frame, node).line}`];
         return this.invoke(def, args, target.receiver, { ...frame, via }, target.closure);
       }
-      if (!body) this.escapeArguments(args, frame, node, callee.text);
+      this.escapeArguments(args, frame, node, callee.text);
       return { ...target, call: field(node, 'arguments') && text(field(node, 'arguments')!) };
     }
     this.escapeArguments(args, frame, node, callee.text);
@@ -314,7 +336,7 @@ export class GroupFlow {
         this.assign(value.target, undefined, { ...value.frame, conditional: frame.conditional }, false);
       } else if (value.kind === 'object') {
         for (const member of value.members.values()) escape(member);
-        value.members.clear();
+        if (value.pointer) value.members.clear();
       } else if (value.kind === 'sequence') {
         for (const item of value.values) escape(item);
         value.values.fill(undefined);
@@ -352,7 +374,9 @@ export class GroupFlow {
     this.visited.add(def);
     const recv = children(field(def.node, 'receiver'))[0];
     if (recv) for (const name of fields(recv, 'name')) {
-      frame.locals.set(name.text, receiver);
+      const byValue = !this.packages.isPointer(def.file, field(recv, 'type'));
+      frame.locals.set(name.text, byValue && typeof receiver === 'object' && receiver.kind === 'object' ?
+        this.copyObject(receiver) : receiver);
       frame.declared.add(name.text);
     }
     let index = 0;
