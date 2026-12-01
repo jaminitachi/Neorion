@@ -7,6 +7,7 @@ import { declarationName, type Declaration, type GoFile, type GoPackages } from 
 
 type Group = {
   kind: 'group'; path: string; engine: boolean; layers: number[]; issues: BackendIssue[]; routes: BackendEndpoint[];
+  byValue?: boolean;
 };
 type ObjectValue = { kind: 'object'; type: string; members: Map<string, Value> };
 type Reference = {
@@ -15,7 +16,8 @@ type Reference = {
 };
 type Package = { kind: 'package'; path: string; name: string };
 type Sequence = { kind: 'sequence'; values: Value[] };
-type Value = string | Group | ObjectValue | Reference | Package | Sequence | undefined;
+type Address = { kind: 'address'; target: Node; frame: Frame };
+type Value = string | Group | ObjectValue | Reference | Package | Sequence | Address | undefined;
 type GroupState = Pick<Group, 'layers' | 'issues'>;
 type Frame = {
   file: GoFile; locals: Map<string, Value>; declared: Set<string>; calls: Declaration[];
@@ -31,6 +33,8 @@ const inert = new Set(['Run', 'RunTLS', 'RunUnix', 'RunFd', 'RunListener', 'RunQ
 const ginType = new Set(['Engine', 'RouterGroup', 'IRouter', 'IRoutes'].map(name => `${ginModule}#${name}`));
 const site = (frame: Frame, node: Node): Site => ({ file: frame.file.path, line: node.startPosition.row + 1 });
 const isGroup = (value: Value): value is Group => typeof value === 'object' && value.kind === 'group';
+const goOperator = (node: Node) => field(node, 'operator')?.text ?? node.text[0];
+const copyGroup = (group: Group): Group => ({ ...group, layers: [...group.layers], issues: [...group.issues], byValue: true });
 const text = (node: Node) => node.text.replace(/\s*\r?\n[ \t]*/g, ' ');
 const callName = (value: Value) => typeof value === 'object' && value.kind === 'reference' ? value.name : undefined;
 
@@ -115,7 +119,7 @@ export class GroupFlow {
     const binding = this.packages.globals.get(key);
     if (!binding || this.evaluating.has(key)) return;
     this.evaluating.add(key);
-    const value = binding.value ? this.evaluate(binding.value, this.frame(binding.file)) :
+    const value = binding.value ? this.assignmentValue(binding.value, this.frame(binding.file)) :
       this.object(this.packages.typeKey(binding.file, field(binding.node, 'type')));
     this.global.set(key, value);
     this.evaluating.delete(key);
@@ -157,6 +161,17 @@ export class GroupFlow {
     if (inherited.length === 1) return inherited[0];
   }
 
+  private dereference(value: Value): Value {
+    return typeof value === 'object' && value.kind === 'address' ? this.evaluate(value.target, value.frame) : value;
+  }
+
+  private assignmentValue(node: Node, frame: Frame): Value {
+    const value = this.evaluate(node, frame);
+    if (isGroup(value) && (value.byValue && ['identifier', 'selector_expression'].includes(node.type) ||
+      node.type === 'unary_expression' && goOperator(node) === '*')) return copyGroup(value);
+    return value;
+  }
+
   private evaluate(node: Node, frame: Frame): Value {
     switch (node.type) {
       case 'interpreted_string_literal':
@@ -168,7 +183,15 @@ export class GroupFlow {
       }
       case 'unary_expression': {
         const operand = field(node, 'operand');
-        if (operand && ['&', '*'].includes(field(node, 'operator')?.text ?? node.text[0])) return this.evaluate(operand, frame);
+        if (!operand) return;
+        const operator = goOperator(node);
+        if (operator === '&') {
+          if (['identifier', 'selector_expression', 'index_expression'].includes(operand.type)) {
+            return { kind: 'address', target: operand, frame };
+          }
+          return this.evaluate(operand, frame);
+        }
+        if (operator === '*') return this.dereference(this.evaluate(operand, frame));
         return;
       }
       case 'binary_expression': {
@@ -189,7 +212,7 @@ export class GroupFlow {
         return local ?? (dotImport ? this.symbol(dotImport, node.text, node.text) : undefined);
       }
       case 'selector_expression': {
-        const base = this.evaluate(field(node, 'operand')!, frame);
+        const base = this.dereference(this.evaluate(field(node, 'operand')!, frame));
         const name = field(node, 'field')!.text;
         if (typeof base === 'object') {
           if (base.kind === 'package') return this.symbol(base.path, name, `${base.name}.${name}`);
@@ -227,7 +250,7 @@ export class GroupFlow {
   private call(node: Node, frame: Frame): Value {
     const callee = field(node, 'function')!;
     const receiver = callee.type === 'selector_expression' ?
-      this.evaluate(field(callee, 'operand')!, frame) : undefined;
+      this.dereference(this.evaluate(field(callee, 'operand')!, frame)) : undefined;
     const args = children(field(node, 'arguments')).map(arg => {
       const spread = arg.type === 'variadic_argument';
       return { node: arg, spread, value: this.evaluate(spread ? children(arg)[0] : arg, frame) };
@@ -265,17 +288,39 @@ export class GroupFlow {
     const groups = args.map(arg => arg.value).filter(isGroup);
     if (typeof target === 'object' && target.kind === 'reference') {
       const def = target.def;
-      if (def && this.shouldInvoke(def, groups)) {
+      const body = def && field(def.node, 'body');
+      if (def && body && this.shouldInvoke(def, groups)) {
         const via = [...frame.via, `${text(node)} at ${frame.file.path}:${site(frame, node).line}`];
         return this.invoke(def, args, target.receiver, { ...frame, via }, target.closure);
       }
-      if (groups.length) groups.forEach(group => this.issue(frame, node, `unresolved registration call ${callee.text}`, group));
+      if (!body) this.escapeArguments(args, frame, node, callee.text);
       return { ...target, call: field(node, 'arguments') && text(field(node, 'arguments')!) };
     }
-    if (groups.length) groups.forEach(group => this.issue(frame, node, `unresolved registration call ${callee.text}`, group));
+    this.escapeArguments(args, frame, node, callee.text);
     if (!receiver && /^(?:Use|Group|Handle|Any|Match|GET|POST|PATCH|PUT|DELETE|HEAD|OPTIONS)$/.test(method)) {
       this.issue(frame, node, `Gin receiver unresolved for ${callee.text}`);
     }
+  }
+
+  private escapeArguments(args: Argument[], frame: Frame, node: Node, callee: string) {
+    const seen = new Set<object>();
+    const escape = (value: Value) => {
+      if (typeof value !== 'object' || seen.has(value)) return;
+      seen.add(value);
+      if (isGroup(value)) {
+        this.issue(frame, node, `unresolved registration call ${callee}`, value);
+      } else if (value.kind === 'address') {
+        escape(this.evaluate(value.target, value.frame));
+        this.assign(value.target, undefined, { ...value.frame, conditional: frame.conditional }, false);
+      } else if (value.kind === 'object') {
+        for (const member of value.members.values()) escape(member);
+        value.members.clear();
+      } else if (value.kind === 'sequence') {
+        for (const item of value.values) escape(item);
+        value.values.fill(undefined);
+      }
+    };
+    for (const arg of args) escape(arg.value);
   }
 
   private shouldInvoke(def: Declaration, groups: Group[]) {
@@ -286,7 +331,12 @@ export class GroupFlow {
     if (parameters.some(param => this.packages.typeKey(def.file, field(param, 'type')) === ginModule + '#Context')) return false;
     const result = field(def.node, 'result');
     // Calls returning handlers are represented by their factory invocation and definition.
-    if (this.packages.typeKey(def.file, result) === ginModule + '#HandlerFunc') return false;
+    if (this.packages.resolveType(this.packages.typeKey(def.file, result)) === ginModule + '#HandlerFunc') return false;
+    if (result?.type === 'function_type') {
+      const params = children(field(result, 'parameters'));
+      if (params.length === 1 && this.packages.typeKey(def.file, field(params[0], 'type')) === ginModule + '#Context' &&
+        !field(result, 'result')) return false;
+    }
     return true;
   }
 
@@ -313,7 +363,13 @@ export class GroupFlow {
           const rest = args.slice(index);
           const forwarded = rest.length === 1 && rest[0].spread ? rest[0].value : undefined;
           frame.locals.set(name.text, rest.some(arg => arg.spread) ? forwarded : { kind: 'sequence', values: rest.map(arg => arg.value) });
-        } else frame.locals.set(name.text, args[index++]?.value);
+        } else {
+          const value = args[index++]?.value;
+          const type = field(param, 'type');
+          const byValue = !this.packages.isPointer(def.file, type) &&
+            ['RouterGroup', 'Engine'].some(name => this.packages.resolveType(this.packages.typeKey(def.file, type)) === `${ginModule}#${name}`);
+          frame.locals.set(name.text, byValue && isGroup(value) ? copyGroup(value) : value);
+        }
       }
     }
     const body = field(def.node, 'body');
@@ -343,13 +399,13 @@ export class GroupFlow {
       }
       case 'short_var_declaration':
       case 'assignment_statement': {
-        const values = children(field(node, 'right')).map(value => this.evaluate(value, frame));
+        const values = children(field(node, 'right')).map(value => this.assignmentValue(value, frame));
         children(field(node, 'left')).forEach((left, index) => this.assign(left, values[index], frame, node.type === 'short_var_declaration'));
         return;
       }
       case 'var_spec':
       case 'const_spec': {
-        const values = children(field(node, 'value')).map(value => this.evaluate(value, frame));
+        const values = children(field(node, 'value')).map(value => this.assignmentValue(value, frame));
         const type = this.packages.typeKey(frame.file, field(node, 'type'));
         fields(node, 'name').forEach((name, index) => {
           frame.declared.add(name.text);
@@ -435,8 +491,16 @@ export class GroupFlow {
         else this.global.set(key, value);
       }
     } else if (left.type === 'selector_expression') {
-      const base = this.evaluate(field(left, 'operand')!, frame);
+      const base = this.dereference(this.evaluate(field(left, 'operand')!, frame));
       const name = field(left, 'field')!.text;
+      if (typeof base === 'object' && base.kind === 'package') {
+        const key = `${base.path}#${name}`;
+        if (this.packages.globals.has(key)) {
+          const previous = this.globalValue(key);
+          if (isGroup(previous) && frame.conditional) this.issue(frame, left, 'conditional assignment of Gin router', previous);
+          else this.global.set(key, frame.conditional ? undefined : value);
+        }
+      }
       if (typeof base === 'object' && base.kind === 'object') {
         const previous = this.member(base, name);
         if (frame.conditional && (isGroup(previous) || isGroup(value))) {
@@ -444,6 +508,9 @@ export class GroupFlow {
         } else base.members.set(name, frame.conditional ? undefined : value);
       }
       if (isGroup(base) && name === 'Handlers') this.issue(frame, left, 'Gin handler slice mutation unresolved', base);
+    } else if (left.type === 'unary_expression' && goOperator(left) === '*') {
+      const address = this.evaluate(field(left, 'operand')!, frame);
+      if (typeof address === 'object' && address.kind === 'address') this.assign(address.target, value, address.frame, false);
     } else if (left.type === 'index_expression') {
       const operand = field(left, 'operand');
       if (!operand) return;

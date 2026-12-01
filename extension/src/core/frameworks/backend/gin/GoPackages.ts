@@ -16,7 +16,8 @@ export class GoPackages {
   readonly globals = new Map<string, Binding>();
   readonly types = new Map<string, GoType>();
   private readonly byPackage = new Map<string, GoFile[]>();
-  readonly aliases = new Map<string, string>();
+  private readonly aliases = new Map<string, string>();
+  private readonly pointerAliases = new Set<string>();
   readonly module: string;
 
   constructor(readonly root: string, readonly manifest: string) {
@@ -92,6 +93,18 @@ export class GoPackages {
     return key;
   }
 
+  isPointer(file: GoFile, node?: Node) {
+    if (node?.type === 'pointer_type') return true;
+    let key = this.typeKey(file, node);
+    const seen = new Set<string>();
+    while (this.aliases.has(key) && !seen.has(key)) {
+      if (this.pointerAliases.has(key)) return true;
+      seen.add(key);
+      key = this.aliases.get(key)!;
+    }
+    return false;
+  }
+
   private index(file: GoFile, node: Node) {
     const name = field(node, 'name')?.text;
     if (node.type === 'function_declaration' && name) {
@@ -104,7 +117,10 @@ export class GoPackages {
       for (const spec of children(node)) {
         const type = field(spec, 'type');
         const key = `${file.pkg}#${field(spec, 'name')?.text}`;
-        if (spec.type === 'type_alias') this.aliases.set(key, this.typeKey(file, type));
+        if (spec.type === 'type_alias') {
+          this.aliases.set(key, this.typeKey(file, type));
+          if (type?.type === 'pointer_type') this.pointerAliases.add(key);
+        }
         if (type?.type !== 'struct_type') continue;
         const members = new Map<string, GoTypeField>();
         for (const member of children(children(type)[0])) {

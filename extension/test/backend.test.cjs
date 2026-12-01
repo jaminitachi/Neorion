@@ -280,3 +280,50 @@ test('Gin follows an immediately invoked registration closure with a captured gr
   assert.match(output, /engine-middleware Audit .*\n\d+ .* engine-middleware Before/);
   assert.match(output, /# complete: indexed backend chains/);
 });
+
+test('Gin treats configuration values escaped through pointers as unresolved', t => {
+  const { query, edit } = wasmProject(t, 'gin-chain');
+  edit('main.go', source => source.replace('"net/http"', '"net/http"\n "encoding/json"\n "flag"')
+    .replace('func main() {', `type Config struct { Prefix string }
+var Global = &Config{Prefix: "/global-default"}
+func main() {`)
+    .replace('plain.GET("/plain", Endpoint)', `plain.GET("/plain", Endpoint)
+      cfg := Config{Prefix: "/json-default"}
+      json.Unmarshal(data(), &cfg)
+      plain.Group(cfg.Prefix).GET("/json-case", Endpoint)
+      prefix := "/flag-default"
+      address := &prefix
+      flag.StringVar(address, "prefix", prefix, "")
+      flag.Parse()
+      plain.Group(prefix).GET("/flag-case", Endpoint)
+      json.Unmarshal(data(), Global)
+      plain.Group(Global.Prefix).GET("/global-case", Endpoint)`)
+    + '\nfunc data() []byte { return nil }\n');
+  for (const path of ['/real/json-case', '/v9/flag-case', '/production/global-case']) {
+    const output = query(`GET ${path}`);
+    assert.match(output, /# partial: prefix unresolved/);
+    assert.match(output, /^handler .* Endpoint$/m);
+    assert.doesNotMatch(output, /# complete:|\/(?:json|flag|global)-default/);
+  }
+});
+
+test('Gin isolates by-value copies of a RouterGroup', t => {
+  const { query, edit } = wasmProject(t, 'gin-chain');
+  edit('main.go', source => source.replace('plain.GET("/plain", Endpoint)', `
+    base := plain.Group("/copy")
+    copy := *base
+    copy.Use(Late)
+    copy.GET("/copy", Endpoint)
+    byValue(*base)
+    base.GET("/original", Endpoint)`) + `
+    func byValue(router g.RouterGroup) {
+      router.Use(Before)
+      router.GET("/by-value", Endpoint)
+    }
+  `);
+  const original = query('GET /copy/original');
+  assert.doesNotMatch(original, /Late|Before/);
+  assert.match(original, /# complete: indexed backend chains/);
+  assert.match(query('GET /copy/copy'), /group-middleware Late/);
+  assert.match(query('GET /copy/by-value'), /group-middleware Before/);
+});
