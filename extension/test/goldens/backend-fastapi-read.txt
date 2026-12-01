@@ -1,0 +1,29 @@
+# wrappers GET /api/v1/inner/records/user : 19 layers, 3 files (index <timestamp>, fresh)
+# route: service/endpoints.py:10 GET /api/v1/inner/records/user
+# framework: fastapi 0.79.1 (manifest-range)
+# not shown: framework built-in middleware and exception handlers
+# assumes default settings.prefix="/api" (service/main.py:8; env may override)
+# cached: leaf (reused at service/endpoints.py:12)
+# cached: scoped (reused at service/endpoints.py:14)
+# cached: middle (reused at service/dependencies.py:31)
+1 service/main.py:26 middleware LastMiddleware(enabled=True) [app; add_middleware; def service/main.py:12]
+2 service/main.py:25 middleware FirstMiddleware [app; add_middleware; def service/main.py:11]
+3 service/main.py:24 middleware ConstructorMiddleware [app; middleware=; def service/main.py:10]
+4 service/main.py:24 dependency app_dep [app; via app dependencies; def service/main.py:14]
+5 service/main.py:27 dependency outer_include [router; via router dependencies; def service/main.py:16]
+6 service/main.py:19 dependency parent_dep [router; via router dependencies; def service/main.py:15]
+7 service/main.py:20 dependency inner_include [router; via router dependencies; def service/main.py:17]
+8 service/endpoints.py:8 dependency router_dep [router; via router dependencies; def service/endpoints.py:5]
+9 service/dependencies.py:8 dependency leaf [param; via route dependencies > … > outer.value > middle.value; def service/dependencies.py:5] [yield]
+10 service/dependencies.py:11 dependency middle [param; via route dependencies > route_dep.value > outer.value; def service/dependencies.py:8]
+11 service/endpoints.py:6 dependency outer [param; via route dependencies > route_dep.value; def service/dependencies.py:11]
+12 service/endpoints.py:10 dependency route_dep [route; via route dependencies; def service/endpoints.py:6]
+13 service/endpoints.py:12 dependency leaf [param; via read.again; def service/dependencies.py:5] [yield]
+14 service/endpoints.py:13 dependency scoped [param; via read.a; scopes ["read"]; def service/dependencies.py:23]
+15 service/endpoints.py:13 dependency scoped [param; via read.b; scopes ["write"]; def service/dependencies.py:23]
+16 service/endpoints.py:15 dependency choose(enforce=False) -> optional [param; via read.first; def service/dependencies.py:14]
+17 service/endpoints.py:15 dependency choose() -> required [param; via read.second; def service/dependencies.py:17]
+18 service/endpoints.py:16 dependency Checker() [param; via read.third; def service/dependencies.py:26]
+19 service/endpoints.py:16 dependency Constructed [param; via read.fourth; def service/dependencies.py:30]
+handler service/endpoints.py:11 read
+# complete: indexed backend chains
