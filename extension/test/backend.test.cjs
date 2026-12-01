@@ -438,3 +438,59 @@ func main() {`)
   assert.match(dynamic, /engine-middleware Factory\(&dynamic\)/);
   assert.match(dynamic, /# partial: prefix unresolved/);
 });
+
+test('FastAPI flags opaque endpoint decorators at their application sites', t => {
+  const { query } = wasmProject(t, 'fastapi-review/decorators');
+  for (const route of ['audited', 'plain', 'configured', 'above', 'explicit', 'registered']) {
+    golden(`fastapi-review-${route}`, query(`GET /${route}`));
+  }
+});
+
+test('FastAPI keeps the inner chain and reports outer ASGI wrapper assignments', t => {
+  const wrapped = wasmProject(t, 'fastapi-review/wrapped');
+  const rewrapped = wasmProject(t, 'fastapi-review/rewrapped');
+  golden('fastapi-review-wrapped', wrapped.query('GET /w'));
+  golden('fastapi-review-rewrapped', rewrapped.query('GET /w'));
+  wrapped.edit('main.py', content => content.replace('main:app', 'main:unserved'));
+  const other = wrapped.query('GET /w');
+  assert.match(other, /^handler main.py:\d+ other$/m);
+  assert.match(other, /^# complete:/m);
+  wrapped.edit('main.py', content => content
+    .replace('app = Outer(fastapi_app)', 'application = Outer(app=fastapi_app)\napp = Outer(application)')
+    .replace('main:unserved', 'main:app'));
+  const nested = wrapped.query('GET /w');
+  assert.equal(nested.match(/^# partial: ASGI wrapper Outer not resolved/gm)?.length, 2);
+
+  rewrapped.edit('main.py', content => content.replace(/app = FastAPI\(\)\n[\s\S]*?app = Outer\(app\)/, block =>
+    'def create_app():\n' + block.replace(/^(.+)$/gm, '    $1') + '\n    return app\n\napp = create_app()'));
+  const factory = rewrapped.query('GET /w');
+  assert.match(factory, /^# partial: ASGI wrapper Outer not resolved/m);
+  assert.match(factory, /^handler main.py:\d+ w$/m);
+});
+
+test('FastAPI names dotenv files that can override a settings-derived prefix', t => {
+  const { cwd, edit, query } = wasmProject(t, 'fastapi-review/settings');
+  golden('fastapi-review-settings', query('GET /api/ping'));
+  fs.renameSync(path.join(cwd, '.env'), path.join(cwd, 'prefix.env'));
+  edit('main.py', content => content.replace('env_file = ".env"', 'env_file = "prefix.env"'));
+  assert.match(query('GET /api/ping'), /settings prefix may be overridden by env file \(prefix\.env:1\)/);
+  edit('main.py', content => content.replace('    class Config:\n        env_file = "prefix.env"\n', ''));
+  assert.match(query('GET /api/ping'), /^# complete:/m);
+  fs.renameSync(path.join(cwd, 'prefix.env'), path.join(cwd, '.env'));
+  assert.match(query('GET /api/ping'), /settings prefix may be overridden by env file \(\.env:1\)/);
+});
+
+test('FastAPI reports uncertain registration order when modules share an app', t => {
+  const { cwd, edit, query } = wasmProject(t, 'fastapi-review/decorators');
+  fs.writeFileSync(path.join(cwd, 'extra.py'), `
+from main import app
+
+@app.get("/extra")
+def extra():
+    return {}
+`);
+  edit('main.py', content => content + '\nimport extra\n');
+  const output = query('GET /above');
+  assert.match(output, /registration order across modules unresolved \((main|extra)\.py:\d+\)/);
+  assert.doesNotMatch(output, /^# complete:/m);
+});

@@ -1,0 +1,6 @@
+# wrappers GET /configured : 0 layers, 1 files (index <timestamp>, fresh)
+# route: main.py:47 GET /configured
+# framework: fastapi 0.79.1 (manifest-range)
+# not shown: ServerErrorMiddleware, ExceptionMiddleware, AsyncExitStackMiddleware (FastAPI), exception handlers
+handler main.py:49 configured
+# partial: endpoint decorator audit_at_level not resolved (main.py:48)

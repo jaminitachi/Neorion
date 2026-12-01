@@ -1,0 +1,6 @@
+# wrappers GET /explicit : 0 layers, 1 files (index <timestamp>, fresh)
+# route: main.py:69 GET /explicit
+# framework: fastapi 0.79.1 (manifest-range)
+# not shown: ServerErrorMiddleware, ExceptionMiddleware, AsyncExitStackMiddleware (FastAPI), exception handlers
+handler main.py:55 above
+# partial: endpoint decorator no_wraps not resolved (main.py:53)

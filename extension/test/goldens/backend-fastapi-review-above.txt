@@ -1,0 +1,7 @@
+# wrappers GET /above : 1 layers, 1 files (index <timestamp>, fresh)
+# route: main.py:54 GET /above
+# framework: fastapi 0.79.1 (manifest-range)
+# not shown: ServerErrorMiddleware, ExceptionMiddleware, AsyncExitStackMiddleware (FastAPI), exception handlers
+1 main.py:55 dependency current_user [param; via above.user; def main.py:7]
+handler main.py:55 above
+# complete: indexed backend chains
