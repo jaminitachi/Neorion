@@ -271,3 +271,12 @@ test('Gin annotates conflicting catch-all registrations', t => {
     'plain.GET("/plain", Endpoint)\n\tplain.GET("/files/*rest", Endpoint)\n\tplain.GET("/files/static", Endpoint)'));
   assert.match(query('GET /files/static'), /# partial: path match uncertain: overlapping Gin registrations/);
 });
+
+test('Gin follows an immediately invoked registration closure with a captured group', t => {
+  const { query, edit } = wasmProject(t, 'gin-chain');
+  edit('main.go', source => source.replace('plain.GET("/plain", Endpoint)',
+    'func() { plain.Use(Before); plain.GET("/plain", Endpoint) }()'));
+  const output = query('GET /plain');
+  assert.match(output, /engine-middleware Audit .*\n\d+ .* engine-middleware Before/);
+  assert.match(output, /# complete: indexed backend chains/);
+});

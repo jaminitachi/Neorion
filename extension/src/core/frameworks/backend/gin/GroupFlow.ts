@@ -9,7 +9,10 @@ type Group = {
   kind: 'group'; path: string; engine: boolean; layers: number[]; issues: BackendIssue[]; routes: BackendEndpoint[];
 };
 type ObjectValue = { kind: 'object'; type: string; members: Map<string, Value> };
-type Reference = { kind: 'reference'; name: string; def?: Declaration; receiver?: Value; call?: string };
+type Reference = {
+  kind: 'reference'; name: string; def?: Declaration; receiver?: Value; call?: string;
+  closure?: Map<string, Value>;
+};
 type Package = { kind: 'package'; path: string; name: string };
 type Sequence = { kind: 'sequence'; values: Value[] };
 type Value = string | Group | ObjectValue | Reference | Package | Sequence | undefined;
@@ -194,7 +197,10 @@ export class GroupFlow {
         }
         return;
       }
-      case 'func_literal': return { kind: 'reference', name: `func literal at ${frame.file.path}:${site(frame, node).line}`, def: { file: frame.file, node } };
+      case 'func_literal': return {
+        kind: 'reference', name: `func literal at ${frame.file.path}:${site(frame, node).line}`,
+        def: { file: frame.file, node }, closure: frame.locals
+      };
       case 'composite_literal': {
         const type = field(node, 'type');
         const members = children(field(node, 'body'));
@@ -261,7 +267,7 @@ export class GroupFlow {
       const def = target.def;
       if (def && this.shouldInvoke(def, groups)) {
         const via = [...frame.via, `${text(node)} at ${frame.file.path}:${site(frame, node).line}`];
-        return this.invoke(def, args, target.receiver, { ...frame, via });
+        return this.invoke(def, args, target.receiver, { ...frame, via }, target.closure);
       }
       if (groups.length) groups.forEach(group => this.issue(frame, node, `unresolved registration call ${callee.text}`, group));
       return { ...target, call: field(node, 'arguments') && text(field(node, 'arguments')!) };
@@ -284,7 +290,7 @@ export class GroupFlow {
     return true;
   }
 
-  private invoke(def: Declaration, args: Argument[], receiver: Value, caller: Frame): Value {
+  private invoke(def: Declaration, args: Argument[], receiver: Value, caller: Frame, closure?: Map<string, Value>): Value {
     const groups = args.map(arg => arg.value).filter(isGroup);
     if (caller.calls.length >= 8 || caller.calls.includes(def)) {
       const reason = caller.calls.includes(def) ? 'recursive Gin registration call' : 'Gin registration call depth exceeded';
@@ -292,13 +298,17 @@ export class GroupFlow {
       else this.issue(this.frame(def.file), def.node, reason);
       return;
     }
-    const frame: Frame = { ...caller, file: def.file, locals: new Map(), declared: new Set(), calls: [...caller.calls, def] };
+    const frame: Frame = { ...caller, file: def.file, locals: new Map(closure), declared: new Set(), calls: [...caller.calls, def] };
     this.visited.add(def);
     const recv = children(field(def.node, 'receiver'))[0];
-    if (recv) for (const name of fields(recv, 'name')) frame.locals.set(name.text, receiver);
+    if (recv) for (const name of fields(recv, 'name')) {
+      frame.locals.set(name.text, receiver);
+      frame.declared.add(name.text);
+    }
     let index = 0;
     for (const param of children(field(def.node, 'parameters'))) {
       for (const name of fields(param, 'name')) {
+        frame.declared.add(name.text);
         if (param.type === 'variadic_parameter_declaration') {
           const rest = args.slice(index);
           const forwarded = rest.length === 1 && rest[0].spread ? rest[0].value : undefined;
@@ -307,7 +317,11 @@ export class GroupFlow {
       }
     }
     const body = field(def.node, 'body');
-    return body && this.statements(body, frame)?.value;
+    const result = body && this.statements(body, frame)?.value;
+    for (const key of closure?.keys() ?? []) {
+      if (!frame.declared.has(key)) closure!.set(key, frame.locals.get(key));
+    }
+    return result;
   }
 
   private statements(node: Node, frame: Frame): { value: Value } | undefined {
