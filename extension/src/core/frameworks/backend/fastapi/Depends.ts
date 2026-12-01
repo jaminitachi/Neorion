@@ -121,7 +121,7 @@ export class Depends {
   readonly layers: BackendLayer[] = [];
   readonly notes = new Map<string, string>();
 
-  constructor(private readonly module: PyModules, private readonly issue: Diagnostic, private readonly legacyAnnotated: boolean) {}
+  constructor(private readonly module: PyModules, private readonly issue: Diagnostic, private readonly legacySemantics: boolean) {}
 
   private annotated(annotation: Ref | undefined) {
     const value = this.module.local(annotation);
@@ -151,7 +151,7 @@ export class Depends {
       const calleeName = binding?.node.type === 'call' ? this.module.constructorName(binding) : undefined;
       const dependency = binding && marker(calleeName) ? { binding, annotation } :
         this.annotated(annotation && ref(fn.scope, annotation));
-      if (dependency && !marker(calleeName) && this.legacyAnnotated) {
+      if (dependency && !marker(calleeName) && this.legacySemantics) {
         this.issue('Annotated dependency semantics not supported by FastAPI 0.79', site(ref(fn.scope, annotation ?? parameter)));
       }
       if (dependency) this.solve({ ...dependency, scope: 'param' }, [...via, `${nameOf(fn.node)}.${name}`], scopes, active);
@@ -265,7 +265,8 @@ export class Depends {
       }
     }
     const effectiveScopes = [...new Set(scopes)].sort();
-    const cacheKey = JSON.stringify([key, effectiveScopes]);
+    // FastAPI 0.79 builds the key before it assigns dependant.security_scopes.
+    const cacheKey = JSON.stringify([key, this.legacySemantics ? [] : effectiveScopes]);
     if (active.has(key) || active.size >= 24) {
       this.issue('dependency nesting unresolved', at);
       return;

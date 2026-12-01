@@ -119,7 +119,7 @@ test('FastAPI orders middleware, nested includes, dependencies, scopes and cache
   const read = query('GET /api/v1/inner/records/user');
   golden('fastapi-read', read);
   assert.equal(read.split('\n').filter(line => /^\d+ .* dependency leaf /.test(line)).length, 2);
-  assert.equal(read.split('\n').filter(line => /^\d+ .* dependency scoped /.test(line)).length, 2);
+  assert.equal(read.split('\n').filter(line => /^\d+ .* dependency scoped /.test(line)).length, 1);
   assert.match(read, /# complete: indexed backend chains/);
   assert.doesNotMatch(read, /handler .* create/);
   const create = query('POST /api/v1/inner/records/users');
@@ -130,7 +130,7 @@ test('FastAPI orders middleware, nested includes, dependencies, scopes and cache
   assert.match(query('PUT /api/v1/inner/records/explicit/123/'), /^handler .* create$/m);
   assert.doesNotMatch(query('PUT /api/v1/inner/records/explicit/text/'), /^handler /m);
   assert.match(run('query', 'search', 'records/user', '--kind', 'route'), /POST \/api\/v1\/inner\/records\/users/);
-  assert.match(run('query', 'impact', 'route_dep'), /GET \/api\/v1\/inner\/records\/user wrapper 12\/19/);
+  assert.match(run('query', 'impact', 'route_dep'), /GET \/api\/v1\/inner\/records\/user wrapper 12\/18/);
   assert.match(run('query', 'facts', 'GET /api/v1/inner/records/user'), /# partial: facts is not indexed for fastapi projects/);
 });
 
@@ -144,7 +144,10 @@ test('FastAPI reports unresolved expressions and refreshes Python sources and ma
   assert.match(annotated, /dependency OAuth2PasswordBearer\(tokenUrl="\/token", auto_error=False\)/);
   assert.match(annotated, /Annotated dependency semantics not supported by FastAPI 0.79/);
   edit('pyproject.toml', content => content.replace('0.79.1', '0.141.1'));
-  assert.match(query('GET /api/v1/inner/records/user'), /# partial: semantics not verified for fastapi 0\.141\.1/);
+  const unverified = query('GET /api/v1/inner/records/user');
+  assert.match(unverified, /# partial: semantics not verified for fastapi 0\.141\.1/);
+  assert.equal(unverified.split('\n').filter(line => /^\d+ .* dependency scoped /.test(line)).length, 2);
+  assert.match(unverified, /dependency scoped .* scopes \["write"\]/);
   edit('service/main.py', content => content
     .replace('    app.include_router', '    app.mount("/static", assets)\n    app.foo()\n    if enabled:\n        app.include_router')
     .replace('prefix=settings.prefix', 'prefix=runtime_prefix()'));
