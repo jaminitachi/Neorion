@@ -2,10 +2,10 @@
 # route: main.ts:39 GET /api/records/member/read
 # framework: nestjs 7.6.18 (lockfile)
 # not shown: Nest default body parsers
-1 main.ts:115 middleware cors [app; app option cors: true]
-2 main.ts:117 middleware startup [app; app.use; def main.ts:26]
-3 main.ts:118 middleware mounted [app; app.use; "/api/records/member"; def main.ts:27]
-4 main.ts:119 middleware cors({origin: '*'}) [app; enableCors]
+1 main.ts:117 middleware startup [app; app.use; def main.ts:26]
+2 main.ts:118 middleware mounted [app; app.use; "/api/records/member"; def main.ts:27]
+3 main.ts:119 middleware cors({origin: '*'}) [app; enableCors]
+4 main.ts:115 middleware cors [app; app option cors: true]
 5 main.ts:105 middleware MemberMiddleware [module; forRoutes route at main.ts:105; prefix "api" at main.ts:120; def main.ts:21]
 6 main.ts:105 middleware SecondMiddleware [module; forRoutes route at main.ts:105; prefix "api" at main.ts:120; def main.ts:22]
 7 main.ts:106 middleware ControllerMiddleware [module; forRoutes Records at main.ts:106; prefix "api" at main.ts:120; def main.ts:23]

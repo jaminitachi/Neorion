@@ -2,9 +2,9 @@
 # route: main.ts:65 POST /api/records/body
 # framework: nestjs 7.6.18 (lockfile)
 # not shown: Nest default body parsers
-1 main.ts:115 middleware cors [app; app option cors: true]
-2 main.ts:117 middleware startup [app; app.use; def main.ts:26]
-3 main.ts:119 middleware cors({origin: '*'}) [app; enableCors]
+1 main.ts:117 middleware startup [app; app.use; def main.ts:26]
+2 main.ts:119 middleware cors({origin: '*'}) [app; enableCors]
+3 main.ts:115 middleware cors [app; app option cors: true]
 4 main.ts:106 middleware ControllerMiddleware [module; forRoutes Records at main.ts:106; prefix "api" at main.ts:120; def main.ts:23]
 5 main.ts:98 guard ProviderGuard [module; APP_GUARD; def main.ts:7]
 6 main.ts:121 guard StartupGuard(new) [app; useGlobalGuards; def main.ts:8]
