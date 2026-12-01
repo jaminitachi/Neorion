@@ -1,0 +1,27 @@
+# wrappers GET /api/records/member/read : 21 layers, 1 files (index <timestamp>, fresh)
+# route: main.ts:36 GET /api/records/member/read
+# framework: nestjs 7.6.18 (lockfile)
+# not shown: Nest default body parsers
+1 main.ts:91 middleware cors [app; app option cors: true]
+2 main.ts:93 middleware startup [app; app.use; def main.ts:26]
+3 main.ts:94 middleware mounted [app; app.use; "/api/records/member"; def main.ts:27]
+4 main.ts:95 middleware cors({origin: '*'}) [app; enableCors]
+5 main.ts:81 middleware MemberMiddleware [module; forRoutes route at main.ts:81; prefix "api" at main.ts:96; def main.ts:21]
+6 main.ts:81 middleware SecondMiddleware [module; forRoutes route at main.ts:81; prefix "api" at main.ts:96; def main.ts:22]
+7 main.ts:82 middleware ControllerMiddleware [module; forRoutes Records at main.ts:82; prefix "api" at main.ts:96; def main.ts:23]
+8 main.ts:74 guard ProviderGuard [module; APP_GUARD; def main.ts:7]
+9 main.ts:97 guard StartupGuard(new) [app; useGlobalGuards; def main.ts:8]
+10 main.ts:32 guard ClassGuard [controller; @UseGuards; def main.ts:9]
+11 main.ts:38 guard LastGuard [method; @UseGuards; def main.ts:11]
+12 main.ts:37 guard FirstGuard [method; @UseGuards; via @decorate; def main.ts:10]
+13 main.ts:75 interceptor ProviderInterceptor [module; APP_INTERCEPTOR; def main.ts:12]
+14 main.ts:98 interceptor StartupInterceptor(new) [app; useGlobalInterceptors; def main.ts:13]
+15 main.ts:33 interceptor ClassInterceptor [controller; @UseInterceptors; def main.ts:14]
+16 main.ts:37 interceptor MethodInterceptor [method; @UseInterceptors; via @decorate; def main.ts:15]
+17 main.ts:76 pipe ProviderPipe [module; APP_PIPE; def main.ts:16]
+18 main.ts:99 pipe StartupPipe(new) [app; useGlobalPipes; def main.ts:17]
+19 main.ts:34 pipe ClassPipe [controller; @UsePipes; def main.ts:18]
+20 main.ts:39 pipe MethodPipe(new) [method; @UsePipes; def main.ts:19]
+21 main.ts:40 pipe InputPipe [param; @Param key; def main.ts:20]
+handler main.ts:40 Records.read
+# complete: indexed backend chains

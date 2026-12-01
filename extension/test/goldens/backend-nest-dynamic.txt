@@ -1,0 +1,7 @@
+# wrappers POST /prefix/records/member/any : 0 results (index <timestamp>, fresh)
+# framework: nestjs 11.1.18 (lockfile)
+# not shown: Nest default body parsers
+# partial: semantics not verified for @nestjs/core 11 (package.json:1)
+# partial: prefix unresolved (main.ts:96)
+# partial: application registration after listen/init: use (main.ts:101)
+# partial: target unresolved
