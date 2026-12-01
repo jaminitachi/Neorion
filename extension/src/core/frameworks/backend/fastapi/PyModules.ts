@@ -3,7 +3,7 @@ import { callee, children, definition, field, nameOf, position, statements, type
 import type { Site } from '../BackendTypes';
 
 export type Ref = { node: PyNode; scope: Scope };
-type Import = { module: string; member?: string };
+type Import = { module: string; member?: string; load?: string };
 export type Scope = {
   key: string;
   module: PyModule;
@@ -49,7 +49,7 @@ export class PyModules {
             const alias = field(entry, 'alias')?.text ?? (from ? name : name.split('.')[0]);
             if (conditional || scope.imports.has(alias) || scope.locals.has(alias)) bind(alias, null);
             else scope.imports.set(alias, from ? { module: from.text, member: name } :
-              { module: field(entry, 'alias') ? name : name.split('.')[0] });
+              { module: field(entry, 'alias') ? name : name.split('.')[0], load: name });
           }
         } else {
           for (const group of children(node)) {
@@ -91,8 +91,13 @@ export class PyModules {
 
   importsOf(scope: Scope): Scope[] {
     const dependencies = new Set<Scope>();
-    for (const { module, member } of scope.imports.values()) {
-      for (const path of this.location(scope, module)) {
+    for (const { module, member, load } of scope.imports.values()) {
+      for (const path of this.location(scope, load ?? module)) {
+        const parts = path.split('/');
+        for (let n = 1; n < parts.length; n++) {
+          const pkg = this.modules.get(parts.slice(0, n).join('/') + '/__init__.py');
+          if (pkg) dependencies.add(pkg);
+        }
         const base = this.moduleAt(path);
         const child = member && this.moduleAt(posix.join(path, member));
         if (base) dependencies.add(base);

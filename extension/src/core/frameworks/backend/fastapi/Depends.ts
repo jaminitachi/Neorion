@@ -6,7 +6,7 @@ export type Dependency = { binding: Ref; scope: BackendLayer['scope']; annotatio
 export type Diagnostic = (reason: string, at: Site) => void;
 
 const framework = (name: string) => /^(?:fastapi|starlette)\./.test(name);
-const marker = (name: string | undefined) => /^(?:fastapi\.(?:params\.)?Depends|fastapi\.(?:params\.)?Security)$/.test(name ?? '');
+const marker = (name: string | undefined) => /^(?:fastapi\.(?:(?:param_functions|params)\.)?Depends|fastapi\.(?:(?:param_functions|params)\.)?Security)$/.test(name ?? '');
 const parameterName = (node: PyNode) => nameOf(node) || (node.type === 'identifier' ? node.text :
   children(node).find(child => child.type === 'identifier')?.text);
 
@@ -62,12 +62,15 @@ function returned(fn: Ref, scope: Scope, module: PyModules): Ref | undefined {
     !(node.type === 'expression_statement' && children(node)[0]?.type === 'string'));
   let result: PyNode | undefined;
   if (body.length === 1 && body[0].type === 'return_statement') result = children(body[0])[0];
-  if (body.length === 2 && body[0].type === 'if_statement' && body[1].type === 'return_statement') {
+  if (body[0]?.type === 'if_statement' && body.length <= 2) {
     const test = field(body[0], 'condition');
-    const branch = statements(field(body[0], 'consequence') ?? body[0]);
-    if (!test || field(body[0], 'alternative') || branch.length !== 1 || branch[0].type !== 'return_statement') return;
+    const yes = statements(field(body[0], 'consequence') ?? body[0]);
+    const alternative = field(body[0], 'alternative');
+    const otherwise = field(alternative, 'body');
+    const no = alternative ? body.length === 1 && alternative.type === 'else_clause' && statements(otherwise ?? alternative) : body.slice(1);
+    if (!test || yes.length !== 1 || yes[0].type !== 'return_statement' || !no || no.length !== 1 || no[0].type !== 'return_statement') return;
     const value = condition(test, module, scope);
-    if (value !== undefined) result = children(value ? branch[0] : body[1])[0];
+    if (value !== undefined) result = children(value ? yes[0] : no[0])[0];
   }
   if (result?.type === 'conditional_expression') {
     const [yes, test, no] = children(result);

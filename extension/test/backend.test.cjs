@@ -165,6 +165,16 @@ test('Starlette constructor and added middleware wrap native routes without Fast
   assert.match(output, /# complete: indexed backend chains/);
 });
 
+test('FastAPI loads dotted module imports before copying routers at include sites', t => {
+  const { cwd, query } = pythonProject(t);
+  fs.renameSync(path.join(cwd, 'service/main.py'), path.join(cwd, 'main.py'));
+  const file = path.join(cwd, 'main.py');
+  fs.writeFileSync(file, fs.readFileSync(file, 'utf8')
+    .replace('from . import endpoints as handlers', 'import service.endpoints')
+    .replace('handlers.router', 'service.endpoints.router'));
+  assert.match(query('POST /api/v1/inner/records/users'), /^handler service\/endpoints.py:\d+ create$/m);
+});
+
 test('frontend and Nest graph bundles keep the Python parser unloaded', t => {
   const manifest = ['bundle-meta.json', 'cli-bundle-meta.json'].map(file => path.join(__dirname, '../out', file)).find(file => fs.existsSync(file));
   const metadata = JSON.parse(fs.readFileSync(manifest, 'utf8'));
