@@ -53,9 +53,11 @@ const results = cases.map(([target, expected], index) => {
   });
   const equal = (a, b) => JSON.stringify(a) === JSON.stringify(b);
   const ordered = lines.filter(line => /^\d+ /.test(line)).every((line, i) => line.startsWith(i + 1 + ' '));
-  const ginGates = chain => chain.filter(name => /^users\.AuthMiddleware\(/.test(name)).sort();
+  // Gin allows a point for the right auth inventory in the wrong order, or
+  // for an ordered chain with one or both engine defaults absent.
+  const withoutMissingDefaults = [...expected.slice(0, 2).filter(name => observed.includes(name)), ...expected.slice(2)];
   const onePoint = framework === 'gin' ?
-    observed.at(-1) === expected.at(-1) && equal(ginGates(observed), ginGates(expected)) :
+    observed.at(-1) === expected.at(-1) && equal([...observed].sort(), withoutMissingDefaults.sort()) :
     equal([...observed].sort(), [...expected].sort()) || ordered && equal(observed, expected.slice(1));
   const score = run.status !== 0 ? 0 :
     ordered && equal(observed, expected) ? 2 :
