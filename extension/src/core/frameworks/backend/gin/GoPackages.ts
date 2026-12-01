@@ -6,7 +6,7 @@ import { children, field, fields, goString } from '../treesitter/GoSyntax';
 export type GoFile = { path: string; pkg: string; packageName: string; imports: Map<string, string>; tree: Tree };
 export type Declaration = { file: GoFile; node: Node };
 export type Binding = Declaration & { value?: Node };
-export type GoType = { key: string; fields: Map<string, GoTypeField> };
+type GoType = { fields: Map<string, GoTypeField> };
 type GoTypeField = { type: string; embedded: boolean };
 
 export class GoPackages {
@@ -114,7 +114,7 @@ export class GoPackages {
             members.set(name, { type: key, embedded: !names.length });
           }
         }
-        this.types.set(key, { key, fields: members });
+        this.types.set(key, { fields: members });
       }
     } else if (['var_declaration', 'const_declaration'].includes(node.type)) {
       for (const spec of children(node).flatMap(child => child.type.endsWith('_spec_list') ? children(child) : [child])) {

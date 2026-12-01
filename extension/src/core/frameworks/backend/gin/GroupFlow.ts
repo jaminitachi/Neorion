@@ -557,7 +557,6 @@ export class GroupFlow {
 
   private checkPaths(routes: BackendEndpoint[]) {
     const methods = new Map<string, Map<string, BackendEndpoint>>();
-    const catchAll = [];
     for (const endpoint of routes) {
       if (endpoint.path.includes('<?>') || endpoint.method === '*') continue;
       const segments = endpoint.path.split('/');
@@ -576,11 +575,13 @@ export class GroupFlow {
       if (previous) this.pathConflict(previous, endpoint);
       else method.set(shape, endpoint);
       methods.set(endpoint.method, method);
-      if (shape.endsWith('/*')) catchAll.push({ method, shape, endpoint });
     }
-    for (const { method, shape, endpoint } of catchAll) {
-      for (const [candidate, other] of method) {
-        if (other !== endpoint && candidate.startsWith(shape.slice(0, -1))) this.pathConflict(endpoint, other);
+    for (const method of methods.values()) {
+      for (const [shape, endpoint] of method) {
+        for (let slash = shape.indexOf('/'); slash !== -1; slash = shape.indexOf('/', slash + 1)) {
+          const wildcard = method.get(shape.slice(0, slash + 1) + '*');
+          if (wildcard && wildcard !== endpoint) this.pathConflict(wildcard, endpoint);
+        }
       }
     }
   }
