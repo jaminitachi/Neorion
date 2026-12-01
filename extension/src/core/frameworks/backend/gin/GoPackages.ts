@@ -140,4 +140,3 @@ export const declarationName = ({ file, node }: Declaration) => {
   const name = field(node, 'name')?.text;
   return [receiver || (file.packageName !== 'main' ? file.packageName : ''), name].filter(Boolean).join('.');
 };
-
