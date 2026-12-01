@@ -264,3 +264,10 @@ test('Gin reports dynamic and conditional registrations and refreshes Go sources
   edit('go.mod', content => content.replace('v1.10.0', 'v1.4.0'));
   assert.match(query('GET /plain'), /# partial: semantics not verified for gin v1\.4\.0/);
 });
+
+test('Gin annotates conflicting catch-all registrations', t => {
+  const { query, edit } = wasmProject(t, 'gin-chain');
+  edit('main.go', source => source.replace('plain.GET("/plain", Endpoint)',
+    'plain.GET("/plain", Endpoint)\n\tplain.GET("/files/*rest", Endpoint)\n\tplain.GET("/files/static", Endpoint)'));
+  assert.match(query('GET /files/static'), /# partial: path match uncertain: overlapping Gin registrations/);
+});

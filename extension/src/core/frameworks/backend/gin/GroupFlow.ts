@@ -1,12 +1,12 @@
 import { posix } from 'node:path';
 import type { Node } from 'web-tree-sitter';
-import type { BackendIndex, BackendIssue, BackendLayer, Site } from '../BackendTypes';
+import type { BackendEndpoint, BackendIndex, BackendIssue, BackendLayer, Site } from '../BackendTypes';
 import { ginModule } from '../../BackendProbe';
 import { children, field, fields, goString } from '../treesitter/GoSyntax';
 import { declarationName, type Declaration, type GoFile, type GoPackages } from './GoPackages';
 
 type Group = {
-  kind: 'group'; path: string; engine: boolean; layers: number[]; issues: BackendIssue[];
+  kind: 'group'; path: string; engine: boolean; layers: number[]; issues: BackendIssue[]; routes: BackendEndpoint[];
 };
 type ObjectValue = { kind: 'object'; type: string; members: Map<string, Value> };
 type Reference = { kind: 'reference'; name: string; def?: Declaration; receiver?: Value; call?: string };
@@ -41,6 +41,7 @@ function joinGin(base: string, relative: string) {
 export class GroupFlow {
   private readonly global = new Map<string, Value>();
   private readonly evaluating = new Set<string>();
+  private readonly registries: BackendEndpoint[][] = [];
   private readonly layers = new Map<string, number>();
   private readonly visited = new Set<Declaration>();
   private readonly unmatched: BackendIssue[] = [];
@@ -86,6 +87,7 @@ export class GroupFlow {
       }
     }
     this.index.issues.push(...this.unmatched);
+    for (const routes of this.registries) this.checkPaths(routes);
   }
 
   private frame(file: GoFile): Frame {
@@ -231,7 +233,8 @@ export class GroupFlow {
       if (isGroup(receiver)) return this.groupCall(receiver, method, args, node, frame);
       if (typeof receiver === 'object' && receiver.kind === 'package' && receiver.path === ginModule) {
         if (method === 'New' || method === 'Default') {
-          const group: Group = { kind: 'group', path: '/', engine: true, layers: [], issues: [] };
+          const group: Group = { kind: 'group', path: '/', engine: true, layers: [], issues: [], routes: [] };
+          this.registries.push(group.routes);
           if (method === 'Default') {
             group.layers = ['Logger', 'Recovery'].map(name => this.layer(
               { kind: 'reference', name: `gin.${name}` }, node, frame, 'engine-middleware', 'app', 'gin.Default()'
@@ -523,16 +526,52 @@ export class GroupFlow {
       if (typeof candidate !== 'string' || !/^[A-Z]+$/.test(candidate)) this.issue(frame, node, 'HTTP method unresolved', current);
       const id = this.index.endpoints.length;
       const path = current.path;
-      this.index.endpoints.push({
+      const endpoint: BackendEndpoint = {
         id, method: typeof candidate === 'string' && /^[A-Z]+$/.test(candidate) ? candidate : '*',
         path, rawPath: path, site: binding, chain: current.layers,
-        handler: { name: name ? name + (typeof value === 'object' && value.kind === 'reference' ? value.call ?? '' : '') : '<?>' ,
+        handler: { name: name ? name + (typeof value === 'object' && value.kind === 'reference' ? value.call ?? '' : '') : '<?>',
           file: def?.file.path ?? binding.file, line: def ? def.node.startPosition.row + 1 : binding.line },
         notes: frame.via.length ? [`# registered via: ${frame.via.join(' > ')}`] : undefined,
         flags: frame.conditional ? ['cond'] : undefined
-      });
+      };
+      this.index.endpoints.push(endpoint);
+      group.routes.push(endpoint);
       for (const issue of current.issues) this.index.issues.push({ ...issue, endpoints: [id] });
     }
     return group;
+  }
+
+  private checkPaths(routes: BackendEndpoint[]) {
+    const methods = new Map<string, Map<string, BackendEndpoint>>();
+    const catchAll = [];
+    for (const endpoint of routes) {
+      if (endpoint.path.includes('<?>') || endpoint.method === '*') continue;
+      const segments = endpoint.path.split('/');
+      if (segments.some((segment, index) => {
+        const tokens = [...segment.matchAll(/[:*]/g)];
+        return tokens.length > 1 || tokens.length === 1 &&
+          (tokens[0].index === segment.length - 1 ||
+            tokens[0][0] === '*' && (tokens[0].index !== 0 || index !== segments.length - 1));
+      })) {
+        this.index.issues.push({ ...endpoint.site, reason: 'path match uncertain', endpoints: [endpoint.id] });
+        continue;
+      }
+      const shape = endpoint.path.replace(/:[^/]+/g, ':').replace(/\*[^/]+$/, '*');
+      const method = methods.get(endpoint.method) ?? new Map<string, BackendEndpoint>();
+      const previous = method.get(shape);
+      if (previous) this.pathConflict(previous, endpoint);
+      else method.set(shape, endpoint);
+      methods.set(endpoint.method, method);
+      if (shape.endsWith('/*')) catchAll.push({ method, shape, endpoint });
+    }
+    for (const { method, shape, endpoint } of catchAll) {
+      for (const [candidate, other] of method) {
+        if (other !== endpoint && candidate.startsWith(shape.slice(0, -1))) this.pathConflict(endpoint, other);
+      }
+    }
+  }
+
+  private pathConflict(a: BackendEndpoint, b: BackendEndpoint) {
+    this.index.issues.push({ ...b.site, reason: 'path match uncertain: overlapping Gin registrations', endpoints: [a.id, b.id] });
   }
 }
