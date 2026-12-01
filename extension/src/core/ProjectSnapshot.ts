@@ -21,7 +21,7 @@ export function projectSnapshot(root: string, backend?: import('./frameworks/Bac
             return;
         }
         for (const entry of entries.sort((a, b) => a.name.localeCompare(b.name))) {
-            if (ignored.has(entry.name) || backend && ['.venv', 'venv', '__pycache__'].includes(entry.name)) continue;
+            if (ignored.has(entry.name) || backend && ['.venv', 'venv', '__pycache__', 'site-packages'].includes(entry.name)) continue;
             const file = relative + entry.name;
             if (entry.isDirectory()) {
                 visit(file + '/');

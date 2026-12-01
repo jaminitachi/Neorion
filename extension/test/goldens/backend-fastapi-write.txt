@@ -1,7 +1,7 @@
 # wrappers POST /api/v1/inner/records/users : 8 layers, 2 files (index <timestamp>, fresh)
 # route: service/endpoints.py:20 POST /api/v1/inner/records/users
 # framework: fastapi 0.79.1 (manifest-range)
-# not shown: framework built-in middleware and exception handlers
+# not shown: ServerErrorMiddleware, ExceptionMiddleware, AsyncExitStackMiddleware (FastAPI), exception handlers
 # assumes default settings.prefix="/api" (service/main.py:8; env may override)
 1 service/main.py:26 middleware LastMiddleware(enabled=True) [app; add_middleware; def service/main.py:12]
 2 service/main.py:25 middleware FirstMiddleware [app; add_middleware; def service/main.py:11]

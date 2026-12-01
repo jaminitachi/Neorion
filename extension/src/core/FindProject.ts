@@ -102,7 +102,7 @@ function entries(directory: string) {
   }
 }
 
-export function workspaceDirectories(root: string) {
+export function workspaceDirectories(root: string, includeBackends = false) {
   const patterns = workspacePatterns(root).filter(pattern => typeof pattern === 'string' &&
     /^!?[\w./*?-]+$/.test(pattern) && !isAbsolute(pattern.replace(/^!/, '')) && !pattern.split('/').includes('..'));
   if (!patterns.length) return;
@@ -123,7 +123,7 @@ export function workspaceDirectories(root: string) {
         return;
       }
       if (index === parts.length) {
-        if (isFile(join(directory, 'package.json'))) matches.push(directory);
+        if (isFile(join(directory, 'package.json')) || includeBackends && projectBackendFramework(directory, undefined)) matches.push(directory);
         return;
       }
       const part = parts[index];
@@ -234,7 +234,7 @@ function discoverProject(start: string): ProjectSelection | undefined {
   const framework = projectRouterFramework(start, manifest) ?? projectBackendFramework(start, manifest);
   const dependency = !!manifestNext;
   const ownRoutes = !!framework || (ownConfig || dependency) && hasOwnRoutes(start);
-  const declared = workspaceDirectories(start);
+  const declared = workspaceDirectories(start, true);
   const ownApp = (id: string): ProjectApp => ({
     directory: start, id, name: typeof manifest?.name === 'string' ? manifest.name : basename(start), sandbox: false, framework
   });

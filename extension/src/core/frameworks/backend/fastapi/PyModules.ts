@@ -28,6 +28,13 @@ export class PyModules {
 
   scope(module: PyModule, body: PyNode, key: string, parent?: Scope, args?: Map<string, Ref | null>): Scope {
     const scope: Scope = { key, module, parent, args, locals: new Map(), imports: new Map() };
+    const mutate = (node: PyNode | undefined, seen = new Set<string>()) => {
+      if (!node || node.type !== 'identifier' || seen.has(node.text)) return;
+      const value = scope.locals.get(node.text);
+      if (!value) return;
+      if (value.node.type === 'identifier') mutate(value.node, seen.add(node.text));
+      else if (['list', 'tuple', 'dictionary', 'set'].includes(value.node.type)) scope.locals.set(node.text, null);
+    };
     const bind = (name: string, value: Ref | null) => {
       if (name) scope.locals.set(name, scope.locals.has(name) || scope.imports.has(name) ? null : value);
     };
@@ -38,10 +45,18 @@ export class PyModules {
           bind(nameOf(node), conditional ? null : ref(scope, node));
         } else if (node.type === 'expression_statement') {
           const assign = children(node)[0];
+          if (assign?.type === 'call') {
+            const fn = callee(assign);
+            const method = field(fn, 'attribute')?.text;
+            if (method && /^(?:append|clear|extend|insert|pop|remove|reverse|sort|update|setdefault)$/.test(method)) {
+              mutate(field(fn, 'object'));
+            }
+          }
           if (!['assignment', 'augmented_assignment'].includes(assign?.type)) continue;
           const left = field(assign, 'left');
           const right = field(assign, 'right');
           if (left?.type === 'identifier') bind(left.text, !conditional && right && right.type !== 'assignment' ? ref(scope, right) : null);
+          if (left?.type === 'subscript') mutate(field(left, 'value'));
         } else if (/^import_(?:from_)?statement$/.test(node.type)) {
           const from = field(node, 'module_name');
           for (const entry of children(node).filter(entry => !from || entry.id !== from.id)) {

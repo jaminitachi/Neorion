@@ -7,6 +7,9 @@ export type Diagnostic = (reason: string, at: Site) => void;
 
 const framework = (name: string) => /^(?:fastapi|starlette)\./.test(name);
 const marker = (name: string | undefined) => /^(?:fastapi\.(?:(?:param_functions|params)\.)?Depends|fastapi\.(?:(?:param_functions|params)\.)?Security)$/.test(name ?? '');
+const parameterHelper = /^fastapi\.(?:(?:param_functions|params)\.)?(?:Body|Cookie|File|Form|Header|Path|Query)$/;
+const literalDefault = new Set(['true', 'false', 'none', 'integer', 'float', 'string', 'concatenated_string',
+  'list', 'tuple', 'dictionary', 'set', 'ellipsis', 'unary_operator', 'lambda']);
 const parameterName = (node: PyNode) => nameOf(node) || (node.type === 'identifier' ? node.text :
   children(node).find(child => child.type === 'identifier')?.text);
 
@@ -152,7 +155,20 @@ export class Depends {
         this.issue('Annotated dependency semantics not supported by FastAPI 0.79', site(ref(fn.scope, annotation ?? parameter)));
       }
       if (dependency) this.solve({ ...dependency, scope: 'param' }, [...via, `${nameOf(fn.node)}.${name}`], scopes, active);
+      else if (defaultValue && !literalDefault.has(binding?.node.type ?? '') && !parameterHelper.test(calleeName ?? '')) {
+        this.issue('parameter dependency default unresolved', site(ref(fn.scope, defaultValue)));
+      }
     }
+  }
+
+  private classSignature(cls: Ref, at: Site) {
+    if (classMember(this.module, cls, '__new__') ||
+        children(field(cls.node, 'superclasses')).some(base => base.type === 'keyword_argument' && nameOf(base) === 'metaclass')) {
+      this.issue('custom class constructor signature unresolved', at);
+    }
+    const init = classMember(this.module, cls, '__init__');
+    if (!init && children(field(cls.node, 'superclasses')).length) this.issue('inherited class constructor signature unresolved', at);
+    return init;
   }
 
   solve(dependency: Dependency, via: string[], inherited: string[], active: Set<string>) {
@@ -207,7 +223,7 @@ export class Depends {
       def = resolved;
       key = identity(resolved);
       if (resolved.node.type === 'function_definition') fn = resolved;
-      else if (resolved.node.type === 'class_definition') fn = classMember(this.module, resolved, '__init__');
+      else if (resolved.node.type === 'class_definition') fn = this.classSignature(resolved, at);
       else if (resolved.node.type === 'lambda') this.issue('lambda dependency signature unresolved', at);
       else if (resolved.node.type === 'call') {
         const functionNode = callee(resolved.node);
@@ -221,7 +237,7 @@ export class Depends {
           if (value && 'node' in value && ['function_definition', 'class_definition'].includes(value.node.type)) {
             def = value;
             key = identity(value);
-            fn = value.node.type === 'function_definition' ? value : classMember(this.module, value, '__init__');
+            fn = value.node.type === 'function_definition' ? value : this.classSignature(value, at);
             call += ' -> ' + nameOf(value.node);
           } else if (value && 'external' in value && framework(value.external)) {
             key = value.external;

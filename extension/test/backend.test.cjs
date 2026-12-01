@@ -175,6 +175,18 @@ test('FastAPI loads dotted module imports before copying routers at include site
   assert.match(query('POST /api/v1/inner/records/users'), /^handler service\/endpoints.py:\d+ create$/m);
 });
 
+test('workspace discovery includes Python apps without a package.json', t => {
+  const { cwd, run } = pythonProject(t);
+  const apps = path.join(cwd, 'apps');
+  const api = path.join(apps, 'api');
+  fs.mkdirSync(api, { recursive: true });
+  for (const file of ['service', 'pyproject.toml']) fs.renameSync(path.join(cwd, file), path.join(api, file));
+  fs.cpSync(path.join(__dirname, 'fixtures/nest-chain'), path.join(apps, 'nest'), { recursive: true });
+  fs.writeFileSync(path.join(cwd, 'package.json'), JSON.stringify({ private: true, workspaces: ['apps/*'] }));
+  assert.match(run('graph'), /apps\/api/);
+  assert.match(run('graph', '--app', 'apps/api'), /fastapi router/);
+});
+
 test('frontend and Nest graph bundles keep the Python parser unloaded', t => {
   const manifest = ['bundle-meta.json', 'cli-bundle-meta.json'].map(file => path.join(__dirname, '../out', file)).find(file => fs.existsSync(file));
   const metadata = JSON.parse(fs.readFileSync(manifest, 'utf8'));

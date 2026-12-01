@@ -14,16 +14,19 @@ export function backendWrappers(index: BackendIndex, target: string, expired: ()
   const alternate = path.length > 1 && (path.endsWith('/') ? path.slice(0, -1) : path + '/');
   const endpoints = [];
   const redirects = [];
+  let wrongMethod = false;
   for (const endpoint of index.endpoints) {
     if (expired()) break;
-    if (method && endpoint.method !== method && endpoint.method !== '*' &&
-        !(index.framework === 'nestjs' && method === 'HEAD' && endpoint.method === 'GET')) continue;
+    const eligible = !method || endpoint.method === method || endpoint.method === '*' ||
+      index.framework === 'nestjs' && method === 'HEAD' && endpoint.method === 'GET';
     if (starlette) {
-      if (matchStarlettePath(endpoint.rawPath, path)) endpoints.push(endpoint);
-      else if (alternate && matchStarlettePath(endpoint.rawPath, alternate)) redirects.push(endpoint);
-    } else if (matchPath(endpoint.path, path, false, index.framework === 'nestjs')) endpoints.push(endpoint);
+      if (matchStarlettePath(endpoint.rawPath, path)) {
+        if (eligible) endpoints.push(endpoint);
+        else wrongMethod = true;
+      } else if (eligible && alternate && matchStarlettePath(endpoint.rawPath, alternate)) redirects.push(endpoint);
+    } else if (eligible && matchPath(endpoint.path, path, false, index.framework === 'nestjs')) endpoints.push(endpoint);
   }
-  if (!endpoints.length) endpoints.push(...redirects);
+  if (!endpoints.length && !wrongMethod) endpoints.push(...redirects);
   const exact = endpoints.filter(endpoint => endpoint.path === path ||
     /[:{}\[\]]/.test(path) && matchPath(path, endpoint.path));
   const matches = method && exact.length ? exact : endpoints;

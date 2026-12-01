@@ -266,7 +266,8 @@ class Registration {
     const notes: string[] = [];
     if (argumentsOf(node).some(arg => arg.type.endsWith('_splat'))) this.issue(issues, 'route arguments unresolved', binding);
     const path = positional(node) ?? keyword(node, 'path');
-    const raw = this.path(path && ref(scope, path), issues, notes, 'route path');
+    if (!path) this.issue(issues, 'route path unresolved', binding);
+    const raw = path ? this.path(ref(scope, path), issues, notes, 'route path') : '/<?>';
     const supplied = keyword(node, 'methods');
     const list = supplied && this.value(ref(scope, supplied));
     const methods = httpMethods.includes(operation) ? [operation.toUpperCase()] : !supplied || list?.node.type === 'none' ? ['GET'] :
@@ -340,7 +341,7 @@ export async function analyzeFastApi(root: string) {
   const parsed: PyModule[] = [];
   const backend: BackendIndex = {
     framework: 'fastapi', revision: BACKEND_INDEX_REVISION, version: version(root), layers: [], endpoints: [], issues: [],
-    notes: ['# not shown: framework built-in middleware and exception handlers']
+    notes: ['# not shown: ServerErrorMiddleware, ExceptionMiddleware, AsyncExitStackMiddleware (FastAPI), exception handlers']
   };
   try {
     let bytesLeft = 32 * 1024 * 1024;
@@ -376,9 +377,10 @@ export async function analyzeFastApi(root: string) {
       file: apps[0] ? site(apps[0].binding).file : '.', line: apps[0] ? site(apps[0].binding).line : 1,
       reason: backend.version.value ? `semantics not verified for fastapi ${backend.version.value}` : 'fastapi version unknown'
     });
+    if (apps.length === 1) backend.issues.push(...apps[0].issues);
     for (const app of apps) {
       for (const route of app.routes) {
-        const issues = [...app.issues, ...route.issues];
+        const issues = [...apps.length > 1 ? app.issues : [], ...route.issues];
         const notes = new Set([...app.notes, ...route.notes]);
         if (apps.length > 1) issues.push({ ...site(app.binding), reason: 'multiple application registrations' });
         if (/\{[^}]+:(?:path|(?!(?:int|float|str|uuid)\})\w+)\}/.test(route.path)) issues.push({ ...site(route.binding), reason: 'path match uncertain' });
