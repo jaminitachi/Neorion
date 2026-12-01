@@ -1,0 +1,12 @@
+# wrappers GET /v2/dynamic/opaque : 5 layers, 1 files (index <timestamp>, fresh)
+# route: main.go:18 GET /v2/dynamic/opaque
+# framework: gin v1.10.0 (lockfile)
+# not shown: Gin router internals, static files, and 404/405 handlers
+# registered via: withDynamic(v.Group("/dynamic"), runtimeConfig.Layers) at main.go:63
+1 main.go:33 engine-middleware gin.Logger [app; gin.Default()]
+2 main.go:33 engine-middleware gin.Recovery [app; gin.Default()]
+3 main.go:35 engine-middleware Before [app; r.Use; def main.go:10]
+4 main.go:38 engine-middleware Late [app; r.Use; def main.go:11]
+5 main.go:49 group-middleware Wrap(true) [group; v.Use; copied into /v2/dynamic at main.go:63; def main.go:14]
+handler main.go:13 Endpoint
+# partial: handler spread unresolved (main.go:17)

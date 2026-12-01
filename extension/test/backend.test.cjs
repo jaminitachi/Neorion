@@ -93,8 +93,8 @@ test('Nest static URI versions and prefix exclusions retain source evidence', t 
   assert.doesNotMatch(query('GET /api/v2/records/open'), /handler main.ts:/);
 });
 
-function pythonProject(t, name = 'fastapi-chain') {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'neorion-python-fixture-'));
+function wasmProject(t, name = 'fastapi-chain') {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'neorion-wasm-fixture-'));
   const cwd = path.join(root, 'app');
   fs.cpSync(path.join(__dirname, 'fixtures', name), cwd, { recursive: true });
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
@@ -114,7 +114,7 @@ function pythonProject(t, name = 'fastapi-chain') {
 }
 
 test('FastAPI orders middleware, nested includes, dependencies, scopes and cache reuse', t => {
-  const { run, query } = pythonProject(t);
+  const { run, query } = wasmProject(t);
   assert.match(run('graph'), /fastapi router/);
   const read = query('GET /api/v1/inner/records/user');
   golden('fastapi-read', read);
@@ -135,7 +135,7 @@ test('FastAPI orders middleware, nested includes, dependencies, scopes and cache
 });
 
 test('FastAPI reports unresolved expressions and refreshes Python sources and manifests', t => {
-  const { query, edit } = pythonProject(t);
+  const { query, edit } = wasmProject(t);
   const target = 'GET /api/v1/inner/records/dynamic';
   const dynamic = query(target);
   golden('fastapi-dynamic', dynamic);
@@ -161,7 +161,7 @@ test('FastAPI reports unresolved expressions and refreshes Python sources and ma
 });
 
 test('Starlette constructor and added middleware wrap native routes without FastAPI injection', t => {
-  const { query } = pythonProject(t, 'fastapi-starlette');
+  const { query } = wasmProject(t, 'fastapi-starlette');
   const output = query('HEAD /health');
   assert.match(output, /1 .* middleware Last .*\n2 .* middleware Constructor .*\nhandler .* health/m);
   assert.doesNotMatch(output, /dependency ignored/);
@@ -169,7 +169,7 @@ test('Starlette constructor and added middleware wrap native routes without Fast
 });
 
 test('FastAPI loads dotted module imports before copying routers at include sites', t => {
-  const { cwd, query } = pythonProject(t);
+  const { cwd, query } = wasmProject(t);
   fs.renameSync(path.join(cwd, 'service/main.py'), path.join(cwd, 'main.py'));
   const file = path.join(cwd, 'main.py');
   fs.writeFileSync(file, fs.readFileSync(file, 'utf8')
@@ -179,7 +179,7 @@ test('FastAPI loads dotted module imports before copying routers at include site
 });
 
 test('workspace discovery includes Python apps without a package.json', t => {
-  const { cwd, run } = pythonProject(t);
+  const { cwd, run } = wasmProject(t);
   const apps = path.join(cwd, 'apps');
   const api = path.join(apps, 'api');
   fs.mkdirSync(api, { recursive: true });
@@ -190,12 +190,12 @@ test('workspace discovery includes Python apps without a package.json', t => {
   assert.match(run('graph', '--app', 'apps/api'), /fastapi router/);
 });
 
-test('frontend and Nest graph bundles keep the Python parser unloaded', t => {
+test('frontend and Nest graph bundles keep the backend parsers unloaded', t => {
   const manifest = ['bundle-meta.json', 'cli-bundle-meta.json'].map(file => path.join(__dirname, '../out', file)).find(file => fs.existsSync(file));
   const metadata = JSON.parse(fs.readFileSync(manifest, 'utf8'));
   for (const entry of ['graph.cjs', 'neorion.cjs']) {
     assert.equal(Object.keys(metadata.outputs[`../neorion/dist/${entry}`].inputs)
-      .some(file => file.includes('web-tree-sitter') || file.includes('/backend/fastapi/')), false);
+      .some(file => file.includes('web-tree-sitter') || file.includes('/backend/fastapi/') || file.includes('/backend/gin/')), false);
   }
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'neorion-wasm-guard-'));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
@@ -209,4 +209,58 @@ test('frontend and Nest graph bundles keep the Python parser unloaded', t => {
       encoding: 'utf8'
     });
   }
+});
+
+test('Gin snapshots middleware at group creation and route registration', t => {
+  const { run, query } = wasmProject(t, 'gin-chain');
+  assert.match(run('graph'), /gin router/);
+  const early = query('GET /engine-early');
+  golden('gin-engine-early', early);
+  assert.doesNotMatch(early, /Late|Wrap/);
+  assert.match(query('GET /engine-late'), /engine-middleware Late/);
+  assert.doesNotMatch(query('GET /api/early'), /Late|Wrap/);
+
+  const nested = query('GET /api/v1/nested/42');
+  golden('gin-nested', nested);
+  assert.doesNotMatch(nested, /Late|Wrap\(true\)/);
+  assert.match(query('GET /api/v1/mutated'), /group-middleware routepack.Local/);
+  const flat = query('POST /flat');
+  assert.doesNotMatch(flat, /group-middleware|Wrap/);
+  assert.match(query('POST /v2/grouped'), /group-middleware Wrap\(true\)/);
+  const spread = query('GET /v2/spread');
+  assert.match(spread, /group-middleware Before .*\n\d+ .* group-middleware Wrap\(false\)/);
+  assert.match(spread, /# complete: indexed backend chains/);
+  const plain = query('GET /plain');
+  assert.match(plain, /engine-middleware Audit/);
+  assert.doesNotMatch(plain, /gin\.Logger|gin\.Recovery/);
+  assert.match(run('query', 'impact', 'Wrap'), /route GET \/v2\/spread wrapper/);
+  assert.match(run('query', 'facts', 'GET /plain'), /# partial: facts is not indexed for gin projects/);
+});
+
+test('Gin resolves concrete paths, methods and trailing slashes', t => {
+  const { query } = wasmProject(t, 'gin-chain');
+  for (const target of ['GET /v2', 'GET /v2/', 'GET /v2/fixed',
+    'CONNECT /v2/proxy', 'TRACE /v2/all', 'PATCH /v2/match', 'GET /v2/files/a/b']) {
+    assert.match(query(target), /# complete: indexed backend chains/, target);
+  }
+  assert.match(query('GET /v2'), /^# route: .* GET \/v2$/m);
+  assert.match(query('GET /v2/'), /^# route: .* GET \/v2\/$/m);
+  assert.match(query('GET /v2/fixed'), /^# route: .* GET \/v2\/fixed$/m);
+  assert.match(query('GET /v2/something'), /^# route: .* GET \/v2\/:param$/m);
+  assert.doesNotMatch(query('PUT /v2/match'), /^handler /m);
+  assert.doesNotMatch(query('CUSTOM /v2/all'), /^handler /m);
+});
+
+test('Gin reports dynamic and conditional registrations and refreshes Go sources and versions', t => {
+  const { query, edit } = wasmProject(t, 'gin-chain');
+  golden('gin-dynamic', query('GET /v2/dynamic/opaque'));
+  assert.match(query('GET /v2/debug'), /^handler .* \[cond\]$/m);
+  assert.match(query('GET /v2/after-debug'), /group-middleware Audit .* \[cond\]/);
+  assert.match(query('GET /v2/after-debug'), /# partial: conditional registration/);
+  assert.match(query('GET /prefix/suffix'), /# partial: prefix unresolved/);
+  assert.match(query('GET /branch/recursive'), /# partial: recursive Gin registration call/);
+  edit('main.go', content => content.replace('plain.Use(Audit)', 'plain.Use(Before)'));
+  assert.match(query('GET /plain'), /engine-middleware Before/);
+  edit('go.mod', content => content.replace('v1.10.0', 'v1.4.0'));
+  assert.match(query('GET /plain'), /# partial: semantics not verified for gin v1\.4\.0/);
 });

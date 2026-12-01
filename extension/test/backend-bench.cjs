@@ -21,9 +21,17 @@ const fastapi = [
   ['GET /api/profiles/{username}', ['middleware CORSMiddleware', '_get_current_user_optional', 'retrieve_profile_by_username']],
   ['GET /api/user', ['middleware CORSMiddleware', '_get_current_user', 'retrieve_current_user']]
 ];
+const gin = [
+  ['POST /api/users', ['users.UsersRegistration']],
+  ['GET /api/articles/:slug', ['users.AuthMiddleware(false)', 'articles.ArticleRetrieve']],
+  ['PUT /api/articles/:slug', ['users.AuthMiddleware(false)', 'users.AuthMiddleware(true)', 'articles.ArticleUpdate']],
+  ['GET /api/profiles/:username', ['users.AuthMiddleware(false)', 'users.ProfileRetrieve']],
+  ['GET /api/user', ['users.AuthMiddleware(false)', 'users.AuthMiddleware(true)', 'users.UserRetrieve']]
+].map(([path, chain]) => [path, ['gin.Logger', 'gin.Recovery', ...chain]]);
+
 const framework = process.argv[4] ?? 'nestjs';
-if (!['nestjs', 'fastapi'].includes(framework)) throw new Error(`Unsupported benchmark: ${framework}`);
-const cases = framework === 'fastapi' ? fastapi : nest;
+const cases = new Map([['nestjs', nest], ['fastapi', fastapi], ['gin', gin]]).get(framework);
+if (!cases) throw new Error(`Unsupported benchmark: ${framework}`);
 
 const results = cases.map(([target, expected], index) => {
   const run = spawnSync(process.execPath, [cli, 'query', 'wrappers', target], { cwd, encoding: 'utf8' });
@@ -35,6 +43,7 @@ const results = cases.map(([target, expected], index) => {
     const handler = /^handler \S+:\d+ (\S+)/.exec(line);
     if (handler) return [handler[1]];
     if (!layer) return [];
+    if (framework === 'gin') return [/^\d+ \S+:\d+ \S+ (.+?) \[/.exec(line)?.[1] ?? line];
     if (framework === 'nestjs' || layer[1] === 'middleware') return [layer[1] + ' ' + layer[2]];
     const returned = / -> (_get_current_user(?:_optional)?) \[/.exec(line)?.[1];
     if (returned) return [returned];
@@ -44,10 +53,13 @@ const results = cases.map(([target, expected], index) => {
   });
   const equal = (a, b) => JSON.stringify(a) === JSON.stringify(b);
   const ordered = lines.filter(line => /^\d+ /.test(line)).every((line, i) => line.startsWith(i + 1 + ' '));
+  const ginGates = chain => chain.filter(name => /^users\.AuthMiddleware\(/.test(name)).sort();
+  const onePoint = framework === 'gin' ?
+    observed.at(-1) === expected.at(-1) && equal(ginGates(observed), ginGates(expected)) :
+    equal([...observed].sort(), [...expected].sort()) || ordered && equal(observed, expected.slice(1));
   const score = run.status !== 0 ? 0 :
     ordered && equal(observed, expected) ? 2 :
-    equal([...observed].sort(), [...expected].sort()) ||
-      ordered && equal(observed, expected.slice(1)) ? 1 : 0;
+    onePoint ? 1 : 0;
   return { handler: `H${index + 1}`, target, observed, score, ordered, exit: run.status };
 });
 const result = { total: results.reduce((sum, item) => sum + item.score, 0), results };
