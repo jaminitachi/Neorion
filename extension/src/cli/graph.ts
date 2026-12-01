@@ -10,16 +10,16 @@ import { appList, projectLabel, projectRootNotice } from '../mcp/Build';
 import { VERSION } from '../mcp/Index';
 import { incrementalHistory, type HistoryPlan } from '../core/analyzers/HistoricalExports';
 
-function runProject(selection: ProjectSelection, root: string, start: number, onProgress?: (message: string) => void) {
+async function runProject(selection: ProjectSelection, root: string, start: number, onProgress?: (message: string) => void) {
   const project = selection.directory;
   onProgress?.(`Project: ${project.replace(/[\r\n]/g, ' ')}`);
-  const { graph, outputPath } = generateGraph(project, { markdown: true, onProgress });
+  const { graph, outputPath } = await generateGraph(project, { markdown: true, onProgress });
   const seconds = ((performance.now() - start) / 1000).toFixed(1);
   console.log(`Neorion ${VERSION} · ${projectLabel(project)} · ${graph.metadata.router} router · ${graph.sourceFileCount} source files · ${seconds}s${projectRootNotice(selection, root)}`);
   console.log(`Overview: ${outputPath}`);
 }
 
-export function run(root: string, showMcpConfig = false, app?: string, allApps = false) {
+export async function run(root: string, showMcpConfig = false, app?: string, allApps = false) {
   const start = performance.now();
   const onProgress = process.stderr.isTTY ? (message: string) => console.error(message) : undefined;
   onProgress?.('Finding the Next.js project...');
@@ -43,7 +43,7 @@ export function run(root: string, showMcpConfig = false, app?: string, allApps =
     if (failed.length) throw new Error(`Graph build failed for ${failed.join(', ')}.`);
   } else {
     const project = mode === 'all' ? { directory: selection.apps![0].directory } : selection;
-    runProject(project, root, start, onProgress);
+    await runProject(project, root, start, onProgress);
   }
   if (showMcpConfig) {
     const mcp = mcpCommand({ localEntry: join(__dirname, 'neorion.cjs'), detectCache: true });
@@ -51,7 +51,7 @@ export function run(root: string, showMcpConfig = false, app?: string, allApps =
   }
 }
 
-if (require.main === module) {
+async function main() {
   try {
     if (process.argv[2] === '--history-index') {
       const root = resolve(process.argv[3]);
@@ -63,16 +63,18 @@ if (require.main === module) {
           // A changing worktree or an unsupported scope needs the base graph.
         }
       }
-      index ??= generateGraph(root, { index: true }).graph.index;
+      index ??= (await generateGraph(root, { index: true })).graph.index;
       writeFileSync(process.argv[4], JSON.stringify(index), { mode: 0o600 });
     } else if (process.argv[2] === '--graph-app') {
       const directory = resolve(process.argv[3]);
-      runProject({ directory }, directory, performance.now(), process.stderr.isTTY ? message => console.error(message) : undefined);
+      await runProject({ directory }, directory, performance.now(), process.stderr.isTTY ? message => console.error(message) : undefined);
     } else if (process.argv[2] === '--build-project') {
-      generateGraph(resolve(process.argv[3]), { markdown: true });
-    } else run(resolve(process.argv[2] ?? '.'));
+      await generateGraph(resolve(process.argv[3]), { markdown: true });
+    } else await run(resolve(process.argv[2] ?? '.'));
   } catch (error) {
     console.error((error as Error).message);
     process.exitCode = 1;
   }
 }
+
+if (require.main === module) void main();

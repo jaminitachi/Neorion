@@ -140,14 +140,14 @@ async function runAnalysis(context: vscode.ExtensionContext, options: AnalysisOp
     const projectPath = selection.directory;
     const run = async (progress?: vscode.Progress<{ message?: string }>) => {
         try {
-            const { graph, outputPath } = generateGraph(projectPath, {
+            const { graph, outputPath } = await generateGraph(projectPath, {
                 markdown: options.markdown,
                 migrateLegacy: true,
                 onProgress: message => progress?.report({ message })
             });
             if (options.markdown && mode === 'all') {
                 for (const app of selection.apps!) {
-                    if (app.directory !== projectPath) generateGraph(app.directory, {
+                    if (app.directory !== projectPath) await generateGraph(app.directory, {
                         markdown: true, migrateLegacy: true, onProgress: message => progress?.report({ message: `${app.id}: ${message}` })
                     });
                 }

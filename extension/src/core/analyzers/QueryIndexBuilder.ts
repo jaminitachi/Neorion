@@ -1,11 +1,11 @@
+import { emptyQueryIndex, fingerprint } from './EmptyQueryIndex';
 import type { nextRewrites } from './NextRewrites';
 import { createHash } from 'node:crypto';
-import { readFileSync, statSync } from 'node:fs';
 import * as path from 'node:path';
 import { type CallExpression, Node, SourceFile, SyntaxKind, ts } from 'ts-morph';
 import type { ComponentNode, RouteNode } from '../types/GraphTypes';
 import {
-  GRAPH_INDEX_REVISION, INDEX_SCHEMA, QUERY_INDEX_REVISION, GraphReferenceKind, WRAPPER_INDEX_REVISION, VERSION,
+  GraphReferenceKind,
   apiCallKey, CALLABLE_WRITE_ISSUE, isMiddlewareFile, isTestFile, RENDER_LOOKUP_ISSUE, renderGuardKey, renderSiteKey, type ApiCallFact, type ExternalCall, type FetchEntry, type FlowGate, type GraphReference,
   type DetailFact, type DetailFacts, type ModuleImport, type NamespaceUse, type PageRenderCondition, type QueryIndex, type Reference, type ServerAction, type Wrapper
 } from '../../mcp/Index';
@@ -31,11 +31,6 @@ import { bindingOf, executionSites, functionNode, importBinding, returns, valueN
 import { evaluateRenderGuards, type RenderSelection } from './RenderGuards';
 import type { ReactFacts, IndexedRequest } from './ReactFacts';
 import { syntaxLabel } from './FactSyntax';
-
-function fingerprint(file: string) {
-  const { size, mtimeMs } = statSync(file);
-  return { size, mtimeMs, sha1: createHash('sha1').update(readFileSync(file)).digest('hex') };
-}
 
 type RelativePath = (source: SourceFile) => string;
 type PendingFetch = Omit<FetchEntry, 'route' | 'fn' | 'owner' | 'binding' | 'gates'> & {
@@ -529,17 +524,9 @@ export class QueryIndexBuilder {
     aliases: Map<Node, Node[]>, relativePath: RelativePath, actions: Map<Node, string>, root: string, config: NextConfig | undefined, workspace: WorkspaceBindings | undefined, flow: PropFlow, historyOnly = false, router?: RouterProject, rewrites?: ReturnType<typeof nextRewrites>): QueryIndex {
     const declarationsOf = (node: Node) => flow.declarations(node);
     const pages = config && collectPagesFacts(files, routes, config, relativePath, workspace, this.shells, rewrites);
-    const index: QueryIndex = {
-      schema: INDEX_SCHEMA, coverage: 2, generator: VERSION, generatedAt: new Date().toISOString(), root: '.',
-      wrapperRevision: WRAPPER_INDEX_REVISION, queryRevision: QUERY_INDEX_REVISION,
-      files: Object.create(null), symbols: [], routes: [], renderEdges: [], wrapChains: Object.create(null),
-      routeWrap: {}, branches: {}, references: [], fetches: [], serverActions: [...this.actions.values()], mentions: Object.create(null),
-      sourceEvidence: !historyOnly || undefined,
-      graphRevision: GRAPH_INDEX_REVISION, graphReferences: {}, graphNames: [], externalCalls: [], externalModules: [],
-      unresolvedCalls: {}, fileSymbols: [],
-      defaultSymbols: Object.create(null), exportSymbols: {}, runtimeExports: {}, moduleImports: {},
-      routeFiles: Object.create(null), layoutStyles: Object.create(null), trpcFiles: []
-    };
+    const index = emptyQueryIndex();
+    index.serverActions = [...this.actions.values()];
+    index.sourceEvidence = !historyOnly || undefined;
     const routerCallSites = router && new Map<Node, number>();
     const byNode = new Map<Node, number>();
     const byGraphId = new Map<string, number>();

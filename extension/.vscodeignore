@@ -9,5 +9,8 @@
 !out/mcp.cjs.LEGAL.txt
 !out/graph.cjs
 !out/graph.cjs.LEGAL.txt
+!out/backend.cjs
+!out/backend.cjs.LEGAL.txt
+!out/*.wasm
 !media/vis-network.min.js
 !resources/icon.png

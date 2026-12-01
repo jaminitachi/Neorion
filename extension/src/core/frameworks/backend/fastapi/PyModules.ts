@@ -1,0 +1,159 @@
+import { dirname, posix } from 'node:path';
+import { callee, children, definition, field, nameOf, position, statements, type PyModule, type PyNode, unwrap } from '../treesitter/PySyntax';
+import type { Site } from '../BackendTypes';
+
+export type Ref = { node: PyNode; scope: Scope };
+type Import = { module: string; member?: string };
+export type Scope = {
+  key: string;
+  module: PyModule;
+  parent?: Scope;
+  imports: Map<string, Import>;
+  locals: Map<string, Ref | null>;
+  args?: Map<string, Ref | null>;
+};
+export type Value = Ref | { external: string } | { module: Scope };
+export const ref = (scope: Scope, node: PyNode): Ref => ({ scope, node });
+export const site = ({ scope, node }: Ref): Site => ({ file: scope.module.file, line: position(node) });
+export const identity = ({ scope, node }: Ref) => `${scope.key}:${node.startIndex}`;
+
+export class PyModules {
+  readonly modules = new Map<string, Scope>();
+
+  constructor(files: PyModule[]) {
+    for (const module of files) {
+      this.modules.set(module.file, this.scope(module, module.tree.rootNode, module.file));
+    }
+  }
+
+  scope(module: PyModule, body: PyNode, key: string, parent?: Scope, args?: Map<string, Ref | null>): Scope {
+    const scope: Scope = { key, module, parent, args, locals: new Map(), imports: new Map() };
+    const bind = (name: string, value: Ref | null) => {
+      if (name) scope.locals.set(name, scope.locals.has(name) || scope.imports.has(name) ? null : value);
+    };
+    const collect = (container: PyNode, conditional = false) => {
+      for (const statement of statements(container)) {
+        const node = definition(statement);
+        if (['function_definition', 'class_definition'].includes(node.type)) {
+          bind(nameOf(node), conditional ? null : ref(scope, node));
+        } else if (node.type === 'expression_statement') {
+          const assign = children(node)[0];
+          if (!['assignment', 'augmented_assignment'].includes(assign?.type)) continue;
+          const left = field(assign, 'left');
+          const right = field(assign, 'right');
+          if (left?.type === 'identifier') bind(left.text, !conditional && right && right.type !== 'assignment' ? ref(scope, right) : null);
+        } else if (/^import_(?:from_)?statement$/.test(node.type)) {
+          const from = field(node, 'module_name');
+          for (const entry of children(node).filter(entry => !from || entry.id !== from.id)) {
+            const name = field(entry, 'name')?.text ?? entry.text;
+            const alias = field(entry, 'alias')?.text ?? (from ? name : name.split('.')[0]);
+            if (conditional || scope.imports.has(alias) || scope.locals.has(alias)) bind(alias, null);
+            else scope.imports.set(alias, from ? { module: from.text, member: name } :
+              { module: field(entry, 'alias') ? name : name.split('.')[0] });
+          }
+        } else {
+          for (const group of children(node)) {
+            if (group.type === 'block') collect(group, true);
+            else for (const block of children(group).filter(child => child.type === 'block')) collect(block, true);
+          }
+        }
+      }
+    };
+    collect(body);
+    return scope;
+  }
+
+  private location(scope: Scope, imported: string): string[] {
+    const relative = /^(\.+)(.*)$/.exec(imported);
+    const suffix = (relative?.[2] ?? imported).replace(/\./g, '/');
+    if (relative) {
+      let base = posix.dirname(scope.module.file);
+      for (let level = 1; level < relative[1].length; level++) base = posix.dirname(base);
+      return [posix.join(base, suffix)];
+    }
+    return [...new Set([suffix, 'src/' + suffix, 'backend/' + suffix, posix.join(dirname(scope.module.file), suffix)])];
+  }
+
+  private moduleAt(path: string) {
+    return this.modules.get(path + '.py') ?? this.modules.get(posix.join(path, '__init__.py'));
+  }
+
+  private imported(scope: Scope, { module, member }: Import, seen: Set<string>): Value | undefined {
+    for (const path of this.location(scope, module)) {
+      const local = this.moduleAt(path);
+      if (local && !member) return { module: local };
+      if (member && local && (local.locals.has(member) || local.imports.has(member))) return this.lookup(local, member, seen);
+      const submodule = member && this.moduleAt(posix.join(path, member));
+      if (submodule) return { module: submodule };
+    }
+    if (!module.startsWith('.')) return { external: member ? `${module}.${member}` : module };
+  }
+
+  importsOf(scope: Scope): Scope[] {
+    const dependencies = new Set<Scope>();
+    for (const { module, member } of scope.imports.values()) {
+      for (const path of this.location(scope, module)) {
+        const base = this.moduleAt(path);
+        const child = member && this.moduleAt(posix.join(path, member));
+        if (base) dependencies.add(base);
+        if (child) dependencies.add(child);
+        if (base || child) break;
+      }
+    }
+    return [...dependencies];
+  }
+
+  private lookup(scope: Scope, name: string, seen: Set<string>): Value | undefined {
+    const key = `${scope.key}/${name}`;
+    if (seen.has(key) || seen.size >= 24) return;
+    const path = new Set(seen).add(key);
+    if (scope.args?.has(name) || scope.locals.has(name)) {
+      const value = scope.args?.has(name) ? scope.args.get(name) : scope.locals.get(name);
+      return value ? this.resolve(value, path) : undefined;
+    }
+    const imported = scope.imports.get(name);
+    if (imported) return this.imported(scope, imported, path);
+    if (scope.parent) return this.lookup(scope.parent, name, path);
+  }
+
+  resolve(value: Ref | undefined, seen = new Set<string>()): Value | undefined {
+    if (!value) return;
+    const { scope } = value;
+    const node = unwrap(value.node);
+    if (!node) return;
+    if (node.type === 'identifier') return this.lookup(scope, node.text, seen);
+    if (node.type === 'attribute') {
+      const object = field(node, 'object');
+      const name = field(node, 'attribute')?.text;
+      if (!object || !name) return;
+      const receiver = this.resolve(ref(scope, object), seen);
+      if (receiver && 'external' in receiver) {
+        const external = receiver.external + '.' + name;
+        const local = this.location(scope, external).map(path => this.moduleAt(path)).find(Boolean);
+        return local ? { module: local } : { external };
+      }
+      if (receiver && 'module' in receiver) {
+        const mod = receiver.module;
+        if (mod.locals.has(name) || mod.imports.has(name)) return this.lookup(mod, name, seen);
+        const child = mod.module.file.endsWith('/__init__.py') && this.moduleAt(posix.join(posix.dirname(mod.module.file), name));
+        if (child) return { module: child };
+      }
+    }
+    return ref(scope, node);
+  }
+
+  local(value: Ref | undefined) {
+    const resolved = this.resolve(value);
+    return resolved && 'node' in resolved ? resolved : undefined;
+  }
+
+  external(value: Ref | undefined) {
+    const resolved = this.resolve(value);
+    return resolved && 'external' in resolved ? resolved.external : undefined;
+  }
+
+  constructorName(value: Ref) {
+    const fn = callee(value.node);
+    return this.external(fn && ref(value.scope, fn));
+  }
+}

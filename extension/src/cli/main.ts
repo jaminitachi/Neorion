@@ -30,6 +30,7 @@ const help = `Usage:
 Query kinds: ${kinds.join(', ')}
 
 Facts:
+  Use wrappers 'GET /api/items' for ordered NestJS and FastAPI handler layers.
   Use facts 'POST /api/items/[id]' for handler operations and request bodies.
   Use facts ItemDialog for state initializers, JSX props, setter calls, and effect dependencies.
 

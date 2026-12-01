@@ -1522,6 +1522,8 @@ export class QueryEngine {
       const answer = backendWrappers(this.index.backend, target, expired);
       result = answer.result;
       ambiguous = !!answer.ambiguous;
+    } else if (this.index.backend?.framework === 'fastapi' && !['search', 'impact'].includes(tool)) {
+      result.partial = `${tool} is not indexed for fastapi projects`;
     } else if (graphKind) {
       const answer = this.graphQuery(args, expired, deadline);
       result = answer.result;

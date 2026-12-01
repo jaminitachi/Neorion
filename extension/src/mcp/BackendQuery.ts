@@ -1,5 +1,5 @@
 import type { BackendIndex } from '../core/frameworks/backend/BackendTypes';
-import { matchPath } from '../core/frameworks/backend/PathMatch';
+import { matchPath, matchStarlettePath } from '../core/frameworks/backend/PathMatch';
 import type { QueryResult, QueryRow } from './Graph';
 
 const row = (text: string, ...files: string[]): QueryRow => ({ text, files });
@@ -9,13 +9,21 @@ export function backendWrappers(index: BackendIndex, target: string, expired: ()
   const request = /^(\w+)\s+(\/.*)$/.exec(target);
   const method = request?.[1].toUpperCase();
   const path = request?.[2] ?? target;
+  const patternQuery = /(?:^|\/):\w+|[{}\[\]]/.test(path);
+  const starlette = index.framework === 'fastapi' && !patternQuery;
+  const alternate = path.length > 1 && (path.endsWith('/') ? path.slice(0, -1) : path + '/');
   const endpoints = [];
+  const redirects = [];
   for (const endpoint of index.endpoints) {
     if (expired()) break;
-    if ((!method || endpoint.method === method || endpoint.method === '*' ||
-        method === 'HEAD' && endpoint.method === 'GET') &&
-        matchPath(endpoint.path, path, false, index.framework === 'nestjs')) endpoints.push(endpoint);
+    if (method && endpoint.method !== method && endpoint.method !== '*' &&
+        !(index.framework === 'nestjs' && method === 'HEAD' && endpoint.method === 'GET')) continue;
+    if (starlette) {
+      if (matchStarlettePath(endpoint.rawPath, path)) endpoints.push(endpoint);
+      else if (alternate && matchStarlettePath(endpoint.rawPath, alternate)) redirects.push(endpoint);
+    } else if (matchPath(endpoint.path, path, false, index.framework === 'nestjs')) endpoints.push(endpoint);
   }
+  if (!endpoints.length) endpoints.push(...redirects);
   const exact = endpoints.filter(endpoint => endpoint.path === path ||
     /[:{}\[\]]/.test(path) && matchPath(path, endpoint.path));
   const matches = method && exact.length ? exact : endpoints;
@@ -28,12 +36,14 @@ export function backendWrappers(index: BackendIndex, target: string, expired: ()
   const notes = [
     row(`# framework: ${index.framework}${index.version.value ? ' ' + index.version.value : ''} (${index.version.basis})`),
     ...index.notes?.map(note => row(note)) ?? [],
+    ...endpoint?.notes?.map(note => row(note)) ?? [],
     ...issues.map(issue => row(`# partial: ${issue.reason} (${issue.file}:${issue.line})`, issue.file))
   ];
   if (!endpoint) return { ambiguous, result: {
     rows: matches.map(match => row(`route ${match.site.file}:${match.site.line} ${label(match.method, match.path)}`, match.site.file)),
     notes, limit: 10
   } satisfies QueryResult };
+  if (redirects.includes(endpoint)) notes.push(row(`# route accepts a trailing-slash redirect to ${alternate}`));
   notes.unshift(row(`# route: ${endpoint.site.file}:${endpoint.site.line} ${label(endpoint.method, endpoint.path)}`, endpoint.site.file));
   const rows = endpoint.chain.map((id, position) => {
     const layer = index.layers[id];
