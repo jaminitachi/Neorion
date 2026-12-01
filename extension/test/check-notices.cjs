@@ -40,7 +40,7 @@ for (const notice of [
   'vis-util 5.0.5'
 ]) bundled.add(notice);
 
-for (const name of ['tree-sitter-python', 'web-tree-sitter']) {
+for (const name of ['tree-sitter-go', 'tree-sitter-python', 'web-tree-sitter']) {
   const { version } = require(path.join(root, 'node_modules', name, 'package.json'));
   assert.deepEqual(fs.readFileSync(path.join(root, '../neorion/dist', name + '.wasm')),
     fs.readFileSync(path.join(root, 'node_modules', name, name + '.wasm')));

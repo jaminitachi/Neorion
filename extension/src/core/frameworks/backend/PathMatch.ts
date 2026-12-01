@@ -42,3 +42,39 @@ export function matchStarlettePath(pattern: string, target: string) {
   }
   return new RegExp(source + escape(pattern.slice(cursor)) + '$').test(target);
 }
+
+// Gin distinguishes a trailing slash from an empty relative path. A catch-all
+// includes the separator before the remainder, including an empty remainder.
+export function matchGinPath(pattern: string, target: string) {
+  const expected = pattern.slice(1).split('/');
+  const actual = target.slice(1).split('/');
+  function match(i: number, j: number): boolean {
+    if (i === expected.length) return j === actual.length;
+    const segment = expected[i];
+    if (segment === '<?>') {
+      for (let k = j; k <= actual.length; k++) {
+        if (match(i + 1, k)) return true;
+      }
+      return false;
+    }
+    if (j >= actual.length) return false;
+    if (segment.startsWith('*')) return i === expected.length - 1;
+    const colon = segment.indexOf(':');
+    if (colon === -1 ? segment !== actual[j] :
+      !actual[j].startsWith(segment.slice(0, colon)) || actual[j].length <= colon) return false;
+    return match(i + 1, j + 1);
+  }
+  return target.startsWith('/') && match(0, 0);
+}
+
+export function compareGinPaths(left: string, right: string) {
+  const rank = (segment: string) => segment === '<?>' ? -2 : segment.startsWith('*') ? -1 :
+    segment.includes(':') ? segment.indexOf(':') : Number.MAX_SAFE_INTEGER;
+  const a = left.split('/');
+  const b = right.split('/');
+  for (let i = 0; i < Math.min(a.length, b.length); i++) {
+    const difference = rank(b[i]) - rank(a[i]);
+    if (difference) return difference;
+  }
+  return b.length - a.length;
+}

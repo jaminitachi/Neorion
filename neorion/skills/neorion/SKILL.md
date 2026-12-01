@@ -6,7 +6,7 @@ allowed-tools: mcp__plugin_neorion_neorion__neorion_query, mcp__neorion__neorion
 Call `neorion_query` with `kind` and the arguments for that query.
 - `who_renders` with a component name: which pages and routes render it.
 - `wrappers` with a route such as `/settings` lists layouts and providers on the page’s wrapper chain, including third-party wrappers by default. Use `includeExternal: false` in MCP or `--no-external` in the CLI to hide third-party non-provider wrappers.
-- For NestJS, use `wrappers 'GET /api/items'` for the endpoint’s ordered middleware, guards, interceptors and pipes. For FastAPI, the same command shows middleware and dependencies. The partial footer identifies unresolved registrations.
+- For NestJS, use `wrappers 'GET /api/items'` for the endpoint’s ordered middleware, guards, interceptors and pipes. For FastAPI, the same command shows middleware and dependencies. For Gin, it shows engine, group and route middleware. The partial footer identifies unresolved registrations.
 - `api_consumers` lists caller files and lines for an API route, server action, or tRPC procedure. Pass a route URL, an action name like `signOut`, or a dotted procedure path like `post.create`. Use `path#Name` to disambiguate.
 - `rename_impact` with a symbol: which files must change if it is renamed.
 - `search` with a name or path: where it is defined or used.

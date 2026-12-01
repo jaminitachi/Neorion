@@ -33,7 +33,7 @@ function analyzeGraph(projectPath: string, options: GenerateOptions): CodebaseGr
     const pkg = fs.existsSync(packageJsonPath) ? JSON.parse(fs.readFileSync(packageJsonPath, 'utf-8')) : undefined;
     const framework = projectRouterFramework(projectPath, pkg);
     const backend = framework ? undefined : projectBackendFramework(projectPath, pkg);
-    if (backend === 'fastapi') return analyzeBackendOnly(projectPath, backend, options);
+    if (backend === 'fastapi' || backend === 'gin') return analyzeBackendOnly(projectPath, backend, options);
     const routerDirectory = (name: string) => {
         const root = path.join(projectPath, name);
         return fs.existsSync(root) ? root : path.join(projectPath, 'src', name);
@@ -135,7 +135,7 @@ function analyzeGraph(projectPath: string, options: GenerateOptions): CodebaseGr
     };
 }
 
-async function analyzeBackendOnly(root: string, framework: 'fastapi', options: GenerateOptions): Promise<CodebaseGraph> {
+async function analyzeBackendOnly(root: string, framework: 'fastapi' | 'gin', options: GenerateOptions): Promise<CodebaseGraph> {
     const snapshot = options.markdown ? projectSnapshot(root, framework) : undefined;
     const { backend, files } = await (require('./backend.cjs') as typeof import('../cli/backend')).analyze(root, framework);
     const index = options.markdown || options.index ? emptyQueryIndex() : undefined;

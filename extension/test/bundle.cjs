@@ -21,7 +21,7 @@ async function main() {
   const cliOnly = process.argv.includes('--cli');
   const builds = cliOnly ? cliBuilds : [...extensionBuilds, ...cliBuilds];
   const results = await Promise.all(builds.map(entry => build(entry)));
-  const wasm = ['web-tree-sitter', 'tree-sitter-python'];
+  const wasm = ['web-tree-sitter', 'tree-sitter-python', 'tree-sitter-go'];
   for (const name of wasm) fs.copyFileSync(`node_modules/${name}/${name}.wasm`, `../neorion/dist/${name}.wasm`);
   if (!cliOnly) {
     for (const file of ['graph.cjs', 'graph.cjs.LEGAL.txt', 'backend.cjs', 'backend.cjs.LEGAL.txt', ...wasm.map(name => name + '.wasm')].filter(file => fs.existsSync('../neorion/dist/' + file))) fs.copyFileSync('../neorion/dist/' + file, 'out/' + file);

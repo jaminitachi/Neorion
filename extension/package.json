@@ -84,6 +84,7 @@
     "minimatch": "9.0.9",
     "picomatch": "4.0.7",
     "semver": "^7.8.6",
+    "tree-sitter-go": "0.25.0",
     "tree-sitter-python": "0.25.0",
     "ts-morph": "21.0.1",
     "typescript": "^5.9.3",

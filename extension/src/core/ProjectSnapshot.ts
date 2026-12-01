@@ -26,6 +26,7 @@ export function projectSnapshot(root: string, backend?: import('./frameworks/Bac
             if (entry.isDirectory()) {
                 visit(file + '/');
             } else if (inputs.test(file) || entry.name === 'pnpm-workspace.yaml' ||
+                backend === 'gin' && /(?:\.go|\bgo\.(?:mod|sum))$/.test(file) ||
                 backend === 'fastapi' && /(?:\.pyi?|\.toml|\.cfg|\.lock|Pipfile)$/.test(file)) {
                 const info = statSync(join(root, file), { throwIfNoEntry: false });
                 if (info?.isFile()) hash.update(JSON.stringify([file, info.size, info.mtimeMs, info.ctimeMs]));
@@ -38,7 +39,7 @@ export function projectSnapshot(root: string, backend?: import('./frameworks/Bac
 
 export function backendDependencySnapshot(root: string, framework?: import('./frameworks/BackendProbe').BackendFramework) {
     const hash = createHash('sha256');
-    for (const file of framework === 'fastapi' ? pythonManifests(root) : ['package-lock.json', 'npm-shrinkwrap.json', 'pnpm-lock.yaml', 'yarn.lock', 'node_modules/@nestjs/core/package.json']) {
+    for (const file of framework === 'fastapi' ? pythonManifests(root) : framework === 'gin' ? ['go.mod', 'go.sum'] : ['package-lock.json', 'npm-shrinkwrap.json', 'pnpm-lock.yaml', 'yarn.lock', 'node_modules/@nestjs/core/package.json']) {
         try {
             hash.update(file).update(readFileSync(join(root, file)));
         } catch (error) {
