@@ -3,7 +3,6 @@
 # framework: fastapi 0.79.1 (manifest-range)
 # not shown: framework built-in middleware and exception handlers
 # assumes default settings.prefix="/api" (service/main.py:8; env may override)
-# partial: dependencies spread unresolved (service/endpoints.py:31)
 # partial: dependency factory not resolved (service/endpoints.py:32)
 1 service/main.py:26 middleware LastMiddleware(enabled=True) [app; add_middleware; def service/main.py:12]
 2 service/main.py:25 middleware FirstMiddleware [app; add_middleware; def service/main.py:11]

@@ -1,5 +1,5 @@
 import {
-  All, applyDecorators, Controller, Get, Module, Param, Post, RequestMethod,
+  All, applyDecorators, Body, Controller, createParamDecorator, Get, Headers, Module, Param, Post, Query, Req, RequestMethod,
   UseGuards, UseInterceptors, UsePipes
 } from '@nestjs/common';
 import { APP_GUARD, APP_INTERCEPTOR, APP_PIPE, NestFactory } from '@nestjs/core';
@@ -28,6 +28,9 @@ function mounted() {}
 function decorate() { return applyDecorators(UseGuards(FirstGuard), UseInterceptors(MethodInterceptor)); }
 function opaque() { return () => {}; }
 
+const Custom = createParamDecorator(() => undefined);
+class QueryPipe {}
+
 @Controller('records')
 @UseGuards(ClassGuard)
 @UseInterceptors(ClassInterceptor)
@@ -51,6 +54,27 @@ class Records {
 
   @All('wild/example')
   wildcard() {}
+
+  @Get('request')
+  @UsePipes(MethodPipe)
+  request(@Req() request: unknown) {}
+
+  @Get('headers')
+  headers(@Headers('x-key') key: string) {}
+
+  @Post('body')
+  @UsePipes(MethodPipe)
+  body(@Body(InputPipe) input: unknown) {}
+
+  @Get('custom')
+  custom(@Custom('key', InputPipe) value: string) {}
+
+  @Post('mixed')
+  @UsePipes(MethodPipe)
+  mixed(@Req() request: unknown, @Body(InputPipe) input: unknown, @Query('key', QueryPipe) key: string) {}
+
+  @Get('unknown-parameter')
+  unknownParameter(@opaque() value: unknown) {}
 }
 
 @Controller('detached')

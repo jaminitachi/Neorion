@@ -1,0 +1,21 @@
+# wrappers POST /api/records/body : 15 layers, 1 files (index <timestamp>, fresh)
+# route: main.ts:65 POST /api/records/body
+# framework: nestjs 7.6.18 (lockfile)
+# not shown: Nest default body parsers
+1 main.ts:115 middleware cors [app; app option cors: true]
+2 main.ts:117 middleware startup [app; app.use; def main.ts:26]
+3 main.ts:119 middleware cors({origin: '*'}) [app; enableCors]
+4 main.ts:106 middleware ControllerMiddleware [module; forRoutes Records at main.ts:106; prefix "api" at main.ts:120; def main.ts:23]
+5 main.ts:98 guard ProviderGuard [module; APP_GUARD; def main.ts:7]
+6 main.ts:121 guard StartupGuard(new) [app; useGlobalGuards; def main.ts:8]
+7 main.ts:35 guard ClassGuard [controller; @UseGuards; def main.ts:9]
+8 main.ts:99 interceptor ProviderInterceptor [module; APP_INTERCEPTOR; def main.ts:12]
+9 main.ts:122 interceptor StartupInterceptor(new) [app; useGlobalInterceptors; def main.ts:13]
+10 main.ts:36 interceptor ClassInterceptor [controller; @UseInterceptors; def main.ts:14]
+11 main.ts:100 pipe ProviderPipe [module; APP_PIPE; def main.ts:16]
+12 main.ts:123 pipe StartupPipe(new) [app; useGlobalPipes; def main.ts:17]
+13 main.ts:37 pipe ClassPipe [controller; @UsePipes; def main.ts:18]
+14 main.ts:66 pipe MethodPipe [method; @UsePipes; def main.ts:19]
+15 main.ts:67 pipe InputPipe [param; @Body input; def main.ts:20]
+handler main.ts:67 Records.body
+# complete: indexed backend chains

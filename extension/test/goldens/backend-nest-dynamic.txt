@@ -2,6 +2,6 @@
 # framework: nestjs 11.1.18 (lockfile)
 # not shown: Nest default body parsers
 # partial: semantics not verified for @nestjs/core 11 (package.json:1)
-# partial: prefix unresolved (main.ts:96)
-# partial: application registration after listen/init: use (main.ts:101)
+# partial: prefix unresolved (main.ts:120)
+# partial: application registration after listen/init: use (main.ts:125)
 # partial: target unresolved
