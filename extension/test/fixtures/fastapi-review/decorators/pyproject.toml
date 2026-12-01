@@ -1,0 +1,3 @@
+[project]
+name = "fx1_decorator"
+dependencies = ["fastapi==0.79.1"]

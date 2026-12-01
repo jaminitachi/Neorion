@@ -1,0 +1,7 @@
+# wrappers GET /registered : 1 layers, 1 files (index <timestamp>, fresh)
+# route: main.py:64 GET /registered
+# framework: fastapi 0.79.1 (manifest-range)
+# not shown: ServerErrorMiddleware, ExceptionMiddleware, AsyncExitStackMiddleware (FastAPI), exception handlers
+1 main.py:65 dependency nested_yield [param; via registered.value; def main.py:59]
+handler main.py:65 registered
+# complete: indexed backend chains

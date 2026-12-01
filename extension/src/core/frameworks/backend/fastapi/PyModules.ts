@@ -104,6 +104,19 @@ export class PyModules {
     if (!module.startsWith('.')) return { external: member ? `${module}.${member}` : module };
   }
 
+  launchTarget(scope: Scope, target: string): Ref | undefined {
+    const match = /^([\w.]+):(\w+)$/.exec(target);
+    if (!match) return;
+    const module = this.location(scope, match[1]).map(path => this.moduleAt(path)).find(Boolean);
+    if (!module) return;
+    // Use the identifier at its binding site so repeated assignments remain visible to registration.
+    for (const statement of statements(module.module.tree.rootNode).reverse()) {
+      if (statement.type !== 'expression_statement') continue;
+      const left = field(children(statement)[0], 'left');
+      if (left?.type === 'identifier' && left.text === match[2]) return ref(module, left);
+    }
+  }
+
   importsOf(scope: Scope): Scope[] {
     const dependencies = new Set<Scope>();
     for (const { module, member, load } of scope.imports.values()) {

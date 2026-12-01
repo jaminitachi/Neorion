@@ -193,6 +193,7 @@ export class Depends {
       return;
     }
 
+    // FastAPI 0.79 extends the shared list in place when inherited scopes are nonempty.
     const scopes = inherited.length ? inherited : [];
     const scopeList = keyword(node, 'scopes');
     if (scopeList) {
@@ -279,7 +280,8 @@ export class Depends {
     }
     this.cache.add(cacheKey);
     const definition = def && site(def);
-    const yields = !!fn && statements(fn.node).some(statement => [...descendants(statement)].some(node => node.type === 'yield'));
+    const body = fn && field(fn.node, 'body');
+    const yields = !!body && [...descendants(body)].some(node => node.type === 'yield');
     const trail = via.length <= 3 ? via : [...via.slice(0, 1), '…', ...via.slice(-2)];
     const flags: NonNullable<BackendLayer['flags']> = [...yields ? ['yield'] as const : [], ...possible ? ['possible'] as const : []];
     this.layers.push({

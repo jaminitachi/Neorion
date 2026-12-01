@@ -12,11 +12,12 @@ const ignored = new Set(['node_modules', 'vendor', 'venv', '__pycache__', 'site-
 const appConstructor = /^(?:fastapi\.(?:applications\.)?FastAPI|starlette\.(?:applications\.)?Starlette)$/;
 const routerConstructor = /^fastapi\.(?:routing\.)?APIRouter$/;
 const httpMethods = ['get', 'post', 'put', 'patch', 'delete', 'options', 'head', 'trace'];
+const routeOperations = new Set([...httpMethods, 'api_route', 'add_api_route', 'route', 'add_route']);
 const inert = new Set(['add_event_handler', 'add_exception_handler', 'exception_handler', 'on_event', 'websocket', 'websocket_route', 'add_api_websocket_route', 'add_websocket_route']);
 
 type Route = {
   path: string; methods: string[]; handler: Ref; binding: Ref; dependencies: Dependency[];
-  conditional: boolean; inject: boolean; issues: BackendIssue[]; notes: string[];
+  conditional: boolean; inject: boolean; opaqueHandler: boolean; issues: BackendIssue[]; notes: string[];
 };
 type Router = {
   app: boolean; starlette: boolean; binding: Ref; prefix: string; dependencies: Dependency[];
@@ -56,7 +57,15 @@ class Registration {
   private readonly visited = new Set<Scope>();
   private readonly activeFactories = new Set<string>();
 
-  constructor(private readonly modules: PyModules) {}
+  private readonly bindings = new Map<Scope, Map<string, Router | undefined>>();
+  private readonly wrappers = new Map<Router, BackendIssue[]>();
+  private readonly wrappedCalls = new Map<string, Router>();
+  private readonly wrappedBindings = new Map<Scope, Map<string, Router>>();
+  private readonly launches: Ref[] = [];
+  private readonly registrationFiles = new Map<Router, Set<string>>();
+  private readonly routeDecorators = new Set<string>();
+
+  constructor(private readonly modules: PyModules, private readonly root: string) {}
 
   private value(value: Ref | undefined) {
     return this.modules.local(value);
@@ -76,18 +85,46 @@ class Registration {
     });
   }
 
-  private settingsProperty(value: Ref, name: string) {
+  private settingsProperty(value: Ref, name: string, issues?: BackendIssue[]) {
     const object = field(value.node, 'object');
     const receiver = this.value(object && ref(value.scope, object));
     if (receiver?.node.type !== 'call') return;
     const fn = callee(receiver.node);
     const target = this.value(fn && ref(receiver.scope, fn));
-    if (target?.node.type === 'class_definition' && this.settingsClass(target)) return classMember(this.modules, target, name);
+    if (target?.node.type === 'class_definition' && this.settingsClass(target)) {
+      return this.settingsMember(target, receiver, name, issues);
+    }
     if (target?.node.type === 'function_definition') {
       const annotation = field(target.node, 'return_type');
       const cls = this.value(annotation && ref(target.scope, annotation));
-      if (cls?.node.type === 'class_definition' && this.settingsClass(cls)) return classMember(this.modules, cls, name);
+      if (cls?.node.type === 'class_definition' && this.settingsClass(cls)) return this.settingsMember(cls, receiver, name, issues);
     }
+  }
+
+  private settingsMember(cls: Ref, receiver: Ref, name: string, issues?: BackendIssue[]) {
+    if (issues) {
+      const config = classMember(this.modules, cls, 'Config');
+      const envFile = config?.node.type === 'class_definition' && classMember(this.modules, config, 'env_file');
+      const modelConfig = classMember(this.modules, cls, 'model_config');
+      const envEntry = modelConfig?.node.type === 'dictionary' &&
+        children(modelConfig.node).find(entry => stringLiteral(field(entry, 'key')) === 'env_file');
+      const configured = keyword(receiver.node, '_env_file') ??
+        (modelConfig && keyword(modelConfig.node, 'env_file')) ??
+        (envEntry ? field(envEntry, 'value') : undefined) ?? (envFile || undefined)?.node;
+      const files = configured?.type === 'tuple' || configured?.type === 'list' ? children(configured) :
+        configured && configured.type !== 'none' ? [configured] : [];
+      if (statSync(join(this.root, '.env'), { throwIfNoEntry: false })?.isFile()) {
+        issues.push({ file: '.env', line: 1, reason: 'settings prefix may be overridden by env file' });
+      }
+      for (const file of files) {
+        const path = stringLiteral(file);
+        if (!path) this.issue(issues, 'settings env_file unresolved', ref(cls.scope, file));
+        else if (path !== '.env' || !issues.some(issue => issue.file === '.env')) {
+          issues.push({ file: path, line: 1, reason: 'settings prefix may be overridden by env file' });
+        }
+      }
+    }
+    return classMember(this.modules, cls, name);
   }
 
   private path(value: Ref | undefined, issues: BackendIssue[], notes: string[], kind: string) {
@@ -96,7 +133,7 @@ class Registration {
     const literal = stringLiteral(resolved?.node);
     if (literal !== undefined && !literal.includes('\\')) return literal;
     if (resolved?.node.type === 'attribute') {
-      const member = this.settingsProperty(resolved, field(resolved.node, 'attribute')?.text ?? '');
+      const member = this.settingsProperty(resolved, field(resolved.node, 'attribute')?.text ?? '', issues);
       const fallback = stringLiteral(member?.node);
       if (member && fallback !== undefined && !fallback.includes('\\')) {
         const at = site(member);
@@ -166,6 +203,10 @@ class Registration {
   }
 
   private router(value: Ref | undefined): Router | undefined {
+    if (value?.node.type === 'identifier') {
+      const bindings = this.bindings.get(value.scope);
+      if (bindings?.has(value.node.text)) return bindings.get(value.node.text);
+    }
     const resolved = this.value(value);
     if (resolved?.node.type !== 'call') return;
     const key = identity(resolved);
@@ -185,11 +226,18 @@ class Registration {
           !['function_definition', 'decorated_definition', 'class_definition'].includes(statement.type))) return;
       this.activeFactories.add(factory);
       try {
-        const result = this.router(ref(local, returned));
-        if (result) {
-          this.routers.set(key, result);
+        const returnedValue = ref(local, returned);
+        const bodyNode = field(target.node, 'body') ?? target.node;
+        const result = this.router(returnedValue);
+        if (result || body.some(statement => children(statement)[0]?.type === 'assignment')) {
+          if (result) this.routers.set(key, result);
           for (const dependency of this.modules.importsOf(local)) this.module(dependency);
-          this.scan(local, field(target.node, 'body') ?? target.node, false);
+          this.scan(local, bodyNode, false);
+          const wrapped = this.wrapped(returnedValue);
+          if (wrapped) this.wrappedCalls.set(key, wrapped);
+          const app = wrapped ?? this.router(returnedValue);
+          if (app) this.routers.set(key, app);
+          return app;
         }
         return result;
       } finally {
@@ -210,9 +258,17 @@ class Registration {
     return router;
   }
 
-  private register(router: Router, binding: Ref, operation: string, conditional: boolean, handler?: Ref) {
+  private register(router: Router, binding: Ref, operation: string, conditional: boolean, handler?: Ref, decorators?: PyNode[]) {
     const { node, scope } = binding;
     const registrationIssues: BackendIssue[] = [];
+    if (routeOperations.has(operation) || ['include_router', 'add_middleware', 'middleware'].includes(operation)) {
+      const files = this.registrationFiles.get(router) ?? new Set<string>();
+      if (!files.has(scope.module.file) && files.size === 1) {
+        this.issue(router.issues, 'registration order across modules unresolved', binding);
+      }
+      files.add(scope.module.file);
+      this.registrationFiles.set(router, files);
+    }
     if (conditional) this.issue(registrationIssues, 'conditional registration', binding);
     if (operation === 'include_router') {
       const receiver = positional(node) ?? keyword(node, 'router');
@@ -245,6 +301,7 @@ class Registration {
     }
     if (operation === 'middleware' && handler) {
       const mode = stringLiteral(positional(node) ?? keyword(node, 'middleware_type'));
+      if (decorators?.length) this.issue(router.issues, 'middleware decorator unresolved', ref(handler.scope, decorators[0]));
       if (mode !== 'http') this.issue(router.issues, 'middleware type unresolved', binding);
       else router.middleware.unshift({ ...site(binding), kind: 'middleware', name: nameOf(handler.node), scope: 'app',
         via: ['middleware("http"); BaseHTTPMiddleware'], def: [site(handler).file, site(handler).line],
@@ -252,7 +309,7 @@ class Registration {
       return;
     }
     if (inert.has(operation)) return;
-    if (![...httpMethods, 'api_route', 'add_api_route', 'route', 'add_route'].includes(operation)) {
+    if (!routeOperations.has(operation)) {
       this.issue(router.issues, `unrecognized app call ${callee(node)?.text ?? operation}`, binding);
       return;
     }
@@ -263,6 +320,13 @@ class Registration {
       return;
     }
     const issues = registrationIssues;
+    const unknownDecorators = decorators ?? children(handler.node.parent ?? undefined)
+      .filter(node => node.type === 'decorator' && !this.routeDecorators.has(identity(ref(handler.scope, node))));
+    for (const decorator of unknownDecorators) {
+      const expression = children(decorator)[0];
+      const name = (callee(expression) ?? expression)?.text.replace(/\s+/g, ' ') ?? decorator.text;
+      this.issue(issues, `endpoint decorator ${name} not resolved`, ref(handler.scope, decorator));
+    }
     const notes: string[] = [];
     if (argumentsOf(node).some(arg => arg.type.endsWith('_splat'))) this.issue(issues, 'route arguments unresolved', binding);
     const path = positional(node) ?? keyword(node, 'path');
@@ -276,7 +340,7 @@ class Registration {
     const inject = !router.starlette && !['route', 'add_route'].includes(operation);
     if (!inject && methods.includes('GET') && !methods.includes('HEAD')) methods.push('HEAD');
     router.routes.push({ path: router.prefix + raw, methods: methods.map(method => method ?? '*'), handler, binding,
-      dependencies: inject ? [...router.dependencies, ...this.dependencies(binding, 'route', issues)] : [], inject, conditional, issues, notes });
+      dependencies: inject ? [...router.dependencies, ...this.dependencies(binding, 'route', issues)] : [], inject, opaqueHandler: !!unknownDecorators.length, conditional, issues, notes });
   }
 
   private mutation(binding: Ref, target: PyNode | undefined) {
@@ -288,44 +352,130 @@ class Registration {
     }
   }
 
-  private scan(scope: Scope, container: PyNode, conditional: boolean) {
+  private scan(scope: Scope, container: PyNode, conditional: boolean, main = false) {
     for (const entry of statements(container)) {
       if (entry.type === 'decorated_definition') {
         const handler = definition(entry);
+        const unknown: PyNode[] = [];
         for (const decorator of children(entry).filter(node => node.type === 'decorator').reverse()) {
           const node = children(decorator)[0];
-          if (node?.type === 'call') this.operation(ref(scope, node), conditional, ref(scope, handler));
+          const call = node?.type === 'call' && ref(scope, node);
+          if (call && this.operation(call, conditional, ref(scope, handler), unknown)) {
+            this.routeDecorators.add(identity(ref(scope, decorator)));
+          } else unknown.push(decorator);
         }
       } else if (entry.type === 'expression_statement') {
         const node = children(entry)[0];
         if (node && ['assignment', 'augmented_assignment'].includes(node.type)) {
-          this.mutation(ref(scope, node), field(node, 'left'));
+          const left = field(node, 'left');
+          this.mutation(ref(scope, node), left);
           const value = field(node, 'right');
-          if (value?.type === 'call' && !conditional) this.router(ref(scope, value));
-        } else if (node?.type === 'call') this.operation(ref(scope, node), conditional);
+          if (value && node.type === 'assignment') this.assignment(scope, left, value, conditional);
+        } else if (node?.type === 'call') {
+          const binding = ref(scope, node);
+          if (main && this.modules.constructorName(binding) === 'uvicorn.run') this.launches.push(binding);
+          else this.operation(binding, conditional);
+        }
       } else if (!['function_definition', 'class_definition'].includes(entry.type)) {
+        const mainGuard = entry.type === 'if_statement' &&
+          /^(?:__name__\s*==\s*['"]__main__['"]|['"]__main__['"]\s*==\s*__name__)$/.test(field(entry, 'condition')?.text ?? '');
+        const primary = field(entry, 'consequence');
         for (const child of children(entry)) {
-          if (child.type === 'block') this.scan(scope, child, true);
+          if (child.type === 'block') this.scan(scope, child, true, mainGuard && child.id === primary?.id);
           else for (const block of children(child).filter(node => node.type === 'block')) this.scan(scope, block, true);
         }
       }
     }
   }
 
-  private operation(binding: Ref, conditional: boolean, handler?: Ref) {
+  private appArguments(binding: Ref) {
+    return argumentsOf(binding.node).flatMap(arg => {
+      const value = arg.type === 'keyword_argument' ? field(arg, 'value') : arg;
+      const target = value && (this.wrapped(ref(binding.scope, value)) ?? this.router(ref(binding.scope, value)));
+      return target ? [target] : [];
+    });
+  }
+
+  private wrapped(value: Ref) {
+    const bound = value.node.type === 'identifier' && this.wrappedBindings.get(value.scope)?.get(value.node.text);
+    if (bound) return bound;
+    const object = field(value.node, 'object');
+    const receiver = object && this.modules.resolve(ref(value.scope, object));
+    if (receiver && 'module' in receiver) {
+      const wrapped = this.wrappedBindings.get(receiver.module)?.get(field(value.node, 'attribute')?.text ?? '');
+      if (wrapped) return wrapped;
+    }
+    const resolved = this.value(value);
+    if (resolved) return this.wrappedCalls.get(identity(resolved));
+  }
+
+  private assignment(scope: Scope, left: PyNode | undefined, value: PyNode, conditional: boolean) {
+    const binding = ref(scope, value);
+    const router = conditional ? undefined : this.router(binding);
+    const targets = value.type === 'call' ? this.appArguments(binding) : [];
+    const apps = [...new Set(targets.filter(target => target.app))];
+    for (const target of targets) {
+      if (!target.app) this.issue(target.issues, 'router passed to an unresolved call', binding);
+    }
+    for (const target of apps) {
+      const issues = this.wrappers.get(target) ?? [];
+      this.issue(issues, `ASGI wrapper ${callee(value)?.text ?? value.text} not resolved`, binding);
+      this.wrappers.set(target, issues);
+    }
+    if (left?.type !== 'identifier' || conditional) return;
+    if (!this.bindings.has(scope)) this.bindings.set(scope, new Map());
+    if (!this.wrappedBindings.has(scope)) this.wrappedBindings.set(scope, new Map());
+    const wrapped = apps.length === 1 ? apps[0] : this.wrapped(binding);
+    this.bindings.get(scope)?.set(left.text, wrapped ? undefined : router);
+    if (wrapped) {
+      this.wrappedBindings.get(scope)?.set(left.text, wrapped);
+      if (value.type === 'call') this.wrappedCalls.set(identity(binding), wrapped);
+    }
+    else this.wrappedBindings.get(scope)?.delete(left.text);
+  }
+
+  private operation(binding: Ref, conditional: boolean, handler?: Ref, decorators?: PyNode[]) {
+    if (!handler && this.modules.constructorName(binding) === 'uvicorn.run') {
+      if (!conditional) this.launches.push(binding);
+      return false;
+    }
     const fn = callee(binding.node);
     const receiver = field(fn, 'object');
     const method = field(fn, 'attribute')?.text;
     const router = this.router(receiver && ref(binding.scope, receiver));
-    if (router && method) this.register(router, binding, method, conditional, handler);
-    else if (!handler) {
-      this.mutation(binding, receiver);
-      for (const arg of argumentsOf(binding.node)) {
-        const value = arg.type === 'keyword_argument' ? field(arg, 'value') : arg;
-        const target = value && this.router(ref(binding.scope, value));
-        if (target) this.issue(target.issues, 'router passed to an unresolved call', binding);
-      }
+    if (router && method) {
+      this.register(router, binding, method, conditional, handler, decorators);
+      return routeOperations.has(method) || method === 'middleware' || inert.has(method);
     }
+    if (!handler) {
+      this.mutation(binding, receiver);
+      for (const target of this.appArguments(binding)) this.issue(target.issues, 'router passed to an unresolved call', binding);
+    }
+    return false;
+  }
+
+  applications() {
+    const apps = [...new Set(this.routers.values())].filter(router => router.app);
+    const selected = this.launches.map(binding => {
+      const node = positional(binding.node) ?? keyword(binding.node, 'app');
+      if (!node) return;
+      const literal = stringLiteral(node);
+      const target = literal === undefined ? ref(binding.scope, node) : this.modules.launchTarget(binding.scope, literal);
+      if (!target) return;
+      const wrapped = this.wrapped(target);
+      const app = wrapped ?? this.router(target);
+      return app?.app ? app : undefined;
+    });
+    const first = selected[0];
+    if (first && selected.every(app => app === first)) {
+      first.issues.push(...this.wrappers.get(first) ?? []);
+      return [first];
+    }
+    for (const app of apps) {
+      app.issues.push(...this.wrappers.get(app) ?? []);
+      for (const launch of this.launches) this.issue(app.issues, 'uvicorn target unresolved or conflicting', launch);
+    }
+    return apps;
   }
 
   module(scope: Scope) {
@@ -360,9 +510,9 @@ export async function analyzeFastApi(root: string) {
       }
     }
     const modules = new PyModules(parsed);
-    const registration = new Registration(modules);
+    const registration = new Registration(modules, root);
     for (const module of modules.modules.values()) registration.module(module);
-    const apps = [...new Set(registration.routers.values())].filter(router => router.app);
+    const apps = registration.applications();
     const layerIds = new Map<string, number>();
     const intern = (layer: BackendLayer) => {
       const key = JSON.stringify(layer);
@@ -388,7 +538,7 @@ export async function analyzeFastApi(root: string) {
         for (const dependency of route.dependencies) {
           depends.solve(dependency, [`${dependency.scope} dependencies`], [], new Set());
         }
-        if (route.inject) depends.signature(route.handler, [], [], new Set());
+        if (route.inject && !route.opaqueHandler) depends.signature(route.handler, [], [], new Set());
         for (const note of depends.notes.values()) notes.add(note);
         const chain = [...app.middleware, ...depends.layers].map(intern);
         for (const method of route.methods) {

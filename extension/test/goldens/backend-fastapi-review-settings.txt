@@ -1,0 +1,7 @@
+# wrappers GET /api/ping : 0 layers, 1 files (index <timestamp>, fresh)
+# route: main.py:15 GET /api/ping
+# framework: fastapi 0.79.1 (manifest-range)
+# not shown: ServerErrorMiddleware, ExceptionMiddleware, AsyncExitStackMiddleware (FastAPI), exception handlers
+# assumes default settings.api_prefix="/api" (main.py:7; env may override)
+handler main.py:16 ping
+# partial: settings prefix may be overridden by env file (.env:1)
