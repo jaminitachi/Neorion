@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { readdirSync, realpathSync, statSync } from 'node:fs';
+import { readFileSync, readdirSync, realpathSync, statSync } from 'node:fs';
 import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 
 import { workspaceDirectories } from './FindProject';
@@ -9,7 +9,7 @@ const inputs = /\.(?:[cm]?[jt]sx?|json|mdx?|png|jpe?g|gif|txt|xml)$/i;
 
 // Include candidate inputs even when TypeScript excludes them. This detects
 // additions before the next graph build has resolved the tsconfig and imports.
-export function projectSnapshot(root: string) {
+export function projectSnapshot(root: string, backend?: import('./frameworks/BackendProbe').BackendFramework) {
     const hash = createHash('sha256');
     function visit(relative: string) {
         let entries;
@@ -20,7 +20,7 @@ export function projectSnapshot(root: string) {
             return;
         }
         for (const entry of entries.sort((a, b) => a.name.localeCompare(b.name))) {
-            if (ignored.has(entry.name)) continue;
+            if (ignored.has(entry.name) || backend && ['.venv', 'venv', '__pycache__'].includes(entry.name)) continue;
             const file = relative + entry.name;
             if (entry.isDirectory()) {
                 visit(file + '/');
@@ -31,6 +31,18 @@ export function projectSnapshot(root: string) {
         }
     }
     visit('');
+    return hash.digest('hex');
+}
+
+export function backendDependencySnapshot(root: string) {
+    const hash = createHash('sha256');
+    for (const file of ['package-lock.json', 'npm-shrinkwrap.json', 'pnpm-lock.yaml', 'yarn.lock', 'node_modules/@nestjs/core/package.json']) {
+        try {
+            hash.update(file).update(readFileSync(join(root, file)));
+        } catch (error) {
+            if (!['ENOENT', 'ENOTDIR'].includes((error as NodeJS.ErrnoException).code ?? '')) throw error;
+        }
+    }
     return hash.digest('hex');
 }
 
