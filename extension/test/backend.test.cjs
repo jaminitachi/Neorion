@@ -196,7 +196,7 @@ test('Nest metadata-only decorators add no layer and stay complete', t => {
   for (const [target, decorator] of [['GET /items/sneaky', 'Sneaky'], ['GET /items/direct', 'SetMetadata'],
     ['GET /items/intercepted', 'Intercepted'], ['GET /items/keyed', 'Keyed'],
     // applyDecorators around a route-method decorator can rewrite the route: not modeled.
-    ['GET /items/reported', 'Alias'], ['GET /items/routed', 'Routed']]) {
+    ['GET /items/reported', 'Alias'], ['GET /items/routed', 'Routed'], ['GET /zone/x', 'Area']]) {
     const output = query(target);
     assert.match(output, new RegExp(`^# partial: custom decorator ${decorator} not resolved \\(main\\.ts:\\d+\\)$`, 'm'), target);
     assert.doesNotMatch(output, /^# complete:/m, target);
@@ -597,6 +597,42 @@ test('FastAPI ignores an ancestor lock pin outside the project manifest constrai
   fs.writeFileSync(path.join(repo, 'backend/requirements.txt'), 'fastapi-users>=13\nfastapi\n');
   fs.writeFileSync(manifest, original);
   assert.match(query('GET /api/me'), /^# framework: fastapi 0\.79\.1 \(lockfile\)$/m);
+});
+
+test('FastAPI marks a decorated dependency factory partial', t => {
+  const { repo, query } = monorepoProject(t);
+  // lru_cache returns the same callable for both calls: FastAPI runs it once, not twice.
+  fs.writeFileSync(path.join(repo, 'backend/app/main.py'), `from functools import lru_cache
+from fastapi import APIRouter, Depends, FastAPI
+
+@lru_cache(maxsize=None)
+def require_role(role):
+    def check_role():
+        return role
+    return check_role
+
+def plain_role(role):
+    def check_plain():
+        return role
+    return check_plain
+
+router = APIRouter(prefix="/api", dependencies=[Depends(require_role("reader"))])
+
+@router.get("/me")
+def me(role: str = Depends(require_role("reader"))):
+    return {"role": role}
+
+app = FastAPI()
+app.include_router(router)
+
+@app.get("/plain")
+def plain(role: str = Depends(plain_role("reader"))):
+    return {"role": role}
+`);
+  const cached = query('GET /api/me');
+  assert.match(cached, /^# partial: .*decorated dependency factory identity unresolved/m);
+  assert.doesNotMatch(cached, /^# complete:/m);
+  assert.match(query('GET /plain'), /^# complete:/m);
 });
 
 test('FastAPI ignores ancestor lockfiles that do not belong to the project', t => {

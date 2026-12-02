@@ -73,7 +73,17 @@ class Items {
   routed() {}
 }
 
-@Module({ controllers: [Items] })
+// A composed Controller decorator can overwrite the class's own controller path.
+export const Area = (path: string) => applyDecorators(Controller(path));
+
+@Controller('zone')
+@Area('other')
+class Zone {
+  @Get('x')
+  x() {}
+}
+
+@Module({ controllers: [Items, Zone] })
 class Feature {}
 
 @Module({ imports: [InertModule, InertModule.register({}), Feature, TypedModule] })

@@ -10,10 +10,11 @@ const enhancerKinds: Record<string, Enhancer> = { UseGuards: 'guard', UseInterce
 // SetMetadata(CLASS_SERIALIZER_OPTIONS, options) (serializer/decorators/serialize-options.decorator.js).
 const inert = new Set(['Controller', 'Version', 'HttpCode', 'Header', 'Redirect', 'Render',
   'SerializeOptions', 'Get', 'Post', 'Put', 'Patch', 'Delete', 'Head', 'Options', 'All', 'Search', 'Sse']);
-// Route-method decorators set path/method metadata; inside applyDecorators they can overwrite the
-// route the method's own decorator declares, so a composite containing one is not modeled.
+// Route-method and Controller decorators set path/method/host metadata; inside applyDecorators they
+// can overwrite the route the class or method's own decorator declares, so a composite containing
+// one is not modeled.
 const routeMethods = new Set(['Get', 'Post', 'Put', 'Patch', 'Delete', 'Head', 'Options', 'All', 'Search',
-  'Sse', 'RequestMapping']);
+  'Sse', 'RequestMapping', 'Controller']);
 // Metadata keys Nest itself reads (@nestjs/common 12.6.2 constants.js): enhancers (__guards__,
 // __interceptors__, __pipes__, __exceptionFilters__), route args, path/method/host, module
 // metadata and watermarks. SetMetadata with one of these keys changes the request pipeline.
