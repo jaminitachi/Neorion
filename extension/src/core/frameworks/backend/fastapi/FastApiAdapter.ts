@@ -63,6 +63,24 @@ function* executed(node: PyNode): Generator<PyNode> {
   }
 }
 
+// Calls a factory's returned value is built from as an app wrapper (`Outer(Inner(app))`, either branch of a
+// conditional) that are not local functions. servedApp reports them as ASGI wrappers when the app is served, so the
+// return statement does not report them again.
+function servedSpine(node: PyNode, local: (call: PyNode) => boolean, spine = new Set<number>()): Set<number> {
+  const value = unwrap(node) ?? node;
+  if (value.type === 'conditional_expression') {
+    const [yes, , no] = children(value);
+    for (const branch of [yes, no]) if (branch) servedSpine(branch, local, spine);
+  } else if (value.type === 'call' && !local(value)) {
+    spine.add(value.id);
+    for (const arg of argumentsOf(value)) {
+      const inner = arg.type === 'keyword_argument' ? field(arg, 'value') : arg;
+      if (inner) servedSpine(inner, local, spine);
+    }
+  }
+  return spine;
+}
+
 function* returns(node: PyNode): Generator<PyNode> {
   if (node.type === 'return_statement') yield node;
   else if (!['function_definition', 'class_definition', 'decorated_definition'].includes(node.type)) {
@@ -77,6 +95,8 @@ class Registration {
   private readonly activeHelpers = new Set<string>();
   // Call sites whose function body has already run, as a helper or as an app factory, so each adds its layers once.
   private readonly evaluatedCalls = new Set<string>();
+  // Scopes of app factory bodies: their returned value is reported when it is served (see servedApp).
+  private readonly factoryScopes = new Set<Scope>();
 
   private readonly bindings = new Map<Scope, Map<string, Router | undefined>>();
   private readonly wrappers = new Map<Router, BackendIssue[]>();
@@ -360,10 +380,11 @@ class Registration {
   }
 
   // Registrations inside an expression that is not run (a return value or a call argument) stay partial at the call:
-  // a router method call, or a helper that registers, reports the routers it receives, else a global partial.
-  private nested(scope: Scope, expression: PyNode) {
+  // a call that receives a router (at any depth of its arguments) reports it unless the whole callee chain is resolved
+  // and registers nothing; another call that registers (e.g. on a module-level app) adds a global partial.
+  private nested(scope: Scope, expression: PyNode, served = new Set<number>()) {
     for (const node of executed(expression)) {
-      if (node.type !== 'call') continue;
+      if (node.type !== 'call' || served.has(node.id)) continue;
       const call = ref(scope, node);
       const fn = callee(node);
       const object = field(fn, 'object');
@@ -372,16 +393,54 @@ class Registration {
         this.issue(receiver.issues, 'router passed to an unresolved call', call);
         continue;
       }
+      const routers = this.passedRouters(scope, node);
+      if (routers.length) {
+        if (!this.inert(scope, node, new Set(), new Set())) {
+          for (const router of new Set(routers)) this.issue(router.issues, 'router passed to an unresolved call', call);
+        }
+        continue;
+      }
       const cut = { hit: false };
-      if (!this.registers(scope, node, new Set(), cut, new Set()) && !cut.hit) continue;
-      const routers = argumentsOf(node).flatMap(arg => {
-        const value = arg.type === 'keyword_argument' ? field(arg, 'value') : arg;
-        const router = value && this.router(ref(scope, value));
+      if (this.registers(scope, node, new Set(), cut, new Set()) || cut.hit) {
+        this.cutoff('FastAPI registration in unexecuted expression unresolved', call);
+      }
+    }
+  }
+
+  // Routers referenced anywhere in a call's arguments, e.g. `proxy(app)` or `proxy(wrap(app))`.
+  private passedRouters(scope: Scope, call: PyNode): Router[] {
+    return argumentsOf(call).flatMap(arg => {
+      const value = arg.type === 'keyword_argument' ? field(arg, 'value') : arg;
+      if (!value) return [];
+      return [...executed(value)].flatMap(node => {
+        if (!['identifier', 'attribute'].includes(node.type)) return [];
+        const router = this.wrapped(ref(scope, node)) ?? this.router(ref(scope, node));
         return router ? [router] : [];
       });
-      for (const router of new Set(routers)) this.issue(router.issues, 'router passed to an unresolved call', call);
-      if (!routers.length) this.cutoff('FastAPI registration in unexecuted expression unresolved', call);
+    });
+  }
+
+  // Whether a call's local function, and every call in it that receives a router, is resolved and registers nothing.
+  // Recursion back into a function on the path adds nothing new; the search stops (not inert) after 64 calls.
+  private inert(scope: Scope, call: PyNode, seen: Set<string>, path: Set<string>): boolean {
+    const fn = callee(call);
+    const target = this.value(fn && ref(scope, fn));
+    if (target?.node.type !== 'function_definition') return false;
+    if (path.has(identity(target))) return true;
+    if (seen.size >= 64) return false;
+    seen.add(`${identity(target)}@${identity(ref(scope, call))}`);
+    const local = bindFunction(this.modules, target, ref(scope, call));
+    const body = field(target.node, 'body');
+    if (!local || !body) return false;
+    const next = new Set(path).add(identity(target));
+    for (const node of executed(body)) {
+      if (node.type !== 'call') continue;
+      const object = field(callee(node), 'object');
+      if (object && this.router(ref(local, object))) return false;
+      if (this.passedRouters(local, node).length && !this.inert(local, node, seen, next)) return false;
     }
+    const cut = { hit: false };
+    return !this.registers(local, body, new Set(), cut, next) && !cut.hit;
   }
 
   private router(value: Ref | undefined): Router | undefined {
@@ -420,6 +479,7 @@ class Registration {
         if (result) this.routers.set(key, result);
         if (target.node.type !== 'lambda' && !this.evaluatedCalls.has(key)) {
           this.evaluatedCalls.add(key);
+          this.factoryScopes.add(local);
           for (const dependency of this.modules.importsOf(local)) this.module(dependency);
           this.scan(local, bodyNode, false);
         }
@@ -583,7 +643,11 @@ class Registration {
       } else if (entry.type === 'return_statement') {
         // Calls in a return expression are not run: their registrations would be ordered before the statements above.
         const value = children(entry)[0];
-        if (value) this.nested(scope, value);
+        const local = (call: PyNode) => {
+          const fn = callee(call);
+          return this.value(fn && ref(scope, fn))?.node.type === 'function_definition';
+        };
+        if (value) this.nested(scope, value, this.factoryScopes.has(scope) ? servedSpine(value, local) : undefined);
       } else if (!['function_definition', 'class_definition'].includes(entry.type)) {
         const mainGuard = entry.type === 'if_statement' &&
           /^(?:__name__\s*==\s*['"]__main__['"]|['"]__main__['"]\s*==\s*__name__)$/.test(field(entry, 'condition')?.text ?? '');

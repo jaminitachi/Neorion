@@ -583,6 +583,16 @@ test('FastAPI keeps a helper called in a return expression or a call argument pa
   edit('main.py', () => imports + 'def setup(app):\n    print(app.add_middleware(GZipMiddleware))\n\n' +
     'def create_app():\n    app = FastAPI()\n    setup(app)\n    return app\n' + route);
   partial(query('GET /health'), 6);
+  // A returned call that passes the app on to an unindexed import stays partial; a resolved no-op does not.
+  const proxied = body => imports + 'from plugins import configure\n\n' + `def proxy(app):\n    ${body}\n    return app\n\n` +
+    'def setup(app):\n    app.add_middleware(GZipMiddleware)\n    return proxy(app)\n\n' +
+    'def create_app():\n    app = FastAPI()\n    setup(app)\n    return app\n' + route;
+  edit('main.py', () => proxied('configure(app)'));
+  partial(query('GET /health'), 13);
+  edit('main.py', () => proxied('pass'));
+  const inert = query('GET /health');
+  assert.match(inert, /^# complete:/m, inert);
+  assert.match(inert, /middleware GZipMiddleware/, inert);
 });
 
 test('FastAPI resolves a middleware list factory only for a list built in the factory', t => {
