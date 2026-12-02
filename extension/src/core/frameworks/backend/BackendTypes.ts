@@ -20,12 +20,15 @@ export type BackendEndpoint = {
   chain: number[];
   notes?: string[];
   flags?: ('cond')[];
+  // Nest: the chain for a HEAD request to a GET handler, when it differs.
+  // Issues for that request list `head.id` in their endpoints.
+  head?: { id: number; chain: number[] };
 };
 export type BackendIssue = Site & { reason: string; endpoints?: number[] };
 export type BackendIndex = {
   framework: BackendFramework;
   revision: number;
-  version: { value?: string; basis: 'lockfile' | 'ancestor lockfile' | 'installed' | 'manifest-range' | 'unknown'; verified: boolean };
+  version: { value?: string; basis: 'lockfile' | 'ancestor lockfile' | 'installed' | 'manifest-range' | 'unknown'; verified: boolean; profile?: string };
   dependencies?: string;
   // Installed package files (relative to the root) whose content decided the analysis.
   packageInputs?: string[];

@@ -75,11 +75,12 @@ test('Nest pipes run only for eligible handler arguments', t => {
 test('Nest version, prefix and unsafe bootstrap inputs refresh and report partial answers', t => {
   const { query, edit } = project(t);
   assert.match(query('GET /api/records/wild/example'), /middleware WildcardMiddleware /);
-  edit('package-lock.json', content => content.replace('7.6.18', '11.1.18'));
+  edit('package-lock.json', content => content.replaceAll('7.6.18', '11.1.18'));
   const wildcard = query('GET /api/records/wild/example');
   assert.equal(wildcard.match(/# partial: semantics not verified for @nestjs\/core 11/g)?.length, 1);
-  assert.match(wildcard, /# partial: path match uncertain in middleware forRoutes/);
-  assert.doesNotMatch(wildcard, /^\d+ .* WildcardMiddleware |^# complete:/m);
+  // Measured on 11.1.29: `x/*` still requires a segment after `x/` under Express 5.
+  assert.match(wildcard, /^\d+ .* WildcardMiddleware /m);
+  assert.doesNotMatch(wildcard, /^# complete:/m);
   edit('main.ts', content => content
     .replace("app.setGlobalPrefix('api');", "app.setGlobalPrefix(process.env.PREFIX);")
     .replace('await app.listen(3000);', 'await app.listen(3000);\n  app.use(startup);'));
@@ -90,7 +91,7 @@ test('Nest version, prefix and unsafe bootstrap inputs refresh and report partia
 
 test('Nest static URI versions and prefix exclusions retain source evidence', t => {
   const { query, edit } = project(t);
-  edit('package-lock.json', content => content.replace('7.6.18', '11.1.18'));
+  edit('package-lock.json', content => content.replaceAll('7.6.18', '11.1.18'));
   edit('main.ts', content => content
     .replace('UseGuards, UseInterceptors, UsePipes', 'UseGuards, UseInterceptors, UsePipes, VersioningType, Version')
     .replace("@Get('open')", "@Get('open')\n  @Version('2')")
@@ -214,9 +215,9 @@ export class Paged {
 
 @Controller('items')`)
     .replace('controllers: [Items],', 'controllers: [Items, Paged],'));
-  // Nest 7.6.18 started LimitPipe before IdPipe for GET /paged/7?limit=5; the listed declaration order is not verified.
+  // Nest 7.6.18 started LimitPipe before IdPipe for GET /paged/7?limit=5 (last parameter first); the order stays unverified.
   const paged = query('GET /paged/:id');
-  assert.match(paged, /pipe IdPipe \[param; @IntParam id; via @Param;.*\n.* pipe LimitPipe \[param; @Query limit;/);
+  assert.match(paged, /pipe LimitPipe \[param; @Query limit;.*\n.* pipe IdPipe \[param; @IntParam id; via @Param;/);
   assert.match(paged, /# partial: pipe order across parameter decorators not verified \(main.ts:\d+\)/);
   assert.doesNotMatch(paged, /# complete:/);
 });

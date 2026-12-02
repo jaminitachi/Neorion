@@ -1,0 +1,27 @@
+# wrappers GET /api/records/member/read : 21 layers, 1 files (index <timestamp>, fresh)
+# route: main.ts:39 GET /api/records/member/read
+# framework: nestjs 10.4.22 (lockfile)
+# not shown: Nest default body parsers
+1 main.ts:117 middleware startup [app; app.use; def main.ts:26]
+2 main.ts:118 middleware mounted [app; app.use; "/api/records/member"; def main.ts:27]
+3 main.ts:119 middleware cors({origin: '*'}) [app; enableCors]
+4 main.ts:115 middleware cors [app; app option cors: true]
+5 main.ts:105 middleware MemberMiddleware [module; forRoutes route at main.ts:105; prefix "api" at main.ts:120; def main.ts:21]
+6 main.ts:105 middleware SecondMiddleware [module; forRoutes route at main.ts:105; prefix "api" at main.ts:120; def main.ts:22]
+7 main.ts:106 middleware ControllerMiddleware [module; forRoutes Records at main.ts:106; prefix "api" at main.ts:120; def main.ts:23]
+8 main.ts:98 guard ProviderGuard [module; APP_GUARD; def main.ts:7]
+9 main.ts:121 guard StartupGuard(new) [app; useGlobalGuards; def main.ts:8]
+10 main.ts:35 guard ClassGuard [controller; @UseGuards; def main.ts:9]
+11 main.ts:41 guard LastGuard [method; @UseGuards; def main.ts:11]
+12 main.ts:40 guard FirstGuard [method; @UseGuards; via @decorate; def main.ts:10]
+13 main.ts:99 interceptor ProviderInterceptor [module; APP_INTERCEPTOR; def main.ts:12]
+14 main.ts:122 interceptor StartupInterceptor(new) [app; useGlobalInterceptors; def main.ts:13]
+15 main.ts:36 interceptor ClassInterceptor [controller; @UseInterceptors; def main.ts:14]
+16 main.ts:40 interceptor MethodInterceptor [method; @UseInterceptors; via @decorate; def main.ts:15]
+17 main.ts:100 pipe ProviderPipe [module; APP_PIPE; def main.ts:16]
+18 main.ts:123 pipe StartupPipe(new) [app; useGlobalPipes; def main.ts:17]
+19 main.ts:37 pipe ClassPipe [controller; @UsePipes; def main.ts:18]
+20 main.ts:42 pipe MethodPipe(new) [method; @UsePipes; def main.ts:19]
+21 main.ts:43 pipe InputPipe [param; @Param key; def main.ts:20]
+handler main.ts:43 Records.read
+# complete: indexed backend chains
