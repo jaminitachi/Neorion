@@ -1,0 +1,1 @@
+{"name":"wrapper-mod","version":"1.0.0","peerDependencies":{"@nestjs/common":"*"},"dependencies":{"hooked-mod":"1.0.0"}}

@@ -1,13 +1,47 @@
 import { Node, SyntaxKind, type CallExpression, type ClassDeclaration } from 'ts-morph';
 import type { BackendIssue, BackendLayer, Site } from '../BackendTypes';
-import { common, definition, elements, imported, value } from './NestSyntax';
+import { common, core, definition, elements, imported, value } from './NestSyntax';
 
 export type Enhancer = 'guard' | 'interceptor' | 'pipe';
 export type Binding = { conditional?: boolean; ids?: number[] };
 
 const enhancerKinds: Record<string, Enhancer> = { UseGuards: 'guard', UseInterceptors: 'interceptor', UsePipes: 'pipe' };
+// @nestjs/common decorators that only define reflect metadata. SerializeOptions returns
+// SetMetadata(CLASS_SERIALIZER_OPTIONS, options) (serializer/decorators/serialize-options.decorator.js).
 const inert = new Set(['Controller', 'Version', 'HttpCode', 'Header', 'Redirect', 'SetMetadata', 'Render',
-  'Get', 'Post', 'Put', 'Patch', 'Delete', 'Head', 'Options', 'All', 'Search', 'Sse']);
+  'SerializeOptions', 'Get', 'Post', 'Put', 'Patch', 'Delete', 'Head', 'Options', 'All', 'Search', 'Sse']);
+
+// The decorator factory body: a function returning one expression, or a const initializer.
+function factoryOf(callee: Node | undefined) {
+  const decl = definition(callee);
+  const initializer = Node.isVariableDeclaration(decl) ? value(decl.getInitializer()) : undefined;
+  const factory = Node.isFunctionDeclaration(decl) ? decl :
+    Node.isArrowFunction(initializer) || Node.isFunctionExpression(initializer) ? initializer : undefined;
+  const body = factory?.getBody();
+  const statements = Node.isBlock(body) ? body.getStatements() : [];
+  const inner = Node.isBlock(body) ?
+    statements.length === 1 && Node.isReturnStatement(statements[0]) ? statements[0].getExpression() : undefined : body;
+  return { factory, initializer, inner };
+}
+
+// A decorator that only sets metadata adds no request layer: SetMetadata, a verified
+// metadata-only @nestjs/common decorator, Reflector.createDecorator (core/services/reflector.service.js
+// calls only SetMetadata), or a factory returning one of those or applyDecorators of only those.
+export function metadataDecorator(callee: Node | undefined, depth = 0): boolean {
+  const name = common(callee);
+  if (name) return inert.has(name);
+  if (!callee || depth > 8) return false;
+  const { initializer, inner } = factoryOf(callee);
+  if (Node.isCallExpression(initializer)) {
+    const target = initializer.getExpression();
+    return Node.isPropertyAccessExpression(target) && target.getName() === 'createDecorator' &&
+      core(target.getExpression()) === 'Reflector';
+  }
+  if (!Node.isCallExpression(inner)) return false;
+  if (common(inner.getExpression()) === 'SetMetadata') return true;
+  return common(inner.getExpression()) === 'applyDecorators' && inner.getArguments().every(child =>
+    Node.isCallExpression(child) ? metadataDecorator(child.getExpression(), depth + 1) : metadataDecorator(child, depth + 1));
+}
 
 export class NestModel {
   layers: BackendLayer[] = [];
@@ -92,20 +126,13 @@ export class NestModel {
         this.notes.add('# not shown: exception filters (error path)');
         continue;
       }
-      if (name && inert.has(name) || imported(callee, '@nestjs/swagger')) continue;
-      const decl = definition(callee);
-      const initializer = Node.isVariableDeclaration(decl) ? value(decl.getInitializer()) : undefined;
-      const factory = Node.isFunctionDeclaration(decl) ? decl :
-        Node.isArrowFunction(initializer) || Node.isFunctionExpression(initializer) ? initializer : undefined;
-      const body = factory?.getBody();
-      const statements = Node.isBlock(body) ? body.getStatements() : [];
-      const inner = Node.isBlock(body) ?
-        statements.length === 1 && Node.isReturnStatement(statements[0]) ? statements[0].getExpression() : undefined : body;
-      if (Node.isCallExpression(inner) && common(inner.getExpression()) === 'SetMetadata') continue;
+      if (name && inert.has(name) || imported(callee, '@nestjs/swagger') || metadataDecorator(callee)) continue;
+      const { factory, inner } = factoryOf(callee);
       if (Node.isCallExpression(inner) && factory && !factory.getParameters().length &&
           common(inner.getExpression()) === 'applyDecorators') {
         for (const child of inner.getArguments()) {
-          if (!Node.isCallExpression(child) || !read(child, decorator, decorator.getName())) {
+          if (!Node.isCallExpression(child) || !read(child, decorator, decorator.getName()) &&
+              !metadataDecorator(child.getExpression())) {
             this.issue(`custom decorator ${decorator.getName()} not resolved`, decorator, ids);
           }
         }

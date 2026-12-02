@@ -165,6 +165,63 @@ test('Nest dependency at a workspace root without a bootstrap yields partial cov
   assert.doesNotMatch(result, /# complete:/);
 });
 
+function packagesProject(t) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'neorion-nest-packages-'));
+  const cwd = path.join(root, 'app');
+  fs.cpSync(path.join(__dirname, 'fixtures/nest-packages'), cwd, { recursive: true });
+  // Fixture packages live outside node_modules so git keeps them.
+  fs.renameSync(path.join(cwd, 'packages'), path.join(cwd, 'node_modules'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const env = { ...process.env, XDG_CACHE_HOME: path.join(root, 'cache') };
+  const run = (...args) => execFileSync(process.execPath, [cli, ...args], { cwd, env, encoding: 'utf8' });
+  const edit = (file, transform) => {
+    const absolute = path.join(cwd, file);
+    fs.writeFileSync(absolute, transform(fs.readFileSync(absolute, 'utf8')));
+  };
+  const query = target => run('query', 'wrappers', target)
+    .replace(/^Project: .*\n/m, '').replace(/\(index \d{4}-\d{2}-\d{2}T\d{2}:\d{2}Z, /, '(index <timestamp>, ');
+  return { cwd, edit, query };
+}
+
+test('Nest metadata-only decorators add no layer and stay complete', t => {
+  const { query } = packagesProject(t);
+  golden('nest-metadata', query('GET /items/read'));
+  const guarded = query('GET /items/guarded');
+  assert.match(guarded, /^1 main\.ts:\d+ guard RoleGuard \[method; @UseGuards; via @Guarded; def main\.ts:\d+\]$/m);
+  assert.match(guarded, /^# complete:/m);
+  const opaque = query('POST /items/opaque');
+  assert.match(opaque, /^# partial: custom decorator Opaque not resolved \(main\.ts:\d+\)$/m);
+});
+
+test('Nest modules from installed packages are inert only when their JavaScript binds no HTTP layer', t => {
+  const { cwd, edit, query } = packagesProject(t);
+  const target = 'GET /items/read';
+  // Feature is registered only through InertModule.register({ imports }).
+  assert.match(query(target), /^handler main\.ts:\d+ Items\.read$/m);
+  const imports = 'imports: [InertModule, InertModule.register({ imports: [Feature] }), TypedModule]';
+  for (const [module, reason] of [
+    ['HookedModule', 'module import unresolved'],
+    ['WrapperModule', 'module import unresolved'],
+    ['MissingModule', 'module import unresolved'],
+    ['InertModule.register(options())', 'module options unresolved'],
+  ]) {
+    edit('main.ts', content => content.replace(/imports: \[InertModule, [^\n]*\] \}\)\nclass Inert/,
+      `${imports.slice(0, -1)}, ${module}] })\nclass Inert`));
+    const output = query(target);
+    assert.match(output, new RegExp(`^# partial: ${reason} \\(main\\.ts:\\d+\\)$`, 'm'), module);
+    assert.doesNotMatch(output, /^# complete:/m, module);
+  }
+  edit('main.ts', content => content.replace(', InertModule.register(options())] })', '] })'));
+  assert.match(query(target), /^# complete:/m);
+  // A changed install is rescanned instead of reusing the earlier verdict.
+  fs.appendFileSync(path.join(cwd, 'node_modules/typed-mod/index.js'), '\nconst { APP_GUARD } = require("@nestjs/core");\n');
+  fs.writeFileSync(path.join(cwd, 'package-lock.json'),
+    fs.readFileSync(path.join(cwd, 'package-lock.json'), 'utf8').replace('"version":"7.6.18"}', '"version":"7.6.18"},"node_modules/typed-mod":{"version":"1.0.1"}'));
+  fs.writeFileSync(path.join(cwd, 'node_modules/typed-mod/package.json'),
+    fs.readFileSync(path.join(cwd, 'node_modules/typed-mod/package.json'), 'utf8').replace('1.0.0', '1.0.1'));
+  assert.match(query(target), /^# partial: module (?:import|metadata) unresolved \(main\.ts:\d+\)$/m);
+});
+
 function wasmProject(t, name = 'fastapi-chain') {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'neorion-wasm-fixture-'));
   const cwd = path.join(root, 'app');
@@ -230,6 +287,46 @@ test('FastAPI reports unresolved expressions and refreshes Python sources and ma
   assert.match(conditional, /# partial: prefix unresolved/);
   assert.match(conditional, /^handler .* dynamic \[cond\]$/m);
   assert.doesNotMatch(conditional, /# complete/);
+});
+
+function monorepoProject(t) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'neorion-fastapi-monorepo-'));
+  const repo = path.join(root, 'repo');
+  fs.cpSync(path.join(__dirname, 'fixtures/fastapi-monorepo'), repo, { recursive: true });
+  fs.mkdirSync(path.join(repo, '.git'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const cwd = path.join(repo, 'backend');
+  const env = { ...process.env, XDG_CACHE_HOME: path.join(root, 'cache') };
+  const query = target => execFileSync(process.execPath, [cli, 'query', 'wrappers', target], { cwd, env, encoding: 'utf8' })
+    .replace(/^Project: .*\n/m, '').replace(/\(index \d{4}-\d{2}-\d{2}T\d{2}:\d{2}Z, /, '(index <timestamp>, ');
+  return { root, repo, query };
+}
+
+test('FastAPI reads the version from an ancestor lockfile up to the git root', t => {
+  const { root, repo, query } = monorepoProject(t);
+  // Above the git root: never read.
+  fs.writeFileSync(path.join(root, 'uv.lock'), '[[package]]\nname = "fastapi"\nversion = "0.141.1"\n');
+  golden('fastapi-monorepo', query('GET /api/me'));
+  const lock = path.join(repo, 'uv.lock');
+  fs.writeFileSync(lock, fs.readFileSync(lock, 'utf8').replace('version = "0.79.1"', 'version = "0.100.0"'));
+  assert.match(query('GET /api/me'), /^# partial: semantics not verified for fastapi 0\.100\.0 \(app\/main\.py:\d+\)$/m);
+  fs.unlinkSync(lock);
+  const range = query('GET /api/me');
+  assert.match(range, /^# framework: fastapi >=0\.79,<1\.0 \(manifest-range\)$/m);
+  assert.doesNotMatch(range, /0\.141\.1/);
+  fs.writeFileSync(path.join(repo, 'backend/uv.lock'), '[[package]]\nname = "fastapi"\nversion = "0.79.1"\n');
+  assert.match(query('GET /api/me'), /^# framework: fastapi 0\.79\.1 \(lockfile\)$/m);
+});
+
+test('FastAPI frontend static fallbacks are notes, not partial answers', t => {
+  const { repo, query } = monorepoProject(t);
+  const main = path.join(repo, 'backend/app/main.py');
+  const output = query('GET /api/me');
+  assert.match(output, /^# not shown: frontend static fallback \(app\/main\.py:20\)$/m);
+  assert.match(output, /^# not shown: frontend static fallback \(app\/main\.py:16\)$/m);
+  assert.doesNotMatch(output, /unrecognized app call/);
+  fs.writeFileSync(main, fs.readFileSync(main, 'utf8').replace('app.frontend("/", directory="dist")', 'app.frontier("/", directory="dist")'));
+  assert.match(query('GET /api/me'), /^# partial: unrecognized app call app\.frontier \(app\/main\.py:20\)$/m);
 });
 
 test('Starlette constructor and added middleware wrap native routes without FastAPI injection', t => {

@@ -2,7 +2,7 @@ import { classify } from '../VerifiedVersions';
 import { readFileSync, readdirSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { BACKEND_INDEX_REVISION } from '../../../../mcp/Index';
-import { pythonManifests, readPythonManifest } from '../../BackendProbe';
+import { pythonManifestPaths, readPythonManifest } from '../../BackendProbe';
 import type { BackendEndpoint, BackendIndex, BackendIssue, BackendLayer, Site } from '../BackendTypes';
 import { loadParser } from '../treesitter/Load';
 import { argumentsOf, callee, callText, children, definition, field, keyword, nameOf, positional, statements, stringLiteral, type PyModule, type PyNode } from '../treesitter/PySyntax';
@@ -36,9 +36,10 @@ function* pythonFiles(root: string, directory = ''): Generator<string> {
 
 function version(root: string): BackendIndex['version'] {
   let range: string | undefined;
-  for (const file of pythonManifests(root)) {
+  // Root manifests come first, then ancestors nearest first; any lockfile pin beats a range.
+  for (const file of pythonManifestPaths(root)) {
     const content = readPythonManifest(root, file) ?? '';
-    if (/^(?:poetry|uv)\.lock$/.test(file)) {
+    if (/(?:^|\/)(?:poetry|uv)\.lock$/.test(file)) {
       for (const record of content.split(/^\[\[package\]\]/m).slice(1)) {
         if (!/^name\s*=\s*["']fastapi["']/m.test(record)) continue;
         const value = /^version\s*=\s*["']([^"']+)/m.exec(record)?.[1];
@@ -331,6 +332,14 @@ class Registration {
       return;
     }
     if (inert.has(operation)) return;
+    if (operation === 'frontend') {
+      // FastAPI matches frontend routes only after every normal route missed, and adds no
+      // middleware or dependencies to normal routes (fastapi/routing.py APIRouter.frontend).
+      const at = site(binding);
+      const note = `# not shown: frontend static fallback (${at.file}:${at.line})`;
+      if (!router.notes.includes(note)) router.notes.push(note);
+      return;
+    }
     if (!routeOperations.has(operation)) {
       this.issue(router.issues, `unrecognized app call ${callee(node)?.text ?? operation}`, binding);
       return;

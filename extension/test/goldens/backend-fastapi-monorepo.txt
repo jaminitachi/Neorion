@@ -1,0 +1,9 @@
+# wrappers GET /api/me : 1 layers, 1 files (index <timestamp>, fresh)
+# route: app/main.py:11 GET /api/me
+# framework: fastapi 0.79.1 (lockfile)
+# not shown: ServerErrorMiddleware, ExceptionMiddleware, AsyncExitStackMiddleware (FastAPI), exception handlers
+# not shown: frontend static fallback (app/main.py:20)
+# not shown: frontend static fallback (app/main.py:16)
+1 app/main.py:12 dependency current_user [param; via me.user; def app/main.py:4]
+handler app/main.py:12 me
+# complete: indexed backend chains

@@ -1,0 +1,1 @@
+{"name":"nest-packages-fixture","dependencies":{"@nestjs/core":"^7.6.18","@nestjs/common":"^7.6.18","@nestjs/platform-express":"^7.6.18","inert-mod":"1.0.0","typed-mod":"1.0.0","hooked-mod":"1.0.0","wrapper-mod":"1.0.0"}}

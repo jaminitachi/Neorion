@@ -1,11 +1,25 @@
-import { Node, type ClassDeclaration } from 'ts-morph';
+import { dirname } from 'node:path';
+import { Node, SyntaxKind, type ClassDeclaration } from 'ts-morph';
 import { classValue, NestModel, type Enhancer } from './NestModel';
 import { array, common, core, definition, imported, literal, opaqueObject, prop, value } from './NestSyntax';
 import { joinPath } from '../PathMatch';
+import { inertPackage, packageName } from './NestPackages';
 
 const providerKinds: Record<string, Enhancer> = { APP_GUARD: 'guard', APP_INTERCEPTOR: 'interceptor', APP_PIPE: 'pipe' };
 const inertDynamicModules: Record<string, string[]> = { '@nestjs/typeorm': ['TypeOrmModule'], '@nestjs/mongoose': ['MongooseModule'],
   '@nestjs/config': ['ConfigModule'] };
+
+// The installed package a module expression (Module, Module.register(...), ns.Module) is imported from.
+function packageModule(node: Node | undefined) {
+  let root = Node.isCallExpression(node) ? node.getExpression() : node;
+  while (Node.isPropertyAccessExpression(root)) root = root.getExpression();
+  if (!Node.isIdentifier(root)) return;
+  const declaration = root.getSymbol()?.getDeclarations()[0];
+  const specifier = declaration?.getFirstAncestorByKind(SyntaxKind.ImportDeclaration)?.getModuleSpecifierValue();
+  const name = specifier && packageName(specifier);
+  if (!name || name === '@nestjs/common' || name === '@nestjs/core') return;
+  return { name, from: dirname(root.getSourceFile().getFilePath()) };
+}
 
 export function nestModules(root: Node | undefined, model: NestModel) {
   const modules: { type: ClassDeclaration; controllers: ClassDeclaration[] }[] = [];
@@ -33,7 +47,25 @@ export function nestModules(root: Node | undefined, model: NestModel) {
     }
   };
 
-  const visit = (entry: Node) => {
+  // A module from an installed package whose JavaScript cannot bind HTTP layers adds none.
+  // Modules passed through its dynamic-module options are still registered by Nest.
+  const installedInert = (resolved: Node | undefined) => {
+    const pkg = packageModule(resolved);
+    if (!pkg || !inertPackage(pkg.from, pkg.name)) return false;
+    if (Node.isCallExpression(resolved)) {
+      for (const argument of resolved.getArguments()) {
+        const options = value(argument);
+        if (!Node.isObjectLiteralExpression(options) || opaqueObject(options)) {
+          model.issue('module options unresolved', argument);
+          continue;
+        }
+        for (const dependency of array(prop(options, 'imports'), node => model.issue('module imports unresolved', node))) visit(dependency);
+      }
+    }
+    return true;
+  };
+
+  const visit = (entry: Node): void => {
     const resolved = value(entry);
     const type = classValue(resolved);
     if (!type) {
@@ -56,9 +88,11 @@ export function nestModules(root: Node | undefined, model: NestModel) {
             /^(?:forRoot|forFeature)(?:Async)?$/.test(callee.getName())) return;
         }
       }
+      if (installedInert(resolved)) return;
       model.issue('module import unresolved', entry);
       return;
     }
+    if (type.getSourceFile().isDeclarationFile() && installedInert(resolved)) return;
     if (visited.has(type)) return;
     visited.add(type);
     const decorator = type.getDecorators().find(decorator => common(decorator.getCallExpression()?.getExpression()) === 'Module');

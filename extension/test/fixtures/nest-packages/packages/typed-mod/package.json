@@ -1,0 +1,1 @@
+{"name":"typed-mod","version":"1.0.0","types":"index.d.ts","peerDependencies":{"@nestjs/common":"*"}}
