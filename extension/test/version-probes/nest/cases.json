@@ -144,6 +144,20 @@
     "since": "11.0.0"
   },
   {
+    "id": "v11-splat-root:GET:/",
+    "app": "optional_v11_splat-root",
+    "method": "GET",
+    "path": "/",
+    "since": "11.0.0"
+  },
+  {
+    "id": "v11-splat-root:GET:/x",
+    "app": "optional_v11_splat-root",
+    "method": "GET",
+    "path": "/x",
+    "since": "11.0.0"
+  },
+  {
     "id": "prefix-excluded:GET:/health",
     "app": "optional_v8_prefix-excluded",
     "method": "GET",

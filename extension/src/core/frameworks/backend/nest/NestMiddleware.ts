@@ -203,7 +203,10 @@ export function nestMiddleware(modules: { type: ClassDeclaration }[], controller
         for (let { route, node } of registration.routes) {
           if (!methodMatches(route)) continue;
           // Nest 11 converts `x/*` to `x/{*path}`. Express 5 then matches
-          // `x/{*name}` and `x/*name` like Express 4 matches `x/*`.
+          // `x/{*name}` and `x/*name` like Express 4 matches `x/*`, except
+          // that `*name` needs at least one segment, so a bare `*name` does
+          // not run on `/`.
+          const splat = profile === 'nest11' && /^\/\*\w+$/.test(route.path);
           if (profile === 'nest11') route = { ...route, path: route.path.replace(/\/(?:\*\w+|\{\*\w+\})$/, '/*') };
           if (wildcard(route.path) && !simpleWildcard(route.path)) {
             model.issue('path match uncertain in middleware forRoutes', node, ids);
@@ -214,6 +217,7 @@ export function nestMiddleware(modules: { type: ClassDeclaration }[], controller
             continue;
           }
           const path = endpoint.path;
+          if (splat && !prefix && joinPath(path) === '/') continue;
           const candidates = targets(route);
           // Excluding `/` from the prefix changes where a method-bound wildcard
           // mounts between versions.

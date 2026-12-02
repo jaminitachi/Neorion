@@ -295,3 +295,20 @@ test('Nest reports multi-mount wildcard middleware, a root prefix exclusion with
   assert.doesNotMatch(early.output, /EarlyMw[^\n]*\[cond\]/);
   assert.ok(!early.complete);
 });
+
+// Express 5 reads `*splat` as one or more segments and `{*splat}` as zero or
+// more (see the optional_v11_splat-root probe).
+test('Nest 11 runs forRoutes("*splat") middleware below `/` but not on `/`, unlike "{*splat}"', t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'neorion-nest-splat-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const env = { ...process.env, XDG_CACHE_HOME: path.join(root, 'cache'), HOME: path.join(root, 'home') };
+  const version = '11.1.29';
+  const cwd = nestProbe.neorionProject(root, 'optional_v11_splat-root', { core: version, common: version, platformExpress: version });
+  const run = target => {
+    const output = execFileSync(process.execPath, [cli, 'query', 'wrappers', target], { cwd, env, encoding: 'utf8' });
+    return { layers: [...output.matchAll(/^\d+ \S+:\d+ \S+ (.+?) \[/gm)].map(match => match[1].replace(/\(.*\)$/s, '')),
+      complete: /^# complete: /m.test(output) };
+  };
+  assert.deepEqual(run('GET /'), { layers: ['BraceMw'], complete: true });
+  assert.deepEqual(run('GET /x'), { layers: ['SplatMw', 'BraceMw'], complete: true });
+});

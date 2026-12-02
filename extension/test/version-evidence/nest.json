@@ -1,8 +1,8 @@
 {
   "framework": "nestjs",
   "probe": "test/version-probes/nest",
-  "casesHash": "3b0d09d8f1acef18c04fedf14819dca2f0e7006b2e66ca497efffc914def1558",
-  "modelHash": "ee0110427ed8dbf08e8d7858f1e678aaa534b2eabc4640b303788a0cc9c42b7a",
+  "casesHash": "0daa949809ac7da394d41338a3bd970659aaeca29901a1328743db2f2533b529",
+  "modelHash": "e552772609e32c2a90a14e9fd72220f33e939feedf7e71bade26614a6af29ea1",
   "versions": {
     "7.6.18": {
       "profile": "nest7",
@@ -304,6 +304,16 @@
           "match": "absent"
         },
         "v11-wildcard:GET:/api/w/x": {
+          "runtime": "absent",
+          "neorion": "absent",
+          "match": "absent"
+        },
+        "v11-splat-root:GET:/": {
+          "runtime": "absent",
+          "neorion": "absent",
+          "match": "absent"
+        },
+        "v11-splat-root:GET:/x": {
           "runtime": "absent",
           "neorion": "absent",
           "match": "absent"
@@ -979,6 +989,16 @@
           "match": "absent"
         },
         "v11-wildcard:GET:/api/w/x": {
+          "runtime": "absent",
+          "neorion": "absent",
+          "match": "absent"
+        },
+        "v11-splat-root:GET:/": {
+          "runtime": "absent",
+          "neorion": "absent",
+          "match": "absent"
+        },
+        "v11-splat-root:GET:/x": {
           "runtime": "absent",
           "neorion": "absent",
           "match": "absent"
@@ -1811,6 +1831,16 @@
           "neorion": "absent",
           "match": "absent"
         },
+        "v11-splat-root:GET:/": {
+          "runtime": "absent",
+          "neorion": "absent",
+          "match": "absent"
+        },
+        "v11-splat-root:GET:/x": {
+          "runtime": "absent",
+          "neorion": "absent",
+          "match": "absent"
+        },
         "prefix-excluded:GET:/health": {
           "runtime": [
             "StarMw",
@@ -2625,6 +2655,16 @@
           "match": "absent"
         },
         "v11-wildcard:GET:/api/w/x": {
+          "runtime": "absent",
+          "neorion": "absent",
+          "match": "absent"
+        },
+        "v11-splat-root:GET:/": {
+          "runtime": "absent",
+          "neorion": "absent",
+          "match": "absent"
+        },
+        "v11-splat-root:GET:/x": {
           "runtime": "absent",
           "neorion": "absent",
           "match": "absent"
@@ -3459,6 +3499,16 @@
           "match": "absent"
         },
         "v11-wildcard:GET:/api/w/x": {
+          "runtime": "absent",
+          "neorion": "absent",
+          "match": "absent"
+        },
+        "v11-splat-root:GET:/": {
+          "runtime": "absent",
+          "neorion": "absent",
+          "match": "absent"
+        },
+        "v11-splat-root:GET:/x": {
           "runtime": "absent",
           "neorion": "absent",
           "match": "absent"
@@ -4328,6 +4378,36 @@
           "complete": true,
           "match": true
         },
+        "v11-splat-root:GET:/": {
+          "runtime": [
+            "BraceMw",
+            "Top.root"
+          ],
+          "status": 200,
+          "neorion": [
+            "BraceMw",
+            "Top.root"
+          ],
+          "route": "GET /",
+          "complete": true,
+          "match": true
+        },
+        "v11-splat-root:GET:/x": {
+          "runtime": [
+            "SplatMw",
+            "BraceMw",
+            "Top.x"
+          ],
+          "status": 200,
+          "neorion": [
+            "SplatMw",
+            "BraceMw",
+            "Top.x"
+          ],
+          "route": "GET /x",
+          "complete": true,
+          "match": true
+        },
         "prefix-excluded:GET:/health": {
           "runtime": [
             "StarMw",
@@ -5192,6 +5272,36 @@
             "W.x"
           ],
           "route": "GET /api/w/x",
+          "complete": false,
+          "match": true
+        },
+        "v11-splat-root:GET:/": {
+          "runtime": [
+            "BraceMw",
+            "Top.root"
+          ],
+          "status": 200,
+          "neorion": [
+            "BraceMw",
+            "Top.root"
+          ],
+          "route": "GET /",
+          "complete": false,
+          "match": true
+        },
+        "v11-splat-root:GET:/x": {
+          "runtime": [
+            "SplatMw",
+            "BraceMw",
+            "Top.x"
+          ],
+          "status": 200,
+          "neorion": [
+            "SplatMw",
+            "BraceMw",
+            "Top.x"
+          ],
+          "route": "GET /x",
           "complete": false,
           "match": true
         },
@@ -6133,6 +6243,36 @@
             "W.x"
           ],
           "route": "GET /api/w/x",
+          "complete": false,
+          "match": true
+        },
+        "v11-splat-root:GET:/": {
+          "runtime": [
+            "BraceMw",
+            "Top.root"
+          ],
+          "status": 200,
+          "neorion": [
+            "BraceMw",
+            "Top.root"
+          ],
+          "route": "GET /",
+          "complete": false,
+          "match": true
+        },
+        "v11-splat-root:GET:/x": {
+          "runtime": [
+            "SplatMw",
+            "BraceMw",
+            "Top.x"
+          ],
+          "status": 200,
+          "neorion": [
+            "SplatMw",
+            "BraceMw",
+            "Top.x"
+          ],
+          "route": "GET /x",
           "complete": false,
           "match": true
         },
