@@ -600,6 +600,13 @@ test('Nest follows Fastify instance chains reached through the application', t =
 async function bootstrap() {`));
   partial('  app.enableCors();', '  await setupHooks(app);\n  app.enableCors();', /# partial: Fastify CORS order relative to hooks unresolved \(main.ts:30\)/);
   partial('  app.enableCors();', '  await setupHooks(app);', /# partial: Fastify hook order after NestFactory.create unresolved \(main.ts:30\)/);
+  // Rows whose relative order is not known are marked, and the answer stays partial.
+  edit('main.ts', content => content.replace('  app.enableCors();', '  await setupHooks(app);\n  app.enableCors();'));
+  const unordered = query('GET /items/:id');
+  assert.match(unordered, /middleware cors \[app; enableCors\] \[unordered\]$/m, unordered);
+  assert.match(unordered, /middleware trace \[app; fastify addHook "onRequest"; def hooks.ts:3\] \[unordered\]$/m, unordered);
+  assert.doesNotMatch(unordered, /# complete:/);
+  edit('main.ts', content => content.replace('  await setupHooks(app);\n  app.enableCors();', '  app.enableCors();'));
 });
 
 function packagesProject(t) {

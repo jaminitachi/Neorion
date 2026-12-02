@@ -8,7 +8,7 @@ export type BackendLayer = Site & {
   def?: [string, number];
   scope: 'app' | 'module' | 'group' | 'controller' | 'method' | 'router' | 'route' | 'param';
   via?: string[];
-  flags?: ('cond' | 'yield' | 'possible')[];
+  flags?: ('cond' | 'yield' | 'possible' | 'unordered')[];
 };
 export type BackendEndpoint = {
   id: number;

@@ -564,6 +564,11 @@ export function nestApplication(projectRoot: string, files: SourceFile[], model:
         } else {
           model.issue(post.some(entry => entry.cors) ? 'Fastify CORS order relative to hooks unresolved' :
             'Fastify hook order after NestFactory.create unresolved', factory);
+          // The listed order of these rows is not known: mark each one.
+          for (const { id } of post) {
+            const layer = model.layers[id];
+            if (layer && !layer.flags?.includes('unordered')) layer.flags = [...layer.flags ?? [], 'unordered'];
+          }
         }
       }
       return [...hookEntries.filter(entry => !entry.post && entry.stage === stage && stage >= 0), ...post].map(({ id }) => id)
