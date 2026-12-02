@@ -1,0 +1,1 @@
+{"name":"nest-unseen-fixture","dependencies":{"@nestjs/core":"^7.6.18","@nestjs/common":"^7.6.18","@nestjs/platform-express":"^7.6.18","helmet":"^4.6.0","nestjs-zod":"^3.0.0"}}

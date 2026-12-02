@@ -8,10 +8,10 @@ const { test } = require('node:test');
 const cli = path.resolve(__dirname, '../../neorion/dist/neorion.cjs');
 const fixture = path.join(__dirname, 'fixtures/nest-chain');
 
-function project(t) {
+function project(t, source = fixture) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'neorion-nest-fixture-'));
   const cwd = path.join(root, 'app');
-  fs.cpSync(fixture, cwd, { recursive: true });
+  fs.cpSync(source, cwd, { recursive: true });
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const env = { ...process.env, XDG_CACHE_HOME: path.join(root, 'cache') };
   const run = (...args) => execFileSync(process.execPath, [cli, ...args], { cwd, env, encoding: 'utf8' });
@@ -163,6 +163,131 @@ test('Nest dependency at a workspace root without a bootstrap yields partial cov
   const result = query('GET /');
   assert.match(result, /NestFactory.create unresolved \(package.json:1\)/);
   assert.doesNotMatch(result, /# complete:/);
+});
+
+const unseen = path.join(__dirname, 'fixtures/nest-unseen');
+
+test('Nest expands composite decorators, factory parameter decorators, provider factories and setup helpers', t => {
+  const { query } = project(t, unseen);
+  const show = query('GET /items/:id');
+  golden('nest-unseen', show);
+  // applyDecorators applies its arguments in order after the decorators below it.
+  assert.match(show, /guard LastGuard .*\n.* guard SessionGuard \[method; @UseGuards; via @Auth;.*\n.* guard RoleGuard /);
+  const uuid = query('GET /items/uuid/:uuid');
+  assert.match(uuid, /pipe ParseUUIDPipe\(new\) \[param; @UUIDParam uuid; via @Param; library @nestjs\/common\]/);
+  assert.match(uuid, /# complete:/);
+  const dev = query('GET /dev/ping');
+  assert.match(dev, /^# assumed: process.env.APP_MODE unset \(default "development"\) for module imports at modules.ts:\d+$/m);
+  assert.match(dev, /# complete:/);
+  assert.match(query('GET /prod/ping'), /0 results/);
+});
+
+test('Nest keeps unresolvable composite, factory and helper sites partial', t => {
+  const { cwd, edit, query } = project(t, unseen);
+  edit('decorators.ts', content => content
+    .replace("const key = 'auth';", "const key = 'auth';\n  if (roles.length > 1) return UseGuards(RoleGuard);")
+    .replace("return Param('id', new ParseIntPipe());", "return process.env.LOOSE ? Param('id') : Param('id', new ParseIntPipe());"));
+  edit('main.ts', content => content
+    .replace('useFactory: () => new TimeoutInterceptor(5000)', 'useFactory: async () => new TimeoutInterceptor(5000)')
+    .replace('await setupApp(app);', 'if (process.env.SETUP) await setupApp(app);'));
+  const show = query('GET /items/:id');
+  assert.match(show, /# partial: custom decorator Auth not resolved \(main.ts:\d+\)/);
+  assert.match(show, /# partial: parameter decorator unresolved \(main.ts:\d+\)/);
+  assert.match(show, /# partial: APP_INTERCEPTOR implementation unresolved \(main.ts:\d+\)/);
+  assert.match(show, /# partial: conditional registration \(setup.ts:9\)/);
+  assert.match(show, /middleware helmet\(\) .*\[cond\]/);
+  assert.doesNotMatch(show, /# complete:|TimeoutInterceptor|SessionGuard/);
+  edit('main.ts', content => content.replace('if (process.env.SETUP) await setupApp(app);', 'setupApp(app);'));
+  assert.match(query('GET /items/uuid/:uuid'), /# partial: application passed to unresolved call \(main.ts:\d+\)/);
+  edit('modules.ts', content => content.replace("process.env.APP_MODE || 'development'", 'process.env.APP_MODE'));
+  const dynamic = query('GET /shared/ping');
+  assert.match(dynamic, /# partial: module imports unresolved \(main.ts:\d+\)/);
+  assert.doesNotMatch(dynamic, /^# assumed:|# complete:/m);
+  edit('modules.ts', content => content.replace('process.env.APP_MODE', "process.env.APP_MODE ?? 'development'"));
+  fs.writeFileSync(path.join(cwd, '.env'), 'APP_MODE=production\n');
+  const env = query('GET /dev/ping');
+  assert.match(env, /# partial: module imports depend on APP_MODE set in a .env file \(modules.ts:\d+\)/);
+  assert.doesNotMatch(env, /# complete:/);
+});
+
+test('Nest URI versioning defaults, prefixes, neutral versions and RouterModule class children', t => {
+  const { edit, query } = project(t, unseen);
+  edit('package-lock.json', content => content.replace('7.6.18', '11.1.18'));
+  edit('main.ts', content => content
+    .replace("import { Controller, Get, Module, UseGuards } from '@nestjs/common';",
+      "import { Controller, Get, Module, UseGuards, Version, VERSION_NEUTRAL, VersioningType } from '@nestjs/common';")
+    .replace("@Get(':id')", "@Get(':id')\n  @Version('1')")
+    .replace("@Get('uuid/:uuid')", "@Get('uuid/:uuid')\n  @Version(['2', VERSION_NEUTRAL, '2'])")
+    .replace('await app.listen(3000);', 'app.enableVersioning();\n  await app.listen(3000);'));
+  assert.match(query('GET /v1/items/:id'), /handler main.ts:\d+ Items.show/);
+  assert.match(query('GET /items/:id'), /0 results/);
+  assert.match(query('GET /v2/items/uuid/:uuid'), /handler main.ts:\d+ Items.byUuid/);
+  assert.match(query('GET /items/uuid/:uuid'), /handler main.ts:\d+ Items.byUuid/);
+  assert.match(query('GET /shared/ping'), /handler modules.ts:\d+ SharedTools.ping/);
+  assert.doesNotMatch(query('GET /shared/ping'), /URI versioning configuration unresolved/);
+  edit('main.ts', content => content.replace('app.enableVersioning();',
+    "app.enableVersioning({ type: VersioningType.URI, defaultVersion: '3', prefix: 'ver' });"));
+  assert.match(query('GET /ver1/items/:id'), /handler main.ts:\d+ Items.show/);
+  assert.match(query('GET /ver3/shared/ping'), /handler modules.ts:\d+ SharedTools.ping/);
+  assert.match(query('GET /shared/ping'), /0 results/);
+  edit('modules.ts', content => content
+    .replace("import { Controller, Get, Module } from '@nestjs/common';",
+      "import { Controller, Get, Module } from '@nestjs/common';\nimport { RouterModule } from '@nestjs/core';")
+    .replace('const common = [SharedModule];', `const TOOLS = [SharedModule];
+@Module({ imports: [...TOOLS, RouterModule.register([{ path: 'tools', module: ToolsModule, children: [...TOOLS] }])] })
+export class ToolsModule {}
+const common = [ToolsModule];`));
+  const tools = query('GET /ver3/tools/shared/ping');
+  assert.match(tools, /handler modules.ts:\d+ SharedTools.ping/);
+  assert.doesNotMatch(tools, /RouterModule path unresolved/);
+});
+
+test('Nest shows Fastify hooks added on a pre-built adapter and keeps plugins partial', t => {
+  const { cwd, edit, query } = project(t, unseen);
+  fs.writeFileSync(path.join(cwd, 'adapter.ts'), `import { FastifyAdapter } from '@nestjs/platform-fastify';
+export function stamp(request: unknown, reply: unknown, done: () => void) { done(); }
+const adapter = new FastifyAdapter({ trustProxy: true });
+adapter.getInstance().addHook('onRequest', stamp);
+adapter.getInstance().addHook('preHandler', (request, reply, done) => done());
+adapter.getInstance().addHook('onRequest', (request, reply, done) => done());
+adapter.getInstance().addHook('onSend', (request, reply, payload, done) => done(null, payload));
+export { adapter as httpAdapter };
+`);
+  edit('main.ts', content => content
+    .replace("import { setupApp } from './setup';", "import { setupApp } from './setup';\nimport { httpAdapter } from './adapter';")
+    .replace('NestFactory.create(Root)', 'NestFactory.create(Root, httpAdapter)'));
+  const hooked = query('GET /items/uuid/:uuid');
+  assert.match(hooked, /^1 adapter.ts:4 middleware stamp \[app; fastify addHook "onRequest"; def adapter.ts:2\]\n2 adapter.ts:6 middleware onRequest hook .*\n3 setup.ts:9 middleware helmet\(\) .*\n4 adapter.ts:5 middleware preHandler hook .*\n5 setup.ts:10 guard StartupGuard/m);
+  assert.match(hooked, /^# not shown: Fastify onSend hooks \(response path\)$/m);
+  assert.match(hooked, /# partial: custom or Fastify HTTP adapter \(main.ts:\d+\)/);
+  assert.doesNotMatch(hooked, /pre-configured HTTP server unresolved|# complete:/);
+  edit('adapter.ts', content => content.replace("export { adapter", "adapter.register(() => undefined);\nexport { adapter"));
+  assert.match(query('GET /items/uuid/:uuid'), /# partial: Fastify plugin registration unresolved \(adapter.ts:8\)/);
+  fs.writeFileSync(path.join(cwd, 'adapter.ts'), `import { FastifyAdapter } from '@nestjs/platform-fastify';
+export function stamp(request: unknown, reply: unknown, done: () => void) { done(); }
+export class HookedAdapter extends FastifyAdapter {
+  constructor() {
+    super({ logger: false });
+    this.getInstance().addHook('onRequest', stamp);
+  }
+}
+export const httpAdapter = new HookedAdapter();
+`);
+  const subclass = query('GET /items/uuid/:uuid');
+  assert.match(subclass, /^1 adapter.ts:6 middleware stamp \[app; fastify addHook "onRequest"; def adapter.ts:2\]$/m);
+  assert.doesNotMatch(subclass, /pre-configured HTTP server unresolved|custom HTTP adapter/);
+  edit('adapter.ts', content => content.replace("super({ logger: false });", "super({ logger: false, skipMiddie: true });"));
+  assert.match(query('GET /items/uuid/:uuid'), /# partial: Fastify adapter options unresolved \(adapter.ts:5\)/);
+  edit('main.ts', content => content
+    .replace("import { httpAdapter } from './adapter';", "import { stamp } from './adapter';\nimport { FastifyAdapter } from '@nestjs/platform-fastify';")
+    .replace('const app = await NestFactory.create(Root, httpAdapter);', `const adapter = new FastifyAdapter();
+  adapter.getInstance().addHook('onRequest', stamp);
+  const app = await NestFactory.create(Root, adapter);
+  adapter.getInstance().addHook('preHandler', stamp);`));
+  const local = query('GET /items/uuid/:uuid');
+  assert.match(local, /^1 main.ts:\d+ middleware stamp \[app; fastify addHook "onRequest"; def adapter.ts:2\]$/m);
+  assert.match(local, /middleware stamp \[app; fastify addHook "preHandler"; def adapter.ts:2\] \[cond\]/);
+  assert.match(local, /# partial: conditional Fastify hook \(main.ts:\d+\)/);
 });
 
 function wasmProject(t, name = 'fastapi-chain') {

@@ -1,5 +1,5 @@
 import { relative } from 'node:path';
-import { Node, type ClassDeclaration, type Project } from 'ts-morph';
+import { Node, type ClassDeclaration, type Decorator, type Project } from 'ts-morph';
 import { BACKEND_INDEX_REVISION } from '../../../../mcp/Index';
 import type { BackendEndpoint, BackendIndex } from '../BackendTypes';
 import { joinPath, matchPath } from '../PathMatch';
@@ -8,7 +8,8 @@ import { NestModel, type Enhancer } from './NestModel';
 import { nestModules } from './NestModules';
 import { nestMiddleware, routeInfo } from './NestMiddleware';
 import { nestVersion } from './NestVersion';
-import { common, definition, elements, imported, literal, opaqueObject, prop, value } from './NestSyntax';
+import { bindArguments, common, definition, elements, imported, literal, localFunction, opaqueObject, prop, returned, substitute,
+  value } from './NestSyntax';
 
 const verbs: Record<string, string> = {
   Get: 'GET', Post: 'POST', Put: 'PUT', Delete: 'DELETE', Patch: 'PATCH', Options: 'OPTIONS',
@@ -17,6 +18,37 @@ const verbs: Record<string, string> = {
 const nonPipeParams = new Set(['Request', 'Req', 'Response', 'Res', 'Next', 'Headers', 'Session', 'Ip', 'HostParam']);
 const pipeParams = new Set(['Body', 'Query', 'Param', 'UploadedFile', 'UploadedFiles']);
 const kinds = ['guard', 'interceptor'] as const;
+// Resolves a parameter decorator to the @nestjs/common decorator or createParamDecorator result it
+// applies, following local factories such as `() => Param('id', new ParseIntPipe())` and
+// `() => createParamDecorator(fn)()`. createParamDecorator returns `(data, ...pipes) => ...`
+// (@nestjs/common decorators/http/create-route-param-metadata.decorator.js:16-28).
+function parameterTarget(decorator: Decorator) {
+  const call = decorator.getCallExpression();
+  if (!call) return;
+  let callee: Node = call.getExpression();
+  let args: Node[] | undefined = call.getArguments();
+  const via: string[] = [];
+  for (let depth = 0; args && depth < 8; depth++) {
+    const name = common(callee);
+    if (name) return { name, args, via: via.length ? `@${name}` : undefined };
+    if (Node.isCallExpression(callee)) {
+      return common(callee.getExpression()) === 'createParamDecorator' ? { init: callee, args, via: 'createParamDecorator' } : undefined;
+    }
+    const decl = definition(callee);
+    const init = Node.isVariableDeclaration(decl) ? value(decl.getInitializer()) : undefined;
+    if (Node.isCallExpression(init) && common(init.getExpression()) === 'createParamDecorator') {
+      return { init, args, via: via.length ? `@${callee.getText()}` : undefined };
+    }
+    const factory = localFunction(callee);
+    const inner = returned(factory);
+    const bound = factory && bindArguments(factory, args);
+    if (!Node.isCallExpression(inner) || !bound) return;
+    via.push(callee.getText());
+    args = substitute(inner.getArguments(), bound);
+    callee = inner.getExpression();
+  }
+}
+
 const complexPath = (path: string) => /[()+?*{}\[\]]/.test(path);
 
 export function analyzeNest(root: string, project: Project): BackendIndex {
@@ -33,7 +65,7 @@ export function analyzeNest(root: string, project: Project): BackendIndex {
     : '@nestjs/core version unknown', packageSite);
   if (!verified && !version.value) model.issue('HTTP adapter semantics unresolved', packageSite);
   const app = nestApplication(root, files, model);
-  const modules = nestModules(app.root, model);
+  const modules = nestModules(app.root, model, root);
   const endpoints: BackendEndpoint[] = [];
   const methods = new Map<number, { local: Record<Enhancer, number[]>; parameterPipes: number[]; pipeableArgs: number }>();
   const classes = new Map<number, Record<Enhancer, number[]>>();
@@ -104,6 +136,8 @@ export function analyzeNest(root: string, project: Project): BackendIndex {
               model.issue('route version unresolved', node, []);
               return '<?>';
             });
+            // @Version drops duplicated versions (common decorators/core/version.decorator.js:11-13).
+            versions = [...new Set(versions)];
           }
           for (const controllerPath of controllerPaths) for (const methodPath of methodPaths) for (const uriVersion of versions) {
             const rawPath = joinPath(modules.paths.get(type) ?? '', controllerPath, methodPath);
@@ -139,24 +173,22 @@ export function analyzeNest(root: string, project: Project): BackendIndex {
           }
           const [decorator] = routeDecorators;
           if (!decorator) continue;
-          const call = decorator.getCallExpression();
-          const callee = call?.getExpression();
-          const name = common(callee);
-          const decl = definition(callee);
-          const init = Node.isVariableDeclaration(decl) ? value(decl.getInitializer()) : undefined;
-          const custom = Node.isCallExpression(init) && common(init.getExpression()) === 'createParamDecorator';
-          if (call && name && nonPipeParams.has(name)) continue;
+          const target = parameterTarget(decorator);
+          const name = target?.name;
+          const init = target?.init;
+          const custom = !!init;
+          if (target && name && nonPipeParams.has(name)) continue;
           const pipeable = name && (pipeParams.has(name) || name === 'RawBody' && !verified);
-          if (!call || !custom && !pipeable) {
+          if (!target || !custom && !pipeable) {
             model.issue('parameter decorator unresolved', decorator, ids);
             continue;
           }
           pipeableArgs++;
 
-          if (custom && init.getArguments().length > 1) {
+          if (init && init.getArguments().length > 1) {
             model.issue('custom parameter decorator enhancers unresolved', decorator, ids);
           }
-          const args = call.getArguments();
+          const args = target.args;
           // UploadedFiles passes undefined as the data slot, followed by all caller arguments.
           const first = name === 'UploadedFiles' ? undefined : value(args[0]);
           const nil = !first || Node.isNullLiteral(first) || first.getText() === 'undefined';
@@ -172,7 +204,7 @@ export function analyzeNest(root: string, project: Project): BackendIndex {
             continue;
           }
           parameterPipes.push(...model.bind(hasData && name !== 'UploadedFiles' ? args.slice(1) : args, 'pipe', 'param', decorator,
-            [`@${decorator.getName()} ${parameter.getName()}`], { ids }, false));
+            [`@${decorator.getName()} ${parameter.getName()}`, ...target.via ? [`via ${target.via}`] : []], { ids }, false));
         }
         for (const endpoint of own) methods.set(endpoint.id, { local, parameterPipes, pipeableArgs });
       }
@@ -194,6 +226,7 @@ export function analyzeNest(root: string, project: Project): BackendIndex {
       endpoint.notes = ['# pipes: route-level pipes are listed once and run for each pipeable argument. Argument pipelines can interleave.'];
     }
     endpoint.chain = [
+      ...app.hooks.early,
       ...app.mounted.flatMap(mount => {
         if (!mount.path || !endpoint.path.includes('<?>') && matchPath(mount.path, endpoint.path, true, true)) return mount.ids;
         if (endpoint.path.includes('<?>') || matchPath(endpoint.path, mount.path, true, true)) {
@@ -203,6 +236,7 @@ export function analyzeNest(root: string, project: Project): BackendIndex {
         return [];
       }),
       ...middlewareBindings.forEndpoint(endpoint),
+      ...app.hooks.late,
       ...kinds.flatMap(kind => [...modules.globals[kind], ...app.globals[kind], ...modules.scoped[kind],
         ...controller[kind], ...method.local[kind]]),
       ...routePipes,
