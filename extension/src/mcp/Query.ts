@@ -1,4 +1,5 @@
 import { backendWrappers, backendImpact, backendSearch } from './BackendQuery';
+import { fastApiBuiltins } from './FastApiBuiltins';
 import { matchRouterRoutes, routerAncestry } from '../core/frameworks/RouterMatch';
 import { matchNextRoutes, normalizeNextUrl, routeSegments, segmentRank } from '../core/analyzers/NextRouteMatch';
 import { createHash } from 'node:crypto';
@@ -1521,6 +1522,7 @@ export class QueryEngine {
     if (tool === 'wrappers' && this.index.backend) {
       const answer = backendWrappers(this.index.backend, target, expired);
       result = answer.result;
+      fastApiBuiltins(this.index.backend, target, result);
       ambiguous = !!answer.ambiguous;
     } else if (this.index.backend && this.index.backend.framework !== 'nestjs' && !['search', 'impact'].includes(tool)) {
       result.partial = `${tool} is not indexed for ${this.index.backend.framework} projects`;

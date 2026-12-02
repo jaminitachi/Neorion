@@ -20,9 +20,19 @@ type Route = {
   path: string; methods: string[]; handler: Ref; binding: Ref; dependencies: Dependency[];
   conditional: boolean; inject: boolean; opaqueHandler: boolean; issues: BackendIssue[]; notes: string[];
 };
+// A mounted ASGI app (`app.mount(path, sub)`, `Mount(path, sub)` in `routes=`). It sits in the router's route list
+// before routes[index]: Starlette tries routes in registration order and a Mount matches `^{path}/(?P<path>.*)$`
+// (starlette routing.py Mount.__init__ compiles path.rstrip('/') + '/{path:path}') as a full match whatever the
+// method, so it answers every request under its path that no earlier route matched fully.
+type Mount = {
+  index: number; path: string; binding: Ref; conditional: boolean; issues: BackendIssue[]; notes: string[];
+  target?: Router; staticFiles?: boolean; label: string;
+};
 type Router = {
   app: boolean; starlette: boolean; binding: Ref; prefix: string; dependencies: Dependency[];
-  routes: Route[]; middleware: BackendLayer[]; issues: BackendIssue[]; notes: string[];
+  routes: Route[]; mounts: Mount[]; middleware: BackendLayer[]; issues: BackendIssue[]; notes: string[];
+  // FastAPI built-in docs routes, relative to the app (see docsPaths).
+  docs: string[];
 };
 
 function* pythonFiles(root: string, directory = ''): Generator<string> {
@@ -241,6 +251,8 @@ class Registration {
   private readonly cutoffs: BackendIssue[] = [];
   // Per-iteration scopes of unrolled `for` loops (see unroll): names they do not bind resolve in the enclosing scope.
   private readonly loops = new Set<Scope>();
+  // Apps mounted in another app: served through it, not as applications of their own.
+  private readonly mounted = new Set<Router>();
 
   constructor(private readonly modules: PyModules, private readonly root: string, private readonly frontend = false) {}
 
@@ -386,8 +398,104 @@ class Registration {
         this.issue(router.issues, 'constructor options spread unresolved', ref(binding.scope, arg));
       }
     }
-    if (keyword(binding.node, 'routes')) this.issue(router.issues, 'constructor routes unresolved', binding);
+    if (router.app && !router.starlette) router.docs = this.docsPaths(binding);
+    const routes = keyword(binding.node, 'routes');
+    if (routes) this.constructorRoutes(router, ref(binding.scope, routes));
     if (keyword(binding.node, 'route_class')) this.issue(router.issues, 'custom route class unresolved', binding);
+  }
+
+  // FastAPI.__init__ calls setup() (fastapi 0.79.1 applications.py:146 -> 213-264; 0.165.0 applications.py:1059 ->
+  // 1150-1203), which adds GET/HEAD Starlette routes for openapi_url, docs_url (and swagger_ui_oauth2_redirect_url
+  // under it) and redoc_url, the last two only when openapi_url is set, ahead of every route registered afterwards.
+  // root_path / openapi_prefix only change the URLs inside the pages, not these route paths. A value that is not a
+  // literal string or None (or a `**options` spread that may set one) can be any path: '/{path:path}' then stands for
+  // every GET/HEAD request to the app.
+  private docsPaths(binding: Ref) {
+    const unknown = argumentsOf(binding.node).some(arg => arg.type.endsWith('_splat'));
+    const values = (name: string, fallback: string): (string | null)[] => {
+      const node = keyword(binding.node, name);
+      if (!node) return [fallback];
+      const resolved = this.value(ref(binding.scope, node));
+      const value = unwrap(resolved?.node);
+      const branches = value?.type === 'conditional_expression' ? [children(value)[0], children(value)[2]] : [value];
+      return branches.map(branch => {
+        const literal = stringLiteral(unwrap(branch));
+        if (literal !== undefined && !literal.includes('\\')) return literal || null;
+        return unwrap(branch)?.type === 'none' ? null : '/{path:path}';
+      });
+    };
+    const set = (values: (string | null)[]) => values.filter((value): value is string => value !== null);
+    const openapi = set(values('openapi_url', '/openapi.json'));
+    const docs = openapi.length ? set(values('docs_url', '/docs')) : [];
+    const paths = [...openapi, ...docs, ...docs.length ? set(values('swagger_ui_oauth2_redirect_url', '/docs/oauth2-redirect')) : [],
+      ...openapi.length ? set(values('redoc_url', '/redoc')) : []];
+    if (unknown) paths.push('/openapi.json', '/docs', '/docs/oauth2-redirect', '/redoc', '/{path:path}');
+    return [...new Set(paths)];
+  }
+
+  // `routes=[Route(...), Mount(...)]`: a list written inline, or a name bound to a list literal in the same scope that
+  // nothing else reads or changes. Starlette and FastAPI keep these routes first, in list order (starlette
+  // applications.py Starlette.__init__ -> Router(routes=routes); fastapi applications.py -> APIRouter(routes=routes)).
+  private constructorRoutes(router: Router, value: Ref) {
+    let list: Ref | undefined = value;
+    if (value.node.type === 'identifier') {
+      const bound = this.value(value);
+      const assignment = bound?.node.parent;
+      const left = assignment?.type === 'assignment' ? field(assignment, 'left') : undefined;
+      let container: PyNode | null = value.node;
+      while (container?.parent && container.type !== 'function_definition') container = container.parent;
+      // Reads of the name; keyword names (`routes=`) and attribute names (`app.routes`) are not.
+      const label = (node: PyNode) => node.parent && ['keyword_argument', 'attribute'].includes(node.parent.type) &&
+        field(node.parent, node.parent.type === 'attribute' ? 'attribute' : 'name')?.id === node.id;
+      const uses = (node: PyNode): number => node.type === 'identifier' ? Number(node.text === value.node.text && !label(node)) :
+        node.children.reduce((total, child) => total + (child ? uses(child) : 0), 0);
+      list = bound && bound.scope === value.scope && left?.type === 'identifier' && left.text === value.node.text &&
+        container && uses(container) === 2 ? bound : undefined;
+    }
+    if (!list || !['list', 'tuple'].includes(list.node.type)) {
+      this.issue(router.issues, 'constructor routes unresolved', router.binding);
+      return;
+    }
+    for (const node of children(list.node)) {
+      const entry = ref(list.scope, node);
+      const name = node.type === 'call' ? this.modules.constructorName(entry) ?? '' : '';
+      if (/^(?:starlette|fastapi)\.routing\.Mount$/.test(name) && !keyword(node, 'routes')) {
+        this.mount(router, entry, positional(node) ?? keyword(node, 'path'), positional(node, 1) ?? keyword(node, 'app'), false, []);
+      } else if (/^(?:starlette|fastapi)\.routing\.Route$/.test(name)) {
+        this.register(router, entry, 'route', false);
+      } else if (!/^(?:starlette|fastapi)\.routing\.WebSocketRoute$/.test(name)) {
+        this.issue(router.issues, 'constructor route entry unresolved', entry);
+      }
+    }
+  }
+
+  // Records a mount at its place in the route order. The mounted app is indexed when it is a FastAPI/Starlette app
+  // built in the project, or StaticFiles; anything else keeps a partial on every request under the mount path.
+  private mount(router: Router, binding: Ref, path: PyNode | undefined, app: PyNode | undefined, conditional: boolean, issues: BackendIssue[]) {
+    const notes: string[] = [];
+    if (argumentsOf(binding.node).some(arg => arg.type.endsWith('_splat'))) this.issue(issues, 'mount arguments unresolved', binding);
+    if (!path) this.issue(issues, 'mount path unresolved', binding);
+    const raw = path ? this.path(ref(binding.scope, path), issues, notes, 'mount path') : '/<?>';
+    const entry: Mount = { index: router.routes.length, path: raw.replace(/\/+$/, ''), binding, conditional, issues, notes,
+      label: (app?.text ?? '<?>').replace(/\s+/g, ' ').slice(0, 60) };
+    const argument = app && ref(binding.scope, app);
+    const value = this.value(argument);
+    if (value?.node.type === 'call' && /^(?:starlette|fastapi)\.staticfiles\.StaticFiles$/.test(this.modules.constructorName(value) ?? '')) {
+      entry.staticFiles = true;
+      entry.label = 'StaticFiles';
+    } else {
+      const target = argument && !this.wrapped(argument) ? this.router(argument) : undefined;
+      if (target?.app && target !== router) {
+        entry.target = target;
+        this.mounted.add(target);
+      } else {
+        // An app inside an ASGI wrapper (`CORSMiddleware(sub)`) is served through this mount, not on its own.
+        const inner = argument && this.servedApp(argument);
+        if (inner?.app && inner !== router) this.mounted.add(inner);
+        this.issue(issues, 'mounted sub-application not indexed', binding);
+      }
+    }
+    router.mounts.push(entry);
   }
 
   // A function whose only exit returns a list literal built in its own body: `return [Middleware(...)]`, or a local
@@ -650,7 +758,7 @@ class Registration {
     const node = keyword(resolved.node, 'prefix');
     const prefix = this.path(node && ref(resolved.scope, node), issues, notes, 'prefix');
     const router: Router = { app, starlette: name.startsWith('starlette.'), binding: resolved, prefix,
-      dependencies: this.dependencies(resolved, app ? 'app' : 'router', issues), routes: [], middleware: [], issues, notes };
+      dependencies: this.dependencies(resolved, app ? 'app' : 'router', issues), routes: [], mounts: [], middleware: [], issues, notes, docs: [] };
     this.routers.set(key, router);
     this.constructorOptions(router);
     return router;
@@ -659,7 +767,7 @@ class Registration {
   private register(router: Router, binding: Ref, operation: string, conditional: boolean, handler?: Ref, decorators?: PyNode[]) {
     const { node, scope } = binding;
     const registrationIssues: BackendIssue[] = [];
-    if (routeOperations.has(operation) || ['include_router', 'add_middleware', 'middleware'].includes(operation)) {
+    if (routeOperations.has(operation) || ['include_router', 'add_middleware', 'middleware', 'mount'].includes(operation)) {
       const files = this.registrationFiles.get(router) ?? new Set<string>();
       if (!files.has(scope.module.file) && files.size === 1) {
         this.issue(router.issues, 'registration order across modules unresolved', binding);
@@ -689,7 +797,12 @@ class Registration {
       if (!included.routes.length) router.issues.push(...issues);
       return;
     }
+    if (operation === 'mount' && router.app) {
+      this.mount(router, binding, positional(node) ?? keyword(node, 'path'), positional(node, 1) ?? keyword(node, 'app'), conditional, registrationIssues);
+      return;
+    }
     if (['mount', 'add_middleware', 'middleware'].includes(operation)) router.issues.push(...registrationIssues);
+    // APIRouter.mount: whether include_router keeps the mount depends on the fastapi version.
     if (operation === 'mount') return this.issue(router.issues, 'mounted sub-application not indexed', binding);
     if (operation === 'add_middleware') {
       const cls = positional(node) ?? keyword(node, 'middleware_class');
@@ -1093,13 +1206,22 @@ class Registration {
     const first = selected[0];
     if (first && selected.every(app => app === first)) {
       first.issues.push(...this.wrappers.get(first) ?? [], ...this.cutoffs);
-      return [first];
+      return this.served([first]);
     }
-    const apps = [...new Set(this.routers.values())].filter(router => router.app);
+    const all = [...new Set(this.routers.values())].filter(router => router.app);
+    // Without a resolved launch target a mounted app may also be served on its own (e.g. `uvicorn service:app` next to a
+    // gateway that mounts it), so every app stays a candidate and the answers stay partial, as for any two apps.
+    const apps = all;
     for (const app of apps) {
       app.issues.push(...this.wrappers.get(app) ?? [], ...this.cutoffs);
       for (const launch of this.launches) this.issue(app.issues, 'uvicorn target unresolved or conflicting', launch);
     }
+    return this.served(apps);
+  }
+
+  // Mounted apps that are not served on their own carry their ASGI wrapper partials on the routes reached through the mount.
+  private served(apps: Router[]) {
+    for (const app of this.mounted) if (!apps.includes(app)) app.issues.push(...this.wrappers.get(app) ?? []);
     return apps;
   }
 
@@ -1108,6 +1230,54 @@ class Registration {
     this.visited.add(scope);
     for (const dependency of this.modules.importsOf(scope)) this.module(dependency);
     this.scan(scope, scope.module.tree.rootNode, false);
+  }
+}
+
+type Entry = {
+  route?: Route; mount?: Mount; path: string; middleware: BackendLayer[]; issues: BackendIssue[]; notes: string[]; conditional: boolean;
+};
+
+// What an app answers, in the order its router tries it, with each mounted app's entries in place of its mount (at
+// most 4 mounts deep). A mounted app runs behind the middleware of every app above it, outermost first, and its own
+// middleware; the parent's `dependencies=` and router dependencies are not applied to it (a Mount is a plain ASGI
+// route, not an APIRoute). The mounted app sees the remaining path (Mount.matches child scope `path`, or `root_path`
+// and get_route_path in newer Starlette), so its route paths follow the mount path. After them, the mount itself
+// answers every other request under its path: Starlette does not fall back to routes registered after a full match.
+function* entries(router: Router, prefix = '', middleware = router.middleware, issues: BackendIssue[] = [], notes: string[] = [],
+  conditional = false, path = new Set([router])): Generator<Entry> {
+  let next = 0;
+  for (let index = 0; index <= router.routes.length; index++) {
+    for (; next < router.mounts.length && router.mounts[next].index === index; next++) {
+      const mount = router.mounts[next];
+      const at = prefix + mount.path;
+      const inherited = [...issues, ...mount.issues];
+      const seen = [...notes, ...mount.notes];
+      const cond = conditional || mount.conditional;
+      const { target } = mount;
+      let chain = middleware;
+      let reason: string | undefined;
+      if (target && (path.has(target) || path.size > 4)) reason = 'mounted sub-application depth exceeded';
+      else if (target) {
+        chain = [...middleware, ...target.middleware];
+        inherited.push(...target.issues);
+        seen.push(...target.notes);
+        yield* entries(target, at, chain, inherited, seen, cond, new Set(path).add(target));
+        reason = 'no indexed route of the mounted application matches';
+      }
+      yield { mount, path: at + '/{path:path}', middleware: chain, conditional: cond, notes: seen,
+        issues: reason ? [...inherited, { ...site(mount.binding), reason }] : inherited };
+    }
+    const route = router.routes[index];
+    if (route) yield { route, path: prefix + route.path, middleware, issues: [...issues, ...route.issues], notes: [...notes, ...route.notes],
+      conditional: conditional || route.conditional };
+  }
+}
+
+// The built-in docs routes of an app and of every app mounted in it, under their mount paths.
+function* docsRoutes(router: Router, prefix = '', path = new Set([router])): Generator<[string, Router]> {
+  for (const docs of router.docs) yield [prefix + docs, router];
+  for (const mount of router.mounts) {
+    if (mount.target && !path.has(mount.target) && path.size <= 4) yield* docsRoutes(mount.target, prefix + mount.path, new Set(path).add(mount.target));
   }
 }
 
@@ -1154,28 +1324,41 @@ export async function analyzeFastApi(root: string) {
     });
     if (apps.length === 1) backend.issues.push(...apps[0].issues);
     // Registrations that may hide routes are reported on unmatched targets as well as on the routes that carry them.
+    // An app's mount answers every request under its path itself, so its partials never explain a missing target
+    // elsewhere; an APIRouter mount carried by included routes still does.
     const coverage = /^(?:included router unresolved|router passed to an unresolved call|mounted sub-application not indexed)$/;
-    const hidden = new Set(apps.flatMap(app => app.routes.flatMap(route => route.issues))
+    const served = new Map(apps.map(app => [app, [...entries(app)]]));
+    const hidden = new Set(apps.flatMap(app => served.get(app)!.flatMap(entry => entry.route ? entry.issues : []))
       .filter(issue => coverage.test(issue.reason) && !apps.some(app => app.issues.includes(issue))));
     for (const issue of hidden) backend.issues.push({ ...issue, endpoints: [] });
     for (const app of apps) {
-      for (const route of app.routes) {
-        const issues = [...apps.length > 1 ? app.issues : [], ...route.issues];
-        const notes = new Set([...app.notes, ...route.notes]);
+      for (const [rawPath, owner] of docsRoutes(app)) {
+        (backend.builtins ??= []).push({ ...site(owner.binding), rawPath, methods: ['GET', 'HEAD'], reason: 'FastAPI built-in docs route may answer this path' });
+      }
+      for (const entry of served.get(app)!) {
+        const { route, mount } = entry;
+        const issues = [...apps.length > 1 ? app.issues : [], ...entry.issues];
+        const notes = new Set([...app.notes, ...entry.notes]);
         if (apps.length > 1) issues.push({ ...site(app.binding), reason: 'multiple application registrations' });
-        if (/\{[^}]+:(?:path|(?!(?:int|float|str|uuid)\})\w+)\}/.test(route.path)) issues.push({ ...site(route.binding), reason: 'path match uncertain' });
-        const depends = new Depends(modules, (reason, at) => issues.push({ ...at, reason }), backend.version.verified);
-        for (const dependency of route.dependencies) {
-          depends.solve(dependency, [`${dependency.scope} dependencies`], [], new Set());
+        const layers: BackendLayer[] = [];
+        if (route) {
+          if (/\{[^}]+:(?:path|(?!(?:int|float|str|uuid)\})\w+)\}/.test(entry.path)) issues.push({ ...site(route.binding), reason: 'path match uncertain' });
+          const depends = new Depends(modules, (reason, at) => issues.push({ ...at, reason }), backend.version.verified);
+          for (const dependency of route.dependencies) {
+            depends.solve(dependency, [`${dependency.scope} dependencies`], [], new Set());
+          }
+          if (route.inject && !route.opaqueHandler) depends.signature(route.handler, [], [], new Set());
+          for (const note of depends.notes.values()) notes.add(note);
+          layers.push(...depends.layers);
         }
-        if (route.inject && !route.opaqueHandler) depends.signature(route.handler, [], [], new Set());
-        for (const note of depends.notes.values()) notes.add(note);
-        const chain = [...app.middleware, ...depends.layers].map(intern);
-        for (const method of route.methods) {
+        const chain = [...entry.middleware, ...layers].map(intern);
+        const handler = route ? { ...site(route.handler), name: nameOf(route.handler.node) } :
+          { ...site(mount!.binding), name: `mount ${mount!.label}` };
+        for (const method of route?.methods ?? ['*']) {
           const endpoint: BackendEndpoint = {
-            id: backend.endpoints.length, path: route.path.replace(/\{(\w+)(?::\w+)?\}/g, ':$1') || '/',
-            rawPath: route.path, method, handler: { ...site(route.handler), name: nameOf(route.handler.node) },
-            site: site(route.binding), chain, flags: route.conditional ? ['cond'] : undefined, notes: [...notes]
+            id: backend.endpoints.length, path: entry.path.replace(/\{(\w+)(?::\w+)?\}/g, ':$1') || '/',
+            rawPath: entry.path, method, handler, site: site(route?.binding ?? mount!.binding), chain,
+            flags: entry.conditional ? ['cond'] : undefined, notes: [...notes]
           };
           backend.endpoints.push(endpoint);
           for (const issue of issues) backend.issues.push({ ...issue, endpoints: [endpoint.id] });

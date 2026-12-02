@@ -36,4 +36,7 @@ export type BackendIndex = {
   endpoints: BackendEndpoint[];
   issues: BackendIssue[];
   notes?: string[];
+  // FastAPI: routes the framework adds itself (built-in docs), not indexed as endpoints. A request they may answer
+  // is reported partial with `reason`.
+  builtins?: (Site & { rawPath: string; methods: string[]; reason: string })[];
 };
