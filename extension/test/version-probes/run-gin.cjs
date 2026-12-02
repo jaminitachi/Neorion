@@ -11,16 +11,20 @@ const repo = path.resolve(__dirname, '../../..');
 const probeDir = path.join(__dirname, 'gin');
 const cli = path.resolve(repo, 'neorion/dist/neorion.cjs');
 const defaultEvidence = path.resolve(__dirname, '../version-evidence/gin.json');
-const evidencePath = process.argv[2] && !process.argv[2].startsWith('v') && process.argv[2] !== 'latest'
-  ? path.resolve(process.argv[2])
-  : defaultEvidence;
-const requested = process.argv.slice(process.argv[2] === evidencePath || process.argv[2] && !process.argv[2].startsWith('v') && process.argv[2] !== 'latest' ? 3 : 2);
 const defaultVersions = ['v1.4.0', 'v1.5.0', 'v1.6.3', 'v1.7.7', 'v1.8.2', 'v1.9.1', 'v1.10.0', 'latest'];
-const versionsArg = requested.length ? requested : defaultVersions;
 const cases = JSON.parse(fs.readFileSync(path.join(probeDir, 'cases.json'), 'utf8'));
-const goToolchain = spawnSync('go', ['env', 'GOVERSION'], { encoding: 'utf8' }).stdout.trim();
-const sharedMod = '/workspace/ntmp/gin-probe-mod';
-fs.mkdirSync(sharedMod, { recursive: true });
+
+function goVersion() {
+  return spawnSync('go', ['env', 'GOVERSION'], { encoding: 'utf8' }).stdout.trim();
+}
+
+function cacheDirs() {
+  const sharedMod = process.env.NEORION_GIN_GOMODCACHE || path.join(os.tmpdir(), 'gin-probe-mod');
+  const gopath = process.env.NEORION_GIN_GOPATH || path.join(os.tmpdir(), 'gin-probe-gopath');
+  fs.mkdirSync(sharedMod, { recursive: true });
+  fs.mkdirSync(gopath, { recursive: true });
+  return { sharedMod, gopath };
+}
 
 function sourceFiles() {
   return fs.readdirSync(probeDir).filter(name => name !== 'go.sum').sort();
@@ -38,6 +42,7 @@ function casesHash() {
 }
 
 function resolveLatest() {
+  const { sharedMod } = cacheDirs();
   const listed = spawnSync('go', ['list', '-m', '-versions', 'github.com/gin-gonic/gin'], {
     encoding: 'utf8', env: { ...process.env, GOMODCACHE: sharedMod, GOTOOLCHAIN: 'local', GOWORK: 'off' }
   });
@@ -65,7 +70,7 @@ function writeGoMod(dest, version) {
 function runGo(args, cwd, extra = {}) {
   return spawnSync('go', args, {
     cwd, encoding: 'utf8',
-    env: { ...process.env, GOMODCACHE: sharedMod, GOTOOLCHAIN: 'local', GOWORK: 'off', GOFLAGS: '-mod=mod', GOPATH: '/workspace/ntmp/gin-chain/gopath', ...extra.env },
+    env: { ...process.env, GOMODCACHE: cacheDirs().sharedMod, GOTOOLCHAIN: 'local', GOWORK: 'off', GOFLAGS: '-mod=mod', GOPATH: cacheDirs().gopath, ...extra.env },
     timeout: extra.timeout ?? 180_000
   });
 }
@@ -166,7 +171,7 @@ function measure(version) {
       built = buildAndRun(coreDir, version, false);
     }
     if (!built.ok && built.stage !== 'run') {
-      return { go: goToolchain, match: false, error: `${built.stage} failed`, output: built.output.slice(0, 2000) };
+      return { go: goVersion(), match: false, error: `${built.stage} failed`, output: built.output.slice(0, 2000) };
     }
     if (!built.ok && /PANIC\b/.test(built.output)) {
       // Retry path cases alone later via per-case classification below if core ran.
@@ -178,7 +183,7 @@ function measure(version) {
       env: { ...process.env, HOME: path.join(used, '.home'), XDG_CACHE_HOME: path.join(used, '.cache') }
     });
     if (graph.status !== 0) {
-      return { go: goToolchain, match: false, error: 'neorion graph failed', output: (graph.stdout + graph.stderr).slice(0, 2000) };
+      return { go: goVersion(), match: false, error: 'neorion graph failed', output: (graph.stdout + graph.stderr).slice(0, 2000) };
     }
     const recorded = {};
     let allMatch = true;
@@ -218,7 +223,7 @@ function measure(version) {
     allMatch = !requiredFailed && !optionalMismatch;
     // A version with an optional construct that Neorion does not mark partial when
     // the fixture cannot build it is handled by match:'absent' only when build failed.
-    const result = { go: goToolchain, cases: recorded, match: allMatch };
+    const result = { go: goVersion(), cases: recorded, match: allMatch };
     if (!allMatch) {
       result.diff = Object.entries(recorded).filter(([, row]) => row.match !== true && row.match !== 'absent')
         .map(([id, row]) => ({ case: id, ...row }));
@@ -230,6 +235,12 @@ function measure(version) {
 }
 
 if (require.main === module) {
+const evidencePath = process.argv[2] && !process.argv[2].startsWith('v') && process.argv[2] !== 'latest'
+  ? path.resolve(process.argv[2])
+  : defaultEvidence;
+const requested = process.argv.slice(evidencePath === defaultEvidence && process.argv[2] && (process.argv[2].startsWith('v') || process.argv[2] === 'latest') ? 2
+  : process.argv[2] && !process.argv[2].startsWith('v') && process.argv[2] !== 'latest' ? 3 : 2);
+const versionsArg = requested.length ? requested : defaultVersions;
 const resolved = versionsArg.map(tag => tag === 'latest' ? resolveLatest() : tag);
 const unique = [...new Set(resolved)];
 const report = { framework: 'gin', probe: 'test/version-probes/gin', casesHash: casesHash(), versions: {} };
