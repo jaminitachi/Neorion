@@ -25,7 +25,7 @@ export type BackendIssue = Site & { reason: string; endpoints?: number[] };
 export type BackendIndex = {
   framework: BackendFramework;
   revision: number;
-  version: { value?: string; basis: 'lockfile' | 'installed' | 'manifest-range' | 'unknown'; verified: boolean };
+  version: { value?: string; basis: 'lockfile' | 'ancestor lockfile' | 'installed' | 'manifest-range' | 'unknown'; verified: boolean };
   dependencies?: string;
   // Installed package files (relative to the root) whose content decided the analysis.
   packageInputs?: string[];

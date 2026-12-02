@@ -167,7 +167,9 @@ function version(root: string): BackendIndex['version'] {
       if (pinned && !declared?.every(([specifier, poetry]) => satisfies(pinned, specifier, poetry))) {
         return { basis: 'unknown', verified: false };
       }
-      if (pinned) return { value: pinned, basis: 'lockfile', verified: classify('fastapi', pinned).verified };
+      // An ancestor lock is version evidence only: which interpreter and lock resolution this
+      // project runs is not verified, so no verified profile is applied (semantics not verified).
+      if (pinned) return { value: pinned, basis: 'ancestor lockfile', verified: false };
     }
   }
   return range ? { value: range, basis: 'manifest-range', verified: classify('fastapi', range).verified } :

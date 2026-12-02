@@ -589,14 +589,14 @@ test('FastAPI ignores an ancestor lock pin outside the project manifest constrai
   // Poetry syntax the pin satisfies keeps the lock version; one it does not, drops it.
   fs.writeFileSync(manifest, original.replace('dependencies = ["fastapi>=0.79,<1.0"]',
     'dependencies = []\n\n[tool.poetry.dependencies]\nfastapi = { version = "^0.79", extras = ["all"] }'));
-  assert.match(query('GET /api/me'), /^# framework: fastapi 0\.79\.1 \(lockfile\)$/m);
+  assert.match(query('GET /api/me'), /^# framework: fastapi 0\.79\.1 \(ancestor lockfile\)$/m);
   fs.writeFileSync(manifest, original.replace('dependencies = ["fastapi>=0.79,<1.0"]',
     'dependencies = []\n\n[tool.poetry.dependencies]\nfastapi = "~0.80"'));
   assert.doesNotMatch(query('GET /api/me'), /fastapi 0\.79\.1|^# complete:/m);
   // Only fastapi itself constrains: a fastapi-* package's range is not read as fastapi's.
   fs.writeFileSync(path.join(repo, 'backend/requirements.txt'), 'fastapi-users>=13\nfastapi\n');
   fs.writeFileSync(manifest, original);
-  assert.match(query('GET /api/me'), /^# framework: fastapi 0\.79\.1 \(lockfile\)$/m);
+  assert.match(query('GET /api/me'), /^# framework: fastapi 0\.79\.1 \(ancestor lockfile\)$/m);
 });
 
 test('FastAPI marks a decorated dependency factory partial', t => {
@@ -629,10 +629,45 @@ app.include_router(router)
 def plain(role: str = Depends(plain_role("reader"))):
     return {"role": role}
 `);
+  // A project-root lock keeps the verified profile, so /plain can be complete.
+  fs.copyFileSync(path.join(repo, 'uv.lock'), path.join(repo, 'backend/uv.lock'));
   const cached = query('GET /api/me');
   assert.match(cached, /^# partial: .*decorated dependency factory identity unresolved/m);
   assert.doesNotMatch(cached, /^# complete:/m);
   assert.match(query('GET /plain'), /^# complete:/m);
+});
+
+test('FastAPI version from an ancestor workspace lock is shown but not verified', t => {
+  // Final review repro: uv workspace member with fastapi>=0.79,<0.80 locked at 0.79.1 in the
+  // workspace uv.lock. Starlette 0.19.1 matches lowercase UUIDs only, so an uppercase UUID runs
+  // the slug route at runtime; the ancestor-lock version must not claim a verified profile.
+  const { repo, query } = monorepoProject(t);
+  const manifest = path.join(repo, 'backend/pyproject.toml');
+  fs.writeFileSync(manifest, fs.readFileSync(manifest, 'utf8').replace('fastapi>=0.79,<1.0', 'fastapi>=0.79,<0.80'));
+  const lock = path.join(repo, 'uv.lock');
+  fs.writeFileSync(lock, fs.readFileSync(lock, 'utf8').replace('>=0.79,<1.0', '>=0.79,<0.80'));
+  fs.writeFileSync(path.join(repo, 'backend/app/main.py'), `from fastapi import Depends, FastAPI
+
+def check_id_access():
+    return "id"
+
+def check_slug_access():
+    return "slug"
+
+app = FastAPI()
+
+@app.get("/items/{item_id:uuid}", dependencies=[Depends(check_id_access)])
+def by_id(item_id):
+    return {"handler": "id"}
+
+@app.get("/items/{slug}", dependencies=[Depends(check_slug_access)])
+def by_slug(slug: str):
+    return {"handler": "slug"}
+`);
+  const output = query('GET /items/550E8400-E29B-41D4-A716-446655440000');
+  assert.match(output, /^# framework: fastapi 0\.79\.1 \(ancestor lockfile\)$/m);
+  assert.match(output, /^# partial: semantics not verified for fastapi 0\.79\.1 \(app\/main\.py:\d+\)$/m);
+  assert.doesNotMatch(output, /^# complete:/m);
 });
 
 test('FastAPI ignores ancestor lockfiles that do not belong to the project', t => {
