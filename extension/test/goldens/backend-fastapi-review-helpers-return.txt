@@ -5,4 +5,4 @@
 1 main.py:6 middleware timing [app; middleware("http"); BaseHTTPMiddleware; def main.py:7]
 2 main.py:5 middleware CORSMiddleware(allow_origins=["*"]) [app; add_middleware]
 handler main.py:14 ping
-# complete: indexed backend chains
+# partial: router passed to an unresolved call (main.py:15)

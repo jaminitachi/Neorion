@@ -75,8 +75,7 @@ class Registration {
   private readonly visited = new Set<Scope>();
   private readonly activeFactories = new Set<string>();
   private readonly activeHelpers = new Set<string>();
-  // Call sites whose function body has already run, as a helper or as an app factory. A call such as
-  // `return configure(app)` in a factory is reached both ways and must add its layers only once.
+  // Call sites whose function body has already run, as a helper or as an app factory, so each adds its layers once.
   private readonly evaluatedCalls = new Set<string>();
 
   private readonly bindings = new Map<Scope, Map<string, Router | undefined>>();
@@ -360,6 +359,31 @@ class Registration {
     });
   }
 
+  // Registrations inside an expression that is not run (a return value or a call argument) stay partial at the call:
+  // a router method call, or a helper that registers, reports the routers it receives, else a global partial.
+  private nested(scope: Scope, expression: PyNode) {
+    for (const node of executed(expression)) {
+      if (node.type !== 'call') continue;
+      const call = ref(scope, node);
+      const fn = callee(node);
+      const object = field(fn, 'object');
+      const receiver = object && this.router(ref(scope, object));
+      if (receiver) {
+        this.issue(receiver.issues, 'router passed to an unresolved call', call);
+        continue;
+      }
+      const cut = { hit: false };
+      if (!this.registers(scope, node, new Set(), cut, new Set()) && !cut.hit) continue;
+      const routers = argumentsOf(node).flatMap(arg => {
+        const value = arg.type === 'keyword_argument' ? field(arg, 'value') : arg;
+        const router = value && this.router(ref(scope, value));
+        return router ? [router] : [];
+      });
+      for (const router of new Set(routers)) this.issue(router.issues, 'router passed to an unresolved call', call);
+      if (!routers.length) this.cutoff('FastAPI registration in unexecuted expression unresolved', call);
+    }
+  }
+
   private router(value: Ref | undefined): Router | undefined {
     if (value?.node.type === 'identifier') {
       const bindings = this.bindings.get(value.scope);
@@ -557,18 +581,9 @@ class Registration {
           else this.operation(binding, conditional, undefined, undefined, main);
         }
       } else if (entry.type === 'return_statement') {
-        // `return configure_cors(app)` runs the helper like a statement; other calls in a return expression stay partial.
-        const value = unwrap(children(entry)[0]);
-        const fn = value?.type === 'call' ? callee(value) : undefined;
-        const object = field(fn, 'object');
-        if (value && fn && (object && this.router(ref(scope, object)) || this.value(ref(scope, fn))?.node.type === 'function_definition')) {
-          this.operation(ref(scope, value), conditional, undefined, undefined, main);
-        } else if (value) {
-          const cut = { hit: false };
-          if (this.registers(scope, value, new Set(), cut, new Set()) || cut.hit) {
-            this.cutoff('FastAPI registration in return expression unresolved', ref(scope, value));
-          }
-        }
+        // Calls in a return expression are not run: their registrations would be ordered before the statements above.
+        const value = children(entry)[0];
+        if (value) this.nested(scope, value);
       } else if (!['function_definition', 'class_definition'].includes(entry.type)) {
         const mainGuard = entry.type === 'if_statement' &&
           /^(?:__name__\s*==\s*['"]__main__['"]|['"]__main__['"]\s*==\s*__name__)$/.test(field(entry, 'condition')?.text ?? '');
@@ -680,6 +695,10 @@ class Registration {
     }
     if (!handler) {
       this.mutation(binding, receiver);
+      for (const arg of argumentsOf(binding.node)) {
+        const value = arg.type === 'keyword_argument' ? field(arg, 'value') : arg;
+        if (value) this.nested(binding.scope, value);
+      }
       const targets = this.appArguments(binding);
       if (!this.helper(binding, targets, conditional, main)) {
         for (const target of targets) this.issue(target.issues, 'router passed to an unresolved call', binding);

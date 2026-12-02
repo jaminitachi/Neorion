@@ -548,9 +548,10 @@ test('FastAPI runs registration helpers and middleware list factories', t => {
   factory.edit('main.py', () => fs.readFileSync(fixture, 'utf8').replace(
     '    init_layers(app_)\n', '    return_layers(app_)\n').replace(
     'def create_app():', 'def return_layers(app_):\n    return init_layers(app_)\n\ndef create_app():'));
+  // A helper called in a return expression is not run as a helper: its call site stays partial.
   const returned = factory.query('GET /api/v1/user');
-  assert.match(returned, /middleware Added/);
-  assert.match(returned, /^# complete:/m);
+  assert.match(returned, /^# partial: router passed to an unresolved call \(main.py:\d+\)$/m, returned);
+  assert.doesNotMatch(returned, /^# complete:/m);
 
   const global = wasmProject(t, 'fastapi-review/helpers-global');
   golden('fastapi-review-helpers-global', global.query('GET /api/users/self'));
@@ -561,11 +562,27 @@ test('FastAPI runs registration helpers and middleware list factories', t => {
   assert.match(missing, /# partial: router passed to an unresolved call \(main.py:35\)/);
 });
 
-test('FastAPI runs a helper returned from an app factory once', t => {
-  const { query } = wasmProject(t, 'fastapi-review/helpers-return');
+test('FastAPI keeps a helper called in a return expression or a call argument partial', t => {
+  const { query, edit } = wasmProject(t, 'fastapi-review/helpers-return');
   const output = query('GET /ping');
   golden('fastapi-review-helpers-return', output);
-  assert.equal(output.split('\n').filter(line => /^\d+ main.py:\d+ middleware /.test(line)).length, 2, output);
+  assert.match(output, /^# partial: router passed to an unresolved call \(main.py:15\)$/m, output);
+  const partial = (result, line) => {
+    assert.match(result, new RegExp(`^# partial: router passed to an unresolved call \\(main.py:${line}\\)$`, 'm'), result);
+    assert.doesNotMatch(result, /^# complete:/m, result);
+  };
+  const imports = 'from fastapi import FastAPI\nfrom starlette.middleware.cors import CORSMiddleware\n' +
+    'from starlette.middleware.gzip import GZipMiddleware\n\n';
+  const route = '\napp = create_app()\n\n@app.get("/health")\ndef health():\n    return {"ok": True}\n';
+  // A setup helper followed by a helper returned from the factory: the returned helper runs last at runtime.
+  edit('main.py', () => imports + 'def init_cors(app):\n    app.add_middleware(CORSMiddleware, allow_origins=["*"])\n\n' +
+    'def init_compression(app):\n    app.add_middleware(GZipMiddleware)\n    return app\n\n' +
+    'def create_app():\n    app = FastAPI()\n    init_cors(app)\n    return init_compression(app)\n' + route);
+  partial(query('GET /health'), 15);
+  // A registration nested in another call's argument inside a helper.
+  edit('main.py', () => imports + 'def setup(app):\n    print(app.add_middleware(GZipMiddleware))\n\n' +
+    'def create_app():\n    app = FastAPI()\n    setup(app)\n    return app\n' + route);
+  partial(query('GET /health'), 6);
 });
 
 test('FastAPI resolves a middleware list factory only for a list built in the factory', t => {
