@@ -241,5 +241,68 @@
     "method": "POST",
     "path": "/raw",
     "since": "10.3.4"
+  },
+  {
+    "id": "wildcard-prefix-root:GET:/api",
+    "app": "wildcard-prefix-root",
+    "method": "GET",
+    "path": "/api"
+  },
+  {
+    "id": "wildcard-prefix-root:HEAD:/api",
+    "app": "wildcard-prefix-root",
+    "method": "HEAD",
+    "path": "/api"
+  },
+  {
+    "id": "wildcard-prefix-root:GET:/api/x",
+    "app": "wildcard-prefix-root",
+    "method": "GET",
+    "path": "/api/x"
+  },
+  {
+    "id": "prefix-multi:GET:/health/check",
+    "app": "optional_v8_prefix-multi",
+    "method": "GET",
+    "path": "/health/check",
+    "since": "8.0.0"
+  },
+  {
+    "id": "prefix-multi:GET:/health",
+    "app": "optional_v8_prefix-multi",
+    "method": "GET",
+    "path": "/health",
+    "since": "8.0.0"
+  },
+  {
+    "id": "prefix-multi:GET:/api/o",
+    "app": "optional_v8_prefix-multi",
+    "method": "GET",
+    "path": "/api/o",
+    "since": "8.0.0"
+  },
+  {
+    "id": "head:GET:/h/a",
+    "app": "head",
+    "method": "GET",
+    "path": "/h/a"
+  },
+  {
+    "id": "head:HEAD:/h/a",
+    "app": "head",
+    "method": "HEAD",
+    "path": "/h/a"
+  },
+  {
+    "id": "head:GET:/h/b",
+    "app": "head",
+    "method": "GET",
+    "path": "/h/b"
+  },
+  {
+    "id": "head:HEAD:/h/b",
+    "app": "head",
+    "method": "HEAD",
+    "path": "/h/b"
   }
 ]

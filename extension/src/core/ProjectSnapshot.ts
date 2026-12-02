@@ -3,6 +3,7 @@ import { readFileSync, readdirSync, realpathSync, statSync } from 'node:fs';
 import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 
 import { pythonManifests } from './frameworks/BackendProbe';
+import { nestPackages, packageCandidates } from './frameworks/backend/nest/NestVersion';
 import { workspaceDirectories } from './FindProject';
 
 const ignored = new Set(['node_modules', '.git', '.next', '.neorion']);
@@ -39,11 +40,13 @@ export function projectSnapshot(root: string, backend?: import('./frameworks/Bac
 
 export function backendDependencySnapshot(root: string, framework?: import('./frameworks/BackendProbe').BackendFramework) {
     const hash = createHash('sha256');
-    for (const file of framework === 'fastapi' ? pythonManifests(root) : framework === 'gin' ? ['go.mod', 'go.sum'] : ['package-lock.json', 'npm-shrinkwrap.json', 'pnpm-lock.yaml', 'yarn.lock', 'node_modules/@nestjs/core/package.json']) {
+    // Nest packages resolve through ancestor node_modules too.
+    const nest = nestPackages.flatMap(name => packageCandidates(root, name));
+    for (const file of framework === 'fastapi' ? pythonManifests(root) : framework === 'gin' ? ['go.mod', 'go.sum'] : ['package-lock.json', 'npm-shrinkwrap.json', 'pnpm-lock.yaml', 'yarn.lock', ...nest]) {
         try {
-            hash.update(file).update(readFileSync(join(root, file)));
+            hash.update(file).update(readFileSync(resolve(root, file)));
         } catch (error) {
-            if (!['ENOENT', 'ENOTDIR'].includes((error as NodeJS.ErrnoException).code ?? '')) throw error;
+            if (!['ENOENT', 'ENOTDIR', 'EACCES', 'EPERM'].includes((error as NodeJS.ErrnoException).code ?? '')) throw error;
         }
     }
     return hash.digest('hex');

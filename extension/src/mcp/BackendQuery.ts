@@ -41,7 +41,10 @@ export function backendWrappers(index: BackendIndex, target: string, expired: ()
     endpoints.some(endpoint => endpoint.path.includes('<?>')) ||
     gin && compareGinPaths(matches[0].path, matches[1].path) === 0);
   const endpoint = (ambiguous ? undefined : (method && !/[:{}\[\]]/.test(path) ? endpoints : matches)[0]);
-  const issues = index.issues.filter(issue => !issue.endpoints || endpoint && issue.endpoints.includes(endpoint.id));
+  const head = index.framework === 'nestjs' && method === 'HEAD' && endpoint?.method === 'GET' ? endpoint.head : undefined;
+  const chain = head?.chain ?? endpoint?.chain ?? [];
+  const issues = index.issues.filter(issue => !issue.endpoints || endpoint && (issue.endpoints.includes(endpoint.id) ||
+    !!head && issue.endpoints.includes(head.id)));
   const issueRows = [...new Map(issues.map(issue => [
     `${issue.reason} (${issue.file}:${issue.line})`, issue.file
   ])).entries()];
@@ -58,7 +61,7 @@ export function backendWrappers(index: BackendIndex, target: string, expired: ()
   } satisfies QueryResult };
   if (redirects.includes(endpoint)) notes.push(row(`# route accepts a trailing-slash redirect to ${alternate}`));
   notes.unshift(row(`# route: ${endpoint.site.file}:${endpoint.site.line} ${label(endpoint.method, endpoint.path)}`, endpoint.site.file));
-  const rows = endpoint.chain.map((id, position) => {
+  const rows = chain.map((id, position) => {
     const layer = index.layers[id];
     const definition = layer.def ? `def ${layer.def.join(':')}` : '';
     const evidence = [layer.scope, ...layer.via ?? [], definition].filter(Boolean).join('; ');
@@ -69,7 +72,7 @@ export function backendWrappers(index: BackendIndex, target: string, expired: ()
   rows.push(row(`handler ${handler.file}:${handler.line} ${handler.name}${endpoint.flags?.includes('cond') ? ' [cond]' : ''}`, handler.file));
   return { result: {
     rows, notes, title: label(method ?? endpoint.method, endpoint.path), targets: [handler.file],
-    count: `${endpoint.chain.length} layers, ${new Set(rows.flatMap(entry => entry.files)).size} files`,
+    count: `${chain.length} layers, ${new Set(rows.flatMap(entry => entry.files)).size} files`,
     partial,
     scope: 'indexed backend chains'
   } satisfies QueryResult };

@@ -1,13 +1,13 @@
 import { relative } from 'node:path';
 import { Node, type ClassDeclaration, type Project } from 'ts-morph';
 import { BACKEND_INDEX_REVISION } from '../../../../mcp/Index';
-import type { BackendEndpoint, BackendIndex } from '../BackendTypes';
+import type { BackendEndpoint, BackendIndex, BackendIssue } from '../BackendTypes';
 import { joinPath, matchPath } from '../PathMatch';
 import { nestApplication } from './NestApplication';
 import { NestModel, type Enhancer } from './NestModel';
 import { nestModules } from './NestModules';
 import { nestMiddleware, routeInfo, type RouteMeta } from './NestMiddleware';
-import { nestPlatformMismatch, nestVersion } from './NestVersion';
+import { nestCompanionIssues, nestVersion } from './NestVersion';
 import { common, definition, elements, imported, literal, opaqueObject, prop, value } from './NestSyntax';
 
 const verbs: Record<string, string> = {
@@ -33,8 +33,7 @@ export function analyzeNest(root: string, project: Project): BackendIndex {
     ? `semantics not verified for @nestjs/core ${/^\D*(\d+)/.exec(version.value)?.[1] ?? version.value}`
     : '@nestjs/core version unknown', packageSite);
   if (!verified && !version.value) model.issue('HTTP adapter semantics unresolved', packageSite);
-  const platform = nestPlatformMismatch(root, version);
-  if (platform) model.issue(`@nestjs/platform-express ${platform} does not match @nestjs/core ${version.value}`, packageSite);
+  for (const reason of nestCompanionIssues(root, version)) model.issue(reason, packageSite);
   const app = nestApplication(root, files, model);
   const modules = nestModules(app.root, model);
   const endpoints: BackendEndpoint[] = [];
@@ -203,7 +202,7 @@ export function analyzeNest(root: string, project: Project): BackendIndex {
     if (method.pipeableArgs > 1 && (routePipes.length || method.parameterPipes.length)) {
       endpoint.notes = ['# pipes: route-level pipes are listed once and run for each pipeable argument. Argument pipelines can interleave.'];
     }
-    endpoint.chain = [
+    const mounted = [
       ...app.mounted.flatMap(mount => {
         if (!mount.path || !endpoint.path.includes('<?>') && matchPath(mount.path, endpoint.path, true, true)) return mount.ids;
         if (endpoint.path.includes('<?>') || matchPath(endpoint.path, mount.path, true, true)) {
@@ -212,12 +211,27 @@ export function analyzeNest(root: string, project: Project): BackendIndex {
         }
         return [];
       }),
-      ...middlewareBindings.forEndpoint(endpoint),
+    ];
+    const rest = [
       ...kinds.flatMap(kind => [...modules.globals[kind], ...app.globals[kind], ...modules.scoped[kind],
         ...controller[kind], ...method.local[kind]]),
       ...routePipes,
       ...method.parameterPipes
     ];
+    endpoint.chain = [...mounted, ...middlewareBindings.forEndpoint(endpoint), ...rest];
+    // A HEAD request reaches a GET handler, but method-bound middleware and
+    // exclusions can differ. Its issues use a separate id.
+    if (endpoint.method === 'GET') {
+      const headId = -1 - endpoint.id;
+      const issues = model.issues.length;
+      const chain = [...mounted, ...middlewareBindings.forEndpoint(endpoint, 'HEAD', [headId]), ...rest];
+      // Drop HEAD issues that the GET request already reports.
+      const key = (issue: BackendIssue) => JSON.stringify([issue.reason, issue.file, issue.line]);
+      const shared = new Set(model.issues.slice(0, issues).filter(issue => issue.endpoints?.includes(endpoint.id)).map(key));
+      const own = model.issues.splice(issues).filter(issue => !shared.has(key(issue)));
+      model.issues.push(...own);
+      if (own.length || JSON.stringify(chain) !== JSON.stringify(endpoint.chain)) endpoint.head = { id: headId, chain };
+    }
   }
   return { framework: 'nestjs', revision: BACKEND_INDEX_REVISION, version,
     layers: model.layers, endpoints, issues: model.issues, notes: [...model.notes] };

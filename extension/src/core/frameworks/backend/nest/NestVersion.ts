@@ -1,11 +1,31 @@
 import { readFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { valid } from 'semver';
 import { parse } from 'yaml';
 import type { BackendIndex } from '../BackendTypes';
 import { classify, nestProfile } from '../VerifiedVersions';
 
 type PackageVersion = { value?: string; basis: BackendIndex['version']['basis'] };
+
+// Node resolves a package from the app's node_modules and then from each
+// ancestor directory's node_modules.
+export function packageCandidates(root: string, name: string) {
+  const files: string[] = [];
+  for (let dir = resolve(root); ; dir = dirname(dir)) {
+    files.push(join(dir, 'node_modules', name, 'package.json'));
+    if (dirname(dir) === dir) return files;
+  }
+}
+
+function installedVersion(root: string, name: string) {
+  for (const file of packageCandidates(root, name)) {
+    let text;
+    try { text = readFileSync(file, 'utf8'); } catch { continue; }
+    try { return JSON.parse(text)?.version; } catch { return undefined; }
+  }
+}
+
+export const nestPackages = ['@nestjs/core', '@nestjs/common', '@nestjs/platform-express'];
 
 function packageVersion(root: string, name: string): PackageVersion {
   const read = (file: string) => {
@@ -14,7 +34,7 @@ function packageVersion(root: string, name: string): PackageVersion {
   const json = (file: string) => {
     try { return JSON.parse(read(file)); } catch { return undefined; }
   };
-  const installed = json(`node_modules/${name}/package.json`)?.version;
+  const installed = installedVersion(root, name);
   const npm = json('npm-shrinkwrap.json') ?? json('package-lock.json');
   const manifest = json('package.json');
   const spec = manifest?.dependencies?.[name] ?? manifest?.devDependencies?.[name];
@@ -45,13 +65,17 @@ export function nestVersion(root: string): BackendIndex['version'] {
   return { ...core, verified: classified.verified, profile: exact ? classified.profile : nestProfile(undefined) };
 }
 
-// The Express adapter is a separate package. Its major selects the Express and
-// path-to-regexp versions, so it must agree with the core major.
-export function nestPlatformMismatch(root: string, core: BackendIndex['version']): string | undefined {
-  if (core.basis !== 'installed' && core.basis !== 'lockfile' || !core.value) return;
-  const platform = packageVersion(root, '@nestjs/platform-express');
-  if (platform.basis !== 'installed' && platform.basis !== 'lockfile' || !platform.value) return;
-  const major = (value: string) => /^\D*(\d+)/.exec(value)?.[1];
-  const [coreMajor, platformMajor] = [major(core.value), major(platform.value)];
-  if (coreMajor && platformMajor && coreMajor !== platformMajor) return platform.value;
+// Nest publishes its packages with one version, and the probe measured each
+// verified core version with the same @nestjs/common and
+// @nestjs/platform-express. The Express adapter selects the Express and
+// path-to-regexp versions, so any other pairing is unmeasured.
+export function nestCompanionIssues(root: string, core: BackendIndex['version']): string[] {
+  if (core.basis !== 'installed' && core.basis !== 'lockfile' || !core.value) return [];
+  return nestPackages.slice(1).flatMap(name => {
+    const found = packageVersion(root, name);
+    if (found.basis !== 'installed' && found.basis !== 'lockfile' || !found.value) {
+      return core.verified ? [`${name} version unknown`] : [];
+    }
+    return found.value === core.value ? [] : [`${name} ${found.value} does not match @nestjs/core ${core.value}`];
+  });
 }

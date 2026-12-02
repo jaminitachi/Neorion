@@ -50,6 +50,7 @@ export function nestMiddleware(modules: { type: ClassDeclaration }[], controller
   const shadowed = (endpoint: BackendEndpoint, pattern: string) => literalPath(pattern) &&
     (earlier.get(endpoint.id) ?? []).some(sibling => (sibling.method === endpoint.method || sibling.method === '*') &&
       literalPath(sibling.path) && matchPath(sibling.path, pattern, false, true) && matchPath(pattern, sibling.path, false, true));
+  const major = Number(/^\D*(\d+)/.exec(version.value ?? '')?.[1] ?? Infinity);
   const prefixExcluded = (path: string, method: string) => prefixExcludes.some(info =>
     (info.method === '*' || info.method === method) && matchPath(info.path, path, false, true));
   // The paths Nest registers for a forRoutes entry, and whether Express
@@ -61,13 +62,19 @@ export function nestMiddleware(modules: { type: ClassDeclaration }[], controller
       const uriVersion = profile === 'nest8' ? '' : meta?.middlewareVersion ?? '';
       return [{ pattern: joinPath(meta?.prefixExcluded ? '' : prefix, uriVersion, route.path), prefix: false }];
     }
-    if (nest7) return [{ pattern: joinPath(prefix, route.path), prefix: route.method === '*' }];
+    if (nest7) {
+      // Nest 7 registers `prefix*` for a bare wildcard, which also matches the
+      // prefix itself.
+      return [...wildcardRoot(route.path) && prefix ? [{ pattern: joinPath(prefix), prefix: false }] : [],
+        { pattern: joinPath(prefix, route.path), prefix: route.method === '*' }];
+    }
     const use = route.kind === 'string';
     if (wildcardRoot(route.path)) {
       if (profile === 'nest8' || !prefix) return [{ pattern: '/*', prefix: use }];
-      // Nest registers `prefix$` too. Express 4 reads `$` as the end of the
-      // path, while Express 5 matches it literally.
-      return [...profile === 'nest11' ? [] : [{ pattern: joinPath(prefix), prefix: false }], { pattern: joinPath(prefix, '*'), prefix: use },
+      // Nest 10 and later also register `prefix$`. Express 4 reads `$` as the
+      // end of the path, while Express 5 matches it literally. Nest 9.4 has no
+      // `prefix$` entry. Every prefix exclusion is a separate mount.
+      return [...major === 10 ? [{ pattern: joinPath(prefix), prefix: false }] : [], { pattern: joinPath(prefix, '*'), prefix: use },
         ...prefixExcludes.map(info => ({ pattern: info.path, prefix: use }))];
     }
     return [{ pattern: joinPath(prefixExcluded(route.path, route.method) ? '' : prefix, route.path), prefix: use }];
@@ -75,7 +82,6 @@ export function nestMiddleware(modules: { type: ClassDeclaration }[], controller
   // From Nest 10, forRoutes() drops a route whose path a parameterized route of
   // the same method in the same call matches. Nest 10 builds those regexes with
   // the `g` flag, so a successful test moves `lastIndex` for the next route.
-  const major = Number(/^\D*(\d+)/.exec(version.value ?? '')?.[1] ?? Infinity);
   const removeOverlapped = <T extends { route: Route }>(routes: T[]) => {
     if (profile === 'nest7' || profile === 'nest8' || major < 10) return routes;
     const method = (route: Route) => route.kind === 'string' ? '-1' : route.method;
@@ -174,13 +180,17 @@ export function nestMiddleware(modules: { type: ClassDeclaration }[], controller
     }
   }
   return {
-    forEndpoint(endpoint: BackendEndpoint) {
+    // `request` is the HTTP method of the request. A HEAD request reaches a GET
+    // handler, but middleware registered for GET runs on it only in Nest 7
+    // (Express routing) and from Nest 11. Exclusions compare the request method
+    // exactly in every version.
+    forEndpoint(endpoint: BackendEndpoint, request = endpoint.method, ids = [endpoint.id]) {
       const result: number[] = [];
       const matchingModules = new Set<ClassDeclaration>();
-      const ids = [endpoint.id];
       const prefix = app.prefix;
-      const methodMatches = (route: Route) => endpoint.method === '*' || route.method === '*' || route.method === endpoint.method ||
-        endpoint.method === 'HEAD' && route.method === 'GET';
+      const methodMatches = (route: Route) => endpoint.method === '*' || route.method === '*' || route.method === request ||
+        request === 'HEAD' && route.method === 'GET' && (nest7 || profile === 'nest11');
+      const excludeMethodMatches = (route: Route) => endpoint.method === '*' || route.method === '*' || route.method === request;
       for (const registration of registrations) {
         for (let { route, node } of registration.routes) {
           if (!methodMatches(route)) continue;
@@ -197,17 +207,16 @@ export function nestMiddleware(modules: { type: ClassDeclaration }[], controller
           }
           const path = endpoint.path;
           const candidates = targets(route);
-          const matched = path.includes('<?>')
-            ? matchPath(route.path, endpoint.rawPath, route.method === '*', true)
-            : candidates.some(target => matchPath(target.pattern, path, target.prefix, true));
-          // `x/*` does not match `x` itself, but a request for `x/` reaches the same handler.
-          if (simpleWildcard(route.path) && route.path !== '/*' &&
-              candidates.some(target => joinPath(path) === joinPath(target.pattern.slice(0, -1)))) {
-            model.issue('path match uncertain in middleware forRoutes', node, ids);
-            continue;
-          }
-          if (!matched) {
-            if (path.includes('<?>') || candidates.some(target => matchPath(path, target.pattern, false, true) &&
+          // `x/*` does not match `x` itself, but a request for `x/` reaches the
+          // same handler. Such a mount cannot decide the endpoint.
+          const edge = (target: Target) => simpleWildcard(target.pattern) && target.pattern !== '/*' &&
+            joinPath(path) === joinPath(target.pattern.slice(0, -1));
+          // Each mount that matches runs the middleware once.
+          const runs = path.includes('<?>')
+            ? matchPath(route.path, endpoint.rawPath, route.method === '*', true) ? 1 : 0
+            : candidates.filter(target => !edge(target) && matchPath(target.pattern, path, target.prefix, true)).length;
+          if (!runs) {
+            if (path.includes('<?>') || candidates.some(edge) || candidates.some(target => matchPath(path, target.pattern, false, true) &&
                 !shadowed(endpoint, target.pattern))) {
               model.issue('path match uncertain in middleware forRoutes', node, ids);
             }
@@ -220,7 +229,7 @@ export function nestMiddleware(modules: { type: ClassDeclaration }[], controller
           if (registration.uncertainExclude) continue;
           let exclusionUncertain = false;
           const excluded = registration.excludes.some(route => {
-            if (!methodMatches(route)) return false;
+            if (!excludeMethodMatches(route)) return false;
             if (wildcard(route.path) && (!nest7 || !simpleWildcard(route.path))) {
               exclusionUncertain = true;
               model.issue('path match uncertain in middleware exclude', registration.applySite, ids);
@@ -232,13 +241,19 @@ export function nestMiddleware(modules: { type: ClassDeclaration }[], controller
               exclusionUncertain = true;
               model.issue('path match uncertain in middleware exclude', registration.applySite, ids);
             }
-            return matchPath(pattern, path, false, true);
+            const hit = !!matchPath(pattern, path, false, true);
+            if (hit && endpoint.method === '*' && route.method !== '*') {
+              exclusionUncertain = true;
+              model.issue('middleware binding depends on request method', registration.applySite, ids);
+              return false;
+            }
+            return hit;
           });
           if (excluded || exclusionUncertain) continue;
           const site = model.site(node);
           const prefixSite = app.prefixSite && model.site(app.prefixSite);
           matchingModules.add(registration.module);
-          result.push(...model.bind(registration.apply.getArguments(), 'middleware', 'module',
+          for (let run = 0; run < runs; run++) result.push(...model.bind(registration.apply.getArguments(), 'middleware', 'module',
             registration.applySite, [`forRoutes ${node.getText()} at ${site.file}:${site.line}`,
               ...prefixSite ? [`prefix ${JSON.stringify(prefix)} at ${prefixSite.file}:${prefixSite.line}`] : []],
             { ids, conditional: registration.cond }));

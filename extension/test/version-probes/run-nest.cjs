@@ -4,9 +4,12 @@
 // Runs the Nest probe apps against real @nestjs packages and compares the
 // layers each request ran with `neorion query wrappers`.
 //
-//   node run-nest.cjs [evidence.json] [version ...]
+//   node run-nest.cjs [--update-locks] [evidence.json] [version ...]
 //
-// Versions are exact @nestjs/core versions, or `<major>.<minor>-latest`.
+// Versions are exact @nestjs/core versions. Each one installs with `npm ci`
+// from the committed lockfile nest/locks/<version>.json, so a rerun resolves
+// the same package tree. `--update-locks` resolves a version without a lockfile
+// (or `<major>.<minor>-latest`) from the registry and writes its lockfile.
 // Installs go into os.tmpdir()/nest-probe-* and are removed afterwards. The npm
 // cache is shared through NEORION_NEST_NPM_CACHE.
 
@@ -19,7 +22,18 @@ const { graph, hashFiles, query, repo } = require('./common.cjs');
 
 const probeDir = path.join(__dirname, 'nest');
 const defaultEvidence = path.resolve(__dirname, '../version-evidence/nest.json');
-const defaultVersions = ['7.6.18', '8.4.7', '9.3.0', '9.4.3', '10.4.22', '11.1-latest', '11.2.12', '12.6.3'];
+const defaultVersions = ['7.6.18', '8.4.7', '9.3.0', '9.4.3', '10.4.22', '11.1.29', '11.2.12', '12.6.3'];
+const lockDir = path.join(probeDir, 'locks');
+// The answers depend on the Nest model and on the query code as well as the
+// probe apps, so the evidence records a hash of both.
+const modelFiles = [
+  'extension/src/core/frameworks/backend/PathMatch.ts',
+  'extension/src/mcp/BackendQuery.ts',
+  'extension/test/version-probes/common.cjs',
+  'extension/test/version-probes/run-nest.cjs',
+  ...fs.readdirSync(path.join(repo, 'extension/src/core/frameworks/backend/nest')).filter(name => name.endsWith('.ts')).sort()
+    .map(name => `extension/src/core/frameworks/backend/nest/${name}`)
+];
 const sanityVersion = '7.6.18';
 const cases = JSON.parse(fs.readFileSync(path.join(probeDir, 'cases.json'), 'utf8'));
 const exact = /^\d+\.\d+\.\d+$/;
@@ -35,6 +49,12 @@ function sourceFiles(dir = probeDir, base = '') {
 function casesHash() {
   return hashFiles(probeDir, sourceFiles());
 }
+
+function modelHash() {
+  return hashFiles(repo, modelFiles);
+}
+
+const sha256 = file => require('node:crypto').createHash('sha256').update(fs.readFileSync(file)).digest('hex');
 
 function npmCache() {
   const dir = process.env.NEORION_NEST_NPM_CACHE || path.join(os.tmpdir(), 'nest-probe-npm-cache');
@@ -75,16 +95,30 @@ function installedVersion(dir, name) {
   }
 }
 
-function install(dir, version) {
+function install(dir, version, updateLocks) {
   const major = Number(version.split('.')[0]);
   const manifest = fs.readFileSync(path.join(probeDir, 'package.json.tmpl'), 'utf8')
     .replaceAll('VERSION', version)
     .replace('REFLECT', major >= 10 ? '0.2.2' : '0.1.14')
     .replace('RXJS', major >= 8 ? '7.8.2' : '6.6.7');
   fs.writeFileSync(path.join(dir, 'package.json'), manifest);
-  const result = npm(['install', '--ignore-scripts', '--no-package-lock'], dir);
+  const lock = path.join(lockDir, `${version}.json`);
+  let result;
+  if (fs.existsSync(lock)) {
+    fs.copyFileSync(lock, path.join(dir, 'package-lock.json'));
+    result = npm(['ci', '--ignore-scripts'], dir);
+  } else if (updateLocks) {
+    result = npm(['install', '--ignore-scripts'], dir);
+    if (result.status === 0) {
+      fs.mkdirSync(lockDir, { recursive: true });
+      fs.copyFileSync(path.join(dir, 'package-lock.json'), lock);
+    }
+  } else {
+    throw new Error(`no lockfile ${path.relative(repo, lock)}; run with --update-locks to resolve ${version}`);
+  }
   if (result.status !== 0) throw new Error(`npm install ${version} failed: ${(result.stdout + result.stderr).slice(0, 2000)}`);
   return {
+    lock: sha256(lock),
     core: installedVersion(dir, '@nestjs/core'),
     common: installedVersion(dir, '@nestjs/common'),
     platformExpress: installedVersion(dir, '@nestjs/platform-express'),
@@ -148,12 +182,12 @@ function neorionProject(root, app, installed) {
 // records the bare name each layer pushes.
 const bare = name => name.replace(/\(.*\)$/s, '');
 
-async function measure(version) {
+async function measure(version, updateLocks) {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'nest-probe-'));
   try {
     const installDir = path.join(tmp, 'install');
     fs.mkdirSync(installDir);
-    const installed = install(installDir, version);
+    const installed = install(installDir, version, updateLocks);
     if (installed.core !== version) throw new Error(`installed @nestjs/core ${installed.core}, expected ${version}`);
     const { nestProfile } = await import(pathToFileURL(path.join(repo, 'extension/src/core/frameworks/backend/VerifiedVersions.ts')).href);
     fs.writeFileSync(path.join(installDir, 'harness.js'), transpile(fs.readFileSync(path.join(probeDir, 'src/harness.ts'), 'utf8')));
@@ -191,7 +225,8 @@ async function measure(version) {
         }
         const runtimeLayers = runtime.layers[spec.id] || [];
         const match = JSON.stringify(runtimeLayers) === JSON.stringify(neorionLayers);
-        recorded[spec.id] = { runtime: runtimeLayers, status: runtime.status[spec.id], neorion: neorionLayers, route: neorion.route, match };
+        const complete = /^# complete: /m.test(neorion.text);
+        recorded[spec.id] = { runtime: runtimeLayers, status: runtime.status[spec.id], neorion: neorionLayers, route: neorion.route, complete, match };
       }
     }
     const match = cases.every(spec => recorded[spec.id].match === true || spec.since && recorded[spec.id].match === 'absent');
@@ -208,13 +243,17 @@ async function measure(version) {
 
 async function main() {
   const args = process.argv.slice(2);
+  const updateLocks = args[0] === '--update-locks' && !!args.shift();
   const evidencePath = args[0] && args[0].endsWith('.json') ? path.resolve(args.shift()) : defaultEvidence;
   const requested = args.length ? args : defaultVersions;
-  const versions = [...new Set(requested.map(resolveVersion))];
-  const report = { framework: 'nestjs', probe: 'test/version-probes/nest', casesHash: casesHash(), versions: {} };
+  const versions = [...new Set(requested.map(spec => {
+    if (!exact.test(spec) && !updateLocks) throw new Error(`${spec} is not an exact version; pass --update-locks to resolve it`);
+    return resolveVersion(spec);
+  }))];
+  const report = { framework: 'nestjs', probe: 'test/version-probes/nest', casesHash: casesHash(), modelHash: modelHash(), versions: {} };
   for (const version of versions) {
     process.stderr.write(`measuring @nestjs/core ${version}\n`);
-    report.versions[version] = await measure(version);
+    report.versions[version] = await measure(version, updateLocks);
     process.stderr.write(`  match: ${report.versions[version].match}\n`);
     if (version === sanityVersion && !report.versions[version].match) {
       fs.mkdirSync(path.dirname(evidencePath), { recursive: true });
@@ -235,4 +274,4 @@ if (require.main === module) {
   });
 }
 
-module.exports = { casesHash, probeDir, sourceFiles };
+module.exports = { casesHash, modelHash, neorionProject, probeDir, sourceFiles };

@@ -69,7 +69,7 @@ test('Nest pipes run only for eligible handler arguments', t => {
 test('Nest version, prefix and unsafe bootstrap inputs refresh and report partial answers', t => {
   const { query, edit } = project(t);
   assert.match(query('GET /api/records/wild/example'), /middleware WildcardMiddleware /);
-  edit('package-lock.json', content => content.replace('7.6.18', '11.1.18'));
+  edit('package-lock.json', content => content.replaceAll('7.6.18', '11.1.18'));
   const wildcard = query('GET /api/records/wild/example');
   assert.equal(wildcard.match(/# partial: semantics not verified for @nestjs\/core 11/g)?.length, 1);
   // Measured on 11.1.29: `x/*` still requires a segment after `x/` under Express 5.
@@ -85,7 +85,7 @@ test('Nest version, prefix and unsafe bootstrap inputs refresh and report partia
 
 test('Nest static URI versions and prefix exclusions retain source evidence', t => {
   const { query, edit } = project(t);
-  edit('package-lock.json', content => content.replace('7.6.18', '11.1.18'));
+  edit('package-lock.json', content => content.replaceAll('7.6.18', '11.1.18'));
   edit('main.ts', content => content
     .replace('UseGuards, UseInterceptors, UsePipes', 'UseGuards, UseInterceptors, UsePipes, VersioningType, Version')
     .replace("@Get('open')", "@Get('open')\n  @Version('2')")

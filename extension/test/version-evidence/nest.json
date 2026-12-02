@@ -1,11 +1,13 @@
 {
   "framework": "nestjs",
   "probe": "test/version-probes/nest",
-  "casesHash": "673b8db03248ed188c18dae42aae206e397d7706c48c63fecaf255794bf926e4",
+  "casesHash": "0c92154c474df789c4e0865376c63d291afc0e83f5850beee2bca3451d746869",
+  "modelHash": "e6e80d72273d1c00ee9af46f291c29d79384a3e22e7b644165a25b47f9dbdbcc",
   "versions": {
     "7.6.18": {
       "profile": "nest7",
       "installed": {
+        "lock": "e34abd09b7aa7b48b12d8d3d2970689852c8d97fb32c9532266284313af6505a",
         "core": "7.6.18",
         "common": "7.6.18",
         "platformExpress": "7.6.18",
@@ -29,6 +31,7 @@
             "Ctl.mx"
           ],
           "route": "GET /m/x",
+          "complete": true,
           "match": true
         },
         "app-use:GET:/x": {
@@ -46,6 +49,7 @@
             "Ctl.x"
           ],
           "route": "GET /x",
+          "complete": true,
           "match": true
         },
         "cors-order:GET:/c": {
@@ -63,6 +67,7 @@
             "Ctl.get"
           ],
           "route": "GET /c",
+          "complete": true,
           "match": true
         },
         "prefix-for:GET:/api/cats": {
@@ -82,6 +87,7 @@
             "Cats.list"
           ],
           "route": "GET /api/cats",
+          "complete": true,
           "match": true
         },
         "prefix-for:GET:/api/cats/sub": {
@@ -99,6 +105,7 @@
             "Cats.sub"
           ],
           "route": "GET /api/cats/sub",
+          "complete": true,
           "match": true
         },
         "mw-exclude:GET:/cats/a": {
@@ -110,6 +117,7 @@
             "Cats.getA"
           ],
           "route": "GET /cats/a",
+          "complete": true,
           "match": true
         },
         "mw-exclude:GET:/cats/b": {
@@ -121,6 +129,7 @@
             "Cats.getOne"
           ],
           "route": "GET /cats/:id",
+          "complete": true,
           "match": true
         },
         "mw-exclude:POST:/cats/a": {
@@ -132,6 +141,7 @@
             "Cats.postA"
           ],
           "route": "POST /cats/a",
+          "complete": true,
           "match": true
         },
         "mw-exclude:POST:/cats/b": {
@@ -145,6 +155,7 @@
             "Cats.postOne"
           ],
           "route": "POST /cats/:id",
+          "complete": true,
           "match": true
         },
         "mw-exclude-prefix:GET:/api/cats/a": {
@@ -160,6 +171,7 @@
             "Cats.getA"
           ],
           "route": "GET /api/cats/a",
+          "complete": true,
           "match": true
         },
         "mw-exclude-prefix:GET:/api/cats/b": {
@@ -173,6 +185,7 @@
             "Cats.getOne"
           ],
           "route": "GET /api/cats/:id",
+          "complete": true,
           "match": true
         },
         "mw-exclude-prefix:POST:/api/cats/a": {
@@ -188,6 +201,7 @@
             "Cats.postA"
           ],
           "route": "POST /api/cats/a",
+          "complete": true,
           "match": true
         },
         "mw-exclude-prefix:POST:/api/cats/b": {
@@ -201,6 +215,7 @@
             "Cats.postOne"
           ],
           "route": "POST /api/cats/:id",
+          "complete": true,
           "match": true
         },
         "mw-exclude-ver:GET:/api/v1/cats/a": {
@@ -234,6 +249,7 @@
             "W.root"
           ],
           "route": "GET /api/w",
+          "complete": false,
           "match": true
         },
         "wildcard:GET:/api/w/x": {
@@ -249,6 +265,7 @@
             "W.x"
           ],
           "route": "GET /api/w/x",
+          "complete": true,
           "match": true
         },
         "wildcard:GET:/api/w/x/y": {
@@ -264,6 +281,7 @@
             "W.deep"
           ],
           "route": "GET /api/w/x/y",
+          "complete": true,
           "match": true
         },
         "wildcard:GET:/api/top": {
@@ -277,6 +295,7 @@
             "Top.top"
           ],
           "route": "GET /api/top",
+          "complete": true,
           "match": true
         },
         "v11-wildcard:GET:/api/w": {
@@ -360,6 +379,7 @@
             "Ctl.create"
           ],
           "route": "POST /e",
+          "complete": true,
           "match": true
         },
         "local-enh:POST:/l": {
@@ -389,6 +409,7 @@
             "Ctl.create"
           ],
           "route": "POST /l",
+          "complete": true,
           "match": true
         },
         "local-enh:POST:/l/stacked": {
@@ -412,6 +433,7 @@
             "Ctl.stacked"
           ],
           "route": "POST /l/stacked",
+          "complete": true,
           "match": true
         },
         "param-pipes:POST:/p/one": {
@@ -427,6 +449,7 @@
             "Ctl.one"
           ],
           "route": "POST /p/one",
+          "complete": true,
           "match": true
         },
         "param-pipes:POST:/p/two": {
@@ -442,6 +465,7 @@
             "Ctl.two"
           ],
           "route": "POST /p/two",
+          "complete": true,
           "match": true
         },
         "param-pipes:POST:/p/none": {
@@ -453,12 +477,132 @@
             "Ctl.none"
           ],
           "route": "POST /p/none",
+          "complete": true,
           "match": true
         },
         "rawbody:POST:/raw": {
           "runtime": "absent",
           "neorion": "absent",
           "match": "absent"
+        },
+        "wildcard-prefix-root:GET:/api": {
+          "runtime": [
+            "StarMw",
+            "RootC.root"
+          ],
+          "status": 200,
+          "neorion": [
+            "StarMw",
+            "RootC.root"
+          ],
+          "route": "GET /api",
+          "complete": true,
+          "match": true
+        },
+        "wildcard-prefix-root:HEAD:/api": {
+          "runtime": [
+            "StarMw",
+            "RootC.root"
+          ],
+          "status": 200,
+          "neorion": [
+            "StarMw",
+            "RootC.root"
+          ],
+          "route": "GET /api",
+          "complete": true,
+          "match": true
+        },
+        "wildcard-prefix-root:GET:/api/x": {
+          "runtime": [
+            "StarMw",
+            "RootC.x"
+          ],
+          "status": 200,
+          "neorion": [
+            "StarMw",
+            "RootC.x"
+          ],
+          "route": "GET /api/x",
+          "complete": true,
+          "match": true
+        },
+        "prefix-multi:GET:/health/check": {
+          "runtime": "absent",
+          "neorion": "absent",
+          "match": "absent"
+        },
+        "prefix-multi:GET:/health": {
+          "runtime": "absent",
+          "neorion": "absent",
+          "match": "absent"
+        },
+        "prefix-multi:GET:/api/o": {
+          "runtime": "absent",
+          "neorion": "absent",
+          "match": "absent"
+        },
+        "head:GET:/h/a": {
+          "runtime": [
+            "GetMw",
+            "ExMw",
+            "AllMw",
+            "H.a"
+          ],
+          "status": 200,
+          "neorion": [
+            "GetMw",
+            "ExMw",
+            "AllMw",
+            "H.a"
+          ],
+          "route": "GET /h/a",
+          "complete": true,
+          "match": true
+        },
+        "head:HEAD:/h/a": {
+          "runtime": [
+            "GetMw",
+            "ExMw",
+            "AllMw",
+            "H.a"
+          ],
+          "status": 200,
+          "neorion": [
+            "GetMw",
+            "ExMw",
+            "AllMw",
+            "H.a"
+          ],
+          "route": "GET /h/a",
+          "complete": true,
+          "match": true
+        },
+        "head:GET:/h/b": {
+          "runtime": [
+            "H.b"
+          ],
+          "status": 200,
+          "neorion": [
+            "H.b"
+          ],
+          "route": "GET /h/b",
+          "complete": true,
+          "match": true
+        },
+        "head:HEAD:/h/b": {
+          "runtime": [
+            "ExMw",
+            "H.b"
+          ],
+          "status": 200,
+          "neorion": [
+            "ExMw",
+            "H.b"
+          ],
+          "route": "GET /h/b",
+          "complete": true,
+          "match": true
         }
       },
       "match": true
@@ -466,6 +610,7 @@
     "8.4.7": {
       "profile": "nest8",
       "installed": {
+        "lock": "58d8a12bd9a30f778588d1b1b7ee84cf4af01f4b638a845f480a2c87bd83f85b",
         "core": "8.4.7",
         "common": "8.4.7",
         "platformExpress": "8.4.7",
@@ -489,6 +634,7 @@
             "Ctl.mx"
           ],
           "route": "GET /m/x",
+          "complete": true,
           "match": true
         },
         "app-use:GET:/x": {
@@ -506,6 +652,7 @@
             "Ctl.x"
           ],
           "route": "GET /x",
+          "complete": true,
           "match": true
         },
         "cors-order:GET:/c": {
@@ -523,6 +670,7 @@
             "Ctl.get"
           ],
           "route": "GET /c",
+          "complete": true,
           "match": true
         },
         "prefix-for:GET:/api/cats": {
@@ -542,6 +690,7 @@
             "Cats.list"
           ],
           "route": "GET /api/cats",
+          "complete": true,
           "match": true
         },
         "prefix-for:GET:/api/cats/sub": {
@@ -557,6 +706,7 @@
             "Cats.sub"
           ],
           "route": "GET /api/cats/sub",
+          "complete": true,
           "match": true
         },
         "mw-exclude:GET:/cats/a": {
@@ -568,6 +718,7 @@
             "Cats.getA"
           ],
           "route": "GET /cats/a",
+          "complete": true,
           "match": true
         },
         "mw-exclude:GET:/cats/b": {
@@ -579,6 +730,7 @@
             "Cats.getOne"
           ],
           "route": "GET /cats/:id",
+          "complete": true,
           "match": true
         },
         "mw-exclude:POST:/cats/a": {
@@ -590,6 +742,7 @@
             "Cats.postA"
           ],
           "route": "POST /cats/a",
+          "complete": true,
           "match": true
         },
         "mw-exclude:POST:/cats/b": {
@@ -603,6 +756,7 @@
             "Cats.postOne"
           ],
           "route": "POST /cats/:id",
+          "complete": true,
           "match": true
         },
         "mw-exclude-prefix:GET:/api/cats/a": {
@@ -618,6 +772,7 @@
             "Cats.getA"
           ],
           "route": "GET /api/cats/a",
+          "complete": true,
           "match": true
         },
         "mw-exclude-prefix:GET:/api/cats/b": {
@@ -631,6 +786,7 @@
             "Cats.getOne"
           ],
           "route": "GET /api/cats/:id",
+          "complete": true,
           "match": true
         },
         "mw-exclude-prefix:POST:/api/cats/a": {
@@ -646,6 +802,7 @@
             "Cats.postA"
           ],
           "route": "POST /api/cats/a",
+          "complete": true,
           "match": true
         },
         "mw-exclude-prefix:POST:/api/cats/b": {
@@ -659,6 +816,7 @@
             "Cats.postOne"
           ],
           "route": "POST /api/cats/:id",
+          "complete": true,
           "match": true
         },
         "mw-exclude-ver:GET:/api/v1/cats/a": {
@@ -670,6 +828,7 @@
             "Cats.getA"
           ],
           "route": "GET /api/v1/cats/a",
+          "complete": true,
           "match": true
         },
         "mw-exclude-ver:GET:/api/v1/cats/b": {
@@ -681,6 +840,7 @@
             "Cats.getOne"
           ],
           "route": "GET /api/v1/cats/:id",
+          "complete": true,
           "match": true
         },
         "mw-exclude-ver:POST:/api/v1/cats/a": {
@@ -692,6 +852,7 @@
             "Cats.postA"
           ],
           "route": "POST /api/v1/cats/a",
+          "complete": true,
           "match": true
         },
         "mw-exclude-ver:POST:/api/v1/cats/b": {
@@ -703,6 +864,7 @@
             "Cats.postOne"
           ],
           "route": "POST /api/v1/cats/:id",
+          "complete": true,
           "match": true
         },
         "wildcard:GET:/api/w": {
@@ -716,6 +878,7 @@
             "W.root"
           ],
           "route": "GET /api/w",
+          "complete": false,
           "match": true
         },
         "wildcard:GET:/api/w/x": {
@@ -731,6 +894,7 @@
             "W.x"
           ],
           "route": "GET /api/w/x",
+          "complete": true,
           "match": true
         },
         "wildcard:GET:/api/w/x/y": {
@@ -746,6 +910,7 @@
             "W.deep"
           ],
           "route": "GET /api/w/x/y",
+          "complete": true,
           "match": true
         },
         "wildcard:GET:/api/top": {
@@ -759,6 +924,7 @@
             "Top.top"
           ],
           "route": "GET /api/top",
+          "complete": true,
           "match": true
         },
         "v11-wildcard:GET:/api/w": {
@@ -788,6 +954,7 @@
             "Health.check"
           ],
           "route": "GET /health",
+          "complete": true,
           "match": true
         },
         "prefix-excluded:GET:/api/cats": {
@@ -801,6 +968,7 @@
             "Cats.list"
           ],
           "route": "GET /api/cats",
+          "complete": true,
           "match": true
         },
         "versioning:GET:/api/v1/d": {
@@ -812,6 +980,7 @@
             "D.get"
           ],
           "route": "GET /api/v1/d",
+          "complete": true,
           "match": true
         },
         "versioning:GET:/api/v3/d/pinned": {
@@ -823,6 +992,7 @@
             "D.pinned"
           ],
           "route": "GET /api/v3/d/pinned",
+          "complete": true,
           "match": true
         },
         "versioning:GET:/api/n": {
@@ -836,6 +1006,7 @@
             "N.get"
           ],
           "route": "GET /api/n",
+          "complete": true,
           "match": true
         },
         "versioning:GET:/api/v1/m": {
@@ -847,6 +1018,7 @@
             "M.get"
           ],
           "route": "GET /api/v1/m",
+          "complete": true,
           "match": true
         },
         "versioning:GET:/api/v2/m": {
@@ -858,6 +1030,7 @@
             "M.get"
           ],
           "route": "GET /api/v2/m",
+          "complete": true,
           "match": true
         },
         "versioning-noprefix:GET:/3/q": {
@@ -869,6 +1042,7 @@
             "Q.get"
           ],
           "route": "GET /3/q",
+          "complete": true,
           "match": true
         },
         "global-enh:POST:/e": {
@@ -902,6 +1076,7 @@
             "Ctl.create"
           ],
           "route": "POST /e",
+          "complete": true,
           "match": true
         },
         "local-enh:POST:/l": {
@@ -931,6 +1106,7 @@
             "Ctl.create"
           ],
           "route": "POST /l",
+          "complete": true,
           "match": true
         },
         "local-enh:POST:/l/stacked": {
@@ -954,6 +1130,7 @@
             "Ctl.stacked"
           ],
           "route": "POST /l/stacked",
+          "complete": true,
           "match": true
         },
         "param-pipes:POST:/p/one": {
@@ -969,6 +1146,7 @@
             "Ctl.one"
           ],
           "route": "POST /p/one",
+          "complete": true,
           "match": true
         },
         "param-pipes:POST:/p/two": {
@@ -984,6 +1162,7 @@
             "Ctl.two"
           ],
           "route": "POST /p/two",
+          "complete": true,
           "match": true
         },
         "param-pipes:POST:/p/none": {
@@ -995,12 +1174,153 @@
             "Ctl.none"
           ],
           "route": "POST /p/none",
+          "complete": true,
           "match": true
         },
         "rawbody:POST:/raw": {
           "runtime": "absent",
           "neorion": "absent",
           "match": "absent"
+        },
+        "wildcard-prefix-root:GET:/api": {
+          "runtime": [
+            "StarMw",
+            "RootC.root"
+          ],
+          "status": 200,
+          "neorion": [
+            "StarMw",
+            "RootC.root"
+          ],
+          "route": "GET /api",
+          "complete": true,
+          "match": true
+        },
+        "wildcard-prefix-root:HEAD:/api": {
+          "runtime": [
+            "StarMw",
+            "RootC.root"
+          ],
+          "status": 200,
+          "neorion": [
+            "StarMw",
+            "RootC.root"
+          ],
+          "route": "GET /api",
+          "complete": true,
+          "match": true
+        },
+        "wildcard-prefix-root:GET:/api/x": {
+          "runtime": [
+            "StarMw",
+            "RootC.x"
+          ],
+          "status": 200,
+          "neorion": [
+            "StarMw",
+            "RootC.x"
+          ],
+          "route": "GET /api/x",
+          "complete": true,
+          "match": true
+        },
+        "prefix-multi:GET:/health/check": {
+          "runtime": [
+            "StarMw",
+            "Health.check"
+          ],
+          "status": 200,
+          "neorion": [
+            "StarMw",
+            "Health.check"
+          ],
+          "route": "GET /health/check",
+          "complete": true,
+          "match": true
+        },
+        "prefix-multi:GET:/health": {
+          "runtime": [
+            "StarMw",
+            "Health.root"
+          ],
+          "status": 200,
+          "neorion": [
+            "StarMw",
+            "Health.root"
+          ],
+          "route": "GET /health",
+          "complete": true,
+          "match": true
+        },
+        "prefix-multi:GET:/api/o": {
+          "runtime": [
+            "StarMw",
+            "Other.list"
+          ],
+          "status": 200,
+          "neorion": [
+            "StarMw",
+            "Other.list"
+          ],
+          "route": "GET /api/o",
+          "complete": true,
+          "match": true
+        },
+        "head:GET:/h/a": {
+          "runtime": [
+            "GetMw",
+            "ExMw",
+            "AllMw",
+            "H.a"
+          ],
+          "status": 200,
+          "neorion": [
+            "GetMw",
+            "ExMw",
+            "AllMw",
+            "H.a"
+          ],
+          "route": "GET /h/a",
+          "complete": true,
+          "match": true
+        },
+        "head:HEAD:/h/a": {
+          "runtime": [
+            "AllMw",
+            "H.a"
+          ],
+          "status": 200,
+          "neorion": [
+            "AllMw",
+            "H.a"
+          ],
+          "route": "GET /h/a",
+          "complete": true,
+          "match": true
+        },
+        "head:GET:/h/b": {
+          "runtime": [
+            "H.b"
+          ],
+          "status": 200,
+          "neorion": [
+            "H.b"
+          ],
+          "route": "GET /h/b",
+          "complete": true,
+          "match": true
+        },
+        "head:HEAD:/h/b": {
+          "runtime": [
+            "H.b"
+          ],
+          "status": 200,
+          "neorion": [
+            "H.b"
+          ],
+          "route": "GET /h/b",
+          "complete": true,
+          "match": true
         }
       },
       "match": true
@@ -1008,6 +1328,7 @@
     "9.3.0": {
       "profile": "nest8",
       "installed": {
+        "lock": "764aa660a39eb930f11c6986caf54a568130ffa3f7b6050360897fdcd6759bdf",
         "core": "9.3.0",
         "common": "9.3.0",
         "platformExpress": "9.3.0",
@@ -1031,6 +1352,7 @@
             "Ctl.mx"
           ],
           "route": "GET /m/x",
+          "complete": true,
           "match": true
         },
         "app-use:GET:/x": {
@@ -1048,6 +1370,7 @@
             "Ctl.x"
           ],
           "route": "GET /x",
+          "complete": true,
           "match": true
         },
         "cors-order:GET:/c": {
@@ -1065,6 +1388,7 @@
             "Ctl.get"
           ],
           "route": "GET /c",
+          "complete": true,
           "match": true
         },
         "prefix-for:GET:/api/cats": {
@@ -1084,6 +1408,7 @@
             "Cats.list"
           ],
           "route": "GET /api/cats",
+          "complete": true,
           "match": true
         },
         "prefix-for:GET:/api/cats/sub": {
@@ -1099,6 +1424,7 @@
             "Cats.sub"
           ],
           "route": "GET /api/cats/sub",
+          "complete": true,
           "match": true
         },
         "mw-exclude:GET:/cats/a": {
@@ -1110,6 +1436,7 @@
             "Cats.getA"
           ],
           "route": "GET /cats/a",
+          "complete": true,
           "match": true
         },
         "mw-exclude:GET:/cats/b": {
@@ -1121,6 +1448,7 @@
             "Cats.getOne"
           ],
           "route": "GET /cats/:id",
+          "complete": true,
           "match": true
         },
         "mw-exclude:POST:/cats/a": {
@@ -1132,6 +1460,7 @@
             "Cats.postA"
           ],
           "route": "POST /cats/a",
+          "complete": true,
           "match": true
         },
         "mw-exclude:POST:/cats/b": {
@@ -1145,6 +1474,7 @@
             "Cats.postOne"
           ],
           "route": "POST /cats/:id",
+          "complete": true,
           "match": true
         },
         "mw-exclude-prefix:GET:/api/cats/a": {
@@ -1160,6 +1490,7 @@
             "Cats.getA"
           ],
           "route": "GET /api/cats/a",
+          "complete": true,
           "match": true
         },
         "mw-exclude-prefix:GET:/api/cats/b": {
@@ -1173,6 +1504,7 @@
             "Cats.getOne"
           ],
           "route": "GET /api/cats/:id",
+          "complete": true,
           "match": true
         },
         "mw-exclude-prefix:POST:/api/cats/a": {
@@ -1188,6 +1520,7 @@
             "Cats.postA"
           ],
           "route": "POST /api/cats/a",
+          "complete": true,
           "match": true
         },
         "mw-exclude-prefix:POST:/api/cats/b": {
@@ -1201,6 +1534,7 @@
             "Cats.postOne"
           ],
           "route": "POST /api/cats/:id",
+          "complete": true,
           "match": true
         },
         "mw-exclude-ver:GET:/api/v1/cats/a": {
@@ -1212,6 +1546,7 @@
             "Cats.getA"
           ],
           "route": "GET /api/v1/cats/a",
+          "complete": true,
           "match": true
         },
         "mw-exclude-ver:GET:/api/v1/cats/b": {
@@ -1223,6 +1558,7 @@
             "Cats.getOne"
           ],
           "route": "GET /api/v1/cats/:id",
+          "complete": true,
           "match": true
         },
         "mw-exclude-ver:POST:/api/v1/cats/a": {
@@ -1234,6 +1570,7 @@
             "Cats.postA"
           ],
           "route": "POST /api/v1/cats/a",
+          "complete": true,
           "match": true
         },
         "mw-exclude-ver:POST:/api/v1/cats/b": {
@@ -1245,6 +1582,7 @@
             "Cats.postOne"
           ],
           "route": "POST /api/v1/cats/:id",
+          "complete": true,
           "match": true
         },
         "wildcard:GET:/api/w": {
@@ -1258,6 +1596,7 @@
             "W.root"
           ],
           "route": "GET /api/w",
+          "complete": false,
           "match": true
         },
         "wildcard:GET:/api/w/x": {
@@ -1273,6 +1612,7 @@
             "W.x"
           ],
           "route": "GET /api/w/x",
+          "complete": true,
           "match": true
         },
         "wildcard:GET:/api/w/x/y": {
@@ -1288,6 +1628,7 @@
             "W.deep"
           ],
           "route": "GET /api/w/x/y",
+          "complete": true,
           "match": true
         },
         "wildcard:GET:/api/top": {
@@ -1301,6 +1642,7 @@
             "Top.top"
           ],
           "route": "GET /api/top",
+          "complete": true,
           "match": true
         },
         "v11-wildcard:GET:/api/w": {
@@ -1330,6 +1672,7 @@
             "Health.check"
           ],
           "route": "GET /health",
+          "complete": true,
           "match": true
         },
         "prefix-excluded:GET:/api/cats": {
@@ -1343,6 +1686,7 @@
             "Cats.list"
           ],
           "route": "GET /api/cats",
+          "complete": true,
           "match": true
         },
         "versioning:GET:/api/v1/d": {
@@ -1354,6 +1698,7 @@
             "D.get"
           ],
           "route": "GET /api/v1/d",
+          "complete": true,
           "match": true
         },
         "versioning:GET:/api/v3/d/pinned": {
@@ -1365,6 +1710,7 @@
             "D.pinned"
           ],
           "route": "GET /api/v3/d/pinned",
+          "complete": true,
           "match": true
         },
         "versioning:GET:/api/n": {
@@ -1378,6 +1724,7 @@
             "N.get"
           ],
           "route": "GET /api/n",
+          "complete": true,
           "match": true
         },
         "versioning:GET:/api/v1/m": {
@@ -1389,6 +1736,7 @@
             "M.get"
           ],
           "route": "GET /api/v1/m",
+          "complete": true,
           "match": true
         },
         "versioning:GET:/api/v2/m": {
@@ -1400,6 +1748,7 @@
             "M.get"
           ],
           "route": "GET /api/v2/m",
+          "complete": true,
           "match": true
         },
         "versioning-noprefix:GET:/3/q": {
@@ -1411,6 +1760,7 @@
             "Q.get"
           ],
           "route": "GET /3/q",
+          "complete": true,
           "match": true
         },
         "global-enh:POST:/e": {
@@ -1444,6 +1794,7 @@
             "Ctl.create"
           ],
           "route": "POST /e",
+          "complete": true,
           "match": true
         },
         "local-enh:POST:/l": {
@@ -1473,6 +1824,7 @@
             "Ctl.create"
           ],
           "route": "POST /l",
+          "complete": true,
           "match": true
         },
         "local-enh:POST:/l/stacked": {
@@ -1496,6 +1848,7 @@
             "Ctl.stacked"
           ],
           "route": "POST /l/stacked",
+          "complete": true,
           "match": true
         },
         "param-pipes:POST:/p/one": {
@@ -1511,6 +1864,7 @@
             "Ctl.one"
           ],
           "route": "POST /p/one",
+          "complete": true,
           "match": true
         },
         "param-pipes:POST:/p/two": {
@@ -1526,6 +1880,7 @@
             "Ctl.two"
           ],
           "route": "POST /p/two",
+          "complete": true,
           "match": true
         },
         "param-pipes:POST:/p/none": {
@@ -1537,12 +1892,153 @@
             "Ctl.none"
           ],
           "route": "POST /p/none",
+          "complete": true,
           "match": true
         },
         "rawbody:POST:/raw": {
           "runtime": "absent",
           "neorion": "absent",
           "match": "absent"
+        },
+        "wildcard-prefix-root:GET:/api": {
+          "runtime": [
+            "StarMw",
+            "RootC.root"
+          ],
+          "status": 200,
+          "neorion": [
+            "StarMw",
+            "RootC.root"
+          ],
+          "route": "GET /api",
+          "complete": true,
+          "match": true
+        },
+        "wildcard-prefix-root:HEAD:/api": {
+          "runtime": [
+            "StarMw",
+            "RootC.root"
+          ],
+          "status": 200,
+          "neorion": [
+            "StarMw",
+            "RootC.root"
+          ],
+          "route": "GET /api",
+          "complete": true,
+          "match": true
+        },
+        "wildcard-prefix-root:GET:/api/x": {
+          "runtime": [
+            "StarMw",
+            "RootC.x"
+          ],
+          "status": 200,
+          "neorion": [
+            "StarMw",
+            "RootC.x"
+          ],
+          "route": "GET /api/x",
+          "complete": true,
+          "match": true
+        },
+        "prefix-multi:GET:/health/check": {
+          "runtime": [
+            "StarMw",
+            "Health.check"
+          ],
+          "status": 200,
+          "neorion": [
+            "StarMw",
+            "Health.check"
+          ],
+          "route": "GET /health/check",
+          "complete": true,
+          "match": true
+        },
+        "prefix-multi:GET:/health": {
+          "runtime": [
+            "StarMw",
+            "Health.root"
+          ],
+          "status": 200,
+          "neorion": [
+            "StarMw",
+            "Health.root"
+          ],
+          "route": "GET /health",
+          "complete": true,
+          "match": true
+        },
+        "prefix-multi:GET:/api/o": {
+          "runtime": [
+            "StarMw",
+            "Other.list"
+          ],
+          "status": 200,
+          "neorion": [
+            "StarMw",
+            "Other.list"
+          ],
+          "route": "GET /api/o",
+          "complete": true,
+          "match": true
+        },
+        "head:GET:/h/a": {
+          "runtime": [
+            "GetMw",
+            "ExMw",
+            "AllMw",
+            "H.a"
+          ],
+          "status": 200,
+          "neorion": [
+            "GetMw",
+            "ExMw",
+            "AllMw",
+            "H.a"
+          ],
+          "route": "GET /h/a",
+          "complete": true,
+          "match": true
+        },
+        "head:HEAD:/h/a": {
+          "runtime": [
+            "AllMw",
+            "H.a"
+          ],
+          "status": 200,
+          "neorion": [
+            "AllMw",
+            "H.a"
+          ],
+          "route": "GET /h/a",
+          "complete": true,
+          "match": true
+        },
+        "head:GET:/h/b": {
+          "runtime": [
+            "H.b"
+          ],
+          "status": 200,
+          "neorion": [
+            "H.b"
+          ],
+          "route": "GET /h/b",
+          "complete": true,
+          "match": true
+        },
+        "head:HEAD:/h/b": {
+          "runtime": [
+            "H.b"
+          ],
+          "status": 200,
+          "neorion": [
+            "H.b"
+          ],
+          "route": "GET /h/b",
+          "complete": true,
+          "match": true
         }
       },
       "match": true
@@ -1550,6 +2046,7 @@
     "9.4.3": {
       "profile": "nest94",
       "installed": {
+        "lock": "c25821396117738c9920775f4e0e1f4a045f040a697ab2c4b1ce3dcd475ad35c",
         "core": "9.4.3",
         "common": "9.4.3",
         "platformExpress": "9.4.3",
@@ -1573,6 +2070,7 @@
             "Ctl.mx"
           ],
           "route": "GET /m/x",
+          "complete": true,
           "match": true
         },
         "app-use:GET:/x": {
@@ -1590,6 +2088,7 @@
             "Ctl.x"
           ],
           "route": "GET /x",
+          "complete": true,
           "match": true
         },
         "cors-order:GET:/c": {
@@ -1607,6 +2106,7 @@
             "Ctl.get"
           ],
           "route": "GET /c",
+          "complete": true,
           "match": true
         },
         "prefix-for:GET:/api/cats": {
@@ -1626,6 +2126,7 @@
             "Cats.list"
           ],
           "route": "GET /api/cats",
+          "complete": true,
           "match": true
         },
         "prefix-for:GET:/api/cats/sub": {
@@ -1641,6 +2142,7 @@
             "Cats.sub"
           ],
           "route": "GET /api/cats/sub",
+          "complete": true,
           "match": true
         },
         "mw-exclude:GET:/cats/a": {
@@ -1652,6 +2154,7 @@
             "Cats.getA"
           ],
           "route": "GET /cats/a",
+          "complete": true,
           "match": true
         },
         "mw-exclude:GET:/cats/b": {
@@ -1663,6 +2166,7 @@
             "Cats.getOne"
           ],
           "route": "GET /cats/:id",
+          "complete": true,
           "match": true
         },
         "mw-exclude:POST:/cats/a": {
@@ -1674,6 +2178,7 @@
             "Cats.postA"
           ],
           "route": "POST /cats/a",
+          "complete": true,
           "match": true
         },
         "mw-exclude:POST:/cats/b": {
@@ -1687,6 +2192,7 @@
             "Cats.postOne"
           ],
           "route": "POST /cats/:id",
+          "complete": true,
           "match": true
         },
         "mw-exclude-prefix:GET:/api/cats/a": {
@@ -1698,6 +2204,7 @@
             "Cats.getA"
           ],
           "route": "GET /api/cats/a",
+          "complete": true,
           "match": true
         },
         "mw-exclude-prefix:GET:/api/cats/b": {
@@ -1709,6 +2216,7 @@
             "Cats.getOne"
           ],
           "route": "GET /api/cats/:id",
+          "complete": true,
           "match": true
         },
         "mw-exclude-prefix:POST:/api/cats/a": {
@@ -1720,6 +2228,7 @@
             "Cats.postA"
           ],
           "route": "POST /api/cats/a",
+          "complete": true,
           "match": true
         },
         "mw-exclude-prefix:POST:/api/cats/b": {
@@ -1733,6 +2242,7 @@
             "Cats.postOne"
           ],
           "route": "POST /api/cats/:id",
+          "complete": true,
           "match": true
         },
         "mw-exclude-ver:GET:/api/v1/cats/a": {
@@ -1744,6 +2254,7 @@
             "Cats.getA"
           ],
           "route": "GET /api/v1/cats/a",
+          "complete": true,
           "match": true
         },
         "mw-exclude-ver:GET:/api/v1/cats/b": {
@@ -1755,6 +2266,7 @@
             "Cats.getOne"
           ],
           "route": "GET /api/v1/cats/:id",
+          "complete": true,
           "match": true
         },
         "mw-exclude-ver:POST:/api/v1/cats/a": {
@@ -1766,6 +2278,7 @@
             "Cats.postA"
           ],
           "route": "POST /api/v1/cats/a",
+          "complete": true,
           "match": true
         },
         "mw-exclude-ver:POST:/api/v1/cats/b": {
@@ -1777,6 +2290,7 @@
             "Cats.postOne"
           ],
           "route": "POST /api/v1/cats/:id",
+          "complete": true,
           "match": true
         },
         "wildcard:GET:/api/w": {
@@ -1790,6 +2304,7 @@
             "W.root"
           ],
           "route": "GET /api/w",
+          "complete": false,
           "match": true
         },
         "wildcard:GET:/api/w/x": {
@@ -1805,6 +2320,7 @@
             "W.x"
           ],
           "route": "GET /api/w/x",
+          "complete": true,
           "match": true
         },
         "wildcard:GET:/api/w/x/y": {
@@ -1820,6 +2336,7 @@
             "W.deep"
           ],
           "route": "GET /api/w/x/y",
+          "complete": true,
           "match": true
         },
         "wildcard:GET:/api/top": {
@@ -1833,6 +2350,7 @@
             "Top.top"
           ],
           "route": "GET /api/top",
+          "complete": true,
           "match": true
         },
         "v11-wildcard:GET:/api/w": {
@@ -1862,6 +2380,7 @@
             "Health.check"
           ],
           "route": "GET /health",
+          "complete": true,
           "match": true
         },
         "prefix-excluded:GET:/api/cats": {
@@ -1875,6 +2394,7 @@
             "Cats.list"
           ],
           "route": "GET /api/cats",
+          "complete": true,
           "match": true
         },
         "versioning:GET:/api/v1/d": {
@@ -1886,6 +2406,7 @@
             "D.get"
           ],
           "route": "GET /api/v1/d",
+          "complete": true,
           "match": true
         },
         "versioning:GET:/api/v3/d/pinned": {
@@ -1899,6 +2420,7 @@
             "D.pinned"
           ],
           "route": "GET /api/v3/d/pinned",
+          "complete": true,
           "match": true
         },
         "versioning:GET:/api/n": {
@@ -1912,6 +2434,7 @@
             "N.get"
           ],
           "route": "GET /api/n",
+          "complete": true,
           "match": true
         },
         "versioning:GET:/api/v1/m": {
@@ -1923,6 +2446,7 @@
             "M.get"
           ],
           "route": "GET /api/v1/m",
+          "complete": true,
           "match": true
         },
         "versioning:GET:/api/v2/m": {
@@ -1934,6 +2458,7 @@
             "M.get"
           ],
           "route": "GET /api/v2/m",
+          "complete": true,
           "match": true
         },
         "versioning-noprefix:GET:/3/q": {
@@ -1945,6 +2470,7 @@
             "Q.get"
           ],
           "route": "GET /3/q",
+          "complete": true,
           "match": true
         },
         "global-enh:POST:/e": {
@@ -1978,6 +2504,7 @@
             "Ctl.create"
           ],
           "route": "POST /e",
+          "complete": true,
           "match": true
         },
         "local-enh:POST:/l": {
@@ -2007,6 +2534,7 @@
             "Ctl.create"
           ],
           "route": "POST /l",
+          "complete": true,
           "match": true
         },
         "local-enh:POST:/l/stacked": {
@@ -2030,6 +2558,7 @@
             "Ctl.stacked"
           ],
           "route": "POST /l/stacked",
+          "complete": true,
           "match": true
         },
         "param-pipes:POST:/p/one": {
@@ -2045,6 +2574,7 @@
             "Ctl.one"
           ],
           "route": "POST /p/one",
+          "complete": true,
           "match": true
         },
         "param-pipes:POST:/p/two": {
@@ -2060,6 +2590,7 @@
             "Ctl.two"
           ],
           "route": "POST /p/two",
+          "complete": true,
           "match": true
         },
         "param-pipes:POST:/p/none": {
@@ -2071,12 +2602,151 @@
             "Ctl.none"
           ],
           "route": "POST /p/none",
+          "complete": true,
           "match": true
         },
         "rawbody:POST:/raw": {
           "runtime": "absent",
           "neorion": "absent",
           "match": "absent"
+        },
+        "wildcard-prefix-root:GET:/api": {
+          "runtime": [
+            "RootC.root"
+          ],
+          "status": 200,
+          "neorion": [
+            "RootC.root"
+          ],
+          "route": "GET /api",
+          "complete": false,
+          "match": true
+        },
+        "wildcard-prefix-root:HEAD:/api": {
+          "runtime": [
+            "RootC.root"
+          ],
+          "status": 200,
+          "neorion": [
+            "RootC.root"
+          ],
+          "route": "GET /api",
+          "complete": false,
+          "match": true
+        },
+        "wildcard-prefix-root:GET:/api/x": {
+          "runtime": [
+            "StarMw",
+            "RootC.x"
+          ],
+          "status": 200,
+          "neorion": [
+            "StarMw",
+            "RootC.x"
+          ],
+          "route": "GET /api/x",
+          "complete": true,
+          "match": true
+        },
+        "prefix-multi:GET:/health/check": {
+          "runtime": [
+            "StarMw",
+            "StarMw",
+            "Health.check"
+          ],
+          "status": 200,
+          "neorion": [
+            "StarMw",
+            "StarMw",
+            "Health.check"
+          ],
+          "route": "GET /health/check",
+          "complete": true,
+          "match": true
+        },
+        "prefix-multi:GET:/health": {
+          "runtime": [
+            "StarMw",
+            "Health.root"
+          ],
+          "status": 200,
+          "neorion": [
+            "StarMw",
+            "Health.root"
+          ],
+          "route": "GET /health",
+          "complete": true,
+          "match": true
+        },
+        "prefix-multi:GET:/api/o": {
+          "runtime": [
+            "StarMw",
+            "Other.list"
+          ],
+          "status": 200,
+          "neorion": [
+            "StarMw",
+            "Other.list"
+          ],
+          "route": "GET /api/o",
+          "complete": true,
+          "match": true
+        },
+        "head:GET:/h/a": {
+          "runtime": [
+            "GetMw",
+            "ExMw",
+            "AllMw",
+            "H.a"
+          ],
+          "status": 200,
+          "neorion": [
+            "GetMw",
+            "ExMw",
+            "AllMw",
+            "H.a"
+          ],
+          "route": "GET /h/a",
+          "complete": true,
+          "match": true
+        },
+        "head:HEAD:/h/a": {
+          "runtime": [
+            "AllMw",
+            "H.a"
+          ],
+          "status": 200,
+          "neorion": [
+            "AllMw",
+            "H.a"
+          ],
+          "route": "GET /h/a",
+          "complete": true,
+          "match": true
+        },
+        "head:GET:/h/b": {
+          "runtime": [
+            "H.b"
+          ],
+          "status": 200,
+          "neorion": [
+            "H.b"
+          ],
+          "route": "GET /h/b",
+          "complete": true,
+          "match": true
+        },
+        "head:HEAD:/h/b": {
+          "runtime": [
+            "H.b"
+          ],
+          "status": 200,
+          "neorion": [
+            "H.b"
+          ],
+          "route": "GET /h/b",
+          "complete": true,
+          "match": true
         }
       },
       "match": true
@@ -2084,6 +2754,7 @@
     "10.4.22": {
       "profile": "nest94",
       "installed": {
+        "lock": "c1436642d8f2418419f8219b2ad682b26aa7cfa3c062a7e7539ebd7f44af950c",
         "core": "10.4.22",
         "common": "10.4.22",
         "platformExpress": "10.4.22",
@@ -2107,6 +2778,7 @@
             "Ctl.mx"
           ],
           "route": "GET /m/x",
+          "complete": true,
           "match": true
         },
         "app-use:GET:/x": {
@@ -2124,6 +2796,7 @@
             "Ctl.x"
           ],
           "route": "GET /x",
+          "complete": true,
           "match": true
         },
         "cors-order:GET:/c": {
@@ -2141,6 +2814,7 @@
             "Ctl.get"
           ],
           "route": "GET /c",
+          "complete": true,
           "match": true
         },
         "prefix-for:GET:/api/cats": {
@@ -2160,6 +2834,7 @@
             "Cats.list"
           ],
           "route": "GET /api/cats",
+          "complete": true,
           "match": true
         },
         "prefix-for:GET:/api/cats/sub": {
@@ -2175,6 +2850,7 @@
             "Cats.sub"
           ],
           "route": "GET /api/cats/sub",
+          "complete": true,
           "match": true
         },
         "mw-exclude:GET:/cats/a": {
@@ -2186,6 +2862,7 @@
             "Cats.getA"
           ],
           "route": "GET /cats/a",
+          "complete": true,
           "match": true
         },
         "mw-exclude:GET:/cats/b": {
@@ -2197,6 +2874,7 @@
             "Cats.getOne"
           ],
           "route": "GET /cats/:id",
+          "complete": true,
           "match": true
         },
         "mw-exclude:POST:/cats/a": {
@@ -2208,6 +2886,7 @@
             "Cats.postA"
           ],
           "route": "POST /cats/a",
+          "complete": true,
           "match": true
         },
         "mw-exclude:POST:/cats/b": {
@@ -2221,6 +2900,7 @@
             "Cats.postOne"
           ],
           "route": "POST /cats/:id",
+          "complete": true,
           "match": true
         },
         "mw-exclude-prefix:GET:/api/cats/a": {
@@ -2232,6 +2912,7 @@
             "Cats.getA"
           ],
           "route": "GET /api/cats/a",
+          "complete": true,
           "match": true
         },
         "mw-exclude-prefix:GET:/api/cats/b": {
@@ -2243,6 +2924,7 @@
             "Cats.getOne"
           ],
           "route": "GET /api/cats/:id",
+          "complete": true,
           "match": true
         },
         "mw-exclude-prefix:POST:/api/cats/a": {
@@ -2254,6 +2936,7 @@
             "Cats.postA"
           ],
           "route": "POST /api/cats/a",
+          "complete": true,
           "match": true
         },
         "mw-exclude-prefix:POST:/api/cats/b": {
@@ -2267,6 +2950,7 @@
             "Cats.postOne"
           ],
           "route": "POST /api/cats/:id",
+          "complete": true,
           "match": true
         },
         "mw-exclude-ver:GET:/api/v1/cats/a": {
@@ -2280,6 +2964,7 @@
             "Cats.getA"
           ],
           "route": "GET /api/v1/cats/a",
+          "complete": true,
           "match": true
         },
         "mw-exclude-ver:GET:/api/v1/cats/b": {
@@ -2293,6 +2978,7 @@
             "Cats.getOne"
           ],
           "route": "GET /api/v1/cats/:id",
+          "complete": true,
           "match": true
         },
         "mw-exclude-ver:POST:/api/v1/cats/a": {
@@ -2306,6 +2992,7 @@
             "Cats.postA"
           ],
           "route": "POST /api/v1/cats/a",
+          "complete": true,
           "match": true
         },
         "mw-exclude-ver:POST:/api/v1/cats/b": {
@@ -2319,6 +3006,7 @@
             "Cats.postOne"
           ],
           "route": "POST /api/v1/cats/:id",
+          "complete": true,
           "match": true
         },
         "wildcard:GET:/api/w": {
@@ -2332,6 +3020,7 @@
             "W.root"
           ],
           "route": "GET /api/w",
+          "complete": false,
           "match": true
         },
         "wildcard:GET:/api/w/x": {
@@ -2347,6 +3036,7 @@
             "W.x"
           ],
           "route": "GET /api/w/x",
+          "complete": true,
           "match": true
         },
         "wildcard:GET:/api/w/x/y": {
@@ -2362,6 +3052,7 @@
             "W.deep"
           ],
           "route": "GET /api/w/x/y",
+          "complete": true,
           "match": true
         },
         "wildcard:GET:/api/top": {
@@ -2375,6 +3066,7 @@
             "Top.top"
           ],
           "route": "GET /api/top",
+          "complete": true,
           "match": true
         },
         "v11-wildcard:GET:/api/w": {
@@ -2404,6 +3096,7 @@
             "Health.check"
           ],
           "route": "GET /health",
+          "complete": true,
           "match": true
         },
         "prefix-excluded:GET:/api/cats": {
@@ -2417,6 +3110,7 @@
             "Cats.list"
           ],
           "route": "GET /api/cats",
+          "complete": true,
           "match": true
         },
         "versioning:GET:/api/v1/d": {
@@ -2430,6 +3124,7 @@
             "D.get"
           ],
           "route": "GET /api/v1/d",
+          "complete": true,
           "match": true
         },
         "versioning:GET:/api/v3/d/pinned": {
@@ -2443,6 +3138,7 @@
             "D.pinned"
           ],
           "route": "GET /api/v3/d/pinned",
+          "complete": true,
           "match": true
         },
         "versioning:GET:/api/n": {
@@ -2456,6 +3152,7 @@
             "N.get"
           ],
           "route": "GET /api/n",
+          "complete": true,
           "match": true
         },
         "versioning:GET:/api/v1/m": {
@@ -2469,6 +3166,7 @@
             "M.get"
           ],
           "route": "GET /api/v1/m",
+          "complete": true,
           "match": true
         },
         "versioning:GET:/api/v2/m": {
@@ -2482,6 +3180,7 @@
             "M.get"
           ],
           "route": "GET /api/v2/m",
+          "complete": true,
           "match": true
         },
         "versioning-noprefix:GET:/3/q": {
@@ -2493,6 +3192,7 @@
             "Q.get"
           ],
           "route": "GET /3/q",
+          "complete": true,
           "match": true
         },
         "global-enh:POST:/e": {
@@ -2526,6 +3226,7 @@
             "Ctl.create"
           ],
           "route": "POST /e",
+          "complete": true,
           "match": true
         },
         "local-enh:POST:/l": {
@@ -2555,6 +3256,7 @@
             "Ctl.create"
           ],
           "route": "POST /l",
+          "complete": true,
           "match": true
         },
         "local-enh:POST:/l/stacked": {
@@ -2578,6 +3280,7 @@
             "Ctl.stacked"
           ],
           "route": "POST /l/stacked",
+          "complete": true,
           "match": true
         },
         "param-pipes:POST:/p/one": {
@@ -2593,6 +3296,7 @@
             "Ctl.one"
           ],
           "route": "POST /p/one",
+          "complete": true,
           "match": true
         },
         "param-pipes:POST:/p/two": {
@@ -2608,6 +3312,7 @@
             "Ctl.two"
           ],
           "route": "POST /p/two",
+          "complete": true,
           "match": true
         },
         "param-pipes:POST:/p/none": {
@@ -2619,6 +3324,7 @@
             "Ctl.none"
           ],
           "route": "POST /p/none",
+          "complete": true,
           "match": true
         },
         "rawbody:POST:/raw": {
@@ -2632,6 +3338,149 @@
             "Ctl.create"
           ],
           "route": "POST /raw",
+          "complete": true,
+          "match": true
+        },
+        "wildcard-prefix-root:GET:/api": {
+          "runtime": [
+            "StarMw",
+            "RootC.root"
+          ],
+          "status": 200,
+          "neorion": [
+            "StarMw",
+            "RootC.root"
+          ],
+          "route": "GET /api",
+          "complete": true,
+          "match": true
+        },
+        "wildcard-prefix-root:HEAD:/api": {
+          "runtime": [
+            "StarMw",
+            "RootC.root"
+          ],
+          "status": 200,
+          "neorion": [
+            "StarMw",
+            "RootC.root"
+          ],
+          "route": "GET /api",
+          "complete": true,
+          "match": true
+        },
+        "wildcard-prefix-root:GET:/api/x": {
+          "runtime": [
+            "StarMw",
+            "RootC.x"
+          ],
+          "status": 200,
+          "neorion": [
+            "StarMw",
+            "RootC.x"
+          ],
+          "route": "GET /api/x",
+          "complete": true,
+          "match": true
+        },
+        "prefix-multi:GET:/health/check": {
+          "runtime": [
+            "StarMw",
+            "StarMw",
+            "Health.check"
+          ],
+          "status": 200,
+          "neorion": [
+            "StarMw",
+            "StarMw",
+            "Health.check"
+          ],
+          "route": "GET /health/check",
+          "complete": true,
+          "match": true
+        },
+        "prefix-multi:GET:/health": {
+          "runtime": [
+            "StarMw",
+            "Health.root"
+          ],
+          "status": 200,
+          "neorion": [
+            "StarMw",
+            "Health.root"
+          ],
+          "route": "GET /health",
+          "complete": true,
+          "match": true
+        },
+        "prefix-multi:GET:/api/o": {
+          "runtime": [
+            "StarMw",
+            "Other.list"
+          ],
+          "status": 200,
+          "neorion": [
+            "StarMw",
+            "Other.list"
+          ],
+          "route": "GET /api/o",
+          "complete": true,
+          "match": true
+        },
+        "head:GET:/h/a": {
+          "runtime": [
+            "GetMw",
+            "ExMw",
+            "AllMw",
+            "H.a"
+          ],
+          "status": 200,
+          "neorion": [
+            "GetMw",
+            "ExMw",
+            "AllMw",
+            "H.a"
+          ],
+          "route": "GET /h/a",
+          "complete": true,
+          "match": true
+        },
+        "head:HEAD:/h/a": {
+          "runtime": [
+            "AllMw",
+            "H.a"
+          ],
+          "status": 200,
+          "neorion": [
+            "AllMw",
+            "H.a"
+          ],
+          "route": "GET /h/a",
+          "complete": true,
+          "match": true
+        },
+        "head:GET:/h/b": {
+          "runtime": [
+            "H.b"
+          ],
+          "status": 200,
+          "neorion": [
+            "H.b"
+          ],
+          "route": "GET /h/b",
+          "complete": true,
+          "match": true
+        },
+        "head:HEAD:/h/b": {
+          "runtime": [
+            "H.b"
+          ],
+          "status": 200,
+          "neorion": [
+            "H.b"
+          ],
+          "route": "GET /h/b",
+          "complete": true,
           "match": true
         }
       },
@@ -2640,6 +3489,7 @@
     "11.1.29": {
       "profile": "nest11",
       "installed": {
+        "lock": "8743feff7175db7cad8512bbf3ca2948bced4eeadaf87fac1e2d40163ed480cb",
         "core": "11.1.29",
         "common": "11.1.29",
         "platformExpress": "11.1.29",
@@ -2663,6 +3513,7 @@
             "Ctl.mx"
           ],
           "route": "GET /m/x",
+          "complete": true,
           "match": true
         },
         "app-use:GET:/x": {
@@ -2680,6 +3531,7 @@
             "Ctl.x"
           ],
           "route": "GET /x",
+          "complete": true,
           "match": true
         },
         "cors-order:GET:/c": {
@@ -2697,6 +3549,7 @@
             "Ctl.get"
           ],
           "route": "GET /c",
+          "complete": true,
           "match": true
         },
         "prefix-for:GET:/api/cats": {
@@ -2716,6 +3569,7 @@
             "Cats.list"
           ],
           "route": "GET /api/cats",
+          "complete": true,
           "match": true
         },
         "prefix-for:GET:/api/cats/sub": {
@@ -2731,6 +3585,7 @@
             "Cats.sub"
           ],
           "route": "GET /api/cats/sub",
+          "complete": true,
           "match": true
         },
         "mw-exclude:GET:/cats/a": {
@@ -2742,6 +3597,7 @@
             "Cats.getA"
           ],
           "route": "GET /cats/a",
+          "complete": true,
           "match": true
         },
         "mw-exclude:GET:/cats/b": {
@@ -2753,6 +3609,7 @@
             "Cats.getOne"
           ],
           "route": "GET /cats/:id",
+          "complete": true,
           "match": true
         },
         "mw-exclude:POST:/cats/a": {
@@ -2764,6 +3621,7 @@
             "Cats.postA"
           ],
           "route": "POST /cats/a",
+          "complete": true,
           "match": true
         },
         "mw-exclude:POST:/cats/b": {
@@ -2777,6 +3635,7 @@
             "Cats.postOne"
           ],
           "route": "POST /cats/:id",
+          "complete": true,
           "match": true
         },
         "mw-exclude-prefix:GET:/api/cats/a": {
@@ -2788,6 +3647,7 @@
             "Cats.getA"
           ],
           "route": "GET /api/cats/a",
+          "complete": true,
           "match": true
         },
         "mw-exclude-prefix:GET:/api/cats/b": {
@@ -2799,6 +3659,7 @@
             "Cats.getOne"
           ],
           "route": "GET /api/cats/:id",
+          "complete": true,
           "match": true
         },
         "mw-exclude-prefix:POST:/api/cats/a": {
@@ -2810,6 +3671,7 @@
             "Cats.postA"
           ],
           "route": "POST /api/cats/a",
+          "complete": true,
           "match": true
         },
         "mw-exclude-prefix:POST:/api/cats/b": {
@@ -2823,6 +3685,7 @@
             "Cats.postOne"
           ],
           "route": "POST /api/cats/:id",
+          "complete": true,
           "match": true
         },
         "mw-exclude-ver:GET:/api/v1/cats/a": {
@@ -2836,6 +3699,7 @@
             "Cats.getA"
           ],
           "route": "GET /api/v1/cats/a",
+          "complete": true,
           "match": true
         },
         "mw-exclude-ver:GET:/api/v1/cats/b": {
@@ -2849,6 +3713,7 @@
             "Cats.getOne"
           ],
           "route": "GET /api/v1/cats/:id",
+          "complete": true,
           "match": true
         },
         "mw-exclude-ver:POST:/api/v1/cats/a": {
@@ -2862,6 +3727,7 @@
             "Cats.postA"
           ],
           "route": "POST /api/v1/cats/a",
+          "complete": true,
           "match": true
         },
         "mw-exclude-ver:POST:/api/v1/cats/b": {
@@ -2875,6 +3741,7 @@
             "Cats.postOne"
           ],
           "route": "POST /api/v1/cats/:id",
+          "complete": true,
           "match": true
         },
         "wildcard:GET:/api/w": {
@@ -2888,6 +3755,7 @@
             "W.root"
           ],
           "route": "GET /api/w",
+          "complete": false,
           "match": true
         },
         "wildcard:GET:/api/w/x": {
@@ -2903,6 +3771,7 @@
             "W.x"
           ],
           "route": "GET /api/w/x",
+          "complete": true,
           "match": true
         },
         "wildcard:GET:/api/w/x/y": {
@@ -2918,6 +3787,7 @@
             "W.deep"
           ],
           "route": "GET /api/w/x/y",
+          "complete": true,
           "match": true
         },
         "wildcard:GET:/api/top": {
@@ -2931,6 +3801,7 @@
             "Top.top"
           ],
           "route": "GET /api/top",
+          "complete": true,
           "match": true
         },
         "v11-wildcard:GET:/api/w": {
@@ -2942,6 +3813,7 @@
             "W.root"
           ],
           "route": "GET /api/w",
+          "complete": false,
           "match": true
         },
         "v11-wildcard:GET:/api/w/x": {
@@ -2957,6 +3829,7 @@
             "W.x"
           ],
           "route": "GET /api/w/x",
+          "complete": true,
           "match": true
         },
         "prefix-excluded:GET:/health": {
@@ -2976,6 +3849,7 @@
             "Health.check"
           ],
           "route": "GET /health",
+          "complete": true,
           "match": true
         },
         "prefix-excluded:GET:/api/cats": {
@@ -2989,6 +3863,7 @@
             "Cats.list"
           ],
           "route": "GET /api/cats",
+          "complete": true,
           "match": true
         },
         "versioning:GET:/api/v1/d": {
@@ -3002,6 +3877,7 @@
             "D.get"
           ],
           "route": "GET /api/v1/d",
+          "complete": true,
           "match": true
         },
         "versioning:GET:/api/v3/d/pinned": {
@@ -3015,6 +3891,7 @@
             "D.pinned"
           ],
           "route": "GET /api/v3/d/pinned",
+          "complete": true,
           "match": true
         },
         "versioning:GET:/api/n": {
@@ -3028,6 +3905,7 @@
             "N.get"
           ],
           "route": "GET /api/n",
+          "complete": true,
           "match": true
         },
         "versioning:GET:/api/v1/m": {
@@ -3041,6 +3919,7 @@
             "M.get"
           ],
           "route": "GET /api/v1/m",
+          "complete": true,
           "match": true
         },
         "versioning:GET:/api/v2/m": {
@@ -3054,6 +3933,7 @@
             "M.get"
           ],
           "route": "GET /api/v2/m",
+          "complete": true,
           "match": true
         },
         "versioning-noprefix:GET:/3/q": {
@@ -3065,6 +3945,7 @@
             "Q.get"
           ],
           "route": "GET /3/q",
+          "complete": true,
           "match": true
         },
         "global-enh:POST:/e": {
@@ -3098,6 +3979,7 @@
             "Ctl.create"
           ],
           "route": "POST /e",
+          "complete": true,
           "match": true
         },
         "local-enh:POST:/l": {
@@ -3127,6 +4009,7 @@
             "Ctl.create"
           ],
           "route": "POST /l",
+          "complete": true,
           "match": true
         },
         "local-enh:POST:/l/stacked": {
@@ -3150,6 +4033,7 @@
             "Ctl.stacked"
           ],
           "route": "POST /l/stacked",
+          "complete": true,
           "match": true
         },
         "param-pipes:POST:/p/one": {
@@ -3165,6 +4049,7 @@
             "Ctl.one"
           ],
           "route": "POST /p/one",
+          "complete": true,
           "match": true
         },
         "param-pipes:POST:/p/two": {
@@ -3180,6 +4065,7 @@
             "Ctl.two"
           ],
           "route": "POST /p/two",
+          "complete": true,
           "match": true
         },
         "param-pipes:POST:/p/none": {
@@ -3191,6 +4077,7 @@
             "Ctl.none"
           ],
           "route": "POST /p/none",
+          "complete": true,
           "match": true
         },
         "rawbody:POST:/raw": {
@@ -3204,6 +4091,151 @@
             "Ctl.create"
           ],
           "route": "POST /raw",
+          "complete": true,
+          "match": true
+        },
+        "wildcard-prefix-root:GET:/api": {
+          "runtime": [
+            "RootC.root"
+          ],
+          "status": 200,
+          "neorion": [
+            "RootC.root"
+          ],
+          "route": "GET /api",
+          "complete": false,
+          "match": true
+        },
+        "wildcard-prefix-root:HEAD:/api": {
+          "runtime": [
+            "RootC.root"
+          ],
+          "status": 200,
+          "neorion": [
+            "RootC.root"
+          ],
+          "route": "GET /api",
+          "complete": false,
+          "match": true
+        },
+        "wildcard-prefix-root:GET:/api/x": {
+          "runtime": [
+            "StarMw",
+            "RootC.x"
+          ],
+          "status": 200,
+          "neorion": [
+            "StarMw",
+            "RootC.x"
+          ],
+          "route": "GET /api/x",
+          "complete": true,
+          "match": true
+        },
+        "prefix-multi:GET:/health/check": {
+          "runtime": [
+            "StarMw",
+            "StarMw",
+            "Health.check"
+          ],
+          "status": 200,
+          "neorion": [
+            "StarMw",
+            "StarMw",
+            "Health.check"
+          ],
+          "route": "GET /health/check",
+          "complete": true,
+          "match": true
+        },
+        "prefix-multi:GET:/health": {
+          "runtime": [
+            "StarMw",
+            "Health.root"
+          ],
+          "status": 200,
+          "neorion": [
+            "StarMw",
+            "Health.root"
+          ],
+          "route": "GET /health",
+          "complete": true,
+          "match": true
+        },
+        "prefix-multi:GET:/api/o": {
+          "runtime": [
+            "StarMw",
+            "Other.list"
+          ],
+          "status": 200,
+          "neorion": [
+            "StarMw",
+            "Other.list"
+          ],
+          "route": "GET /api/o",
+          "complete": true,
+          "match": true
+        },
+        "head:GET:/h/a": {
+          "runtime": [
+            "GetMw",
+            "ExMw",
+            "AllMw",
+            "H.a"
+          ],
+          "status": 200,
+          "neorion": [
+            "GetMw",
+            "ExMw",
+            "AllMw",
+            "H.a"
+          ],
+          "route": "GET /h/a",
+          "complete": true,
+          "match": true
+        },
+        "head:HEAD:/h/a": {
+          "runtime": [
+            "GetMw",
+            "ExMw",
+            "AllMw",
+            "H.a"
+          ],
+          "status": 200,
+          "neorion": [
+            "GetMw",
+            "ExMw",
+            "AllMw",
+            "H.a"
+          ],
+          "route": "GET /h/a",
+          "complete": true,
+          "match": true
+        },
+        "head:GET:/h/b": {
+          "runtime": [
+            "H.b"
+          ],
+          "status": 200,
+          "neorion": [
+            "H.b"
+          ],
+          "route": "GET /h/b",
+          "complete": true,
+          "match": true
+        },
+        "head:HEAD:/h/b": {
+          "runtime": [
+            "ExMw",
+            "H.b"
+          ],
+          "status": 200,
+          "neorion": [
+            "ExMw",
+            "H.b"
+          ],
+          "route": "GET /h/b",
+          "complete": true,
           "match": true
         }
       },
@@ -3212,6 +4244,7 @@
     "11.2.12": {
       "profile": "nest11",
       "installed": {
+        "lock": "516871a6b4544f28d2dc6cf811dfa7c31cb85b98cadf53d8d16d76e27c36460c",
         "core": "11.2.12",
         "common": "11.2.12",
         "platformExpress": "11.2.12",
@@ -3235,6 +4268,7 @@
             "Ctl.mx"
           ],
           "route": "GET /m/x",
+          "complete": false,
           "match": true
         },
         "app-use:GET:/x": {
@@ -3252,6 +4286,7 @@
             "Ctl.x"
           ],
           "route": "GET /x",
+          "complete": false,
           "match": true
         },
         "cors-order:GET:/c": {
@@ -3269,6 +4304,7 @@
             "Ctl.get"
           ],
           "route": "GET /c",
+          "complete": false,
           "match": true
         },
         "prefix-for:GET:/api/cats": {
@@ -3288,6 +4324,7 @@
             "Cats.list"
           ],
           "route": "GET /api/cats",
+          "complete": false,
           "match": true
         },
         "prefix-for:GET:/api/cats/sub": {
@@ -3303,6 +4340,7 @@
             "Cats.sub"
           ],
           "route": "GET /api/cats/sub",
+          "complete": false,
           "match": true
         },
         "mw-exclude:GET:/cats/a": {
@@ -3314,6 +4352,7 @@
             "Cats.getA"
           ],
           "route": "GET /cats/a",
+          "complete": false,
           "match": true
         },
         "mw-exclude:GET:/cats/b": {
@@ -3325,6 +4364,7 @@
             "Cats.getOne"
           ],
           "route": "GET /cats/:id",
+          "complete": false,
           "match": true
         },
         "mw-exclude:POST:/cats/a": {
@@ -3336,6 +4376,7 @@
             "Cats.postA"
           ],
           "route": "POST /cats/a",
+          "complete": false,
           "match": true
         },
         "mw-exclude:POST:/cats/b": {
@@ -3349,6 +4390,7 @@
             "Cats.postOne"
           ],
           "route": "POST /cats/:id",
+          "complete": false,
           "match": true
         },
         "mw-exclude-prefix:GET:/api/cats/a": {
@@ -3360,6 +4402,7 @@
             "Cats.getA"
           ],
           "route": "GET /api/cats/a",
+          "complete": false,
           "match": true
         },
         "mw-exclude-prefix:GET:/api/cats/b": {
@@ -3371,6 +4414,7 @@
             "Cats.getOne"
           ],
           "route": "GET /api/cats/:id",
+          "complete": false,
           "match": true
         },
         "mw-exclude-prefix:POST:/api/cats/a": {
@@ -3382,6 +4426,7 @@
             "Cats.postA"
           ],
           "route": "POST /api/cats/a",
+          "complete": false,
           "match": true
         },
         "mw-exclude-prefix:POST:/api/cats/b": {
@@ -3395,6 +4440,7 @@
             "Cats.postOne"
           ],
           "route": "POST /api/cats/:id",
+          "complete": false,
           "match": true
         },
         "mw-exclude-ver:GET:/api/v1/cats/a": {
@@ -3408,6 +4454,7 @@
             "Cats.getA"
           ],
           "route": "GET /api/v1/cats/a",
+          "complete": false,
           "match": true
         },
         "mw-exclude-ver:GET:/api/v1/cats/b": {
@@ -3421,6 +4468,7 @@
             "Cats.getOne"
           ],
           "route": "GET /api/v1/cats/:id",
+          "complete": false,
           "match": true
         },
         "mw-exclude-ver:POST:/api/v1/cats/a": {
@@ -3434,6 +4482,7 @@
             "Cats.postA"
           ],
           "route": "POST /api/v1/cats/a",
+          "complete": false,
           "match": true
         },
         "mw-exclude-ver:POST:/api/v1/cats/b": {
@@ -3447,6 +4496,7 @@
             "Cats.postOne"
           ],
           "route": "POST /api/v1/cats/:id",
+          "complete": false,
           "match": true
         },
         "wildcard:GET:/api/w": {
@@ -3460,6 +4510,7 @@
             "W.root"
           ],
           "route": "GET /api/w",
+          "complete": false,
           "match": true
         },
         "wildcard:GET:/api/w/x": {
@@ -3475,6 +4526,7 @@
             "W.x"
           ],
           "route": "GET /api/w/x",
+          "complete": false,
           "match": true
         },
         "wildcard:GET:/api/w/x/y": {
@@ -3490,6 +4542,7 @@
             "W.deep"
           ],
           "route": "GET /api/w/x/y",
+          "complete": false,
           "match": true
         },
         "wildcard:GET:/api/top": {
@@ -3503,6 +4556,7 @@
             "Top.top"
           ],
           "route": "GET /api/top",
+          "complete": false,
           "match": true
         },
         "v11-wildcard:GET:/api/w": {
@@ -3514,6 +4568,7 @@
             "W.root"
           ],
           "route": "GET /api/w",
+          "complete": false,
           "match": true
         },
         "v11-wildcard:GET:/api/w/x": {
@@ -3529,6 +4584,7 @@
             "W.x"
           ],
           "route": "GET /api/w/x",
+          "complete": false,
           "match": true
         },
         "prefix-excluded:GET:/health": {
@@ -3548,6 +4604,7 @@
             "Health.check"
           ],
           "route": "GET /health",
+          "complete": false,
           "match": true
         },
         "prefix-excluded:GET:/api/cats": {
@@ -3561,6 +4618,7 @@
             "Cats.list"
           ],
           "route": "GET /api/cats",
+          "complete": false,
           "match": true
         },
         "versioning:GET:/api/v1/d": {
@@ -3574,6 +4632,7 @@
             "D.get"
           ],
           "route": "GET /api/v1/d",
+          "complete": false,
           "match": true
         },
         "versioning:GET:/api/v3/d/pinned": {
@@ -3587,6 +4646,7 @@
             "D.pinned"
           ],
           "route": "GET /api/v3/d/pinned",
+          "complete": false,
           "match": true
         },
         "versioning:GET:/api/n": {
@@ -3600,6 +4660,7 @@
             "N.get"
           ],
           "route": "GET /api/n",
+          "complete": false,
           "match": true
         },
         "versioning:GET:/api/v1/m": {
@@ -3614,6 +4675,7 @@
             "M.get"
           ],
           "route": "GET /api/v1/m",
+          "complete": false,
           "match": false
         },
         "versioning:GET:/api/v2/m": {
@@ -3627,6 +4689,7 @@
             "M.get"
           ],
           "route": "GET /api/v2/m",
+          "complete": false,
           "match": true
         },
         "versioning-noprefix:GET:/3/q": {
@@ -3638,6 +4701,7 @@
             "Q.get"
           ],
           "route": "GET /3/q",
+          "complete": false,
           "match": true
         },
         "global-enh:POST:/e": {
@@ -3671,6 +4735,7 @@
             "Ctl.create"
           ],
           "route": "POST /e",
+          "complete": false,
           "match": true
         },
         "local-enh:POST:/l": {
@@ -3700,6 +4765,7 @@
             "Ctl.create"
           ],
           "route": "POST /l",
+          "complete": false,
           "match": true
         },
         "local-enh:POST:/l/stacked": {
@@ -3723,6 +4789,7 @@
             "Ctl.stacked"
           ],
           "route": "POST /l/stacked",
+          "complete": false,
           "match": true
         },
         "param-pipes:POST:/p/one": {
@@ -3738,6 +4805,7 @@
             "Ctl.one"
           ],
           "route": "POST /p/one",
+          "complete": false,
           "match": true
         },
         "param-pipes:POST:/p/two": {
@@ -3753,6 +4821,7 @@
             "Ctl.two"
           ],
           "route": "POST /p/two",
+          "complete": false,
           "match": true
         },
         "param-pipes:POST:/p/none": {
@@ -3764,6 +4833,7 @@
             "Ctl.none"
           ],
           "route": "POST /p/none",
+          "complete": false,
           "match": true
         },
         "rawbody:POST:/raw": {
@@ -3777,6 +4847,152 @@
             "Ctl.create"
           ],
           "route": "POST /raw",
+          "complete": false,
+          "match": true
+        },
+        "wildcard-prefix-root:GET:/api": {
+          "runtime": [
+            "StarMw",
+            "RootC.root"
+          ],
+          "status": 200,
+          "neorion": [
+            "RootC.root"
+          ],
+          "route": "GET /api",
+          "complete": false,
+          "match": false
+        },
+        "wildcard-prefix-root:HEAD:/api": {
+          "runtime": [
+            "StarMw",
+            "RootC.root"
+          ],
+          "status": 200,
+          "neorion": [
+            "RootC.root"
+          ],
+          "route": "GET /api",
+          "complete": false,
+          "match": false
+        },
+        "wildcard-prefix-root:GET:/api/x": {
+          "runtime": [
+            "StarMw",
+            "RootC.x"
+          ],
+          "status": 200,
+          "neorion": [
+            "StarMw",
+            "RootC.x"
+          ],
+          "route": "GET /api/x",
+          "complete": false,
+          "match": true
+        },
+        "prefix-multi:GET:/health/check": {
+          "runtime": [
+            "StarMw",
+            "Health.check"
+          ],
+          "status": 200,
+          "neorion": [
+            "StarMw",
+            "StarMw",
+            "Health.check"
+          ],
+          "route": "GET /health/check",
+          "complete": false,
+          "match": false
+        },
+        "prefix-multi:GET:/health": {
+          "runtime": [
+            "StarMw",
+            "Health.root"
+          ],
+          "status": 200,
+          "neorion": [
+            "StarMw",
+            "Health.root"
+          ],
+          "route": "GET /health",
+          "complete": false,
+          "match": true
+        },
+        "prefix-multi:GET:/api/o": {
+          "runtime": [
+            "StarMw",
+            "Other.list"
+          ],
+          "status": 200,
+          "neorion": [
+            "StarMw",
+            "Other.list"
+          ],
+          "route": "GET /api/o",
+          "complete": false,
+          "match": true
+        },
+        "head:GET:/h/a": {
+          "runtime": [
+            "GetMw",
+            "ExMw",
+            "AllMw",
+            "H.a"
+          ],
+          "status": 200,
+          "neorion": [
+            "GetMw",
+            "ExMw",
+            "AllMw",
+            "H.a"
+          ],
+          "route": "GET /h/a",
+          "complete": false,
+          "match": true
+        },
+        "head:HEAD:/h/a": {
+          "runtime": [
+            "GetMw",
+            "ExMw",
+            "AllMw",
+            "H.a"
+          ],
+          "status": 200,
+          "neorion": [
+            "GetMw",
+            "ExMw",
+            "AllMw",
+            "H.a"
+          ],
+          "route": "GET /h/a",
+          "complete": false,
+          "match": true
+        },
+        "head:GET:/h/b": {
+          "runtime": [
+            "H.b"
+          ],
+          "status": 200,
+          "neorion": [
+            "H.b"
+          ],
+          "route": "GET /h/b",
+          "complete": false,
+          "match": true
+        },
+        "head:HEAD:/h/b": {
+          "runtime": [
+            "ExMw",
+            "H.b"
+          ],
+          "status": 200,
+          "neorion": [
+            "ExMw",
+            "H.b"
+          ],
+          "route": "GET /h/b",
+          "complete": false,
           "match": true
         }
       },
@@ -3793,12 +5009,45 @@
             "MultiMw",
             "M.get"
           ]
+        },
+        {
+          "case": "wildcard-prefix-root:GET:/api",
+          "runtime": [
+            "StarMw",
+            "RootC.root"
+          ],
+          "neorion": [
+            "RootC.root"
+          ]
+        },
+        {
+          "case": "wildcard-prefix-root:HEAD:/api",
+          "runtime": [
+            "StarMw",
+            "RootC.root"
+          ],
+          "neorion": [
+            "RootC.root"
+          ]
+        },
+        {
+          "case": "prefix-multi:GET:/health/check",
+          "runtime": [
+            "StarMw",
+            "Health.check"
+          ],
+          "neorion": [
+            "StarMw",
+            "StarMw",
+            "Health.check"
+          ]
         }
       ]
     },
     "12.6.3": {
       "profile": "nest11",
       "installed": {
+        "lock": "5037eb70b4f9cb5c7f90e68e21a1996bc05f03cb576f0a01a3d2b18ee536c2cb",
         "core": "12.6.3",
         "common": "12.6.3",
         "platformExpress": "12.6.3",
@@ -3822,6 +5071,7 @@
             "Ctl.mx"
           ],
           "route": "GET /m/x",
+          "complete": false,
           "match": true
         },
         "app-use:GET:/x": {
@@ -3839,6 +5089,7 @@
             "Ctl.x"
           ],
           "route": "GET /x",
+          "complete": false,
           "match": true
         },
         "cors-order:GET:/c": {
@@ -3856,6 +5107,7 @@
             "Ctl.get"
           ],
           "route": "GET /c",
+          "complete": false,
           "match": true
         },
         "prefix-for:GET:/api/cats": {
@@ -3875,6 +5127,7 @@
             "Cats.list"
           ],
           "route": "GET /api/cats",
+          "complete": false,
           "match": true
         },
         "prefix-for:GET:/api/cats/sub": {
@@ -3890,6 +5143,7 @@
             "Cats.sub"
           ],
           "route": "GET /api/cats/sub",
+          "complete": false,
           "match": true
         },
         "mw-exclude:GET:/cats/a": {
@@ -3901,6 +5155,7 @@
             "Cats.getA"
           ],
           "route": "GET /cats/a",
+          "complete": false,
           "match": true
         },
         "mw-exclude:GET:/cats/b": {
@@ -3912,6 +5167,7 @@
             "Cats.getOne"
           ],
           "route": "GET /cats/:id",
+          "complete": false,
           "match": true
         },
         "mw-exclude:POST:/cats/a": {
@@ -3923,6 +5179,7 @@
             "Cats.postA"
           ],
           "route": "POST /cats/a",
+          "complete": false,
           "match": true
         },
         "mw-exclude:POST:/cats/b": {
@@ -3936,6 +5193,7 @@
             "Cats.postOne"
           ],
           "route": "POST /cats/:id",
+          "complete": false,
           "match": true
         },
         "mw-exclude-prefix:GET:/api/cats/a": {
@@ -3947,6 +5205,7 @@
             "Cats.getA"
           ],
           "route": "GET /api/cats/a",
+          "complete": false,
           "match": true
         },
         "mw-exclude-prefix:GET:/api/cats/b": {
@@ -3958,6 +5217,7 @@
             "Cats.getOne"
           ],
           "route": "GET /api/cats/:id",
+          "complete": false,
           "match": true
         },
         "mw-exclude-prefix:POST:/api/cats/a": {
@@ -3969,6 +5229,7 @@
             "Cats.postA"
           ],
           "route": "POST /api/cats/a",
+          "complete": false,
           "match": true
         },
         "mw-exclude-prefix:POST:/api/cats/b": {
@@ -3982,6 +5243,7 @@
             "Cats.postOne"
           ],
           "route": "POST /api/cats/:id",
+          "complete": false,
           "match": true
         },
         "mw-exclude-ver:GET:/api/v1/cats/a": {
@@ -3995,6 +5257,7 @@
             "Cats.getA"
           ],
           "route": "GET /api/v1/cats/a",
+          "complete": false,
           "match": true
         },
         "mw-exclude-ver:GET:/api/v1/cats/b": {
@@ -4008,6 +5271,7 @@
             "Cats.getOne"
           ],
           "route": "GET /api/v1/cats/:id",
+          "complete": false,
           "match": true
         },
         "mw-exclude-ver:POST:/api/v1/cats/a": {
@@ -4021,6 +5285,7 @@
             "Cats.postA"
           ],
           "route": "POST /api/v1/cats/a",
+          "complete": false,
           "match": true
         },
         "mw-exclude-ver:POST:/api/v1/cats/b": {
@@ -4034,6 +5299,7 @@
             "Cats.postOne"
           ],
           "route": "POST /api/v1/cats/:id",
+          "complete": false,
           "match": true
         },
         "wildcard:GET:/api/w": {
@@ -4047,6 +5313,7 @@
             "W.root"
           ],
           "route": "GET /api/w",
+          "complete": false,
           "match": true
         },
         "wildcard:GET:/api/w/x": {
@@ -4062,6 +5329,7 @@
             "W.x"
           ],
           "route": "GET /api/w/x",
+          "complete": false,
           "match": true
         },
         "wildcard:GET:/api/w/x/y": {
@@ -4077,6 +5345,7 @@
             "W.deep"
           ],
           "route": "GET /api/w/x/y",
+          "complete": false,
           "match": true
         },
         "wildcard:GET:/api/top": {
@@ -4090,6 +5359,7 @@
             "Top.top"
           ],
           "route": "GET /api/top",
+          "complete": false,
           "match": true
         },
         "v11-wildcard:GET:/api/w": {
@@ -4101,6 +5371,7 @@
             "W.root"
           ],
           "route": "GET /api/w",
+          "complete": false,
           "match": true
         },
         "v11-wildcard:GET:/api/w/x": {
@@ -4116,6 +5387,7 @@
             "W.x"
           ],
           "route": "GET /api/w/x",
+          "complete": false,
           "match": true
         },
         "prefix-excluded:GET:/health": {
@@ -4135,6 +5407,7 @@
             "Health.check"
           ],
           "route": "GET /health",
+          "complete": false,
           "match": true
         },
         "prefix-excluded:GET:/api/cats": {
@@ -4148,6 +5421,7 @@
             "Cats.list"
           ],
           "route": "GET /api/cats",
+          "complete": false,
           "match": true
         },
         "versioning:GET:/api/v1/d": {
@@ -4161,6 +5435,7 @@
             "D.get"
           ],
           "route": "GET /api/v1/d",
+          "complete": false,
           "match": true
         },
         "versioning:GET:/api/v3/d/pinned": {
@@ -4174,6 +5449,7 @@
             "D.pinned"
           ],
           "route": "GET /api/v3/d/pinned",
+          "complete": false,
           "match": true
         },
         "versioning:GET:/api/n": {
@@ -4187,6 +5463,7 @@
             "N.get"
           ],
           "route": "GET /api/n",
+          "complete": false,
           "match": true
         },
         "versioning:GET:/api/v1/m": {
@@ -4201,6 +5478,7 @@
             "M.get"
           ],
           "route": "GET /api/v1/m",
+          "complete": false,
           "match": false
         },
         "versioning:GET:/api/v2/m": {
@@ -4214,6 +5492,7 @@
             "M.get"
           ],
           "route": "GET /api/v2/m",
+          "complete": false,
           "match": true
         },
         "versioning-noprefix:GET:/3/q": {
@@ -4225,6 +5504,7 @@
             "Q.get"
           ],
           "route": "GET /3/q",
+          "complete": false,
           "match": true
         },
         "global-enh:POST:/e": {
@@ -4258,6 +5538,7 @@
             "Ctl.create"
           ],
           "route": "POST /e",
+          "complete": false,
           "match": true
         },
         "local-enh:POST:/l": {
@@ -4287,6 +5568,7 @@
             "Ctl.create"
           ],
           "route": "POST /l",
+          "complete": false,
           "match": true
         },
         "local-enh:POST:/l/stacked": {
@@ -4310,6 +5592,7 @@
             "Ctl.stacked"
           ],
           "route": "POST /l/stacked",
+          "complete": false,
           "match": true
         },
         "param-pipes:POST:/p/one": {
@@ -4325,6 +5608,7 @@
             "Ctl.one"
           ],
           "route": "POST /p/one",
+          "complete": false,
           "match": true
         },
         "param-pipes:POST:/p/two": {
@@ -4340,6 +5624,7 @@
             "Ctl.two"
           ],
           "route": "POST /p/two",
+          "complete": false,
           "match": true
         },
         "param-pipes:POST:/p/none": {
@@ -4351,6 +5636,7 @@
             "Ctl.none"
           ],
           "route": "POST /p/none",
+          "complete": false,
           "match": true
         },
         "rawbody:POST:/raw": {
@@ -4364,7 +5650,152 @@
             "Ctl.create"
           ],
           "route": "POST /raw",
+          "complete": false,
           "match": true
+        },
+        "wildcard-prefix-root:GET:/api": {
+          "runtime": [
+            "StarMw",
+            "RootC.root"
+          ],
+          "status": 200,
+          "neorion": [
+            "RootC.root"
+          ],
+          "route": "GET /api",
+          "complete": false,
+          "match": false
+        },
+        "wildcard-prefix-root:HEAD:/api": {
+          "runtime": [
+            "StarMw",
+            "RootC.root"
+          ],
+          "status": 200,
+          "neorion": [
+            "RootC.root"
+          ],
+          "route": "GET /api",
+          "complete": false,
+          "match": false
+        },
+        "wildcard-prefix-root:GET:/api/x": {
+          "runtime": [
+            "StarMw",
+            "RootC.x"
+          ],
+          "status": 200,
+          "neorion": [
+            "StarMw",
+            "RootC.x"
+          ],
+          "route": "GET /api/x",
+          "complete": false,
+          "match": true
+        },
+        "prefix-multi:GET:/health/check": {
+          "runtime": [
+            "StarMw",
+            "Health.check"
+          ],
+          "status": 200,
+          "neorion": [
+            "StarMw",
+            "StarMw",
+            "Health.check"
+          ],
+          "route": "GET /health/check",
+          "complete": false,
+          "match": false
+        },
+        "prefix-multi:GET:/health": {
+          "runtime": [
+            "StarMw",
+            "Health.root"
+          ],
+          "status": 200,
+          "neorion": [
+            "StarMw",
+            "Health.root"
+          ],
+          "route": "GET /health",
+          "complete": false,
+          "match": true
+        },
+        "prefix-multi:GET:/api/o": {
+          "runtime": [
+            "StarMw",
+            "Other.list"
+          ],
+          "status": 200,
+          "neorion": [
+            "StarMw",
+            "Other.list"
+          ],
+          "route": "GET /api/o",
+          "complete": false,
+          "match": true
+        },
+        "head:GET:/h/a": {
+          "runtime": [
+            "GetMw",
+            "ExMw",
+            "AllMw",
+            "H.a"
+          ],
+          "status": 200,
+          "neorion": [
+            "GetMw",
+            "ExMw",
+            "AllMw",
+            "H.a"
+          ],
+          "route": "GET /h/a",
+          "complete": false,
+          "match": true
+        },
+        "head:HEAD:/h/a": {
+          "runtime": [
+            "GetMw",
+            "ExMw",
+            "AllMw",
+            "H.a"
+          ],
+          "status": 200,
+          "neorion": [
+            "GetMw",
+            "ExMw",
+            "AllMw",
+            "H.a"
+          ],
+          "route": "GET /h/a",
+          "complete": false,
+          "match": true
+        },
+        "head:GET:/h/b": {
+          "runtime": [
+            "H.b"
+          ],
+          "status": 200,
+          "neorion": [
+            "H.b"
+          ],
+          "route": "GET /h/b",
+          "complete": false,
+          "match": true
+        },
+        "head:HEAD:/h/b": {
+          "runtime": [
+            "H.b"
+          ],
+          "status": 200,
+          "neorion": [
+            "ExMw",
+            "H.b"
+          ],
+          "route": "GET /h/b",
+          "complete": false,
+          "match": false
         }
       },
       "match": false,
@@ -4379,6 +5810,48 @@
           "neorion": [
             "MultiMw",
             "M.get"
+          ]
+        },
+        {
+          "case": "wildcard-prefix-root:GET:/api",
+          "runtime": [
+            "StarMw",
+            "RootC.root"
+          ],
+          "neorion": [
+            "RootC.root"
+          ]
+        },
+        {
+          "case": "wildcard-prefix-root:HEAD:/api",
+          "runtime": [
+            "StarMw",
+            "RootC.root"
+          ],
+          "neorion": [
+            "RootC.root"
+          ]
+        },
+        {
+          "case": "prefix-multi:GET:/health/check",
+          "runtime": [
+            "StarMw",
+            "Health.check"
+          ],
+          "neorion": [
+            "StarMw",
+            "StarMw",
+            "Health.check"
+          ]
+        },
+        {
+          "case": "head:HEAD:/h/b",
+          "runtime": [
+            "H.b"
+          ],
+          "neorion": [
+            "ExMw",
+            "H.b"
           ]
         }
       ]

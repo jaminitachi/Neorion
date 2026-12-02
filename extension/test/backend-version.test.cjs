@@ -114,6 +114,8 @@ test('the Nest verified table matches committed runtime evidence', async () => {
   const { VERIFIED, nestProfile } = await loadClassify();
   const report = JSON.parse(fs.readFileSync(nestEvidence, 'utf8'));
   assert.equal(report.casesHash, nestProbe.casesHash());
+  // A change to the Nest model or the query code needs a new measurement.
+  assert.equal(report.modelHash, nestProbe.modelHash(), 'the Nest model changed since the evidence was recorded; re-run run-nest.cjs');
   const nest = VERIFIED.find(entry => entry.framework === 'nestjs');
   assert.ok(nest);
   assert.equal(nest.evidence, 'test/version-evidence/nest.json');
@@ -121,10 +123,18 @@ test('the Nest verified table matches committed runtime evidence', async () => {
   assert.ok(nest.versions.length > 0);
   for (const version of nest.versions) {
     assert.equal(report.versions[version]?.match, true, version);
-    assert.equal(report.versions[version].installed.core, version, version);
+    const installed = report.versions[version].installed;
+    // The analyzer trusts only this exact package tuple.
+    assert.deepEqual([installed.core, installed.common, installed.platformExpress], [version, version, version], version);
   }
   for (const [version, row] of Object.entries(report.versions)) {
     assert.equal(row.profile, nestProfile(version), version);
+    // Every measured version installs from a committed lockfile.
+    const lock = path.join(nestProbe.probeDir, 'locks', `${version}.json`);
+    assert.equal(row.installed.lock, require('node:crypto').createHash('sha256').update(fs.readFileSync(lock)).digest('hex'), version);
+    for (const [id, item] of Object.entries(row.cases)) {
+      if (item.complete) assert.deepEqual(item.neorion, item.runtime, `${version} ${id} is complete but differs from runtime`);
+    }
     if (row.match !== true) assert.ok(!nest.versions.includes(version), version);
   }
 });
@@ -145,53 +155,46 @@ test('the Nest version matrix can be re-run when NEORION_PROBES=1', { skip: !pro
   }
 });
 
-// Each changed profile branch, replayed from the probe apps at one measured
-// version and compared with the runtime trace in the committed evidence.
-const profileFixtures = [
-  ['7.6.18', ['prefix-for', 'mw-exclude', 'mw-exclude-prefix', 'param-pipes']],
-  ['8.4.7', ['prefix-for', 'mw-exclude-prefix', 'wildcard', 'optional_v8_prefix-excluded', 'optional_v8_versioning']],
-  ['9.4.3', ['optional_v8_versioning', 'optional_v8_mw-exclude-ver']],
-  ['10.4.22', ['prefix-for', 'wildcard', 'optional_v8_prefix-excluded', 'optional_v8_versioning', 'optional_v8_mw-exclude-ver']],
-  ['11.1.29', ['wildcard', 'optional_v11_wildcard', 'optional_v8_prefix-excluded', 'optional_v8_mw-exclude-ver']]
-];
-
-test('Nest profile branches reproduce the measured runtime layers', t => {
+// Every probe app at every verified version, replayed offline against the
+// runtime trace and the completeness trailer in the committed evidence.
+test('Nest answers reproduce the measured runtime layers and trailers at every verified version', async t => {
+  const { VERIFIED } = await loadClassify();
   const report = JSON.parse(fs.readFileSync(nestEvidence, 'utf8'));
   const cases = JSON.parse(fs.readFileSync(path.join(nestProbe.probeDir, 'cases.json'), 'utf8'));
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'neorion-nest-profile-'));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
-  const env = { ...process.env, XDG_CACHE_HOME: path.join(root, 'cache') };
-  for (const [version, apps] of profileFixtures) {
+  const env = { ...process.env, XDG_CACHE_HOME: path.join(root, 'cache'), HOME: path.join(root, 'home') };
+  const families = new Set();
+  for (const version of VERIFIED.find(entry => entry.framework === 'nestjs').versions) {
     const row = report.versions[version];
     assert.equal(row?.match, true, version);
-    for (const app of apps) {
-      const cwd = path.join(root, `${app}-${version}`);
-      fs.mkdirSync(cwd);
-      fs.copyFileSync(path.join(nestProbe.probeDir, 'src', `${app}.ts`), path.join(cwd, 'main.ts'));
-      fs.copyFileSync(path.join(nestProbe.probeDir, 'src', 'harness.ts'), path.join(cwd, 'harness.ts'));
-      const deps = { '@nestjs/common': version, '@nestjs/core': version, '@nestjs/platform-express': version };
-      fs.writeFileSync(path.join(cwd, 'package.json'), JSON.stringify({ name: app, dependencies: deps }));
-      fs.writeFileSync(path.join(cwd, 'package-lock.json'), JSON.stringify({ lockfileVersion: 3,
-        packages: Object.fromEntries(Object.keys(deps).map(name => [`node_modules/${name}`, { version }])) }));
-      for (const spec of cases.filter(item => item.app === app)) {
+    for (const app of [...new Set(cases.map(spec => spec.app))]) {
+      const specs = cases.filter(spec => spec.app === app && row.cases[spec.id].match !== 'absent');
+      if (!specs.length) continue;
+      const cwd = nestProbe.neorionProject(path.join(root, version), app, row.installed);
+      for (const spec of specs) {
         const output = execFileSync(process.execPath, [cli, 'query', 'wrappers', `${spec.method} ${spec.path}`], { cwd, env, encoding: 'utf8' });
         const layers = [...output.matchAll(/^\d+ \S+:\d+ \S+ (.+?) \[/gm)].map(match => match[1].replace(/\(.*\)$/s, ''));
         const handler = /^handler \S+:\d+ (\S+)/m.exec(output)?.[1];
         assert.deepEqual([...layers, ...handler ? [handler] : []], row.cases[spec.id].runtime, `${version} ${spec.id}`);
+        assert.equal(/^# complete: /m.test(output), row.cases[spec.id].complete, `${version} ${spec.id} trailer`);
+        families.add(app);
       }
     }
   }
+  assert.deepEqual([...families].sort(), [...new Set(cases.map(spec => spec.app))].sort());
 });
 
-test('Nest answers are complete on newly trusted 10.x and 11.x versions and partial on a mismatched adapter', t => {
+test('Nest answers are complete on newly trusted 10.x and 11.x versions and partial on any unmeasured package tuple', t => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'neorion-nest-version-'));
   const cwd = path.join(root, 'app');
   fs.cpSync(path.join(__dirname, 'fixtures/nest-chain'), cwd, { recursive: true });
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const env = { ...process.env, XDG_CACHE_HOME: path.join(root, 'cache') };
-  const lock = (core, platform = core) => fs.writeFileSync(path.join(cwd, 'package-lock.json'), JSON.stringify({
+  const lock = (core, platform = core, common = core) => fs.writeFileSync(path.join(cwd, 'package-lock.json'), JSON.stringify({
     name: 'nest-chain-fixture', lockfileVersion: 2, packages: {
-      'node_modules/@nestjs/core': { version: core }, 'node_modules/@nestjs/platform-express': { version: platform }
+      'node_modules/@nestjs/core': { version: core }, 'node_modules/@nestjs/common': { version: common },
+      ...platform ? { 'node_modules/@nestjs/platform-express': { version: platform } } : {}
     }
   }));
   const query = target => execFileSync(process.execPath, [cli, 'query', 'wrappers', target], { cwd, env, encoding: 'utf8' })
@@ -207,6 +210,41 @@ test('Nest answers are complete on newly trusted 10.x and 11.x versions and part
   const mismatched = query('GET /api/records/member/read');
   assert.match(mismatched, /# partial: @nestjs\/platform-express 10\.4\.22 does not match @nestjs\/core 11\.1\.29/);
   assert.doesNotMatch(mismatched, /# complete:/);
+  // Same major, other patch: a different Express and path-to-regexp.
+  lock('11.1.29', '11.0.0');
+  assert.match(query('GET /api/records/member/read'), /# partial: @nestjs\/platform-express 11\.0\.0 does not match @nestjs\/core 11\.1\.29/);
+  lock('11.1.29', '11.1.29', '11.1.28');
+  assert.match(query('GET /api/records/member/read'), /# partial: @nestjs\/common 11\.1\.28 does not match @nestjs\/core 11\.1\.29/);
+  // The adapter version is unknown (no lock entry, no install).
+  lock('11.1.29', '');
+  const unknown = query('GET /api/records/member/read');
+  assert.match(unknown, /# partial: @nestjs\/platform-express version unknown/);
+  assert.doesNotMatch(unknown, /# complete:/);
   lock('11.1.28');
   assert.match(query('GET /api/records/member/read'), /# partial: semantics not verified for @nestjs\/core 11/);
+});
+
+test('Nest reads installed packages through ancestor node_modules, and an adapter-only change rebuilds the answer', t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'neorion-nest-ancestor-'));
+  const cwd = path.join(root, 'apps', 'app');
+  fs.cpSync(path.join(__dirname, 'fixtures/nest-chain'), cwd, { recursive: true });
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const env = { ...process.env, XDG_CACHE_HOME: path.join(root, 'cache') };
+  const install = (dir, name, version) => {
+    fs.mkdirSync(path.join(dir, 'node_modules', name), { recursive: true });
+    fs.writeFileSync(path.join(dir, 'node_modules', name, 'package.json'), JSON.stringify({ name, version }));
+  };
+  // The app's lockfile says 11.1.29, but Node resolves 10.4.22 from the
+  // workspace root.
+  fs.writeFileSync(path.join(cwd, 'package-lock.json'), JSON.stringify({ lockfileVersion: 3, packages: Object.fromEntries(
+    ['@nestjs/core', '@nestjs/common', '@nestjs/platform-express'].map(name => [`node_modules/${name}`, { version: '11.1.29' }])) }));
+  for (const name of ['@nestjs/core', '@nestjs/common', '@nestjs/platform-express']) install(root, name, '10.4.22');
+  const query = () => execFileSync(process.execPath, [cli, 'query', 'wrappers', 'GET /api/records/member/read'], { cwd, env, encoding: 'utf8' });
+  const first = query();
+  assert.match(first, /# framework: nestjs 10\.4\.22 \(installed\)/);
+  assert.match(first, /# complete: /);
+  install(root, '@nestjs/platform-express', '10.4.21');
+  const changed = query();
+  assert.match(changed, /# partial: @nestjs\/platform-express 10\.4\.21 does not match @nestjs\/core 10\.4\.22/);
+  assert.doesNotMatch(changed, /# complete:/);
 });

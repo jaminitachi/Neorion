@@ -20,6 +20,9 @@ export type BackendEndpoint = {
   chain: number[];
   notes?: string[];
   flags?: ('cond')[];
+  // Nest: the chain for a HEAD request to a GET handler, when it differs.
+  // Issues for that request list `head.id` in their endpoints.
+  head?: { id: number; chain: number[] };
 };
 export type BackendIssue = Site & { reason: string; endpoints?: number[] };
 export type BackendIndex = {

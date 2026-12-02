@@ -11,7 +11,7 @@ export function mark(name: string) {
 }
 
 function send(port: number, spec: Case): Promise<number> {
-  const body = spec.method === 'GET' ? '' : '{"value":1}';
+  const body = spec.method === 'GET' || spec.method === 'HEAD' ? '' : '{"value":1}';
   return new Promise((resolve, reject) => {
     const req = request({
       host: '127.0.0.1', port, method: spec.method, path: spec.path,
