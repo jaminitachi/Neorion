@@ -1,8 +1,8 @@
 import { classify } from '../VerifiedVersions';
 import { readFileSync, readdirSync, statSync } from 'node:fs';
-import { join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { BACKEND_INDEX_REVISION } from '../../../../mcp/Index';
-import { pythonManifests, readPythonManifest } from '../../BackendProbe';
+import { pythonManifestPaths, readPythonManifest } from '../../BackendProbe';
 import type { BackendEndpoint, BackendIndex, BackendIssue, BackendLayer, Site } from '../BackendTypes';
 import { loadParser } from '../treesitter/Load';
 import { argumentsOf, callee, callText, children, definition, field, keyword, nameOf, positional, statements, stringLiteral, type PyModule, type PyNode } from '../treesitter/PySyntax';
@@ -34,23 +34,155 @@ function* pythonFiles(root: string, directory = ''): Generator<string> {
   }
 }
 
+// The fastapi version a lockfile pins: undefined when it has no fastapi record, null when it has
+// several (forked resolutions, other projects) or one without a version, since the record this
+// project uses cannot be told apart.
+function lockPin(content: string): string | null | undefined {
+  const records = content.split(/^\[\[package\]\]/m).slice(1).filter(record => /^name\s*=\s*["']fastapi["']/m.test(record));
+  if (!records.length) return;
+  const value = records.length === 1 ? /^version\s*=\s*["']([^"']+)/m.exec(records[0])?.[1] : undefined;
+  return value ?? null;
+}
+
+// An ancestor lockfile applies only when it resolves this project: a uv workspace member or path
+// source (`source = { editable|virtual|directory = "<dir>" }`) or a poetry directory source whose
+// path is the indexed root.
+function lockCovers(root: string, file: string, content: string) {
+  const directory = resolve(root, dirname(file));
+  const target = resolve(root);
+  for (const record of content.split(/^\[\[package\]\]/m).slice(1)) {
+    const paths = file.endsWith('uv.lock') ?
+      [/\bsource\s*=\s*\{[^}\n]*\b(?:editable|virtual|directory)\s*=\s*"([^"]+)"/.exec(record)?.[1] ?? ''] :
+      /^type\s*=\s*["']directory["']/m.test(record) ? [/^url\s*=\s*["']([^"']+)/m.exec(record)?.[1] ?? ''] : [];
+    if (paths.some(path => path && resolve(directory, path) === target)) return true;
+  }
+  return false;
+}
+
+// Release segments of a plain version (`0.115.14`); undefined for pre/post/dev or local labels.
+function release(text: string) {
+  return /^\d+(?:\.\d+)*$/.test(text) ? text.split('.').map(Number) : undefined;
+}
+
+function compare(a: number[], b: number[]) {
+  for (let index = 0; index < Math.max(a.length, b.length); index++) {
+    const difference = (a[index] ?? 0) - (b[index] ?? 0);
+    if (difference) return Math.sign(difference);
+  }
+  return 0;
+}
+
+// Whether `pin` satisfies one specifier list (PEP 440 clauses, or poetry `^`/`~`/bare/`*`).
+// Anything not understood is unsatisfied, so a doubtful lock pin is never applied.
+function satisfies(pin: string, specifier: string, poetry: boolean): boolean {
+  const version = release(pin);
+  if (!version) return false;
+  if (!specifier.trim()) return true;
+  return specifier.split(',').map(clause => clause.trim()).every(clause => {
+    if (clause === '*') return true;
+    const match = /^(===|==|!=|~=|>=|<=|>|<|\^|~)?\s*(\d+(?:\.\d+)*)(\.\*)?$/.exec(clause);
+    if (!match) return false;
+    const [, given, text, wildcard] = match;
+    const op = given ?? (poetry ? '^' : '');
+    const bound = text.split('.').map(Number);
+    if (wildcard) {
+      if (op !== '==' && op !== '!=') return false;
+      const same = bound.every((part, index) => (version[index] ?? 0) === part);
+      return op === '==' ? same : !same;
+    }
+    const order = compare(version, bound);
+    const upper = (segments: number) => {
+      const top = bound.slice(0, segments);
+      top[top.length - 1] += 1;
+      return compare(version, top) < 0;
+    };
+    switch (op) {
+      case '==': case '===': return order === 0;
+      case '!=': return order !== 0;
+      case '>=': return order >= 0;
+      case '<=': return order <= 0;
+      case '>': return order > 0;
+      case '<': return order < 0;
+      case '~=': return bound.length >= 2 && order >= 0 && upper(bound.length - 1);
+      case '~': return order >= 0 && upper(bound.length >= 2 ? 2 : 1);
+      case '^': {
+        const first = bound.findIndex(part => part !== 0);
+        return order >= 0 && upper(first < 0 ? bound.length : first + 1);
+      }
+      default: return false;
+    }
+  });
+}
+
+// Every fastapi requirement the project's own manifests declare, as [specifier, poetry syntax].
+// A mention whose specifier cannot be read yields undefined.
+function constraints(content: string): [string, boolean][] | undefined {
+  const found: [string, boolean][] = [];
+  const mention = /(?<![\w.-])fastapi(?:\[[^\]\n]*\])?(?![\w.-])/gi;
+  for (let match; (match = mention.exec(content));) {
+    const rest = content.slice(match.index + match[0].length);
+    const assignment = /^["']?\s*=\s*/.exec(rest);
+    if (assignment && !/^["']?\s*==/.test(rest)) {
+      // TOML key (poetry, Pipfile): a string, or an inline table with a version.
+      const value = rest.slice(assignment[0].length);
+      const text = /^["']([^"'\n]*)["']/.exec(value)?.[1] ??
+        (/^\{[^}\n]*\}/.test(value) ? /\bversion\s*=\s*["']([^"'\n]*)["']/.exec(/^\{[^}\n]*\}/.exec(value)![0])?.[1] : undefined);
+      if (text === undefined) return;
+      found.push([text, true]);
+    } else {
+      found.push([/^[^"'\n;#]*/.exec(rest)![0].trim(), false]);
+    }
+  }
+  return found;
+}
+
 function version(root: string): BackendIndex['version'] {
   let range: string | undefined;
-  for (const file of pythonManifests(root)) {
+  let exact: string | undefined;
+  const ancestors: [string, string][] = [];
+  let declared: [string, boolean][] | undefined = [];
+  for (const file of pythonManifestPaths(root)) {
     const content = readPythonManifest(root, file) ?? '';
-    if (/^(?:poetry|uv)\.lock$/.test(file)) {
-      for (const record of content.split(/^\[\[package\]\]/m).slice(1)) {
-        if (!/^name\s*=\s*["']fastapi["']/m.test(record)) continue;
-        const value = /^version\s*=\s*["']([^"']+)/m.exec(record)?.[1];
-        if (value) return { value, basis: 'lockfile', verified: classify('fastapi', value).verified };
-      }
+    if (file.includes('/')) {
+      ancestors.push([file, content]);
+      continue;
     }
-    range ??= /\bfastapi(?:\[[\w,-]+\])?\s*==\s*(\d+\.\d+\.\d+)\b/i.exec(content)?.[1] ??
+    const pinned = /^(?:poetry|uv)\.lock$/.test(file) ? lockPin(content) : undefined;
+    if (pinned === null) return { basis: 'unknown', verified: false };
+    if (pinned) return { value: pinned, basis: 'lockfile', verified: classify('fastapi', pinned).verified };
+    const own = constraints(content);
+    declared = own && declared && [...declared, ...own];
+    const found = /\bfastapi(?:\[[\w,-]+\])?\s*==\s*(\d+\.\d+\.\d+)\b/i.exec(content)?.[1] ??
       /^\s*fastapi\s*=\s*["']([^"']+)/im.exec(content)?.[1] ??
       /["']fastapi\s*([<>=~!^][^"']+)/i.exec(content)?.[1];
+    if (found && /^(?:==\s*)?\d+(?:\.\d+)+$/.test(found.trim())) exact ??= found;
+    range ??= found;
+  }
+  // Nearest ancestor lock first; never over an exact pin at the root, and only when it covers the
+  // root. A pin outside a constraint the project declares is a stale lock: the version is unknown.
+  if (!exact) {
+    for (const [file, content] of ancestors) {
+      const pinned = lockCovers(root, file, content) ? lockPin(content) : undefined;
+      if (pinned === null) return { basis: 'unknown', verified: false };
+      if (pinned && !declared?.every(([specifier, poetry]) => satisfies(pinned, specifier, poetry))) {
+        return { basis: 'unknown', verified: false };
+      }
+      // An ancestor lock is version evidence only: which interpreter and lock resolution this
+      // project runs is not verified, so no verified profile is applied (semantics not verified).
+      if (pinned) return { value: pinned, basis: 'ancestor lockfile', verified: false };
+    }
   }
   return range ? { value: range, basis: 'manifest-range', verified: classify('fastapi', range).verified } :
     { basis: 'unknown', verified: false };
+}
+
+// FastAPI.frontend / APIRouter.frontend first ship in fastapi 0.138.0 (absent in 0.137.0
+// applications.py and routing.py; 0.138.0 applications.py:1222, routing.py:2436).
+function hasFrontend(version: BackendIndex['version']) {
+  const parts = version.value && /^(?:==\s*)?(\d+)\.(\d+)\.(\d+)$/.exec(version.value.trim());
+  if (!parts) return false;
+  const [major, minor] = [Number(parts[1]), Number(parts[2])];
+  return major > 0 || minor >= 138;
 }
 
 function* returns(node: PyNode): Generator<PyNode> {
@@ -73,7 +205,7 @@ class Registration {
   private readonly registrationFiles = new Map<Router, Set<string>>();
   private readonly routeDecorators = new Set<string>();
 
-  constructor(private readonly modules: PyModules, private readonly root: string) {}
+  constructor(private readonly modules: PyModules, private readonly root: string, private readonly frontend = false) {}
 
   private value(value: Ref | undefined) {
     return this.modules.local(value);
@@ -331,6 +463,15 @@ class Registration {
       return;
     }
     if (inert.has(operation)) return;
+    if (operation === 'frontend' && this.frontend) {
+      // FastAPI matches frontend routes only after every normal route missed, and adds no
+      // middleware or dependencies to normal routes (fastapi 0.138.0 routing.py APIRouter.frontend
+      // appends to _low_priority_routes, matched by _match_low_priority after self.routes).
+      const at = site(binding);
+      const note = `# not shown: frontend static fallback (${at.file}:${at.line})`;
+      if (!router.notes.includes(note)) router.notes.push(note);
+      return;
+    }
     if (!routeOperations.has(operation)) {
       this.issue(router.issues, `unrecognized app call ${callee(node)?.text ?? operation}`, binding);
       return;
@@ -562,7 +703,7 @@ export async function analyzeFastApi(root: string) {
       }
     }
     const modules = new PyModules(parsed);
-    const registration = new Registration(modules, root);
+    const registration = new Registration(modules, root, hasFrontend(backend.version));
     for (const module of modules.modules.values()) registration.module(module);
     const apps = registration.applications();
     const layerIds = new Map<string, number>();

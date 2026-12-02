@@ -1,0 +1,1 @@
+{"name":"dev-dep","version":"1.0.0","devDependencies":{"@nestjs/core":"*"}}
