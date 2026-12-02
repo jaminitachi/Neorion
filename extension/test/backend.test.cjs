@@ -204,9 +204,9 @@ test('Nest metadata-only decorators add no layer and stay complete', t => {
 test('Nest modules from installed packages are inert only when their JavaScript binds no HTTP layer', t => {
   const { cwd, edit, query } = packagesProject(t);
   const target = 'GET /items/read';
-  // Feature is registered only through InertModule.register({ imports }).
+  // Feature is imported directly next to an inert InertModule.register({}).
   assert.match(query(target), /^handler main\.ts:\d+ Items\.read$/m);
-  const imports = 'imports: [InertModule, InertModule.register({ imports: [Feature] }), TypedModule]';
+  const imports = 'imports: [InertModule, InertModule.register({}), Feature, TypedModule]';
   const withModule = module => edit('main.ts', content => content.replace(/imports: \[InertModule, [^\n]*\] \}\)\nclass Inert/,
     `${imports.slice(0, -1)}${module ? `, ${module}` : ''}] })\nclass Inert`));
   for (const [module, reason] of [
@@ -226,9 +226,11 @@ test('Nest modules from installed packages are inert only when their JavaScript 
     ['BModule', 'module import unresolved'],
     ['AModule, BModule', 'module import unresolved'],
     ['BModule, AModule', 'module import unresolved'],
-    ['InertModule.register(options())', 'module options unresolved'],
-    ['InertModule.register({ providers: [{ provide: APP_GUARD, useClass: RoleGuard }] })', 'module options unresolved'],
-    ['InertModule.register({ useFactory: () => ({}) })', 'module options unresolved'],
+    ['InertModule.register(options())', 'dynamic module options unresolved'],
+    ['InertModule.register({ providers: [{ provide: APP_GUARD, useClass: RoleGuard }] })', 'dynamic module options unresolved'],
+    ['InertModule.register({ useFactory: () => ({}) })', 'dynamic module options unresolved'],
+    // Review round 5: register() may forward options.imports only conditionally (a feature flag).
+    ['InertModule.register({ imports: [Feature] })', 'dynamic module options unresolved'],
   ]) {
     withModule(module);
     const output = query(target);
@@ -261,7 +263,7 @@ test('Nest package scans follow every file Node can load, including dependencies
   const original = fs.readFileSync(path.join(cwd, 'main.ts'), 'utf8');
   const withPackage = (name, specifier) => edit('main.ts', () => `import { ${name} } from '${specifier}';\n` +
     original.replace(/imports: \[InertModule, [^\n]*\] \}\)\nclass Inert/,
-      `imports: [InertModule, InertModule.register({ imports: [Feature] }), TypedModule, ${name}] })\nclass Inert`));
+      `imports: [InertModule, InertModule.register({}), Feature, TypedModule, ${name}] })\nclass Inert`));
   const partial = label => {
     const output = query(target);
     assert.match(output, /^# partial: module import unresolved \(main\.ts:\d+\)$/m, label);
@@ -277,6 +279,8 @@ test('Nest package scans follow every file Node can load, including dependencies
     ['DirModule', 'dir-mod'],
     // Computed access to @nestjs/core, and a configure(consumer) with a computed forRoutes.
     ['ComputedModule', 'computed-mod'], ['ConsumerModule', 'consumer-mod'],
+    // Review round 5: a package registering its own guarded controller (compiled decorators).
+    ['RouteModule', 'route-mod'],
   ]) {
     withPackage(name, specifier);
     partial(name);
@@ -332,7 +336,7 @@ test('Nest workspace packages shipping TypeScript source are not inert', t => {
   const original = fs.readFileSync(path.join(cwd, 'main.ts'), 'utf8');
   edit('main.ts', () => "import { AuthModule } from '@acme/auth';\n" +
     original.replace(/imports: \[InertModule, [^\n]*\] \}\)\nclass Inert/,
-      'imports: [InertModule, InertModule.register({ imports: [Feature] }), TypedModule, AuthModule.forRoot()] })\nclass Inert'));
+      'imports: [InertModule, InertModule.register({}), Feature, TypedModule, AuthModule.forRoot()] })\nclass Inert'));
   for (const [label, manifest] of [
     ['main src/index.ts', { name: '@acme/auth', version: '0.0.0', main: './src/index.ts', peerDependencies: { '@nestjs/common': '*' } }],
     ['main ts, types d.ts', { name: '@acme/auth', version: '0.0.0', main: 'src/index.ts', types: 'dist/index.d.ts', peerDependencies: { '@nestjs/common': '*' } }],
@@ -348,6 +352,30 @@ test('Nest workspace packages shipping TypeScript source are not inert', t => {
     assert.match(output, /^# partial: module (?:import|metadata) unresolved \(main\.ts:\d+\)$/m, label);
     assert.doesNotMatch(output, /^# complete:/m, label);
   }
+});
+
+test('Nest local modules behind a tsconfig baseUrl alias are not judged as the same-named package', t => {
+  // Review round 5: with baseUrl ".", 'config/app-config.module' is the local file whose forRoot()
+  // registers APP_GUARD, while an unrelated inert npm package `config` is installed.
+  const { cwd, edit, query } = packagesProject(t);
+  const target = 'GET /items/read';
+  fs.writeFileSync(path.join(cwd, 'tsconfig.json'),
+    JSON.stringify({ compilerOptions: { experimentalDecorators: true, baseUrl: '.' }, include: ['*.ts'] }));
+  fs.mkdirSync(path.join(cwd, 'config'));
+  fs.writeFileSync(path.join(cwd, 'config/app-config.module.ts'), "import { DynamicModule, Module } from '@nestjs/common';\n" +
+    "import { APP_GUARD } from '@nestjs/core';\nclass ConfigGuard { canActivate() { return true; } }\n" +
+    '@Module({})\nexport class AppConfigModule {\n  static forRoot(): DynamicModule {\n' +
+    '    return { module: AppConfigModule, providers: [{ provide: APP_GUARD, useClass: ConfigGuard }] };\n  }\n}\n');
+  fs.mkdirSync(path.join(cwd, 'node_modules/config'));
+  fs.writeFileSync(path.join(cwd, 'node_modules/config/package.json'), JSON.stringify({ name: 'config', version: '1.0.0', main: 'index.js' }));
+  fs.writeFileSync(path.join(cwd, 'node_modules/config/index.js'), 'exports.get = key => process.env[key];\n');
+  const original = fs.readFileSync(path.join(cwd, 'main.ts'), 'utf8');
+  edit('main.ts', () => "import { AppConfigModule } from 'config/app-config.module';\n" +
+    original.replace(/imports: \[InertModule, [^\n]*\] \}\)\nclass Inert/,
+      'imports: [InertModule, InertModule.register({}), Feature, TypedModule, AppConfigModule.forRoot()] })\nclass Inert'));
+  const output = query(target);
+  assert.match(output, /^# partial: module import unresolved \(main\.ts:\d+\)$/m);
+  assert.doesNotMatch(output, /^# complete:/m);
 });
 
 test('Nest package verdicts are cached per scanned file and independent of order', t => {

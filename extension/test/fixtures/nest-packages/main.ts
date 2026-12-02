@@ -65,7 +65,7 @@ class Items {
 @Module({ controllers: [Items] })
 class Feature {}
 
-@Module({ imports: [InertModule, InertModule.register({ imports: [Feature] }), TypedModule] })
+@Module({ imports: [InertModule, InertModule.register({}), Feature, TypedModule] })
 class Inert {}
 
 @Module({ imports: [Inert] })

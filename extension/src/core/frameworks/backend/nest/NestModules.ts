@@ -1,5 +1,5 @@
 import { dirname } from 'node:path';
-import { Node, SyntaxKind, type ClassDeclaration } from 'ts-morph';
+import { Node, SyntaxKind, ts, type ClassDeclaration } from 'ts-morph';
 import { classValue, NestModel, type Enhancer } from './NestModel';
 import { array, common, core, definition, imported, literal, opaqueObject, prop, value } from './NestSyntax';
 import { joinPath } from '../PathMatch';
@@ -18,13 +18,13 @@ function packageModule(node: Node | undefined) {
   const specifier = declaration?.getFirstAncestorByKind(SyntaxKind.ImportDeclaration)?.getModuleSpecifierValue();
   const name = specifier && packageName(specifier);
   if (!name || name === '@nestjs/common' || name === '@nestjs/core') return;
-  return { specifier, from: dirname(root.getSourceFile().getFilePath()) };
-}
-
-function fieldName(field: Node) {
-  const name = Node.isPropertyAssignment(field) || Node.isShorthandPropertyAssignment(field) ? field.getNameNode() : undefined;
-  return Node.isStringLiteral(name) || Node.isNoSubstitutionTemplateLiteral(name) ? name.getLiteralText() :
-    Node.isIdentifier(name) ? name.getText() : undefined;
+  // A tsconfig baseUrl/paths alias can make the same text name a local file (src/config/...) while
+  // an unrelated package of that name sits in node_modules: if TypeScript resolves the import
+  // outside node_modules, it is not that package.
+  const file = root.getSourceFile();
+  const resolved = ts.resolveModuleName(specifier, file.getFilePath(), file.getProject().getCompilerOptions(), ts.sys).resolvedModule;
+  if (resolved && !/[\\/]node_modules[\\/]/.test(resolved.resolvedFileName)) return;
+  return { specifier, from: dirname(file.getFilePath()) };
 }
 
 function fieldValue(object: Node, field: Node) {
@@ -80,21 +80,19 @@ export function nestModules(root: Node | undefined, model: NestModel) {
   };
 
   // A module from an installed package whose JavaScript cannot bind HTTP layers adds none.
-  // Modules passed through its dynamic-module options are still registered by Nest.
   const installedInert = (resolved: Node | undefined) => {
     const pkg = packageModule(resolved);
     if (!pkg || !inertPackage(pkg.from, pkg.specifier, model.packageInputs)) return false;
     if (Node.isCallExpression(resolved)) {
       for (const argument of resolved.getArguments()) {
         const options = value(argument);
-        // Options can carry providers (APP_GUARD, extraProviders, useFactory/useClass ...) the
-        // package registers verbatim, so only plain data and visited imports are accepted.
-        if (!Node.isObjectLiteralExpression(options) || opaqueObject(options) || options.getProperties().some(field =>
-          fieldName(field) !== 'imports' && !plainData(fieldValue(options, field)))) {
-          model.issue('module options unresolved', argument);
-          continue;
-        }
-        for (const dependency of array(prop(options, 'imports'), node => model.issue('module imports unresolved', node))) visit(dependency);
+        // Options can carry providers (APP_GUARD, extraProviders, useFactory/useClass ...) or
+        // modules (imports) the package may or may not register, conditionally or verbatim; only
+        // plain data is accepted. Imports are still visited so their routes are shown.
+        const object = Node.isObjectLiteralExpression(options) && !opaqueObject(options) ? options : undefined;
+        if (object && object.getProperties().every(field => plainData(fieldValue(object, field)))) continue;
+        model.issue('dynamic module options unresolved', argument);
+        if (object) for (const dependency of array(prop(object, 'imports'), () => {})) visit(dependency);
       }
     }
     return true;

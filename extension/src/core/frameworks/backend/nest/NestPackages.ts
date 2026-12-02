@@ -21,13 +21,17 @@ import { ts } from 'ts-morph';
 // Source text that can bind an HTTP layer or reshape routes: global enhancer providers (APP_*
 // tokens, or a fragment of one), middleware consumers and NestModule.configure, useGlobal*/
 // addGlobal* calls, the application config / HTTP adapter, RouterModule and global prefix/versioning,
-// and enhancer metadata keys.
+// enhancer metadata keys, and controller/route registration (Nest matches a package's routes too).
 const hooks = new RegExp([
   /\bAPP_[A-Z_]*/, /\bMiddlewareConsumer\b/, /\bconfigure\s*(?:\([^()]*\)\s*\{|[:=])/, /\bforRoutes\b/,
   /\buseGlobal\w+/, /\baddGlobal\w+/, /\bApplicationConfig\b/, /\bHttpAdapterHost\b/, /\bgetInstance\s*\(/,
   /\bRouterModule\b/, /\bsetGlobalPrefix\b/, /\benableVersioning\b/,
   // Enhancer metadata written directly (Reflect.defineMetadata(GUARDS_METADATA, ...)), by name or value.
   /\b(?:GUARDS|INTERCEPTORS|PIPES|EXCEPTION_FILTERS)_METADATA\b/, /__(?:guards|interceptors|pipes|exceptionFilters)__/,
+  // Controllers and routes the package registers (decorators as written in TypeScript and as
+  // compiled, `(0, common_1.Get)(...)`), and route metadata written directly.
+  /\b(?:Controller|Get|Post|Put|Delete|Patch|Options|Head|All|Search)\s*\)?\s*\(/, /\bRequestMapping\b/,
+  /\b(?:PATH|METHOD|VERSION|HOST)_METADATA\b/, /\b(?:defineMetadata|SetMetadata)\s*\)?\s*\(\s*["'`](?:path|method)["'`]/,
 ].map(pattern => pattern.source).join('|'));
 
 // Loads or code the scan cannot follow, matched anywhere in the text (strings and comments too):
