@@ -3,7 +3,7 @@ import type { BackendEndpoint, BackendIndex } from '../BackendTypes';
 import { joinPath, matchPath } from '../PathMatch';
 import type { NestApplication } from './NestApplication';
 import { classValue, NestModel } from './NestModel';
-import { common, conditional, definition, elements, literal, member, opaqueObject, prop, value } from './NestSyntax';
+import { common, conditional, definition, elements, functionScope, literal, member, opaqueObject, prop, value } from './NestSyntax';
 
 // `string` routes use the default request method, which Nest registers with
 // `use`. `object` routes carry a RequestMethod. `controller` routes come from a
@@ -150,7 +150,7 @@ export function nestMiddleware(modules: { type: ClassDeclaration }[], controller
     };
     // return or throw statements that leave configure() itself.
     const exits = body.getDescendants().filter(node => (Node.isReturnStatement(node) || Node.isThrowStatement(node)) &&
-      node.getFirstAncestor(parent => parent === body || Node.isFunctionLikeDeclaration(parent)) === body);
+      node.getFirstAncestor(parent => parent === body || functionScope(parent)) === body);
     // A receiver call evaluates before the call that uses its result.
     const calls = body.getDescendantsOfKind(SyntaxKind.CallExpression).sort((a, b) => a.getEnd() - b.getEnd());
     const read = (node: Node, allowClass: boolean, unresolved: (node: Node) => void): Route[] => {

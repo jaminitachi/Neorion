@@ -1,5 +1,5 @@
 import { Node, SyntaxKind, type Identifier, type Statement } from 'ts-morph';
-import { bindArguments, definition, literal, localFunction, value, type FunctionNode } from './NestSyntax';
+import { bindArguments, definition, functionScope, literal, localFunction, value, type FunctionNode } from './NestSyntax';
 
 // An environment variable whose literal fallback decided a static value.
 export type EnvDefault = { name: string; fallback: string; node: Node };
@@ -61,7 +61,7 @@ function unshared(node: Identifier, env: Env): boolean {
     seen.add(decl);
     const name = decl.getNameNode();
     if (!Node.isIdentifier(name)) return false;
-    const scope = decl.getFirstAncestor(parent => Node.isFunctionLikeDeclaration(parent));
+    const scope = decl.getFirstAncestor(parent => functionScope(parent));
     for (const reference of name.findReferencesAsNodes()) {
       if (reference === name) continue;
       const parent = reference.getParent();
@@ -76,7 +76,7 @@ function unshared(node: Identifier, env: Env): boolean {
       const call = parent?.getParent();
       if (env.has(decl) && Node.isPropertyAccessExpression(parent) && parent.getName() === 'push' && parent.getExpression() === reference &&
           Node.isCallExpression(call) && call.getExpression() === parent && Node.isExpressionStatement(call.getParent()) &&
-          call.getFirstAncestor(entry => Node.isFunctionLikeDeclaration(entry)) === scope) continue;
+          call.getFirstAncestor(entry => functionScope(entry)) === scope) continue;
       return false;
     }
     let init: Node | undefined = decl.getInitializer();
