@@ -1,0 +1,8 @@
+# wrappers GET /api/users/self : 2 layers, 1 files (index <timestamp>, fresh)
+# route: main.py:17 GET /api/users/self
+# framework: fastapi 0.79.1 (manifest-range)
+# not shown: ServerErrorMiddleware, ExceptionMiddleware, AsyncExitStackMiddleware (FastAPI), exception handlers
+1 main.py:28 middleware Timing [app; add_middleware; def main.py:5]
+2 main.py:18 dependency current_user [param; via get_self.user; def main.py:11]
+handler main.py:18 get_self
+# complete: indexed backend chains

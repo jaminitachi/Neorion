@@ -44,8 +44,9 @@ function condition(node: PyNode, module: PyModules, scope: Scope): boolean | und
   return value === undefined ? undefined : Boolean(value);
 }
 
-export function bindFunction(module: PyModules, fn: Ref, call: Ref) {
-  if (argumentsOf(call.node).some(arg => arg.type.endsWith('_splat'))) return;
+// With unknown set, every parameter is left unbound (for calls whose *args/**kwargs cannot be matched).
+export function bindFunction(module: PyModules, fn: Ref, call: Ref, unknown = false) {
+  if (!unknown && argumentsOf(call.node).some(arg => arg.type.endsWith('_splat'))) return;
   const args = new Map<string, Ref | null>();
   let index = 0;
   let keywordOnly = false;
@@ -53,9 +54,9 @@ export function bindFunction(module: PyModules, fn: Ref, call: Ref) {
     if (param.type === 'keyword_separator') keywordOnly = true;
     const name = parameterName(param);
     if (!name) continue;
-    const actual = keyword(call.node, name) ?? (!keywordOnly ? positional(call.node, index++) : undefined);
+    const actual = unknown ? undefined : keyword(call.node, name) ?? (!keywordOnly ? positional(call.node, index++) : undefined);
     const fallback = field(param, 'value');
-    args.set(name, actual ? ref(call.scope, actual) : fallback ? ref(fn.scope, fallback) : null);
+    args.set(name, actual ? ref(call.scope, actual) : fallback && !unknown ? ref(fn.scope, fallback) : null);
   }
   return module.scope(fn.scope.module, fn.node, identity(call) + '>' + identity(fn), fn.scope, args);
 }

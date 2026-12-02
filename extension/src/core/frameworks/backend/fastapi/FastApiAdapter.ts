@@ -5,7 +5,7 @@ import { BACKEND_INDEX_REVISION } from '../../../../mcp/Index';
 import { pythonManifestPaths, readPythonManifest } from '../../BackendProbe';
 import type { BackendEndpoint, BackendIndex, BackendIssue, BackendLayer, Site } from '../BackendTypes';
 import { loadParser } from '../treesitter/Load';
-import { argumentsOf, callee, callText, children, definition, field, keyword, nameOf, positional, statements, stringLiteral, type PyModule, type PyNode } from '../treesitter/PySyntax';
+import { argumentsOf, callee, callText, children, definition, field, keyword, nameOf, positional, statements, stringLiteral, unwrap, type PyModule, type PyNode } from '../treesitter/PySyntax';
 import { bindFunction, classMember, dependencyList, Depends, type Dependency } from './Depends';
 import { identity, PyModules, ref, site, type Ref, type Scope } from './PyModules';
 
@@ -176,6 +176,34 @@ function version(root: string): BackendIndex['version'] {
     { basis: 'unknown', verified: false };
 }
 
+// Calls a helper body makes when it runs: nested definitions only contribute their decorators.
+function* executed(node: PyNode): Generator<PyNode> {
+  yield node;
+  for (const child of children(node)) {
+    if (child.type === 'decorated_definition') {
+      for (const decorator of children(child).filter(entry => entry.type === 'decorator')) yield* executed(decorator);
+    } else if (!['function_definition', 'class_definition', 'lambda'].includes(child.type)) yield* executed(child);
+  }
+}
+
+// Calls a factory's returned value is built from as an app wrapper (`Outer(Inner(app))`, either branch of a
+// conditional) that are not local functions. servedApp reports them as ASGI wrappers when the app is served, so the
+// return statement does not report them again.
+function servedSpine(node: PyNode, local: (call: PyNode) => boolean, spine = new Set<number>()): Set<number> {
+  const value = unwrap(node) ?? node;
+  if (value.type === 'conditional_expression') {
+    const [yes, , no] = children(value);
+    for (const branch of [yes, no]) if (branch) servedSpine(branch, local, spine);
+  } else if (value.type === 'call' && !local(value)) {
+    spine.add(value.id);
+    for (const arg of argumentsOf(value)) {
+      const inner = arg.type === 'keyword_argument' ? field(arg, 'value') : arg;
+      if (inner) servedSpine(inner, local, spine);
+    }
+  }
+  return spine;
+}
+
 // FastAPI.frontend / APIRouter.frontend first ship in fastapi 0.138.0 (absent in 0.137.0
 // applications.py and routing.py; 0.138.0 applications.py:1222, routing.py:2436).
 function hasFrontend(version: BackendIndex['version']) {
@@ -196,6 +224,11 @@ class Registration {
   readonly routers = new Map<string, Router>();
   private readonly visited = new Set<Scope>();
   private readonly activeFactories = new Set<string>();
+  private readonly activeHelpers = new Set<string>();
+  // Call sites whose function body has already run, as a helper or as an app factory, so each adds its layers once.
+  private readonly evaluatedCalls = new Set<string>();
+  // Scopes of app factory bodies: their returned value is reported when it is served (see servedApp).
+  private readonly factoryScopes = new Set<Scope>();
 
   private readonly bindings = new Map<Scope, Map<string, Router | undefined>>();
   private readonly wrappers = new Map<Router, BackendIssue[]>();
@@ -204,6 +237,8 @@ class Registration {
   private readonly launches: Ref[] = [];
   private readonly registrationFiles = new Map<Router, Set<string>>();
   private readonly routeDecorators = new Set<string>();
+  // Registration traversal stopped at a depth or size limit: every app keeps a partial at the call site.
+  private readonly cutoffs: BackendIssue[] = [];
 
   constructor(private readonly modules: PyModules, private readonly root: string, private readonly frontend = false) {}
 
@@ -213,6 +248,13 @@ class Registration {
 
   private issue(issues: BackendIssue[], reason: string, binding: Ref) {
     issues.push({ ...site(binding), reason });
+  }
+
+  private cutoff(reason: string, binding: Ref) {
+    const at = site(binding);
+    if (!this.cutoffs.some(issue => issue.file === at.file && issue.line === at.line && issue.reason === reason)) {
+      this.cutoffs.push({ ...at, reason });
+    }
   }
 
   private settingsClass(candidate: Ref, seen = new Set<string>()): boolean {
@@ -308,11 +350,13 @@ class Registration {
     const { binding } = router;
     const middleware = keyword(binding.node, 'middleware');
     if (middleware) {
-      const entries = this.value(ref(binding.scope, middleware));
-      if (!entries || !['list', 'tuple', 'none'].includes(entries.node.type)) this.issue(router.issues, 'middleware list unresolved', binding);
-      else for (const node of children(entries.node)) {
-        const entry = ref(entries.scope, node);
-        if (this.modules.constructorName(entry) !== 'starlette.middleware.Middleware') {
+      const value = this.value(ref(binding.scope, middleware));
+      const entries = value?.node.type === 'call' ? this.returnedList(value) :
+        value && ['list', 'tuple', 'none'].includes(value.node.type) ? children(value.node).map(node => ref(value.scope, node)) : undefined;
+      if (!entries) this.issue(router.issues, 'middleware list unresolved', binding);
+      else for (const entry of entries) {
+        const { node } = entry;
+        if (!/^(?:starlette|fastapi)\.middleware\.Middleware$/.test(this.modules.constructorName(entry) ?? '')) {
           this.issue(router.issues, 'middleware entry unresolved', entry);
           continue;
         }
@@ -342,6 +386,197 @@ class Registration {
     if (keyword(binding.node, 'route_class')) this.issue(router.issues, 'custom route class unresolved', binding);
   }
 
+  // A function whose only exit returns a list literal built in its own body: `return [Middleware(...)]`, or a local
+  // assigned once from a literal at the top of the body and returned, optionally extended by top-level
+  // `name.append(Middleware(...))`. Any other use of that local (a call argument, alias, closure, other mutation)
+  // and any list bound outside the function, e.g. a module-level or imported list another helper may change, is
+  // unresolved.
+  private returnedList(call: Ref): Ref[] | undefined {
+    const fn = callee(call.node);
+    const target = this.value(fn && ref(call.scope, fn));
+    if (target?.node.type !== 'function_definition' || this.activeFactories.has(identity(target))) return;
+    const local = bindFunction(this.modules, target, call);
+    const body = field(target.node, 'body');
+    const top = body ? statements(body) : [];
+    const last = top.at(-1);
+    if (!local || !body || last?.type !== 'return_statement' || [...returns(body)].length !== 1) return;
+    const value = unwrap(children(last)[0]);
+    if (!value) return;
+    if (['list', 'tuple'].includes(value.type)) return children(value).map(node => ref(local, node));
+    if (value.type !== 'identifier' || local.args?.has(value.text)) return;
+    const name = value.text;
+    let literal: PyNode | undefined;
+    const allowed = new Set([value.id]);
+    const appended: PyNode[] = [];
+    for (const statement of top.slice(0, -1)) {
+      const node = statement.type === 'expression_statement' ? children(statement)[0] : undefined;
+      const left = node?.type === 'assignment' ? field(node, 'left') : undefined;
+      if (left?.type === 'identifier' && left.text === name) {
+        const right = field(node!, 'right');
+        if (literal || right?.type !== 'list') return;
+        literal = right;
+        allowed.add(left.id);
+        continue;
+      }
+      const method = node?.type === 'call' ? callee(node) : undefined;
+      const object = field(method, 'object');
+      if (literal && object?.type === 'identifier' && object.text === name && field(method, 'attribute')?.text === 'append') {
+        const args = argumentsOf(node!);
+        const entry = args[0];
+        if (args.length !== 1 || entry.type !== 'call' ||
+            !/^(?:starlette|fastapi)\.middleware\.Middleware$/.test(this.modules.constructorName(ref(local, entry)) ?? '')) return;
+        appended.push(entry);
+        allowed.add(object.id);
+      }
+    }
+    if (!literal) return;
+    const used = (node: PyNode): boolean => children(node).some(child => {
+      if (child.type === 'identifier' && child.text === name && !allowed.has(child.id)) {
+        if (['keyword_argument', 'attribute'].includes(node.type) && field(node, node.type === 'attribute' ? 'attribute' : 'name')?.id === child.id) return false;
+        return true;
+      }
+      return used(child);
+    });
+    if (used(target.node)) return;
+    return [...children(literal), ...appended].map(node => ref(local, node));
+  }
+
+  // Runs a local helper such as `def init_routers(app_): app_.include_router(r)` or a parameterless helper that
+  // registers on a module-level app. Returns false when the call is not such a helper or cannot be bound.
+  private helper(binding: Ref, targets: Router[], conditional: boolean, main: boolean) {
+    const fn = callee(binding.node);
+    const target = this.value(fn && ref(binding.scope, fn));
+    if (target?.node.type !== 'function_definition') return false;
+    const key = identity(target);
+    const local = bindFunction(this.modules, target, binding);
+    const body = field(target.node, 'body');
+    if (!body) return false;
+    if (!local) {
+      // *args/**kwargs cannot be bound. A helper that may still reach a router (e.g. a module-level app) is partial.
+      const unbound = bindFunction(this.modules, target, binding, true);
+      const cut = { hit: false };
+      if (unbound && (this.registers(unbound, body, new Set(), cut, new Set([key])) || cut.hit)) {
+        this.cutoff('FastAPI registration helper arguments unresolved', binding);
+      }
+      return false;
+    }
+    const cut = { hit: false };
+    const registers = targets.length > 0 || this.registers(local, body, new Set(), cut, new Set([key]));
+    if (this.activeHelpers.has(key) || this.activeFactories.has(key) || this.activeHelpers.size >= 8) {
+      // Callers report routers passed as arguments. A helper reaching a module-level app is reported here.
+      if (!targets.length && (registers || cut.hit)) this.cutoff('FastAPI registration helper depth exceeded', binding);
+      return false;
+    }
+    if (!registers) {
+      if (cut.hit) this.cutoff('FastAPI registration helper depth exceeded', binding);
+      return false;
+    }
+    const callSite = identity(binding);
+    if (this.evaluatedCalls.has(callSite)) return true;
+    this.evaluatedCalls.add(callSite);
+    this.activeHelpers.add(key);
+    try {
+      for (const dependency of this.modules.importsOf(local)) this.module(dependency);
+      this.scan(local, body, conditional, main);
+    } finally {
+      this.activeHelpers.delete(key);
+    }
+    return true;
+  }
+
+  // Whether a helper body calls a method on a known router, directly or through other local helpers it calls.
+  // Each call site binds its own arguments, so a helper called twice is searched once per call; a helper already on
+  // the search path (recursion) is not searched again. Searches at most 64 calls. Sets cut.hit when the search stops
+  // at that limit without an answer.
+  private registers(scope: Scope, body: PyNode, seen: Set<string>, cut: { hit: boolean }, path: Set<string>): boolean {
+    return [...executed(body)].some(node => {
+      if (node.type !== 'call') return false;
+      const fn = callee(node);
+      const object = field(fn, 'object');
+      if (object && this.router(ref(scope, object))) return true;
+      const target = this.value(fn && ref(scope, fn));
+      if (target?.node.type !== 'function_definition' || path.has(identity(target))) return false;
+      const call = ref(scope, node);
+      const visit = `${identity(target)}@${identity(call)}`;
+      if (seen.has(visit)) return false;
+      if (seen.size >= 64) {
+        cut.hit = true;
+        return false;
+      }
+      seen.add(visit);
+      // Arguments that cannot be bound (*args/**kwargs) leave every parameter unknown.
+      const local = bindFunction(this.modules, target, call) ?? bindFunction(this.modules, target, call, true);
+      const inner = field(target.node, 'body');
+      return !!local && !!inner && this.registers(local, inner, seen, cut, new Set(path).add(identity(target)));
+    });
+  }
+
+  // Registrations inside an expression that is not run (a return value or a call argument) stay partial at the call:
+  // a call that receives a router (at any depth of its arguments) reports it unless the whole callee chain is resolved
+  // and registers nothing; another call that registers (e.g. on a module-level app) adds a global partial.
+  private nested(scope: Scope, expression: PyNode, served = new Set<number>()) {
+    for (const node of executed(expression)) {
+      if (node.type !== 'call') continue;
+      const call = ref(scope, node);
+      const fn = callee(node);
+      const object = field(fn, 'object');
+      // A method call on a router registers on it even when it is the returned value, e.g. `return app.add_middleware(...)`.
+      const receiver = object && this.router(ref(scope, object));
+      if (receiver) {
+        this.issue(receiver.issues, 'router passed to an unresolved call', call);
+        continue;
+      }
+      if (served.has(node.id)) continue;
+      const routers = this.passedRouters(scope, node);
+      if (routers.length) {
+        if (!this.inert(scope, node, new Set(), new Set())) {
+          for (const router of new Set(routers)) this.issue(router.issues, 'router passed to an unresolved call', call);
+        }
+        continue;
+      }
+      const cut = { hit: false };
+      if (this.registers(scope, node, new Set(), cut, new Set()) || cut.hit) {
+        this.cutoff('FastAPI registration in unexecuted expression unresolved', call);
+      }
+    }
+  }
+
+  // Routers referenced anywhere in a call's arguments, e.g. `proxy(app)` or `proxy(wrap(app))`.
+  private passedRouters(scope: Scope, call: PyNode): Router[] {
+    return argumentsOf(call).flatMap(arg => {
+      const value = arg.type === 'keyword_argument' ? field(arg, 'value') : arg;
+      if (!value) return [];
+      return [...executed(value)].flatMap(node => {
+        if (!['identifier', 'attribute'].includes(node.type)) return [];
+        const router = this.wrapped(ref(scope, node)) ?? this.router(ref(scope, node));
+        return router ? [router] : [];
+      });
+    });
+  }
+
+  // Whether a call's local function, and every call in it that receives a router, is resolved and registers nothing.
+  // Recursion back into a function on the path adds nothing new; the search stops (not inert) after 64 calls.
+  private inert(scope: Scope, call: PyNode, seen: Set<string>, path: Set<string>): boolean {
+    const fn = callee(call);
+    const target = this.value(fn && ref(scope, fn));
+    if (target?.node.type !== 'function_definition') return false;
+    if (path.has(identity(target))) return true;
+    if (seen.size >= 64) return false;
+    seen.add(`${identity(target)}@${identity(ref(scope, call))}`);
+    const local = bindFunction(this.modules, target, ref(scope, call));
+    const body = field(target.node, 'body');
+    if (!local || !body) return false;
+    const next = new Set(path).add(identity(target));
+    for (const node of executed(body)) {
+      if (node.type !== 'call') continue;
+      const object = field(callee(node), 'object');
+      if (object && this.router(ref(local, object))) return false;
+      if (this.passedRouters(local, node).length && !this.inert(local, node, seen, next)) return false;
+    }
+    const cut = { hit: false };
+    return !this.registers(local, body, new Set(), cut, next) && !cut.hit;
+  }
+
   private router(value: Ref | undefined): Router | undefined {
     if (value?.node.type === 'identifier') {
       const bindings = this.bindings.get(value.scope);
@@ -356,7 +591,10 @@ class Registration {
     const target = this.value(fn && ref(resolved.scope, fn));
     if (target && ['function_definition', 'lambda'].includes(target.node.type)) {
       const factory = identity(target);
-      if (this.activeFactories.has(factory) || this.activeFactories.size >= 8) return;
+      if (this.activeFactories.has(factory) || this.activeFactories.size >= 8) {
+        this.cutoff('FastAPI app factory depth exceeded', resolved);
+        return;
+      }
       const local = bindFunction(this.modules, target, resolved);
       if (!local) return;
       const bodyNode = field(target.node, 'body') ?? target.node;
@@ -373,7 +611,9 @@ class Registration {
         if (!result && !branches.length && returned?.type === 'identifier' &&
             !body.some(statement => children(statement)[0]?.type === 'assignment')) return;
         if (result) this.routers.set(key, result);
-        if (target.node.type !== 'lambda') {
+        if (target.node.type !== 'lambda' && !this.evaluatedCalls.has(key)) {
+          this.evaluatedCalls.add(key);
+          this.factoryScopes.add(local);
           for (const dependency of this.modules.importsOf(local)) this.module(dependency);
           this.scan(local, bodyNode, false);
         }
@@ -516,7 +756,11 @@ class Registration {
   }
 
   private scan(scope: Scope, container: PyNode, conditional: boolean, main = false) {
+    let returned = false;
     for (const entry of statements(container)) {
+      // Statements after one that may return (an early return in a helper or factory) run only on some paths.
+      if (returned) conditional = true;
+      returned ||= !returns(entry).next().done;
       if (entry.type === 'decorated_definition') {
         const handler = definition(entry);
         const unknown: PyNode[] = [];
@@ -537,8 +781,16 @@ class Registration {
         } else if (node?.type === 'call') {
           const binding = ref(scope, node);
           if (main && this.modules.constructorName(binding) === 'uvicorn.run') this.launches.push(binding);
-          else this.operation(binding, conditional);
+          else this.operation(binding, conditional, undefined, undefined, main);
         }
+      } else if (entry.type === 'return_statement') {
+        // Calls in a return expression are not run: their registrations would be ordered before the statements above.
+        const value = children(entry)[0];
+        const local = (call: PyNode) => {
+          const fn = callee(call);
+          return this.value(fn && ref(scope, fn))?.node.type === 'function_definition';
+        };
+        if (value) this.nested(scope, value, this.factoryScopes.has(scope) ? servedSpine(value, local) : undefined);
       } else if (!['function_definition', 'class_definition'].includes(entry.type)) {
         const mainGuard = entry.type === 'if_statement' &&
           /^(?:__name__\s*==\s*['"]__main__['"]|['"]__main__['"]\s*==\s*__name__)$/.test(field(entry, 'condition')?.text ?? '');
@@ -556,9 +808,16 @@ class Registration {
       const value = arg.type === 'keyword_argument' ? field(arg, 'value') : arg;
       if (!value) return [];
       const argument = ref(binding.scope, value);
-      const target = this.wrapped(argument) ?? this.router(argument) ??
-        (depth < 12 ? this.wrapperArgument(this.value(argument) ?? argument, depth + 1) : undefined);
-      return target ? [target] : [];
+      const target = this.wrapped(argument) ?? this.router(argument);
+      if (target) return [target];
+      const inner = this.value(argument) ?? argument;
+      if (inner.node.type !== 'call') return [];
+      if (depth >= 12) {
+        this.cutoff('FastAPI wrapper argument depth exceeded', argument);
+        return [];
+      }
+      const wrapper = this.wrapperArgument(inner, depth + 1);
+      return wrapper ? [wrapper] : [];
     });
   }
 
@@ -628,7 +887,7 @@ class Registration {
     else this.wrappedBindings.get(scope)?.delete(left.text);
   }
 
-  private operation(binding: Ref, conditional: boolean, handler?: Ref, decorators?: PyNode[]) {
+  private operation(binding: Ref, conditional: boolean, handler?: Ref, decorators?: PyNode[], main = false) {
     if (!handler && this.modules.constructorName(binding) === 'uvicorn.run') {
       if (!conditional) this.launches.push(binding);
       return false;
@@ -643,7 +902,14 @@ class Registration {
     }
     if (!handler) {
       this.mutation(binding, receiver);
-      for (const target of this.appArguments(binding)) this.issue(target.issues, 'router passed to an unresolved call', binding);
+      for (const arg of argumentsOf(binding.node)) {
+        const value = arg.type === 'keyword_argument' ? field(arg, 'value') : arg;
+        if (value) this.nested(binding.scope, value);
+      }
+      const targets = this.appArguments(binding);
+      if (!this.helper(binding, targets, conditional, main)) {
+        for (const target of targets) this.issue(target.issues, 'router passed to an unresolved call', binding);
+      }
     }
     return false;
   }
@@ -660,12 +926,12 @@ class Registration {
     });
     const first = selected[0];
     if (first && selected.every(app => app === first)) {
-      first.issues.push(...this.wrappers.get(first) ?? []);
+      first.issues.push(...this.wrappers.get(first) ?? [], ...this.cutoffs);
       return [first];
     }
     const apps = [...new Set(this.routers.values())].filter(router => router.app);
     for (const app of apps) {
-      app.issues.push(...this.wrappers.get(app) ?? []);
+      app.issues.push(...this.wrappers.get(app) ?? [], ...this.cutoffs);
       for (const launch of this.launches) this.issue(app.issues, 'uvicorn target unresolved or conflicting', launch);
     }
     return apps;
@@ -721,6 +987,11 @@ export async function analyzeFastApi(root: string) {
       reason: backend.version.value ? `semantics not verified for fastapi ${backend.version.value}` : 'fastapi version unknown'
     });
     if (apps.length === 1) backend.issues.push(...apps[0].issues);
+    // Registrations that may hide routes are reported on unmatched targets as well as on the routes that carry them.
+    const coverage = /^(?:included router unresolved|router passed to an unresolved call|mounted sub-application not indexed)$/;
+    const hidden = new Set(apps.flatMap(app => app.routes.flatMap(route => route.issues))
+      .filter(issue => coverage.test(issue.reason) && !apps.some(app => app.issues.includes(issue))));
+    for (const issue of hidden) backend.issues.push({ ...issue, endpoints: [] });
     for (const app of apps) {
       for (const route of app.routes) {
         const issues = [...apps.length > 1 ? app.issues : [], ...route.issues];

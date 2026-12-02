@@ -1079,3 +1079,316 @@ def extra():
   assert.match(output, /registration order across modules unresolved \((main|extra)\.py:\d+\)/);
   assert.doesNotMatch(output, /^# complete:/m);
 });
+
+test('FastAPI runs registration helpers and middleware list factories', t => {
+  const factory = wasmProject(t, 'fastapi-review/helpers-factory');
+  const user = factory.query('GET /api/v1/user');
+  golden('fastapi-review-helpers-factory', user);
+  assert.doesNotMatch(user, /router passed to an unresolved call|middleware list unresolved/);
+  factory.edit('main.py', content => content.replace('init_routers(app_=app_)', 'init_routers(app_, *extra)'));
+  const call = factory.query('GET /api/v1/user').split('\n').map(line => line.trim());
+  assert.ok(call.includes('# partial: router passed to an unresolved call (main.py:57)'), call.join('\n'));
+  const fixture = path.join(__dirname, 'fixtures/fastapi-review/helpers-factory/main.py');
+  factory.edit('main.py', () => fs.readFileSync(fixture, 'utf8').replace(
+    '    return [Middleware(Outer, label="Outer"), Middleware(Inner)]',
+    '    middleware = [Middleware(Outer, label="Outer")]\n    add_inner(middleware)\n    return middleware\n\n' +
+    'def add_inner(middleware):\n    middleware.append(Middleware(Inner))'));
+  const appended = factory.query('GET /api/v1/user');
+  assert.match(appended, /^# partial: middleware list unresolved \(main.py:\d+\)$/m);
+  assert.doesNotMatch(appended, /^# complete:/m);
+  factory.edit('main.py', () => fs.readFileSync(fixture, 'utf8').replace(
+    '    init_layers(app_)\n', '    return_layers(app_)\n').replace(
+    'def create_app():', 'def return_layers(app_):\n    return init_layers(app_)\n\ndef create_app():'));
+  // A helper called in a return expression is not run as a helper: its call site stays partial.
+  const returned = factory.query('GET /api/v1/user');
+  assert.match(returned, /^# partial: router passed to an unresolved call \(main.py:\d+\)$/m, returned);
+  assert.doesNotMatch(returned, /^# complete:/m);
+
+  const global = wasmProject(t, 'fastapi-review/helpers-global');
+  golden('fastapi-review-helpers-global', global.query('GET /api/users/self'));
+  assert.match(global.query('POST /api/auth/token'), /^handler main.py:\d+ get_token$/m);
+  global.edit('main.py', content => content.replace('api_routers()\n', 'import registry\nregistry.extend(users)\napi_routers()\n'));
+  const missing = global.query('GET /api/users/other');
+  assert.match(missing, /: 0 results/);
+  assert.match(missing, /# partial: router passed to an unresolved call \(main.py:35\)/);
+});
+
+test('FastAPI keeps a helper called in a return expression or a call argument partial', t => {
+  const { query, edit } = wasmProject(t, 'fastapi-review/helpers-return');
+  const output = query('GET /ping');
+  golden('fastapi-review-helpers-return', output);
+  assert.match(output, /^# partial: router passed to an unresolved call \(main.py:15\)$/m, output);
+  const partial = (result, line) => {
+    assert.match(result, new RegExp(`^# partial: router passed to an unresolved call \\(main.py:${line}\\)$`, 'm'), result);
+    assert.doesNotMatch(result, /^# complete:/m, result);
+  };
+  const imports = 'from fastapi import FastAPI\nfrom starlette.middleware.cors import CORSMiddleware\n' +
+    'from starlette.middleware.gzip import GZipMiddleware\n\n';
+  const route = '\napp = create_app()\n\n@app.get("/health")\ndef health():\n    return {"ok": True}\n';
+  // A setup helper followed by a helper returned from the factory: the returned helper runs last at runtime.
+  edit('main.py', () => imports + 'def init_cors(app):\n    app.add_middleware(CORSMiddleware, allow_origins=["*"])\n\n' +
+    'def init_compression(app):\n    app.add_middleware(GZipMiddleware)\n    return app\n\n' +
+    'def create_app():\n    app = FastAPI()\n    init_cors(app)\n    return init_compression(app)\n' + route);
+  partial(query('GET /health'), 15);
+  // A registration nested in another call's argument inside a helper.
+  edit('main.py', () => imports + 'def setup(app):\n    print(app.add_middleware(GZipMiddleware))\n\n' +
+    'def create_app():\n    app = FastAPI()\n    setup(app)\n    return app\n' + route);
+  partial(query('GET /health'), 6);
+  // A returned call that passes the app on to an unindexed import stays partial; a resolved no-op does not.
+  const proxied = body => imports + 'from plugins import configure\n\n' + `def proxy(app):\n    ${body}\n    return app\n\n` +
+    'def setup(app):\n    app.add_middleware(GZipMiddleware)\n    return proxy(app)\n\n' +
+    'def create_app():\n    app = FastAPI()\n    setup(app)\n    return app\n' + route;
+  edit('main.py', () => proxied('configure(app)'));
+  partial(query('GET /health'), 13);
+  edit('main.py', () => proxied('pass'));
+  const inert = query('GET /health');
+  assert.match(inert, /^# complete:/m, inert);
+  assert.match(inert, /middleware GZipMiddleware/, inert);
+  // A helper run as a factory that returns a registration on a module-level app.
+  edit('main.py', () => imports + 'app = FastAPI()\n\ndef setup():\n    return app.add_middleware(GZipMiddleware)\n\n' +
+    'result = setup()\n\n@app.get("/health")\ndef health():\n    return {"ok": True}\n');
+  partial(query('GET /health'), 8);
+});
+
+test('FastAPI resolves a middleware list factory only for a list built in the factory', t => {
+  const { cwd, query } = wasmProject(t, 'fastapi-review/helpers-global');
+  const imports = 'from fastapi import FastAPI\nfrom starlette.middleware import Middleware\n' +
+    'from starlette.middleware.cors import CORSMiddleware\nfrom starlette.middleware.gzip import GZipMiddleware\n\n';
+  // The factory is defined in main.py, or in config.py and imported.
+  const write = (factory, imported = false) => {
+    if (imported) fs.writeFileSync(path.join(cwd, 'config.py'), imports + factory);
+    fs.writeFileSync(path.join(cwd, 'main.py'), imports + (imported ? 'from config import mk\n' : factory) +
+      '\napp = FastAPI(middleware=mk())\n\n@app.get("/x")\ndef x():\n    return {}\n');
+    return query('GET /x');
+  };
+  const unresolved = output => {
+    assert.match(output, /^# partial: middleware list unresolved \(main.py:\d+\)$/m, output);
+    assert.doesNotMatch(output, /^# complete:/m, output);
+  };
+  // A module-level list that a configuration helper elsewhere may change before the app is built.
+  unresolved(write('import os\n\nmiddleware = [Middleware(GZipMiddleware)]\n\ndef configure_cors():\n' +
+    '    middleware.insert(0, Middleware(CORSMiddleware, allow_origins=["*"]))\n\n' +
+    'if os.getenv("ENABLE_CORS") == "1":\n    configure_cors()\n\ndef mk():\n    return middleware\n', true));
+  unresolved(write('MW = [Middleware(GZipMiddleware)]\n\ndef mk():\n    return MW\n'));
+  // A local list that is aliased or used anywhere besides its literal, appends and return.
+  unresolved(write('def mk():\n    mw = [Middleware(GZipMiddleware)]\n    other = mw\n    other.append(Middleware(CORSMiddleware))\n    return mw\n'));
+  unresolved(write('import os\n\ndef mk():\n    mw = [Middleware(GZipMiddleware)]\n    if os.getenv("X"):\n' +
+    '        mw.append(Middleware(CORSMiddleware))\n    return mw\n'));
+  // A local literal with top-level appends of Middleware(...) keeps the appended order.
+  const appended = write('def mk():\n    mw = [Middleware(GZipMiddleware)]\n    mw.append(Middleware(CORSMiddleware))\n    return mw\n');
+  assert.match(appended, /^1 main.py:\d+ middleware GZipMiddleware \[app; middleware=\]\n2 main.py:\d+ middleware CORSMiddleware \[app; middleware=\]$/m, appended);
+  assert.match(appended, /^# complete:/m, appended);
+});
+
+test('FastAPI imports package submodules named in the package initializer', t => {
+  const { cwd, edit, query } = wasmProject(t, 'fastapi-review/helpers-global');
+  fs.mkdirSync(path.join(cwd, 'pkg'));
+  fs.writeFileSync(path.join(cwd, 'pkg/__init__.py'),
+    'from fastapi import APIRouter\nfrom . import items\n\nrouter = APIRouter(prefix="/pkg")\nrouter.include_router(items.router)\n');
+  fs.writeFileSync(path.join(cwd, 'pkg/items.py'),
+    'from fastapi import APIRouter\n\nrouter = APIRouter()\n\n@router.get("/items")\ndef items():\n    return {}\n');
+  edit('main.py', content => content.replace('api_routers()\n', 'import pkg\napp.include_router(pkg.router)\napi_routers()\n'));
+  const output = query('GET /pkg/items');
+  assert.match(output, /^handler pkg\/items.py:\d+ items$/m);
+  assert.doesNotMatch(output, /included router unresolved/);
+});
+
+test('Gin marks only branch registrations conditional and skips unreachable depth reports', t => {
+  const { query, edit } = wasmProject(t, 'gin-cond');
+  for (const route of ['health', 'extra', 'after']) golden(`gin-cond-${route}`, query(`GET /${route}`));
+  edit('main.go', source => source.replace('func l8(s string) string { return strings.ToUpper(s) }',
+    'func l8(s string) string { gin.New().GET("/deep", Endpoint); return strings.ToUpper(s) }'));
+  assert.match(query('GET /health'), /# partial: Gin registration call depth exceeded \(main.go:71\)/);
+});
+
+test('FastAPI treats code after a helper early return as conditional and follows helper chains', t => {
+  const { cwd, query } = wasmProject(t, 'fastapi-review/helpers-global');
+  const write = source => fs.writeFileSync(path.join(cwd, 'main.py'), source);
+  const header = 'import os\nfrom fastapi import FastAPI, APIRouter\nfrom starlette.middleware.base import BaseHTTPMiddleware\n\n' +
+    'class Added(BaseHTTPMiddleware):\n    pass\n\napp = FastAPI()\nr = APIRouter()\n\n@r.get("/x")\ndef x():\n    return {}\n\n' +
+    '@app.get("/y")\ndef y():\n    return {}\n\n';
+  write(header + 'def setup(app_):\n    if not os.getenv("X"):\n        return\n    app_.add_middleware(Added)\n\nsetup(app)\n');
+  const middleware = query('GET /y');
+  assert.match(middleware, /^1 main.py:\d+ middleware Added .*\[cond\]$/m);
+  assert.doesNotMatch(middleware, /^# complete:/m);
+  write(header + 'def routes():\n    if os.getenv("X"):\n        return\n    app.include_router(r)\n\nroutes()\n');
+  const include = query('GET /x');
+  assert.match(include, /^handler main.py:\d+ x \[cond\]$/m);
+  assert.doesNotMatch(include, /^# complete:/m);
+  write(header + 'def inner():\n    app.add_middleware(Added)\n\ndef outer():\n    inner()\n\nouter()\n');
+  const chain = query('GET /y');
+  assert.match(chain, /^1 main.py:\d+ middleware Added \[app; add_middleware; def main.py:5\]$/m);
+  assert.match(chain, /^# complete:/m);
+});
+
+test('Gin keeps early returns, short-circuit operands, captured engines and build-tagged constants partial', t => {
+  const { cwd, query } = wasmProject(t, 'gin-cond');
+  const write = (body, files = {}) => {
+    for (const file of fs.readdirSync(cwd).filter(file => file.endsWith('.go'))) fs.rmSync(path.join(cwd, file));
+    fs.writeFileSync(path.join(cwd, 'main.go'), 'package main\nimport ("os"; "github.com/gin-gonic/gin")\nvar _ = os.Getenv\n' +
+      'func Auth(c *gin.Context) { c.Next() }\nfunc Other(c *gin.Context) { c.Next() }\nfunc Endpoint(c *gin.Context) {}\n' + body);
+    for (const [file, source] of Object.entries(files)) fs.writeFileSync(path.join(cwd, file), source);
+    return query('GET /x');
+  };
+  const conditional = (output, layer) => {
+    assert.match(output, new RegExp(`^1 main.go:\\d+ engine-middleware ${layer} .*\\[cond\\]$`, 'm'), output);
+    assert.doesNotMatch(output, /^# complete:/m, output);
+  };
+  // An early return that hands the engine back, by result or through the receiver, skips later layers for served routes.
+  conditional(write('func build() *gin.Engine { r := gin.New(); if os.Getenv("X") == "" { return r }; r.Use(Auth); return r }\n' +
+    'func main() { r := build(); r.GET("/x", Endpoint); r.Run() }\n'), 'Auth');
+  conditional(write('type S struct { r *gin.Engine }\n' +
+    'func (s *S) setup() error { s.r = gin.New(); if os.Getenv("X") == "" { return nil }; s.r.Use(Auth); return nil }\n' +
+    'func main() { s := &S{}; s.setup(); s.r.GET("/x", Endpoint); s.r.Run() }\n'), 'Auth');
+  // A return nested in conditionals is still an early return.
+  conditional(write('func reg(g *gin.Engine) { if os.Getenv("A") != "" { if os.Getenv("B") != "" { return } }; g.Use(Auth) }\n' +
+    'func main() { g := gin.New(); reg(g); g.GET("/x", Endpoint); g.Run() }\n'), 'Auth');
+  // The right operand of && and || runs only when the left one does not decide the result.
+  const short = write('func register(g *gin.Engine, h gin.HandlerFunc) bool { g.Use(h); return true }\n' +
+    'func main() { g := gin.New(); if false && register(g, Auth) {}; if os.Getenv("A") != "" || register(g, Other) {}\n' +
+    'g.GET("/x", Endpoint); g.Run() }\n');
+  conditional(short, 'Other');
+  assert.doesNotMatch(short, /Auth/);
+  // A closure capturing the engine reaches Gin even when no argument is a router.
+  const depth = write('func f1(cb func()) { f2(cb) }\nfunc f2(cb func()) { f3(cb) }\nfunc f3(cb func()) { f4(cb) }\n' +
+    'func f4(cb func()) { f5(cb) }\nfunc f5(cb func()) { f6(cb) }\nfunc f6(cb func()) { f7(cb) }\nfunc f7(cb func()) { f8(cb) }\n' +
+    'func f8(cb func()) { cb() }\nfunc main() { g := gin.New(); f1(func() { g.Use(Auth) }); g.GET("/x", Endpoint) }\n');
+  assert.match(depth, /# partial: Gin registration call depth exceeded/);
+  // A constant that differs between build-tagged files is not decided.
+  conditional(write('func main() { r := gin.New(); if debug { r.Use(Auth) }; r.GET("/x", Endpoint); r.Run() }\n', {
+    'dev.go': '//go:build !prod\n\npackage main\n\nconst debug = false\n',
+    'prod.go': '//go:build prod\n\npackage main\n\nconst debug = true\n'
+  }), 'Auth');
+  // An early return that returns nil and stores the engine nowhere a caller can see stays ambient.
+  const ambient = write('func build() (*gin.Engine, error) { r := gin.New(); if os.Getenv("X") == "" { return nil, nil }; ' +
+    'r.Use(Auth); return r, nil }\nfunc main() { r, _ := build(); r.GET("/x", Endpoint); r.Run() }\n');
+  assert.match(ambient, /^1 main.go:\d+ engine-middleware Auth \[app; r.Use; def main.go:4\]$/m, ambient);
+  assert.match(ambient, /^# complete:/m, ambient);
+});
+
+test('Gin decides only unshadowed literal booleans and single unconstrained constants, and keeps function callbacks past depth', t => {
+  const { cwd, query } = wasmProject(t, 'gin-cond');
+  const write = (body, files = {}) => {
+    for (const file of fs.readdirSync(cwd).filter(file => file.endsWith('.go'))) fs.rmSync(path.join(cwd, file));
+    fs.writeFileSync(path.join(cwd, 'main.go'), 'package main\nimport "github.com/gin-gonic/gin"\n' +
+      'func Auth(c *gin.Context) { c.Next() }\nfunc Other(c *gin.Context) { c.Next() }\nfunc Endpoint(c *gin.Context) {}\n' + body);
+    for (const [file, source] of Object.entries(files)) fs.writeFileSync(path.join(cwd, file), source);
+    return query('GET /x');
+  };
+  const conditional = output => {
+    assert.match(output, /^1 main.go:\d+ engine-middleware Auth .*\[cond\]$/m, output);
+    assert.doesNotMatch(output, /^# complete:/m, output);
+  };
+  const guarded = 'func main() { r := gin.New(); if mode == "on" { r.Use(Auth) }; r.GET("/x", Endpoint); r.Run() }\n';
+  // A string constant that differs between build-tagged files, or is declared only under a constraint, is not decided.
+  conditional(write(guarded, {
+    'dev.go': '//go:build !prod\n\npackage main\n\nconst mode = "off"\n',
+    'prod.go': '//go:build prod\n\npackage main\n\nconst mode = "on"\n'
+  }));
+  conditional(write(guarded, { 'prod.go': '// +build prod\n\npackage main\n\nconst mode = "on"\n' }));
+  conditional(write('func main() { r := gin.New(); if debug { r.Use(Auth) }; r.GET("/x", Endpoint); r.Run() }\n',
+    { 'flags_linux.go': 'package main\n\nconst debug = false\n' }));
+  // Redeclared true, false or constants are not decided.
+  conditional(write('func main() { r := gin.New(); false := true; if false { r.Use(Auth) }; r.GET("/x", Endpoint); r.Run() }\n'));
+  conditional(write('const false = true\nfunc main() { r := gin.New(); if false { r.Use(Auth) }; r.GET("/x", Endpoint); r.Run() }\n'));
+  conditional(write('const mode = "off"\n' +
+    'func main() { r := gin.New(); mode := "on"; if mode == "on" { r.Use(Auth) }; r.GET("/x", Endpoint); r.Run() }\n'));
+  // Unshadowed literals and a single unconstrained constant are still decided.
+  const decided = write('const mode = "off"\nfunc main() { r := gin.New(); if mode == "on" { r.Use(Other) }; if false { r.Use(Other) }\n' +
+    'if true { r.Use(Auth) }; r.GET("/x", Endpoint); r.Run() }\n');
+  assert.match(decided, /^1 main.go:\d+ engine-middleware Auth \[app; r.Use; def main.go:3\]$/m, decided);
+  assert.doesNotMatch(decided, /Other/);
+  assert.match(decided, /^# complete:/m, decided);
+  // A plain function passed as a callback past the depth limit may reach Gin.
+  const depth = write('var g *gin.Engine\nfunc reg() { g.Use(Auth) }\n' +
+    Array.from({ length: 8 }, (_, i) => `func f${i + 1}(cb func()) { f${i + 2}(cb) }\n`).join('') +
+    'func f9(cb func()) { cb() }\nfunc main() { g = gin.New(); f1(reg); g.GET("/x", Endpoint); g.Run() }\n');
+  assert.match(depth, /# partial: Gin registration call depth exceeded/, depth);
+  assert.doesNotMatch(depth, /^# complete:/m, depth);
+  // An opaque call result is not a function value: a deep non-Gin chain carrying one stays complete.
+  const opaque = write('import "fmt"\ntype T struct { s string }\n' +
+    Array.from({ length: 8 }, (_, i) => `func f${i + 1}(t *T) { f${i + 2}(t) }\n`).join('') +
+    'func f9(t *T) { _ = t.s }\nfunc main() { g := gin.New(); f1(&T{s: fmt.Sprintf("%d", 1)}); g.GET("/x", Endpoint); g.Run() }\n');
+  assert.doesNotMatch(opaque, /depth exceeded/, opaque);
+  assert.match(opaque, /^# complete:/m, opaque);
+});
+
+test('FastAPI keeps a partial where registration helper traversal stops', t => {
+  const { cwd, query } = wasmProject(t, 'fastapi-review/helpers-global');
+  const header = 'from fastapi import FastAPI\n\nclass Auth:\n    def __init__(self, app): self.app = app\n' +
+    '    async def __call__(self, s, r, w): await self.app(s, r, w)\n\napp = FastAPI()\n\n' +
+    '@app.get("/x")\ndef x():\n    return {}\n\n';
+  const chain = (count, registersEach) => {
+    let source = header;
+    for (let i = 1; i <= count; i++) {
+      source += `def h${i}():\n` + (registersEach || i === count ? '    app.add_middleware(Auth)\n' : '') +
+        (i < count ? `    h${i + 1}()\n` : '') + '\n';
+    }
+    fs.writeFileSync(path.join(cwd, 'main.py'), source + 'h1()\n');
+    return query('GET /x');
+  };
+  const eight = chain(8, false);
+  assert.match(eight, /^1 main.py:\d+ middleware Auth /m, eight);
+  assert.match(eight, /^# complete:/m, eight);
+  const nine = chain(9, false);
+  assert.match(nine, /# partial: FastAPI registration helper depth exceeded \(main.py:\d+\)/, nine);
+  assert.doesNotMatch(nine, /^# complete:/m, nine);
+  const deep = chain(10, true);
+  assert.equal(deep.split('\n').filter(line => /^\d+ main.py:\d+ middleware Auth /.test(line)).length, 8, deep);
+  assert.match(deep, /# partial: FastAPI registration helper depth exceeded/, deep);
+  // The search for a module-level registration stops after 64 functions and keeps a partial.
+  let wide = header;
+  for (let i = 1; i <= 70; i++) wide += `def a${i}():\n    ` + (i === 70 ? 'app.add_middleware(Auth)' : 'pass') + '\n\n';
+  wide += 'def setup():\n' + Array.from({ length: 70 }, (_, i) => `    a${i + 1}()\n`).join('') + '\nsetup()\n';
+  fs.writeFileSync(path.join(cwd, 'main.py'), wide);
+  const cut = query('GET /x');
+  assert.match(cut, /# partial: FastAPI registration helper depth exceeded/, cut);
+  assert.doesNotMatch(cut, /^# complete:/m, cut);
+});
+
+test('Gin keeps routes after a serve-and-return conditional, and leaves escaped strings undecided', t => {
+  const { cwd, query } = wasmProject(t, 'gin-cond');
+  const write = body => {
+    for (const file of fs.readdirSync(cwd).filter(file => file.endsWith('.go'))) fs.rmSync(path.join(cwd, file));
+    fs.writeFileSync(path.join(cwd, 'main.go'), 'package main\nimport ("os"; "github.com/gin-gonic/gin")\nvar _ = os.Getenv\n' +
+      'func Auth(c *gin.Context) { c.Next() }\nfunc Endpoint(c *gin.Context) {}\n' + body);
+    return query('GET /x');
+  };
+  // main serves the engine and returns before adding later layers and routes.
+  const served = write('func main() { r := gin.New(); if os.Getenv("HEALTH_ONLY") != "" { r.Run(); return }\n' +
+    'r.Use(Auth); r.GET("/x", Endpoint); r.Run() }\n');
+  assert.match(served, /^1 main.go:\d+ engine-middleware Auth /m, served);
+  assert.match(served, /^handler main.go:\d+ Endpoint .*\[cond\]$/m, served);
+  assert.doesNotMatch(served, /^# complete:/m, served);
+  // The same in a helper that creates and serves the engine.
+  const helper = write('func start() { r := gin.New(); if os.Getenv("HEALTH_ONLY") != "" { r.Run(); return }\n' +
+    'r.Use(Auth); r.GET("/x", Endpoint); r.Run() }\nfunc main() { start() }\n');
+  assert.match(helper, /^handler main.go:\d+ Endpoint .*\[cond\]$/m, helper);
+  assert.doesNotMatch(helper, /^# complete:/m, helper);
+  // A return in main before anything is served still ends the program.
+  const exits = write('func main() { r := gin.New(); if os.Getenv("X") != "" { return }\n' +
+    'r.Use(Auth); r.GET("/x", Endpoint); r.Run() }\n');
+  assert.match(exits, /^1 main.go:\d+ engine-middleware Auth \[app; r.Use; def main.go:\d+\]$/m, exits);
+  assert.match(exits, /^# complete:/m, exits);
+  // Byte escapes are not folded: "caf\xc3\xa9" equals "café" in Go.
+  const escaped = write('func main() { r := gin.New(); if "café" == "caf\\xc3\\xa9" { r.Use(Auth) }; r.GET("/x", Endpoint); r.Run() }\n');
+  assert.match(escaped, /^1 main.go:\d+ engine-middleware Auth .*\[cond\]$/m, escaped);
+  assert.doesNotMatch(escaped, /^# complete:/m, escaped);
+});
+
+test('FastAPI searches a helper once per call binding and keeps splat-called global helpers partial', t => {
+  const { cwd, query } = wasmProject(t, 'fastapi-review/helpers-global');
+  const header = 'from fastapi import FastAPI\nfrom starlette.middleware.gzip import GZipMiddleware\n\napp = FastAPI()\n\n' +
+    '@app.get("/x")\ndef x():\n    return {}\n\n';
+  const write = source => fs.writeFileSync(path.join(cwd, 'main.py'), header + source);
+  // The first call binds a non-router; the second binds the app.
+  write('registry = {}\n\ndef install(target):\n    target.add_middleware(GZipMiddleware)\n\n' +
+    'def configure():\n    install(registry)\n    install(app)\n\nconfigure()\n');
+  const twice = query('GET /x');
+  assert.match(twice, /^1 main.py:\d+ middleware GZipMiddleware /m, twice);
+  // A helper called with **options can still register on the module-level app.
+  write('options = {}\n\ndef configure(**kwargs):\n    app.add_middleware(GZipMiddleware)\n\nconfigure(**options)\n');
+  const splat = query('GET /x');
+  assert.match(splat, /# partial: FastAPI registration helper arguments unresolved \(main.py:\d+\)/, splat);
+  assert.doesNotMatch(splat, /^# complete:/m, splat);
+});
