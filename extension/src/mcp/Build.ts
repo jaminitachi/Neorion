@@ -5,8 +5,8 @@ import { basename, dirname, join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { workspaceCache } from '../core/WorkspaceCache';
 import { formatProjectCandidates, projectAppsLabel, type ProjectSelection } from '../core/FindProject';
-import { GRAPH_INDEX_REVISION, INDEX_PATH, INDEX_SCHEMA, QUERY_INDEX_REVISION, ROUTER_INDEX_REVISION, VERSION, WRAPPER_INDEX_REVISION, type QueryIndex } from './Index';
-import { projectSnapshot, routerDependencySnapshot, workspaceInputsHash, workspaceSourcesHash } from '../core/ProjectSnapshot';
+import { BACKEND_INDEX_REVISION, GRAPH_INDEX_REVISION, INDEX_PATH, INDEX_SCHEMA, QUERY_INDEX_REVISION, ROUTER_INDEX_REVISION, VERSION, WRAPPER_INDEX_REVISION, type QueryIndex } from './Index';
+import { backendDependencySnapshot, projectSnapshot, routerDependencySnapshot, workspaceInputsHash, workspaceSourcesHash } from '../core/ProjectSnapshot';
 import type { QueryAnswer } from './Query';
 
 type BuildResult = { error?: string; building?: boolean };
@@ -15,6 +15,7 @@ const enabled = () => process.env.NEORION_AUTOBUILD !== '0';
 const firstLine = (message: string) => message.split(/\r?\n/, 1)[0];
 
 type BuildInputs = Pick<QueryIndex, 'projectSnapshot' | 'pagesWorkspaceInputs' | 'workspaceSources'> & {
+  backend?: Pick<NonNullable<QueryIndex['backend']>, 'framework' | 'revision' | 'dependencies'>;
   router?: Pick<NonNullable<QueryIndex['router']>, 'revision' | 'dependencies'>;
 };
 let lastIndex: { path: string; signature: string; inputs: BuildInputs } | undefined;
@@ -46,8 +47,9 @@ async function buildInputs(path: string): Promise<BuildInputs | undefined> {
     if (index.queryRevision !== QUERY_INDEX_REVISION || index.graphRevision !== GRAPH_INDEX_REVISION) return;
     if (typeof index.packedDetailFacts !== 'string' &&
         (!Array.isArray(index.detailFacts?.requests) || !Array.isArray(index.detailFacts.untracedStateOwners))) return;
-    const { projectSnapshot, pagesWorkspaceInputs, workspaceSources, router } = index;
+    const { projectSnapshot, pagesWorkspaceInputs, workspaceSources, router, backend } = index;
     const inputs = { projectSnapshot, pagesWorkspaceInputs, workspaceSources,
+      backend: backend && { framework: backend.framework, revision: backend.revision, dependencies: backend.dependencies },
       router: router && { revision: router.revision, dependencies: router.dependencies } };
     lastIndex = { path, signature: readSignature, inputs };
     return inputs;
@@ -61,10 +63,12 @@ async function fresh(root: string, indexPath: string) {
   if (!index) return false;
   if (index.router && (index.router.revision !== ROUTER_INDEX_REVISION ||
     index.router.dependencies !== routerDependencySnapshot(root))) return false;
+  if (index.backend && (index.backend.revision !== BACKEND_INDEX_REVISION ||
+    index.backend.dependencies !== backendDependencySnapshot(root))) return false;
   const inputs = index.pagesWorkspaceInputs;
   if (inputs && (!inputs.hash || inputs.hash !== workspaceInputsHash(root, inputs.offset, inputs.files))) return false;
   if (index.workspaceSources && index.workspaceSources.hash !== workspaceSourcesHash(root, index.workspaceSources)) return false;
-  return typeof index.projectSnapshot === 'string' && index.projectSnapshot === projectSnapshot(root);
+  return typeof index.projectSnapshot === 'string' && index.projectSnapshot === projectSnapshot(root, index.backend?.framework);
 }
 
 function liveOwner(pid: number) {

@@ -1,3 +1,4 @@
+import { backendFramework, type BackendFramework } from './frameworks/BackendProbe';
 import { routerFramework, type RouterFramework } from './frameworks/RouterProbe';
 import { existsSync, lstatSync, readFileSync, readdirSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
@@ -15,7 +16,7 @@ const projectDepth = 4;
 const directoryLimit = 2048;
 const hintLimit = 5;
 
-export type ProjectApp = { directory: string; id: string; name: string; sandbox: boolean; framework?: RouterFramework };
+export type ProjectApp = { directory: string; id: string; name: string; sandbox: boolean; framework?: RouterFramework | BackendFramework };
 export type ProjectSelection = {
   directory: string; guessCandidates?: string[]; searchLimited?: boolean; developmentPackages?: number; apps?: ProjectApp[];
 };
@@ -75,6 +76,11 @@ export function projectRouterFramework(directory: string, pkg: ReturnType<typeof
   if (!pkg || nextDependency(pkg)) return;
   const framework = routerFramework(directory, pkg, isFile);
   if (framework && !nextConfig(directory)) return framework;
+}
+
+export function projectBackendFramework(directory: string, pkg: ReturnType<typeof projectManifest>) {
+  const backend = !nextDependency(pkg) && backendFramework(pkg);
+  return backend && !nextConfig(directory) ? backend : undefined;
 }
 
 function workspacePatterns(directory: string): string[] {
@@ -225,7 +231,7 @@ function discoverProject(start: string): ProjectSelection | undefined {
   const ownConfig = nextConfig(start);
   const manifest = projectManifest(start);
   const manifestNext = nextDependency(manifest);
-  const framework = projectRouterFramework(start, manifest);
+  const framework = projectRouterFramework(start, manifest) ?? projectBackendFramework(start, manifest);
   const dependency = !!manifestNext;
   const ownRoutes = !!framework || (ownConfig || dependency) && hasOwnRoutes(start);
   const declared = workspaceDirectories(start);
@@ -258,7 +264,7 @@ function discoverProject(start: string): ProjectSelection | undefined {
     if (visited++ === directoryLimit) break;
     const manifest = projectManifest(directory);
     const manifestNext = nextDependency(manifest);
-    const framework = projectRouterFramework(directory, manifest);
+    const framework = projectRouterFramework(directory, manifest) ?? projectBackendFramework(directory, manifest);
     const dependency = !!manifestNext;
     const canInherit = manifestNext !== null && (inheritedNext.get(dirname(directory)) === true ||
       discovered.has(directory) && inheritedNext.get(start) === true) && !existsSync(join(directory, '.git'));

@@ -8,7 +8,9 @@ export const TRANSPORT_QUERY_REVISION = 9;
 export const CALLBACK_QUERY_REVISION = 17;
 export const DETAIL_QUERY_REVISION = 20;
 export const REWRITE_QUERY_REVISION = 22;
-export const QUERY_INDEX_REVISION = REWRITE_QUERY_REVISION;
+export const BACKEND_INDEX_REVISION = 3;
+export const BACKEND_QUERY_REVISION = 23;
+export const QUERY_INDEX_REVISION = BACKEND_QUERY_REVISION;
 export const GRAPH_INDEX_REVISION = 25;
 export const ROUTER_INDEX_REVISION = 2;
 export const INDEX_SCHEMA = 2;
@@ -206,6 +208,7 @@ export interface DetailFacts {
 }
 
 export interface QueryIndex {
+  backend?: import('../core/frameworks/backend/BackendTypes').BackendIndex;
   schema: 1 | typeof INDEX_SCHEMA;
   coverage?: 1 | 2;
   generator?: string;

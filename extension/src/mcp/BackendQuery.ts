@@ -1,0 +1,86 @@
+import type { BackendIndex } from '../core/frameworks/backend/BackendTypes';
+import { matchPath } from '../core/frameworks/backend/PathMatch';
+import type { QueryResult, QueryRow } from './Graph';
+
+const row = (text: string, ...files: string[]): QueryRow => ({ text, files });
+const label = (method: string, path: string) => `${method} ${path}`;
+
+export function backendWrappers(index: BackendIndex, target: string, expired: () => boolean) {
+  const request = /^(\w+)\s+(\/.*)$/.exec(target);
+  const method = request?.[1].toUpperCase();
+  const path = request?.[2] ?? target;
+  const endpoints = [];
+  for (const endpoint of index.endpoints) {
+    if (expired()) break;
+    if ((!method || endpoint.method === method || endpoint.method === '*' ||
+        method === 'HEAD' && endpoint.method === 'GET') &&
+        matchPath(endpoint.path, path, false, index.framework === 'nestjs')) endpoints.push(endpoint);
+  }
+  const exact = endpoints.filter(endpoint => endpoint.path === path ||
+    /[:{}\[\]]/.test(path) && matchPath(path, endpoint.path));
+  const matches = method && exact.length ? exact : endpoints;
+  // A path-only lookup can refer to different requests. A concrete Nest
+  // request uses registration order. Unknown paths may change the winner.
+  const ambiguous = matches.length > 1 && (!method || /[:{}\[\]]/.test(path) ||
+    endpoints.some(endpoint => endpoint.path.includes('<?>')));
+  const endpoint = (ambiguous ? undefined : (method && !/[:{}\[\]]/.test(path) ? endpoints : matches)[0]);
+  const issues = index.issues.filter(issue => !issue.endpoints || endpoint && issue.endpoints.includes(endpoint.id));
+  const issueRows = [...new Map(issues.map(issue => [
+    `${issue.reason} (${issue.file}:${issue.line})`, issue.file
+  ])).entries()];
+  const partial = endpoint ? issueRows.shift()?.[0] : undefined;
+  const notes = [
+    row(`# framework: ${index.framework}${index.version.value ? ' ' + index.version.value : ''} (${index.version.basis})`),
+    ...index.notes?.map(note => row(note)) ?? [],
+    ...endpoint?.notes?.map(note => row(note)) ?? [],
+    ...issueRows.map(([reason, file]) => row(`# partial: ${reason}`, file))
+  ];
+  if (!endpoint) return { ambiguous, result: {
+    rows: matches.map(match => row(`route ${match.site.file}:${match.site.line} ${label(match.method, match.path)}`, match.site.file)),
+    notes, limit: 10
+  } satisfies QueryResult };
+  notes.unshift(row(`# route: ${endpoint.site.file}:${endpoint.site.line} ${label(endpoint.method, endpoint.path)}`, endpoint.site.file));
+  const rows = endpoint.chain.map((id, position) => {
+    const layer = index.layers[id];
+    const definition = layer.def ? `def ${layer.def.join(':')}` : '';
+    const evidence = [layer.scope, ...layer.via ?? [], definition].filter(Boolean).join('; ');
+    return row(`${position + 1} ${layer.file}:${layer.line} ${layer.kind} ${layer.name}${layer.call ?? ''} [${evidence}]${layer.flags?.map(flag => ` [${flag}]`).join('') ?? ''}`,
+      layer.file, ...layer.def ? [layer.def[0]] : []);
+  });
+  const handler = endpoint.handler;
+  rows.push(row(`handler ${handler.file}:${handler.line} ${handler.name}${endpoint.flags?.includes('cond') ? ' [cond]' : ''}`, handler.file));
+  return { result: {
+    rows, notes, title: label(method ?? endpoint.method, endpoint.path), targets: [handler.file],
+    count: `${endpoint.chain.length} layers, ${new Set(rows.flatMap(entry => entry.files)).size} files`,
+    partial,
+    scope: 'indexed backend chains'
+  } satisfies QueryResult };
+}
+
+export function backendSearch(index: BackendIndex, target: string, expired: () => boolean) {
+  const rows: QueryRow[] = [];
+  for (const endpoint of index.endpoints) {
+    if (expired()) break;
+    const name = label(endpoint.method, endpoint.path);
+    if (name.toLowerCase().includes(target.toLowerCase())) {
+      rows.push(row(`route ${endpoint.site.file}:${endpoint.site.line} ${name}`, endpoint.site.file));
+    }
+  }
+  return rows;
+}
+
+export function backendImpact(index: BackendIndex, target: string, expired: () => boolean) {
+  const rows: QueryRow[] = [];
+  const name = target.split('#').at(-1);
+  for (const endpoint of index.endpoints) {
+    if (expired()) break;
+    endpoint.chain.forEach((id, position) => {
+      const layer = index.layers[id];
+      if (layer.name === name && (!target.includes('#') || layer.def?.[0] === target.split('#')[0])) {
+        rows.push(row(`route ${label(endpoint.method, endpoint.path)} wrapper ${position + 1}/${endpoint.chain.length} at ${layer.file}:${layer.line}`,
+          layer.file, endpoint.site.file));
+      }
+    });
+  }
+  return rows;
+}

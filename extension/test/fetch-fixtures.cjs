@@ -31,3 +31,5 @@ if (!fs.existsSync(path.join(fixtureRoot, 'create-next-app', 'package.json'))) {
     '--tailwind', '--app', '--src-dir', '--use-npm', '--import-alias', '@/*', '--skip-install',
     '--disable-git', '--yes'], fixtureRoot);
 }
+
+fetchRepository('nest-rw', 'https://github.com/lujakob/nestjs-realworld-example-app.git', 'c1c2cc4e448b279ff083272df1ac50d20c3304fa');

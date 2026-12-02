@@ -2,8 +2,8 @@ import * as path from 'path';
 import * as fs from 'fs';
 import { validRange } from 'semver';
 import { Project, ts } from 'ts-morph';
-import { hasOwnRoutes, ignoredProjectDirectories, projectConfig, projectRouterFramework, workspaceDirectories } from './FindProject';
-import { projectSnapshot, routerDependencySnapshot } from './ProjectSnapshot';
+import { hasOwnRoutes, ignoredProjectDirectories, projectConfig, projectBackendFramework, projectRouterFramework, workspaceDirectories } from './FindProject';
+import { backendDependencySnapshot, projectSnapshot, routerDependencySnapshot } from './ProjectSnapshot';
 import { readNextConfig } from './analyzers/NextConfig';
 import { WorkspaceBindings, within } from './analyzers/WorkspaceBindings';
 import { RouteAnalyzer } from './analyzers/RouteAnalyzer';
@@ -31,6 +31,7 @@ function analyzeGraph(projectPath: string, options: GenerateOptions): CodebaseGr
     const packageJsonPath = path.join(projectPath, 'package.json');
     const pkg = fs.existsSync(packageJsonPath) ? JSON.parse(fs.readFileSync(packageJsonPath, 'utf-8')) : undefined;
     const framework = projectRouterFramework(projectPath, pkg);
+    const backend = framework ? undefined : projectBackendFramework(projectPath, pkg);
     const routerDirectory = (name: string) => {
         const root = path.join(projectPath, name);
         return fs.existsSync(root) ? root : path.join(projectPath, 'src', name);
@@ -40,7 +41,7 @@ function analyzeGraph(projectPath: string, options: GenerateOptions): CodebaseGr
 
     options.onProgress?.("Analyzing project structure...");
 
-    const snapshot = options.markdown ? projectSnapshot(projectPath) : undefined;
+    const snapshot = options.markdown ? projectSnapshot(projectPath, backend) : undefined;
     const rootWorkspaceApp = workspaceDirectories(projectPath)?.directories.some(directory => directory !== projectPath) &&
         (!!framework || hasOwnRoutes(projectPath));
     const workspace = new WorkspaceBindings(projectPath, rootWorkspaceApp);
@@ -79,6 +80,11 @@ function analyzeGraph(projectPath: string, options: GenerateOptions): CodebaseGr
 
     if (analysis.index) {
         analysis.index.projectSnapshot = snapshot;
+        if (backend === 'nestjs') {
+            analysis.index.backend = (require('./frameworks/backend/nest/NestAdapter') as typeof import('./frameworks/backend/nest/NestAdapter'))
+                .analyzeNest(projectPath, project);
+            analysis.index.backend.dependencies = backendDependencySnapshot(projectPath);
+        }
         if (analysis.index.router) analysis.index.router.dependencies = routerDependencies;
         analysis.index.workspaceSources = workspaceSources;
         if (!pagesConfig && appConfig?.url && Object.values(appConfig.url).some(value => value !== undefined)) {
@@ -115,7 +121,7 @@ function analyzeGraph(projectPath: string, options: GenerateOptions): CodebaseGr
     return {
         metadata: {
             name,
-            router: router?.framework ?? (hasAppRoutes ? (hasPagesRoutes ? 'mixed' : 'app') : (hasPagesRoutes ? 'pages' : 'none')),
+            router: backend ?? router?.framework ?? (hasAppRoutes ? (hasPagesRoutes ? 'mixed' : 'app') : (hasPagesRoutes ? 'pages' : 'none')),
             directories: [...directories.values()].sort((a, b) => a.path.localeCompare(b.path))
         },
         // Keep the compiler nodes used by the router adapter within analysis.

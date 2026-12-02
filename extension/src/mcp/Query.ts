@@ -1,3 +1,4 @@
+import { backendWrappers, backendImpact, backendSearch } from './BackendQuery';
 import { matchRouterRoutes, routerAncestry } from '../core/frameworks/RouterMatch';
 import { matchNextRoutes, normalizeNextUrl, routeSegments, segmentRank } from '../core/analyzers/NextRouteMatch';
 import { createHash } from 'node:crypto';
@@ -1517,7 +1518,11 @@ export class QueryEngine {
     const expired = () => performance.now() >= deadline;
     let result: Result = { rows: [] };
     let ambiguous = false;
-    if (graphKind) {
+    if (tool === 'wrappers' && this.index.backend) {
+      const answer = backendWrappers(this.index.backend, target, expired);
+      result = answer.result;
+      ambiguous = !!answer.ambiguous;
+    } else if (graphKind) {
       const answer = this.graphQuery(args, expired, deadline);
       result = answer.result;
       ambiguous = !!answer.ambiguous;
@@ -1600,6 +1605,17 @@ export class QueryEngine {
           }
           result.notes.push(row(retryHint(cli, 'search', '/', { filter: 'route' })));
         }
+      }
+    }
+    if (this.index.backend && tool === 'search' && (!args.filter || args.filter === 'route')) {
+      result.rows.push(...backendSearch(this.index.backend, target, expired));
+    }
+    if (this.index.backend && tool === 'impact') {
+      const routes = backendImpact(this.index.backend, target, expired);
+      if (routes.length) {
+        result.rows.push(...routes);
+        result.notes = [...result.notes ?? [], row(`# backend routes wrapped: ${routes.length}`)];
+        result.targets ??= routes.flatMap(route => route.files);
       }
     }
     if (this.index.router) result.partial = this.frameworkCoverage(args, result);
