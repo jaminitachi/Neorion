@@ -1,8 +1,10 @@
 import { dirname } from 'node:path';
 import { Node, SyntaxKind, ts, type ClassDeclaration } from 'ts-morph';
 import { classValue, NestModel, type Enhancer } from './NestModel';
-import { array, common, core, definition, imported, literal, opaqueObject, prop, value } from './NestSyntax';
+import { array, common, core, definition, imported, literal, localFunction, opaqueObject, prop, returned, value,
+  type FunctionNode } from './NestSyntax';
 import { joinPath } from '../PathMatch';
+import { staticModules, type EnvDefault } from './NestImports';
 import { inertPackage, packageName } from './NestPackages';
 
 const providerKinds: Record<string, Enhancer> = { APP_GUARD: 'guard', APP_INTERCEPTOR: 'interceptor', APP_PIPE: 'pipe' };
@@ -60,9 +62,17 @@ export function nestModules(root: Node | undefined, model: NestModel) {
   const scoped: Record<Enhancer, number[]> = { guard: [], interceptor: [], pipe: [] };
   const visited = new Set<ClassDeclaration>();
 
-  const routerPaths = (routes: Node | undefined, prefix = '') => {
+  const routerPaths = (routes: Node | undefined, prefix = '', nested = false) => {
     for (const node of array(routes, node => model.issue('RouterModule paths unresolved', node))) {
       const route = value(node);
+      // A child given as a module class takes its parent's path
+      // (core router/utils/flatten-route-paths.util.js:13-18).
+      const child = nested ? classValue(node) : undefined;
+      if (child) {
+        if (paths.has(child)) model.issue('multiple RouterModule paths', node);
+        paths.set(child, joinPath(prefix));
+        continue;
+      }
       const routePath = literal(prop(route, 'path'));
       const module = classValue(prop(route, 'module'));
       if (routePath === undefined || !route || opaqueObject(route)) {
@@ -75,8 +85,25 @@ export function nestModules(root: Node | undefined, model: NestModel) {
         if (paths.has(module)) model.issue('multiple RouterModule paths', node);
         paths.set(module, path);
       } else if (prop(route, 'module')) model.issue('RouterModule module unresolved', node);
-      routerPaths(prop(route, 'children'), path);
+      routerPaths(prop(route, 'children'), path, true);
     }
+  };
+
+  // Module imports, including spreads of local functions that build the list (see NestImports).
+  const imports = (node: Node | undefined) => {
+    if (!node) return [];
+    const unknown = (entry: Node) => model.issue('module imports unresolved', entry);
+    const evaluated = (entry: Node) => {
+      const defaults: EnvDefault[] = [];
+      const result = staticModules(entry, unknown, defaults);
+      // Deploy-time environments are never visible here, so the default-taking answer stays partial.
+      for (const { name, fallback, node: site } of defaults)
+        model.issue(`module imports assume process.env.${name} unset (default ${JSON.stringify(fallback)})`, site);
+      return result;
+    };
+    // A named list goes through staticModules, which rejects lists mutated or aliased anywhere.
+    if (!Node.isArrayLiteralExpression(node)) return evaluated(node);
+    return node.getElements().flatMap(element => Node.isSpreadElement(element) ? evaluated(element) : [element]);
   };
 
   // A module from an installed package whose JavaScript cannot bind HTTP layers adds none.
@@ -149,7 +176,13 @@ export function nestModules(root: Node | undefined, model: NestModel) {
         const kind = name && providerKinds[name];
         if (name === 'APP_FILTER') model.notes.add('# not shown: exception filters (error path)');
         if (!kind) continue;
-        const implementation = prop(provider, 'useClass') ?? prop(provider, 'useValue') ?? prop(provider, 'useExisting');
+        const factory = prop(provider, 'useFactory');
+        // A factory provider is the instance its factory returns (Nest injector instantiateClass
+        // calls `useFactory(...deps)`); `() => new X(...)` registers an X.
+        const produced = factory && value(returned(localFunction(factory) ??
+          (Node.isArrowFunction(value(factory)) || Node.isFunctionExpression(value(factory)) ? value(factory) as FunctionNode : undefined)));
+        const implementation = prop(provider, 'useClass') ?? prop(provider, 'useValue') ?? prop(provider, 'useExisting') ??
+          (Node.isNewExpression(produced) ? produced : undefined);
         const scope = value(prop(provider, 'scope'));
         const isScoped = (node: Node | undefined) => Node.isPropertyAccessExpression(node) &&
           common(node.getExpression()) === 'Scope' && ['REQUEST', 'TRANSIENT'].includes(node.getName());
@@ -162,11 +195,11 @@ export function nestModules(root: Node | undefined, model: NestModel) {
           model.issue('global enhancer scope unresolved', node);
         }
         if (implementation) (isScoped(scope) || !scope && isScoped(classScope) ? scoped : globals)[kind]
-          .push(...model.bind([implementation], kind, 'module', node, [name], {}, false));
+          .push(...model.bind([implementation], kind, 'module', node, [name, ...implementation === produced ? ['useFactory'] : []], {}, false));
         else model.issue(`${name} implementation unresolved`, node);
       } else if (!classValue(provider)) model.issue('provider unresolved', node);
     }
-    for (const dependency of array(prop(metadata, 'imports'), node => model.issue('module imports unresolved', node))) visit(dependency);
+    for (const dependency of imports(prop(metadata, 'imports'))) visit(dependency);
   };
   if (root) visit(root);
   return { modules, paths, globals, scoped };

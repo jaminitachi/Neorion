@@ -1,0 +1,19 @@
+# wrappers GET /items/:id : 11 layers, 3 files (index <timestamp>, fresh)
+# route: main.ts:17 GET /items/:id
+# framework: nestjs 7.6.18 (lockfile)
+# not shown: Nest default body parsers
+# not shown: exception filters (error path)
+# pipes: route-level pipes are listed once and run for each pipeable argument. Argument pipelines can interleave.
+1 setup.ts:9 middleware helmet() [app; app.use; library helmet]
+2 setup.ts:10 guard StartupGuard(new) [app; useGlobalGuards; def setup.ts:5]
+3 main.ts:19 guard LastGuard [method; @UseGuards; def main.ts:12]
+4 main.ts:18 guard SessionGuard [method; @UseGuards; via @Auth; def decorators.ts:6]
+5 main.ts:18 guard RoleGuard [method; @UseGuards; via @Auth; def decorators.ts:7]
+6 main.ts:30 interceptor TimeoutInterceptor(new 5000) [module; APP_INTERCEPTOR; useFactory; def main.ts:8]
+7 main.ts:15 interceptor CacheInterceptor [controller; @UseInterceptors; via @Cached; def decorators.ts:9]
+8 main.ts:18 interceptor AuditInterceptor [method; @UseInterceptors; via @Auth; def decorators.ts:8]
+9 main.ts:31 pipe ZodValidationPipe [module; APP_PIPE; library nestjs-zod]
+10 setup.ts:15 pipe ZodValidationPipe(new) [app; useGlobalPipes; library nestjs-zod]
+11 main.ts:20 pipe ParseIntPipe(new) [param; @IdParam id; via @Param; library @nestjs/common]
+handler main.ts:20 Items.show
+# partial: pipe order across parameter decorators not verified (main.ts:20)
