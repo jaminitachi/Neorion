@@ -296,6 +296,23 @@ test('Nest package scans follow every file Node can load, including dependencies
   fs.unlinkSync(path.join(modules, 'deep-mod'));
   fs.symlinkSync(path.join(modules, '.store/hooked'), path.join(modules, 'deep-mod'));
   partial('retargeted link');
+  fs.unlinkSync(path.join(modules, 'deep-mod'));
+  fs.symlinkSync(path.join(modules, '.store/inert'), path.join(modules, 'deep-mod'));
+  assert.match(query(target), /^# complete:/m);
+  // Review round 3: a nearer node_modules/plain-lib without package.json is what Node loads for
+  // inert-mod's require("plain-lib"), and it registers APP_GUARD.
+  const nearer = path.join(modules, 'inert-mod/node_modules/plain-lib');
+  fs.mkdirSync(nearer, { recursive: true });
+  fs.writeFileSync(path.join(nearer, 'index.js'), 'const { APP_GUARD } = require("@nestjs/core");\n' +
+    'require("@nestjs/common").Module({ providers: [{ provide: APP_GUARD, useValue: {} }] })(class Shadow {});\n');
+  partial('nearer copy without package.json');
+  fs.rmSync(path.join(modules, 'inert-mod/node_modules'), { recursive: true });
+  assert.match(query(target), /^# complete:/m);
+  // eval("require") loads through Node's require; the package is not inert.
+  fs.appendFileSync(path.join(modules, 'typed-mod/index.js'), '\nexports.lib = eval("require")("plain-lib");\n');
+  const evaluated = query(target);
+  assert.match(evaluated, /^# partial: module (?:import|metadata) unresolved \(main\.ts:\d+\)$/m, 'eval require');
+  assert.doesNotMatch(evaluated, /^# complete:/m, 'eval require');
 });
 
 test('Nest package verdicts are cached per scanned file and independent of order', t => {
@@ -329,7 +346,10 @@ test('Nest package verdicts are cached per scanned file and independent of order
     const directory = path.join(modules, name);
     fs.mkdirSync(directory, { recursive: true });
     fs.writeFileSync(path.join(directory, 'package.json'), JSON.stringify({ name, version: '1.0.0', ...extra }));
-    for (const [file, text] of Object.entries(files)) fs.writeFileSync(path.join(directory, file), text);
+    for (const [file, text] of Object.entries(files)) {
+      fs.mkdirSync(path.dirname(path.join(directory, file)), { recursive: true });
+      fs.writeFileSync(path.join(directory, file), text);
+    }
     return load().inertPackage(cwd, name);
   };
   for (const [name, text] of [
@@ -343,6 +363,52 @@ test('Nest package verdicts are cached per scanned file and independent of order
     '// Routes that require authentication, or `require`-ing this file.\nconst root = Function("return this")();\nexports.root = root;' }), true);
   assert.equal(verdict('typed-exports', { 'index.js': 'exports.x = 1;', 'index.d.ts': 'export declare const x: number;' },
     { exports: { '.': { types: './index.d.ts', require: './index.js' } } }), true);
+
+  // Review round 3: each of these loaded an APP_GUARD provider in Node while the CLI said complete.
+  const guard = 'const { APP_GUARD } = require("@nestjs/core");\n' +
+    'require("@nestjs/common").Module({ providers: [{ provide: APP_GUARD, useValue: {} }] })(class Hooked {});\nexports.x = 1;\n';
+  const files = (name, entries) => {
+    for (const [file, text] of Object.entries(entries)) {
+      fs.mkdirSync(path.dirname(path.join(modules, name, file)), { recursive: true });
+      fs.writeFileSync(path.join(modules, name, file), text);
+    }
+  };
+  // A hooked package outside the one imported, reached only through the loads below.
+  files('round3-hooked', { 'package.json': '{"name":"round3-hooked","version":"1.0.0"}', 'index.js': guard });
+  for (const [name, text, extra] of [
+    // eval("require") is the bundler-proof require idiom; plain or aliased.
+    ['r3-eval', 'module.exports = eval("require")("round3-hooked");'],
+    ['r3-eval-alias', 'const nodeRequire = eval(\'require\');\nmodule.exports = nodeRequire("round3-hooked");'],
+    // arguments[1] at the top level of a CommonJS module is require.
+    ['r3-arguments', 'module.exports = arguments[1](process.env.TARGET || "./x.js");'],
+    ['r3-arguments-arrow', 'const load = () => arguments[1];\nmodule.exports = load()(process.env.TARGET);'],
+  ]) assert.equal(verdict(name, { 'index.js': text, 'x.js': 'exports.x = 1;' }, extra), false, name);
+  // A comment between import and the specifier.
+  assert.equal(verdict('r3-import-comment', { 'index.mjs': 'import /* side effect */ "round3-hooked";\nexport const x = 1;\n' },
+    { exports: './index.mjs' }), false);
+  assert.equal(verdict('r3-import-comment-local', { 'index.mjs': 'import /* side effect */ "./hook.mjs";\nexport const x = 1;\n',
+    'hook.mjs': guard.replace(/require\("@nestjs\/core"\)/, 'globalThis.core') }, { exports: './index.mjs' }), false);
+  // Overlapping export wildcards: Node picks the longer prefix ./feature/*.
+  files('r3-wildcard', { 'inert/feature/guard.js': 'exports.x = 1;', 'special/guard.js': guard });
+  assert.equal(verdict('r3-wildcard', { 'index.js': 'exports.x = 1;' },
+    { exports: { '.': './index.js', './*': './inert/*.js', './feature/*': './special/*.js' } }), false);
+  // A nearer node_modules copy without package.json shadows the hoisted, inert plain-lib.
+  files('r3-nearer', { 'node_modules/plain-lib/index.js': guard });
+  assert.equal(verdict('r3-nearer', { 'index.js': 'module.exports = require("plain-lib");' }), false);
+  // A hooked file under any name, even one nothing reachable loads, makes the package not inert.
+  assert.equal(verdict('r3-unreached', { 'index.js': 'exports.x = 1;', 'lib/unused.js': guard }), false);
+  // A loader builtin, the loader's extension table and module.paths.
+  for (const [name, text] of [
+    ['r3-vm', 'const vm = require("vm");\nexports.x = 1;'],
+    ['r3-extensions', 'require.extensions[".txt"] = require.extensions[".js"];\nexports.x = 1;'],
+    ['r3-paths', 'module.paths.unshift("/elsewhere");\nexports.x = require("plain-lib");'],
+  ]) assert.equal(verdict(name, { 'index.js': text }), false, name);
+  // Controls: these stay inert. arguments inside a function is that function's own; the word
+  // "module" as data; a declared dependency and a literal require of an inert package.
+  assert.equal(verdict('r3-inert', {
+    'index.js': 'function first() { return arguments[0]; }\nconst config = { sourceType: "module" };\n' +
+      'exports.plain = require("plain-lib");\nexports.first = first;\nexports.config = config;\n',
+  }, { dependencies: { 'plain-lib': '1.0.0', 'not-installed': '1.0.0' } }), true);
 });
 function wasmProject(t, name = 'fastapi-chain') {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'neorion-wasm-fixture-'));

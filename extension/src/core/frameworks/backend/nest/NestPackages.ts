@@ -1,40 +1,60 @@
-import { lstatSync, readFileSync, realpathSync, statSync } from 'node:fs';
-import { builtinModules } from 'node:module';
+import { lstatSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import Module, { builtinModules, createRequire } from 'node:module';
 import { dirname, join, resolve, sep } from 'node:path';
+import { ts } from 'ts-morph';
 
-// Source text that can bind an HTTP layer or reshape routes from a Nest package: global enhancer
-// providers (APP_* tokens, or a fragment of one), middleware consumers and NestModule.configure,
-// useGlobal*/addGlobal* calls, the application config / HTTP adapter (getInstance().use(...)),
-// RouterModule and global prefix/versioning.
+// Is an installed package inert, i.e. can loading it bind no HTTP layer? The rule is deliberately
+// coarse so that it does not depend on modelling Node's loader:
+//  1. Node's own resolver (createRequire(<importing file>).resolve) picks the package directory,
+//     plus the first existing node_modules/<name> directory (the ESM resolver's pick).
+//  2. EVERY .js/.cjs/.mjs file under that directory (nested node_modules excluded) is read as plain
+//     text, comments included. A hook pattern or an opaque-loader marker anywhere => not inert.
+//  3. Every string literal in those files that Node could load (bare, #imports, relative,
+//     absolute) is resolved the same way; the packages and files it reaches are scanned under the
+//     same rules (@nestjs/common and @nestjs/core are the framework and are not followed).
+//  4. Verdicts are re-validated against the stamp of every file, directory and lookup location read.
+// Anything that cannot be resolved or exceeds the limits is not inert.
+
+// Source text that can bind an HTTP layer or reshape routes: global enhancer providers (APP_*
+// tokens, or a fragment of one), middleware consumers and NestModule.configure, useGlobal*/
+// addGlobal* calls, the application config / HTTP adapter, RouterModule and global prefix/versioning.
 const hooks = new RegExp([
   /\bAPP_[A-Z_]*/, /\bMiddlewareConsumer\b/, /\bconfigure\s*(?:\([^()]*\)\s*\{|[:=])/, /\bforRoutes\b/,
   /\buseGlobal\w+/, /\baddGlobal\w+/, /\bApplicationConfig\b/, /\bHttpAdapterHost\b/, /\bgetInstance\s*\(/,
   /\bRouterModule\b/, /\bsetGlobalPrefix\b/, /\benableVersioning\b/,
 ].map(pattern => pattern.source).join('|'));
-// A quoted "from" is a string, not an import clause.
-const specifiers = /(?:\brequire\s*\(\s*|\bimport\s*\(\s*|(?<!["'`]\s*)\bfrom\s*|\bimport\s+)["']([^"'\n]+)["']/g;
-// Loads the scan cannot follow: require used other than as require("literal") (an alias,
-// require(expr)), import(expr), createRequire, eval / Function on anything but string literals
-// (whose code is then part of the scanned text) or aliased, and the module loader internals.
-const literalRequire = /^\s*\(\s*["'][^"']*["']\s*\)|^\s*\.\s*(?:resolve|main)\b/;
-// A call whose arguments are not all plain string literals.
-const opaqueCall = String.raw`\s*\((?!\s*(?:["'][^"'\n]*["']\s*,\s*)*["'][^"'\n]*["']\s*\))`;
+
+// Loads or code the scan cannot follow, matched anywhere in the text (strings and comments too):
+// eval, Function (other than the literal `Function("return this")` global lookup), dynamic
+// import(), createRequire and the module loader internals (including custom extensions and loader
+// hooks), the builtins that compile or evaluate code (vm, module, inspector, repl), computed access
+// to module / process / the global object, and a computed or called `constructor` (which reaches
+// Function).
 const opaqueLoad = new RegExp([
-  /\bimport\s*\(\s*(?!["'][^"']*["']\s*\))/.source, /\bcreateRequire\b/.source,
-  String.raw`\b(?:eval|Function)${opaqueCall}`, /\beval\b(?!\s*\()/.source, /[=:,(]\s*Function\s*[;,)\n]/.source,
-  /\.constructor\s*\(/.source, /\bmodule\.constructor\b/.source, /\bmodule\s*\[/.source, /\b_load\b/.source,
-  /\b_resolveFilename\b/.source, /\bprocess\.(?:binding|dlopen)\b/.source, /\bdlopen\b/.source,
-].join('|'));
-// The framework itself: its modules are resolved by the adapter, not followed. @nestjs/core
+  /\beval\b/, /\bFunction\s*\(/, /[=:,(?[]\s*Function\s*[;,)\]\n]/, /\bFunction\s*\.\s*(?:apply|call|bind)\b/,
+  /\.constructor\s*\(/, /["'`]constructor["'`]\s*\]/, /\bimport\s*\(/,
+  /\bcreateRequire\b/, /\bgetBuiltinModule\b/, /\bmainModule\b/, /\bmodule\s*\[/, /\bmodule\s*\.\s*(?:constructor|paths|parent|children)\b/,
+  /\b_load\b/, /\b_resolveFilename\b/, /\b_compile\b/, /\b_initPaths\b/, /\bprocess\s*\[/,
+  /\bprocess\.(?:binding|_linkedBinding|dlopen)\b/, /\bdlopen\b/, /\bglobal(?:This)?\s*\[/,
+  /\b_extensions\b/, /\bregisterHooks\b/,
+  // The builtins that compile or evaluate code, or hook the loader, loaded by name (comments may
+  // sit between the keyword and the string).
+  /(?:\brequire\s*\(|\bfrom|\bimport)(?:\s|\/\*[\s\S]*?\*\/|\/\/[^\n]*\n)*["'`](?:node:)?(?:vm|module|inspector|inspector\/promises|repl)["'`]/,
+].map(pattern => pattern.source).join('|'));
+const globalLookup = /\bFunction\s*\(\s*(["'])return this\1\s*\)/g;
+// require("literal"), require.resolve(...) (loads nothing), and `require.main ===` comparisons.
+const literalRequire = /^\s*\(\s*["'][^"'\\]*["']\s*\)|^\s*\.\s*resolve\b|^\s*\.\s*main\s*[!=]==?/;
+// The framework itself: the adapter models it, so its modules are not followed. @nestjs/core
 // exports the enhancer tokens, so every binding of it must be a plain `name.member` access.
 const framework = new Set(['@nestjs/common', '@nestjs/core']);
 const builtins = new Set(builtinModules);
-const fileLimit = 4000;
-const byteLimit = 32 * 1024 * 1024;
+const scripts = /\.(?:js|cjs|mjs)$/;
+const fileLimit = 12000;
+const byteLimit = 64 * 1024 * 1024;
+const entryLimit = 60000;
 
 type Stamp = string;
-type Verdict = { inert: boolean; inputs: Map<string, Stamp> };
-const cache = new Map<string, Verdict>();
+type Inputs = Map<string, Stamp>;
 
 // lstat plus the resolved location, so retargeting a link anywhere on the path changes the stamp.
 export function pathStamp(path: string): Stamp {
@@ -53,87 +73,41 @@ export function pathStamp(path: string): Stamp {
   }
 }
 
-export function packageName(specifier: string) {
-  if (/^(?:node:|\.|\/)/.test(specifier)) return;
+const nameShape = /^(?:@[\w.~-]+\/)?[\w.~-]+$/;
+
+// The package name of a bare specifier (not a builtin, relative, absolute or #import).
+function bareName(specifier: string) {
+  if (/^(?:node:|\.|\/|#)/.test(specifier) || builtins.has(specifier)) return;
   const parts = specifier.split('/');
   const name = specifier.startsWith('@') ? parts.slice(0, 2).join('/') : parts[0];
-  return name && !builtins.has(name) && /^(?:@[\w.-]+\/)?[\w.-]+$/.test(name) ? name : undefined;
+  return name && nameShape.test(name) ? name : undefined;
 }
 
-// Node module resolution: the nearest node_modules/<name> above the importing directory. Every
-// candidate looked at is reported to `use`, so adding, removing or retargeting a link is noticed.
-export function installedPackage(from: string, name: string, use?: (path: string) => void) {
-  for (let directory = resolve(from); ; directory = dirname(directory)) {
-    const candidate = join(directory, 'node_modules', name);
-    use?.(join(candidate, 'package.json'));
-    if (statSync(join(candidate, 'package.json'), { throwIfNoEntry: false })?.isFile()) {
-      use?.(candidate);
-      try {
-        return realpathSync(candidate);
-      } catch {
-        return;
-      }
-    }
-    if (dirname(directory) === directory) return;
-  }
+export function packageName(specifier: string) {
+  const name = bareName(specifier);
+  return name && !builtins.has(name) ? name : undefined;
 }
 
-type Manifest = { main?: unknown; exports?: unknown };
+const valid = (inputs: Inputs) => [...inputs].every(([path, stamp]) => pathStamp(path) === stamp);
 
-function manifest(directory: string): Manifest | undefined {
-  try {
-    const parsed = JSON.parse(readFileSync(join(directory, 'package.json'), 'utf8'));
-    return parsed && typeof parsed === 'object' ? parsed : undefined;
-  } catch {
-    return;
-  }
-}
+// --- per-file text scan (cached by the file's own stamp) ---
 
-// Every string target of an exports value, under any runtime condition (require, import, node,
-// default, ...). `types` only points TypeScript at declarations; Node never loads it.
-function targets(value: unknown, out: string[] = []) {
-  if (typeof value === 'string') out.push(value);
-  else if (Array.isArray(value)) value.forEach(item => targets(item, out));
-  else if (value && typeof value === 'object') {
-    Object.entries(value).forEach(([condition, item]) => condition !== 'types' && targets(item, out));
-  }
-  return out;
-}
-
-// The files Node may load for `<name><subpath>`: the matching exports entry under every
-// condition, else main / index.js (for ".") or the subpath file. Undefined when unresolvable.
-function entryFiles(pkg: Manifest, subpath: string): string[] | undefined {
-  const exported = pkg.exports;
-  if (exported !== undefined && exported !== null) {
-    const keyed = typeof exported === 'object' && !Array.isArray(exported) &&
-      Object.keys(exported).some(key => key.startsWith('.'));
-    const map = keyed ? exported as Record<string, unknown> : { '.': exported };
-    if (subpath in map) return targets(map[subpath]);
-    for (const [key, value] of Object.entries(map)) {
-      const star = key.indexOf('*');
-      if (star < 0 || !subpath.startsWith(key.slice(0, star)) || !subpath.endsWith(key.slice(star + 1)) ||
-          subpath.length < key.length - 1) continue;
-      const match = subpath.slice(star, subpath.length - (key.length - star - 1));
-      return targets(value).map(target => target.split('*').join(match));
-    }
-    return;
-  }
-  if (subpath !== '.') return [subpath];
-  return [typeof pkg.main === 'string' && pkg.main ? pkg.main : './index.js'];
-}
+type FileScan = { stamp: Stamp; ok: boolean; size: number; specifiers: string[] };
+const files = new Map<string, FileScan>();
 
 const escape = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
 // Every `require` must be a literal call, and every binding of @nestjs/core a plain
 // `name.member` access; anything else (aliases, computed members, re-exports) is unknown.
 function opaque(text: string) {
-  if (opaqueLoad.test(text)) return true;
+  if (opaqueLoad.test(text.replace(globalLookup, ' '))) return true;
   for (const match of text.matchAll(/\brequire\b/g)) {
     if (/\btypeof\s+$/.test(text.slice(Math.max(0, match.index - 12), match.index))) continue;
     const after = text.slice(match.index + 'require'.length);
     // Prose in a comment or string ("routes that require authentication") is not a load.
     if (/^[ \t]+(?!in(?:stanceof)?\b)[A-Za-z]/.test(after)) continue;
-    // The string "require" alone loads nothing; computed module[...] access is unknown above.
+    // The string "require" alone loads nothing: eval, Function and computed module/global
+    // access, the only ways to turn it into a load, are opaque above.
     const quote = text[match.index - 1];
     if (/["'`]/.test(quote ?? '') && after[0] === quote) continue;
     if (!literalRequire.test(after)) return true;
@@ -163,117 +137,325 @@ function opaque(text: string) {
     .some(use => !/^\s*\.\s*[A-Za-z_$]/.test(rest.slice(use.index + name.length))));
 }
 
+// `arguments` outside any non-arrow function is the CommonJS wrapper's (exports, require, module,
+// ...). Parsed, because inside a function it is that function's own and harmless. A file the
+// parser cannot read cleanly counts as using it.
+function wrapperArguments(file: string, text: string) {
+  if (!/\barguments\b/.test(text)) return false;
+  const source = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, false, ts.ScriptKind.JS);
+  if ((source as unknown as { parseDiagnostics?: unknown[] }).parseDiagnostics?.length) return true;
+  const stack: [ts.Node, boolean][] = [[source, false]];
+  while (stack.length) {
+    const [node, inside] = stack.pop()!;
+    if (!inside && ts.isIdentifier(node) && node.text === 'arguments') return true;
+    const own = ts.isFunctionDeclaration(node) || ts.isFunctionExpression(node) || ts.isMethodDeclaration(node) ||
+      ts.isConstructorDeclaration(node) || ts.isGetAccessorDeclaration(node) || ts.isSetAccessorDeclaration(node);
+    // A method's computed name and decorators are evaluated in the enclosing scope.
+    const outer = own ? new Set<ts.Node>([(node as ts.FunctionLikeDeclaration).name as ts.Node,
+      ...(ts.canHaveDecorators(node) ? ts.getDecorators(node) ?? [] : [])].filter(Boolean)) : undefined;
+    ts.forEachChild(node, child => {
+      stack.push([child, inside || (own && !outer!.has(child))]);
+    });
+  }
+  return false;
+}
+
+const unescape = (text: string) => text.replace(/\\(?:x([0-9a-fA-F]{2})|u\{([0-9a-fA-F]+)\}|u([0-9a-fA-F]{4})|([\s\S]))/g,
+  (_all, hex?: string, braced?: string, unicode?: string, other?: string) => {
+    const code = hex ?? braced ?? unicode;
+    if (code) {
+      try {
+        return String.fromCodePoint(parseInt(code, 16));
+      } catch {
+        return '';
+      }
+    }
+    return other === '\n' ? '' : ({ n: '\n', t: '\t', r: '\r', b: '\b', f: '\f', v: '\v', 0: '\0' } as Record<string, string>)[other!] ?? other!;
+  });
+// Every quoted run on a line, starting at every quote (so a stray apostrophe in a comment cannot
+// hide the next literal), that has the shape of a module specifier.
+const quoted = /(?=(["'`])((?:(?!\1)[^\\\n]|\\.){1,512})\1)/g;
+const specifierShape = /^(?:#[^\s]*|\.{1,2}(?:\/[^\s]*)?|\/[^\s]*|(?:@[\w.~-]+\/)?[\w.~-]+(?:\/[^\s]*)?)$/;
+
+function scanFile(file: string): FileScan {
+  const stamp = pathStamp(file);
+  const known = files.get(file);
+  if (known && known.stamp === stamp) return known;
+  let scan: FileScan = { stamp, ok: false, size: 0, specifiers: [] };
+  try {
+    const text = readFileSync(file, 'utf8');
+    scan.size = Buffer.byteLength(text);
+    const specifiers = new Set<string>();
+    for (const match of text.matchAll(quoted)) {
+      if (match[1] === '`' && match[2].includes('${')) continue;
+      const value = match[2].includes('\\') ? unescape(match[2]) : match[2];
+      if (specifierShape.test(value)) specifiers.add(value);
+    }
+    scan = { stamp, size: scan.size, specifiers: [...specifiers],
+      ok: !hooks.test(text) && !opaque(text) && !wrapperArguments(file, text) };
+  } catch {
+    // unreadable: not inert
+  }
+  files.set(file, scan);
+  return scan;
+}
+
+// --- per-package directory walk (cached by the stamp of every directory and manifest) ---
+
+type Walk = { inputs: Inputs; ok: boolean; scripts: string[]; entries: string[] };
+const walks = new Map<string, Walk>();
+
+// String targets of package.json main / exports / imports under every condition (`types` only
+// points TypeScript at declarations). Wildcard patterns are covered by resolving the specifiers.
+function targets(value: unknown, out: string[] = []) {
+  if (typeof value === 'string') out.push(value);
+  else if (Array.isArray(value)) value.forEach(item => targets(item, out));
+  else if (value && typeof value === 'object') {
+    Object.entries(value).forEach(([condition, item]) => condition !== 'types' && targets(item, out));
+  }
+  return out;
+}
+
+function walk(root: string): Walk {
+  const known = walks.get(root);
+  if (known && valid(known.inputs)) return known;
+  const result: Walk = { inputs: new Map(), ok: true, scripts: [], entries: [] };
+  const use = (path: string) => result.inputs.set(path, pathStamp(path));
+  use(root);
+  const manifest = join(root, 'package.json');
+  use(manifest);
+  try {
+    const pkg = JSON.parse(readFileSync(manifest, 'utf8'));
+    if (pkg && typeof pkg === 'object') {
+      if (typeof pkg.main === 'string' && pkg.main) result.entries.push(/^\.{0,2}\//.test(pkg.main) ? pkg.main : `./${pkg.main}`);
+      for (const target of [...targets(pkg.exports), ...targets(pkg.imports)]) {
+        if (!target.includes('*')) result.entries.push(target);
+      }
+      // Declared runtime dependencies are followed even when no scanned string names them.
+      // devDependencies are not: nothing installs them for a dependency, and any load of one is a
+      // string literal in a scanned file (followed) or a non-literal load (opaque).
+      for (const field of ['dependencies', 'peerDependencies', 'optionalDependencies']) {
+        const declared = pkg[field];
+        if (declared && typeof declared === 'object') {
+          for (const name of Object.keys(declared)) if (packageName(name) === name) result.entries.push(name);
+        }
+      }
+    }
+  } catch {
+    // no or unreadable package.json: Node falls back to index files, which are scanned anyway
+  }
+  let count = 0;
+  const stack = [root];
+  while (stack.length && result.ok) {
+    const directory = stack.pop()!;
+    use(directory);
+    let entries;
+    try {
+      entries = readdirSync(directory, { withFileTypes: true });
+    } catch {
+      result.ok = false;
+      break;
+    }
+    for (const entry of entries) {
+      if (++count > entryLimit || entry.isSymbolicLink()) {
+        result.ok = false;
+        break;
+      }
+      const path = join(directory, entry.name);
+      if (entry.isDirectory()) {
+        // Nested packages are reached through their specifiers.
+        if (entry.name !== 'node_modules') stack.push(path);
+      } else if (entry.isFile() && scripts.test(entry.name)) result.scripts.push(path);
+    }
+  }
+  result.scripts.sort();
+  walks.set(root, result);
+  return result;
+}
+
+// --- resolution through Node's resolver ---
+
+type Target = { roots: string[]; file?: string } | 'skip' | 'unknown';
+
+function clearResolverCache() {
+  const cache = (Module as unknown as { _pathCache?: Record<string, unknown> })._pathCache;
+  if (cache) for (const key of Object.keys(cache)) delete cache[key];
+}
+
+const real = (path: string) => {
+  try {
+    return realpathSync(path);
+  } catch {
+    return;
+  }
+};
+const inside = (file: string, directory: string) => file.startsWith(directory + sep);
+
+// The installed package directory holding a file: the segment after its last node_modules.
+function owner(file: string) {
+  const parts = file.split(sep);
+  const index = parts.lastIndexOf('node_modules');
+  if (index < 0) return;
+  const length = parts[index + 1]?.startsWith('@') ? 2 : 1;
+  if (index + 1 + length >= parts.length) return;
+  const directory = parts.slice(0, index + 1 + length).join(sep);
+  return statSync(directory, { throwIfNoEntry: false })?.isDirectory() ? directory : undefined;
+}
+
+function locate(fromDirectory: string, specifier: string, use: (path: string) => void, current?: string): Target {
+  const require = createRequire(join(fromDirectory, '__neorion__.js'));
+  let file: string | undefined;
+  let failure: { code?: unknown } | undefined;
+  try {
+    file = require.resolve(specifier);
+  } catch (error) {
+    failure = (error ?? {}) as { code?: unknown };
+  }
+  if (file !== undefined && (builtins.has(file) || file.startsWith('node:'))) return 'skip';
+  const resolved = file === undefined ? undefined : real(file);
+  if (file !== undefined && !resolved) return 'unknown';
+  const name = bareName(specifier);
+  if (name) {
+    const roots: string[] = [];
+    let first: string | undefined;
+    let containing: string | undefined;
+    for (const directory of require.resolve.paths(specifier) ?? []) {
+      use(directory);
+      if (name.startsWith('@')) use(join(directory, name.split('/')[0]));
+      const candidate = join(directory, name);
+      if (!lstatSync(candidate, { throwIfNoEntry: false })) continue;
+      use(candidate);
+      const location = real(candidate);
+      if (!location) return 'unknown';
+      const isDirectory = statSync(location, { throwIfNoEntry: false })?.isDirectory();
+      if (isDirectory && !first) first = location;
+      if (isDirectory && resolved && !containing && inside(resolved, location)) containing = location;
+    }
+    if (resolved) {
+      const root = containing ?? owner(resolved);
+      if (!root) return 'unknown';
+      roots.push(root);
+      use(join(root, 'package.json'));
+    } else if (failure?.code !== 'MODULE_NOT_FOUND' && !first) return 'unknown';
+    // The ESM resolver takes the first existing node_modules/<name> directory.
+    if (first && !roots.includes(first)) roots.push(first);
+    return roots.length ? { roots, file: resolved } : 'skip';
+  }
+  if (!resolved) {
+    // A relative/absolute path or #import nothing answers is never loaded; package.json import
+    // targets under other conditions are resolved from the package root separately.
+    if (failure?.code === 'MODULE_NOT_FOUND' || failure?.code === 'ERR_PACKAGE_IMPORT_NOT_DEFINED') {
+      if (!specifier.startsWith('#')) use(dirname(resolve(fromDirectory, specifier)));
+      return 'skip';
+    }
+    return 'unknown';
+  }
+  if (current && inside(resolved, current)) return { roots: [current], file: resolved };
+  const root = owner(resolved);
+  return root ? { roots: [root], file: resolved } : 'unknown';
+}
+
+// --- closure ---
+
+type Verdict = { inert: boolean; inputs: Inputs };
+const verdicts = new Map<string, Verdict>();
+
+function closure(start: Target, use: (path: string) => void): boolean {
+  if (start === 'unknown') return false;
+  if (start === 'skip') return false;
+  const budget = { files: fileLimit, bytes: byteLimit };
+  const roots = new Set<string>();
+  const scanned = new Set<string>();
+  const queue: { file: string; root: string }[] = [];
+  const memo = new Map<string, Target>();
+
+  const enterRoot = (root: string): boolean => {
+    if (roots.has(root)) return true;
+    roots.add(root);
+    if (framework.has(frameworkName(root))) return true;
+    const listing = walk(root);
+    for (const path of listing.inputs.keys()) use(path);
+    if (!listing.ok) return false;
+    for (const file of listing.scripts) queue.push({ file, root });
+    for (const entry of listing.entries) if (!follow(root, entry, root)) return false;
+    return true;
+  };
+  const enterFile = (file: string, root: string) => {
+    if (!scanned.has(file)) queue.push({ file, root });
+  };
+  const follow = (directory: string, specifier: string, root: string): boolean => {
+    const key = `${directory}\0${specifier}`;
+    let target = memo.get(key);
+    if (!target) {
+      target = locate(directory, specifier, use, root);
+      memo.set(key, target);
+    }
+    if (target === 'skip') return true;
+    if (target === 'unknown') return false;
+    for (const next of target.roots) if (!enterRoot(next)) return false;
+    // A file loaded outside the scripts walked (another extension, a nested node_modules path).
+    if (target.file && !framework.has(frameworkName(target.roots[0]))) {
+      if (target.file.endsWith('.node')) return false;
+      if (!target.file.endsWith('.json')) enterFile(target.file, owner(target.file) ?? target.roots[0]);
+    }
+    return true;
+  };
+
+  for (const root of start.roots) if (!enterRoot(root)) return false;
+  if (start.file && !start.file.endsWith('.json')) {
+    if (start.file.endsWith('.node')) return false;
+    enterFile(start.file, start.roots[0]);
+  }
+  while (queue.length) {
+    const { file, root } = queue.shift()!;
+    if (scanned.has(file)) continue;
+    scanned.add(file);
+    use(file);
+    const scan = scanFile(file);
+    if (!scan.ok || --budget.files < 0 || (budget.bytes -= scan.size) < 0) return false;
+    for (const specifier of scan.specifiers) {
+      const name = bareName(specifier);
+      if (name && framework.has(name)) continue;
+      if (!follow(dirname(file), specifier, root)) return false;
+    }
+  }
+  return true;
+}
+
+// The package name a directory is installed under (node_modules/<name> or node_modules/@s/<name>).
+function frameworkName(root: string) {
+  const parts = root.split(sep);
+  const index = parts.lastIndexOf('node_modules');
+  return index < 0 ? '' : parts.slice(index + 1).join('/');
+}
+
 /**
- * True only when every file Node can load for `specifier` from an installed package, including
- * the JavaScript of the packages it loads, is scanned and has no source that can register guards,
- * interceptors, pipes, filters, middleware or route prefixes. Anything the scan cannot follow
- * (symlinked files, loads leaving a package, aliased or computed loads, computed access to
- * @nestjs/core, native or non-JS files, limits) makes the package not inert.
- * Every path the verdict depends on is added to `inputs` for index freshness.
+ * True only when loading `specifier` from `from` (a directory of the importing app file) can bind
+ * no HTTP layer: the package directories Node may load it from, and every package and file their
+ * JavaScript names, are scanned in full and contain no hook pattern or opaque load. Every path the
+ * verdict depends on is added to `inputs` for index freshness.
  */
 export function inertPackage(from: string, specifier: string, inputs?: Set<string>): boolean {
   const name = packageName(specifier);
-  if (!name) return false;
-  const links = new Map<string, Stamp>();
-  const directory = installedPackage(from, name, path => links.set(path, pathStamp(path)));
-  for (const path of links.keys()) inputs?.add(path);
-  if (!directory) return false;
-  const subpath = '.' + specifier.slice(name.length);
-  const key = JSON.stringify([directory, subpath]);
-  const known = cache.get(key);
-  if (known && [...known.inputs].every(([path, value]) => pathStamp(path) === value)) {
+  if (!name || framework.has(name)) return false;
+  clearResolverCache();
+  const local: Inputs = new Map();
+  const use = (path: string) => {
+    if (!local.has(path)) local.set(path, pathStamp(path));
+  };
+  const start = locate(resolve(from), specifier, use);
+  const key = JSON.stringify(typeof start === 'string' ? [start] : [...start.roots, start.file ?? '']);
+  for (const path of local.keys()) inputs?.add(path);
+  const known = verdicts.get(key);
+  if (known && valid(known.inputs)) {
     for (const path of known.inputs.keys()) inputs?.add(path);
     return known.inert;
   }
   const verdict: Verdict = { inert: false, inputs: new Map() };
-  verdict.inert = scan(directory, subpath, path => verdict.inputs.set(path, pathStamp(path)));
-  cache.set(key, verdict);
+  verdict.inert = closure(start, path => {
+    if (!verdict.inputs.has(path)) verdict.inputs.set(path, pathStamp(path));
+  });
+  verdicts.set(key, verdict);
   for (const path of verdict.inputs.keys()) inputs?.add(path);
   return verdict.inert;
-}
-
-function scan(start: string, subpath: string, use: (path: string) => void): boolean {
-  const budget = { files: fileLimit, bytes: byteLimit };
-  const seen = new Set<string>();
-  const queue: { file: string; root: string }[] = [];
-  const packages = new Set<string>();
-
-  // A file or directory load resolved like Node's CommonJS resolver; false when it cannot be followed.
-  const add = (candidate: string, root: string): boolean | undefined => {
-    use(candidate);
-    let info;
-    try {
-      info = lstatSync(candidate, { throwIfNoEntry: false });
-    } catch {
-      return false;
-    }
-    if (!info) return;
-    if (info.isSymbolicLink() || realpathSync(candidate) !== candidate) return false;
-    if (!info.isFile()) return;
-    if (!seen.has(candidate)) {
-      seen.add(candidate);
-      queue.push({ file: candidate, root });
-    }
-    return true;
-  };
-  const load = (base: string, request: string, root: string, depth = 0): boolean => {
-    const target = resolve(base, request);
-    if (!target.startsWith(root + sep) || depth > 4) return false;
-    for (const extension of ['', '.js', '.json', '.node', '.cjs', '.mjs']) {
-      const found = add(target + extension, root);
-      if (found !== undefined) return found;
-    }
-    // A directory: its own package.json main, then index.
-    const nested = join(target, 'package.json');
-    use(nested);
-    if (statSync(nested, { throwIfNoEntry: false })) {
-      const pkg = manifest(target);
-      if (!pkg) return false;
-      if (typeof pkg.main === 'string' && pkg.main) return load(target, pkg.main, root, depth + 1);
-      if (pkg.main !== undefined) return false;
-    }
-    for (const index of ['index.js', 'index.json', 'index.node', 'index.cjs', 'index.mjs']) {
-      const found = add(join(target, index), root);
-      if (found !== undefined) return found;
-    }
-    return false;
-  };
-  const enter = (directory: string, sub: string) => {
-    const key = JSON.stringify([directory, sub]);
-    if (packages.has(key)) return true;
-    packages.add(key);
-    use(join(directory, 'package.json'));
-    const pkg = manifest(directory);
-    const entries = pkg && entryFiles(pkg, sub);
-    return !!entries?.length && entries.every(entry => load(directory, entry, directory));
-  };
-
-  if (!enter(start, subpath)) return false;
-  while (queue.length) {
-    const { file, root } = queue.shift()!;
-    if (!/\.(?:[cm]?js|json)$/.test(file)) return false;
-    const size = statSync(file).size;
-    if (--budget.files < 0 || (budget.bytes -= size) < 0) return false;
-    if (file.endsWith('.json')) continue;
-    const text = readFileSync(file, 'utf8');
-    if (hooks.test(text) || opaque(text)) return false;
-    for (const match of text.matchAll(specifiers)) {
-      const request = match[1];
-      if (request.startsWith('.') || request.startsWith('/')) {
-        if (!load(dirname(file), request, root)) return false;
-        continue;
-      }
-      if (request.startsWith('node:')) continue;
-      const dependency = packageName(request);
-      if (!dependency) {
-        if (builtins.has(request.split('/')[0])) continue;
-        return false;
-      }
-      if (framework.has(dependency)) continue;
-      // Another package's code runs too: scan it under the same rules.
-      const location = installedPackage(dirname(file), dependency, use);
-      if (!location || !enter(location, '.' + request.slice(dependency.length))) return false;
-    }
-  }
-  return true;
 }
