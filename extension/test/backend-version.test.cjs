@@ -359,3 +359,56 @@ bootstrap();
   assert.match(ten, /HealthController\.check/);
   assert.match(ten, /^# complete:/m);
 });
+
+// A string forRoutes path can reach a parameterized route when the parameter
+// takes the literal value (runtime-checked on 11.1.29: `integrations/github`
+// runs on `POST /integrations/github/webhook`). That is not modelled: the
+// answer is partial instead of dropping the middleware.
+test('Nest reports a forRoutes path that overlaps a route parameter as partial', t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'neorion-nest-param-overlap-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const env = { ...process.env, XDG_CACHE_HOME: path.join(root, 'cache'), HOME: path.join(root, 'home') };
+  const version = '11.1.29';
+  const write = (cwd, routes) => {
+    fs.mkdirSync(cwd, { recursive: true });
+    fs.writeFileSync(path.join(cwd, 'main.ts'), `import { Controller, Post, MiddlewareConsumer, Module, RequestMethod } from '@nestjs/common';
+import { NestFactory } from '@nestjs/core';
+function githubSignature(_req: unknown, _res: unknown, next: () => void) { next(); }
+@Controller('integrations')
+class IntegrationsController {
+  @Post(':provider/webhook')
+  webhook() { return 'ok'; }
+}
+@Module({ controllers: [IntegrationsController] })
+class AppModule {
+  configure(consumer: MiddlewareConsumer) {
+    consumer.apply(githubSignature).forRoutes(${routes});
+  }
+}
+async function bootstrap() {
+  const app = await NestFactory.create(AppModule);
+  await app.listen(3000);
+}
+bootstrap();
+`);
+    const deps = Object.fromEntries(['@nestjs/core', '@nestjs/common', '@nestjs/platform-express'].map(name => [name, version]));
+    fs.writeFileSync(path.join(cwd, 'package.json'), JSON.stringify({ name: 'app', private: true, dependencies: deps }));
+    fs.writeFileSync(path.join(cwd, 'package-lock.json'), JSON.stringify({ name: 'app', lockfileVersion: 3,
+      packages: Object.fromEntries(Object.keys(deps).map(name => [`node_modules/${name}`, { version }])) }));
+    fs.writeFileSync(path.join(cwd, 'tsconfig.json'), JSON.stringify({ compilerOptions: { experimentalDecorators: true } }));
+    return cwd;
+  };
+  const run = (cwd, target) => execFileSync(process.execPath, [cli, 'query', 'wrappers', target], { cwd, env, encoding: 'utf8' });
+  const cases = {
+    string: "'integrations/github'",
+    object: "{ path: 'integrations/github/webhook', method: RequestMethod.POST }"
+  };
+  for (const [name, routes] of Object.entries(cases)) {
+    const output = run(write(path.join(root, name), routes), 'POST /integrations/github/webhook');
+    assert.doesNotMatch(output, /^# complete:/m, name);
+    assert.match(output, /^# partial: .*middleware path overlap with route parameter not verified/m, name);
+  }
+  // A literal that cannot match the parameterized route stays complete.
+  const unrelated = run(write(path.join(root, 'unrelated'), "'billing/github'"), 'POST /integrations/github/webhook');
+  assert.match(unrelated, /^# complete:/m);
+});

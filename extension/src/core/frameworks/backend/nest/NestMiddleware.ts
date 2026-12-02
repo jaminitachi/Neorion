@@ -36,6 +36,25 @@ const simpleWildcard = (path: string) => /^(?:\/(?:[\w.:-]+))*\/\*$/.test(path);
 
 const wildcardRoot = (path: string) => path === '/*' || path === '/(.*)';
 const literalPath = (path: string) => !/[:+*?()[\]{}]|<\?>/.test(path);
+const parameter = (segment: string) => /^(?::\w+|\{\w+\}|\[\w+\])$/.test(segment);
+// Whether a mount and a route template can match the same request only through
+// a parameter on one side facing a literal on the other. Such an overlap
+// depends on the parameter value and is not modelled.
+const parameterOverlap = (target: Target, path: string) => {
+  let mount = joinPath(target.pattern).slice(1).split('/');
+  const route = joinPath(path).slice(1).split('/');
+  const prefix = target.prefix || simpleWildcard(target.pattern);
+  if (simpleWildcard(target.pattern)) mount = mount.slice(0, -1);
+  if (mount.some(segment => wildcard(segment) && !parameter(segment)) || route.some(segment => wildcard(segment) && !parameter(segment))) return false;
+  if (prefix ? mount.length > route.length : mount.length !== route.length) return false;
+  let through = false;
+  for (let i = 0; i < mount.length; i++) {
+    const [a, b] = [mount[i], route[i]];
+    if (parameter(a) || parameter(b)) through ||= parameter(a) !== parameter(b);
+    else if (a.toLowerCase() !== b.toLowerCase()) return false;
+  }
+  return through;
+};
 
 export function nestMiddleware(modules: { type: ClassDeclaration }[], controllers: Map<ClassDeclaration, BackendEndpoint[]>,
                                routeMeta: Map<number, RouteMeta>, prefixExcludes: Route[],
@@ -236,6 +255,13 @@ export function nestMiddleware(modules: { type: ClassDeclaration }[], controller
           const runs = path.includes('<?>')
             ? matchPath(route.path, endpoint.rawPath, route.method === '*', true) ? 1 : 0
             : candidates.filter(target => !edge(target) && mounted(target)).length;
+          // A string or object path that overlaps the route through a parameter
+          // segment without matching it exactly is not verified.
+          if (route.kind !== 'controller' && !path.includes('<?>') &&
+              candidates.some(target => !edge(target) && !mounted(target) && parameterOverlap(target, path))) {
+            model.issue('middleware path overlap with route parameter not verified', node, ids);
+            if (!runs) continue;
+          }
           if (!runs) {
             if (path.includes('<?>') || candidates.some(edge) || candidates.some(target => matchPath(path, target.pattern, false, true) &&
                 !shadowed(endpoint, target.pattern))) {
