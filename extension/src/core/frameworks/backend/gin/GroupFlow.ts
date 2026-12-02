@@ -411,7 +411,9 @@ export class GroupFlow {
       const value = stack.pop();
       if (typeof value !== 'object' || seen.has(value)) continue;
       seen.add(value);
-      if (isGroup(value) || value.kind === 'address' || value.kind === 'reference' && (value.closure || value.receiver)) return true;
+      // A reference without call arguments is a function value: a declared function, method value or closure.
+      // Call results of functions that were not run (external calls, handler factories) are opaque values instead.
+      if (isGroup(value) || value.kind === 'address' || value.kind === 'reference' && value.call === undefined) return true;
       if (value.kind === 'object') stack.push(...value.members.values());
       else if (value.kind === 'sequence') stack.push(...value.values);
     }
@@ -440,8 +442,10 @@ export class GroupFlow {
     if (caller.calls.length >= 8 || caller.calls.includes(def)) {
       const reason = caller.calls.includes(def) ? 'recursive Gin registration call' : 'Gin registration call depth exceeded';
       if (groups.length) for (const group of groups) this.issue(caller, args.find(arg => arg.value === group)!.node, reason, group);
-      // Closures and values carrying engines or closures reach Gin through captured state the name scan cannot see.
+      // Function values (references, closures, method values) and values carrying engines reach Gin through calls
+      // the name scan cannot follow, so any of them, or a function-typed parameter, keeps the cutoff partial.
       else if (closure || def.node.type === 'func_literal' || this.carries([receiver, ...args.map(arg => arg.value)]) ||
+        children(field(def.node, 'parameters')).some(param => field(param, 'type')?.type === 'function_type') ||
         this.reachesGin(def)) this.issue(this.frame(def.file), def.node, reason);
       return;
     }
@@ -548,11 +552,13 @@ export class GroupFlow {
     }
   }
 
-  // Only literal booleans, constants and comparisons of resolved strings are decided. Everything else stays a branch.
+  // Only the keywords true and false, and constants with one literal declaration in a file without build constraints,
+  // are decided, and only when nothing in the enclosing function or package redeclares the name. Everything else is a branch.
   private truth(node: Node, frame: Frame): boolean | undefined {
     switch (node.type) {
-      case 'true': return true;
-      case 'false': return false;
+      case 'true':
+      case 'false':
+        return this.shadowed(node.text, node, frame, frame.file.pkg) ? undefined : node.type === 'true';
       case 'parenthesized_expression': {
         const inner = children(node)[0];
         return inner && this.truth(inner, frame);
@@ -562,13 +568,10 @@ export class GroupFlow {
         const value = goOperator(node) === '!' && operand ? this.truth(operand, frame) : undefined;
         return value === undefined ? undefined : !value;
       }
-      case 'identifier': {
-        const key = `${frame.file.pkg}#${node.text}`;
-        // Constants declared under build constraints may differ per build.
-        if (frame.locals.has(node.text) || this.packages.variant.has(key)) return;
-        const binding = this.packages.globals.get(key);
-        const value = binding?.node.type === 'const_spec' ? binding.value?.type : undefined;
-        return value === 'true' ? true : value === 'false' ? false : undefined;
+      case 'identifier':
+      case 'selector_expression': {
+        const value = this.constant(node, frame);
+        return typeof value === 'boolean' ? value : undefined;
       }
       case 'binary_expression': {
         const operator = field(node, 'operator')?.text;
@@ -582,14 +585,58 @@ export class GroupFlow {
           return a === true || b === true ? true : a === false && b === false ? false : undefined;
         }
         if (operator !== '==' && operator !== '!=') return;
-        const plain = (side: Node) => ['interpreted_string_literal', 'raw_string_literal', 'identifier', 'selector_expression'].includes(side.type);
-        if (!plain(left) || !plain(right)) return;
-        const a = this.evaluate(left, frame);
-        const b = this.evaluate(right, frame);
-        if (typeof a !== 'string' || typeof b !== 'string' || a.includes('<?>') || b.includes('<?>')) return;
+        const a = this.constant(left, frame);
+        const b = this.constant(right, frame);
+        if (typeof a !== 'string' || typeof b !== 'string') return;
         return operator === '==' ? a === b : a !== b;
       }
     }
+  }
+
+  // A string literal, or a package constant whose single declaration is a string or boolean literal.
+  private constant(node: Node, frame: Frame): string | boolean | undefined {
+    if (node.type === 'interpreted_string_literal' || node.type === 'raw_string_literal') return goString(node.text);
+    if (node.type === 'parenthesized_expression') {
+      const inner = children(node)[0];
+      return inner && this.constant(inner, frame);
+    }
+    let pkg = frame.file.pkg;
+    let name = node.text;
+    if (node.type === 'selector_expression') {
+      const operand = field(node, 'operand');
+      const imported = operand?.type === 'identifier' ? frame.file.imports.get(operand.text) : undefined;
+      if (!operand || !imported || this.shadowed(operand.text, node, frame)) return;
+      pkg = imported;
+      name = field(node, 'field')?.text ?? '';
+    } else if (node.type !== 'identifier' || frame.file.imports.has(name)) return;
+    const key = `${pkg}#${name}`;
+    if (this.packages.variant.has(key) || this.shadowed(name, node, frame)) return;
+    const binding = this.packages.globals.get(key);
+    const value = binding?.node.type === 'const_spec' ? binding.value : undefined;
+    if (!binding || !value) return;
+    if (value.type === 'interpreted_string_literal' || value.type === 'raw_string_literal') return goString(value.text);
+    if ((value.type === 'true' || value.type === 'false') && !this.declaredIn(binding.file.pkg, value.type)) return value.type === 'true';
+  }
+
+  // Whether a local, the enclosing function or (for predeclared names) the package redeclares a name.
+  private shadowed(name: string, node: Node, frame: Frame, pkg?: string) {
+    if (frame.locals.has(name)) return true;
+    let outermost: Node | undefined;
+    for (let current: Node | null = node; current; current = current.parent) {
+      if (['function_declaration', 'method_declaration', 'func_literal'].includes(current.type)) outermost = current;
+    }
+    return (outermost ? declares(outermost, name) : false) || (pkg !== undefined && this.declaredIn(pkg, name));
+  }
+
+  private readonly packageNames = new Map<string, boolean>();
+  private declaredIn(pkg: string, name: string) {
+    const key = `${pkg}#${name}`;
+    let found = this.packageNames.get(key);
+    if (found === undefined) {
+      found = this.packages.sourcePackages(pkg).some(file => declares(file.tree.rootNode, name));
+      this.packageNames.set(key, found);
+    }
+    return found;
   }
 
   private conditional(node: Node, frame: Frame): Result | undefined {
@@ -903,4 +950,20 @@ export class GroupFlow {
   private pathConflict(a: BackendEndpoint, b: BackendEndpoint) {
     this.index.issues.push({ ...b.site, reason: 'path match uncertain: overlapping Gin registrations', endpoints: [a.id, b.id] });
   }
+}
+
+const declaring = new Set(['short_var_declaration', 'var_spec', 'const_spec', 'parameter_declaration', 'variadic_parameter_declaration',
+  'range_clause', 'receive_statement', 'type_spec', 'type_alias', 'function_declaration', 'method_declaration', 'import_spec']);
+
+// Whether any declaration inside a subtree binds a name: variables, constants, parameters, types, functions or imports.
+function declares(root: Node, name: string) {
+  const stack = [root];
+  while (stack.length) {
+    const node = stack.pop()!;
+    if (declaring.has(node.type) && [...fields(node, 'name'), ...children(field(node, 'left'))].some(bound => bound.text === name)) {
+      return true;
+    }
+    stack.push(...children(node));
+  }
+  return false;
 }

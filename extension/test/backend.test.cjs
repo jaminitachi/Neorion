@@ -632,3 +632,83 @@ test('Gin keeps early returns, short-circuit operands, captured engines and buil
   assert.match(ambient, /^1 main.go:\d+ engine-middleware Auth \[app; r.Use; def main.go:4\]$/m, ambient);
   assert.match(ambient, /^# complete:/m, ambient);
 });
+
+test('Gin decides only unshadowed literal booleans and single unconstrained constants, and keeps function callbacks past depth', t => {
+  const { cwd, query } = wasmProject(t, 'gin-cond');
+  const write = (body, files = {}) => {
+    for (const file of fs.readdirSync(cwd).filter(file => file.endsWith('.go'))) fs.rmSync(path.join(cwd, file));
+    fs.writeFileSync(path.join(cwd, 'main.go'), 'package main\nimport "github.com/gin-gonic/gin"\n' +
+      'func Auth(c *gin.Context) { c.Next() }\nfunc Other(c *gin.Context) { c.Next() }\nfunc Endpoint(c *gin.Context) {}\n' + body);
+    for (const [file, source] of Object.entries(files)) fs.writeFileSync(path.join(cwd, file), source);
+    return query('GET /x');
+  };
+  const conditional = output => {
+    assert.match(output, /^1 main.go:\d+ engine-middleware Auth .*\[cond\]$/m, output);
+    assert.doesNotMatch(output, /^# complete:/m, output);
+  };
+  const guarded = 'func main() { r := gin.New(); if mode == "on" { r.Use(Auth) }; r.GET("/x", Endpoint); r.Run() }\n';
+  // A string constant that differs between build-tagged files, or is declared only under a constraint, is not decided.
+  conditional(write(guarded, {
+    'dev.go': '//go:build !prod\n\npackage main\n\nconst mode = "off"\n',
+    'prod.go': '//go:build prod\n\npackage main\n\nconst mode = "on"\n'
+  }));
+  conditional(write(guarded, { 'prod.go': '// +build prod\n\npackage main\n\nconst mode = "on"\n' }));
+  conditional(write('func main() { r := gin.New(); if debug { r.Use(Auth) }; r.GET("/x", Endpoint); r.Run() }\n',
+    { 'flags_linux.go': 'package main\n\nconst debug = false\n' }));
+  // Redeclared true, false or constants are not decided.
+  conditional(write('func main() { r := gin.New(); false := true; if false { r.Use(Auth) }; r.GET("/x", Endpoint); r.Run() }\n'));
+  conditional(write('const false = true\nfunc main() { r := gin.New(); if false { r.Use(Auth) }; r.GET("/x", Endpoint); r.Run() }\n'));
+  conditional(write('const mode = "off"\n' +
+    'func main() { r := gin.New(); mode := "on"; if mode == "on" { r.Use(Auth) }; r.GET("/x", Endpoint); r.Run() }\n'));
+  // Unshadowed literals and a single unconstrained constant are still decided.
+  const decided = write('const mode = "off"\nfunc main() { r := gin.New(); if mode == "on" { r.Use(Other) }; if false { r.Use(Other) }\n' +
+    'if true { r.Use(Auth) }; r.GET("/x", Endpoint); r.Run() }\n');
+  assert.match(decided, /^1 main.go:\d+ engine-middleware Auth \[app; r.Use; def main.go:3\]$/m, decided);
+  assert.doesNotMatch(decided, /Other/);
+  assert.match(decided, /^# complete:/m, decided);
+  // A plain function passed as a callback past the depth limit may reach Gin.
+  const depth = write('var g *gin.Engine\nfunc reg() { g.Use(Auth) }\n' +
+    Array.from({ length: 8 }, (_, i) => `func f${i + 1}(cb func()) { f${i + 2}(cb) }\n`).join('') +
+    'func f9(cb func()) { cb() }\nfunc main() { g = gin.New(); f1(reg); g.GET("/x", Endpoint); g.Run() }\n');
+  assert.match(depth, /# partial: Gin registration call depth exceeded/, depth);
+  assert.doesNotMatch(depth, /^# complete:/m, depth);
+  // An opaque call result is not a function value: a deep non-Gin chain carrying one stays complete.
+  const opaque = write('import "fmt"\ntype T struct { s string }\n' +
+    Array.from({ length: 8 }, (_, i) => `func f${i + 1}(t *T) { f${i + 2}(t) }\n`).join('') +
+    'func f9(t *T) { _ = t.s }\nfunc main() { g := gin.New(); f1(&T{s: fmt.Sprintf("%d", 1)}); g.GET("/x", Endpoint); g.Run() }\n');
+  assert.doesNotMatch(opaque, /depth exceeded/, opaque);
+  assert.match(opaque, /^# complete:/m, opaque);
+});
+
+test('FastAPI keeps a partial where registration helper traversal stops', t => {
+  const { cwd, query } = wasmProject(t, 'fastapi-review/helpers-global');
+  const header = 'from fastapi import FastAPI\n\nclass Auth:\n    def __init__(self, app): self.app = app\n' +
+    '    async def __call__(self, s, r, w): await self.app(s, r, w)\n\napp = FastAPI()\n\n' +
+    '@app.get("/x")\ndef x():\n    return {}\n\n';
+  const chain = (count, registersEach) => {
+    let source = header;
+    for (let i = 1; i <= count; i++) {
+      source += `def h${i}():\n` + (registersEach || i === count ? '    app.add_middleware(Auth)\n' : '') +
+        (i < count ? `    h${i + 1}()\n` : '') + '\n';
+    }
+    fs.writeFileSync(path.join(cwd, 'main.py'), source + 'h1()\n');
+    return query('GET /x');
+  };
+  const eight = chain(8, false);
+  assert.match(eight, /^1 main.py:\d+ middleware Auth /m, eight);
+  assert.match(eight, /^# complete:/m, eight);
+  const nine = chain(9, false);
+  assert.match(nine, /# partial: FastAPI registration helper depth exceeded \(main.py:\d+\)/, nine);
+  assert.doesNotMatch(nine, /^# complete:/m, nine);
+  const deep = chain(10, true);
+  assert.equal(deep.split('\n').filter(line => /^\d+ main.py:\d+ middleware Auth /.test(line)).length, 8, deep);
+  assert.match(deep, /# partial: FastAPI registration helper depth exceeded/, deep);
+  // The search for a module-level registration stops after 64 functions and keeps a partial.
+  let wide = header;
+  for (let i = 1; i <= 70; i++) wide += `def a${i}():\n    ` + (i === 70 ? 'app.add_middleware(Auth)' : 'pass') + '\n\n';
+  wide += 'def setup():\n' + Array.from({ length: 70 }, (_, i) => `    a${i + 1}()\n`).join('') + '\nsetup()\n';
+  fs.writeFileSync(path.join(cwd, 'main.py'), wide);
+  const cut = query('GET /x');
+  assert.match(cut, /# partial: FastAPI registration helper depth exceeded/, cut);
+  assert.doesNotMatch(cut, /^# complete:/m, cut);
+});

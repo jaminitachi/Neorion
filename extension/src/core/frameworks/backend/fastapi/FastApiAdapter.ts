@@ -83,6 +83,8 @@ class Registration {
   private readonly launches: Ref[] = [];
   private readonly registrationFiles = new Map<Router, Set<string>>();
   private readonly routeDecorators = new Set<string>();
+  // Registration traversal stopped at a depth or size limit: every app keeps a partial at the call site.
+  private readonly cutoffs: BackendIssue[] = [];
 
   constructor(private readonly modules: PyModules, private readonly root: string) {}
 
@@ -92,6 +94,13 @@ class Registration {
 
   private issue(issues: BackendIssue[], reason: string, binding: Ref) {
     issues.push({ ...site(binding), reason });
+  }
+
+  private cutoff(reason: string, binding: Ref) {
+    const at = site(binding);
+    if (!this.cutoffs.some(issue => issue.file === at.file && issue.line === at.line && issue.reason === reason)) {
+      this.cutoffs.push({ ...at, reason });
+    }
   }
 
   private settingsClass(candidate: Ref, seen = new Set<string>()): boolean {
@@ -243,11 +252,20 @@ class Registration {
     const target = this.value(fn && ref(binding.scope, fn));
     if (target?.node.type !== 'function_definition') return false;
     const key = identity(target);
-    if (this.activeHelpers.has(key) || this.activeFactories.has(key) || this.activeHelpers.size >= 8) return false;
     const local = bindFunction(this.modules, target, binding);
     const body = field(target.node, 'body');
     if (!local || !body) return false;
-    if (!targets.length && !this.registers(local, body, new Set([key]))) return false;
+    const cut = { hit: false };
+    const registers = targets.length > 0 || this.registers(local, body, new Set([key]), cut);
+    if (this.activeHelpers.has(key) || this.activeFactories.has(key) || this.activeHelpers.size >= 8) {
+      // Callers report routers passed as arguments. A helper reaching a module-level app is reported here.
+      if (!targets.length && (registers || cut.hit)) this.cutoff('FastAPI registration helper depth exceeded', binding);
+      return false;
+    }
+    if (!registers) {
+      if (cut.hit) this.cutoff('FastAPI registration helper depth exceeded', binding);
+      return false;
+    }
     this.activeHelpers.add(key);
     try {
       for (const dependency of this.modules.importsOf(local)) this.module(dependency);
@@ -259,18 +277,23 @@ class Registration {
   }
 
   // Whether a helper body calls a method on a known router, directly or through other local helpers it calls.
-  private registers(scope: Scope, body: PyNode, seen: Set<string>): boolean {
+  // Searches at most 64 functions. Sets cut.hit when the search stops at that limit without an answer.
+  private registers(scope: Scope, body: PyNode, seen: Set<string>, cut: { hit: boolean }): boolean {
     return [...executed(body)].some(node => {
       if (node.type !== 'call') return false;
       const fn = callee(node);
       const object = field(fn, 'object');
       if (object && this.router(ref(scope, object))) return true;
       const target = this.value(fn && ref(scope, fn));
-      if (target?.node.type !== 'function_definition' || seen.has(identity(target)) || seen.size >= 8) return false;
+      if (target?.node.type !== 'function_definition' || seen.has(identity(target))) return false;
+      if (seen.size >= 64) {
+        cut.hit = true;
+        return false;
+      }
       seen.add(identity(target));
       const local = bindFunction(this.modules, target, ref(scope, node));
       const inner = field(target.node, 'body');
-      return !!local && !!inner && this.registers(local, inner, seen);
+      return !!local && !!inner && this.registers(local, inner, seen, cut);
     });
   }
 
@@ -288,7 +311,10 @@ class Registration {
     const target = this.value(fn && ref(resolved.scope, fn));
     if (target && ['function_definition', 'lambda'].includes(target.node.type)) {
       const factory = identity(target);
-      if (this.activeFactories.has(factory) || this.activeFactories.size >= 8) return;
+      if (this.activeFactories.has(factory) || this.activeFactories.size >= 8) {
+        this.cutoff('FastAPI app factory depth exceeded', resolved);
+        return;
+      }
       const local = bindFunction(this.modules, target, resolved);
       if (!local) return;
       const bodyNode = field(target.node, 'body') ?? target.node;
@@ -483,9 +509,16 @@ class Registration {
       const value = arg.type === 'keyword_argument' ? field(arg, 'value') : arg;
       if (!value) return [];
       const argument = ref(binding.scope, value);
-      const target = this.wrapped(argument) ?? this.router(argument) ??
-        (depth < 12 ? this.wrapperArgument(this.value(argument) ?? argument, depth + 1) : undefined);
-      return target ? [target] : [];
+      const target = this.wrapped(argument) ?? this.router(argument);
+      if (target) return [target];
+      const inner = this.value(argument) ?? argument;
+      if (inner.node.type !== 'call') return [];
+      if (depth >= 12) {
+        this.cutoff('FastAPI wrapper argument depth exceeded', argument);
+        return [];
+      }
+      const wrapper = this.wrapperArgument(inner, depth + 1);
+      return wrapper ? [wrapper] : [];
     });
   }
 
@@ -590,12 +623,12 @@ class Registration {
     });
     const first = selected[0];
     if (first && selected.every(app => app === first)) {
-      first.issues.push(...this.wrappers.get(first) ?? []);
+      first.issues.push(...this.wrappers.get(first) ?? [], ...this.cutoffs);
       return [first];
     }
     const apps = [...new Set(this.routers.values())].filter(router => router.app);
     for (const app of apps) {
-      app.issues.push(...this.wrappers.get(app) ?? []);
+      app.issues.push(...this.wrappers.get(app) ?? [], ...this.cutoffs);
       for (const launch of this.launches) this.issue(app.issues, 'uvicorn target unresolved or conflicting', launch);
     }
     return apps;
