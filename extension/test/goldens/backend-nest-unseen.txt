@@ -16,4 +16,4 @@
 10 setup.ts:15 pipe ZodValidationPipe(new) [app; useGlobalPipes; library nestjs-zod]
 11 main.ts:20 pipe ParseIntPipe(new) [param; @IdParam id; via @Param; library @nestjs/common]
 handler main.ts:20 Items.show
-# complete: indexed backend chains
+# partial: pipe order across parameter decorators not verified (main.ts:20)

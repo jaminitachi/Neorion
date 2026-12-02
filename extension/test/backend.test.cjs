@@ -24,6 +24,12 @@ function project(t, source = fixture) {
   return { cwd, run, edit, query };
 }
 
+// @IdParam and @CurrentUser on GET /items/:id keep only the parameter pipe order unverified.
+function onlyPipeOrderPartial(output) {
+  assert.deepEqual(output.match(/^# (?:partial|complete).*$/gm),
+    [output.match(/^# partial: pipe order across parameter decorators not verified \(main.ts:\d+\)$/m)?.[0]]);
+}
+
 function golden(name, output) {
   assert.equal(output, fs.readFileSync(path.join(__dirname, 'goldens', `backend-${name}.txt`), 'utf8'));
 }
@@ -180,12 +186,36 @@ test('Nest expands composite decorators, factory parameter decorators, provider 
   assert.match(query('GET /prod/ping'), /0 results/);
 });
 
+test('Nest keeps pipe order partial when a wrapped parameter decorator shares a handler with another pipeable argument', t => {
+  const { edit, query } = project(t, unseen);
+  edit('main.ts', content => content
+    .replace("import { Controller, Get, Module, UseGuards } from '@nestjs/common';",
+      "import { Controller, Get, Module, Param, ParseIntPipe, Query, UseGuards } from '@nestjs/common';")
+    .replace('@Controller(\'items\')', `class IdPipe extends ParseIntPipe {}
+class LimitPipe extends ParseIntPipe {}
+const IntParam = (name: string) => Param(name, IdPipe);
+
+@Controller('paged')
+export class Paged {
+  @Get(':id')
+  list(@IntParam('id') id: number, @Query('limit', LimitPipe) limit: number) {}
+}
+
+@Controller('items')`)
+    .replace('controllers: [Items],', 'controllers: [Items, Paged],'));
+  // Nest 7.6.18 started LimitPipe before IdPipe for GET /paged/7?limit=5; the listed declaration order is not verified.
+  const paged = query('GET /paged/:id');
+  assert.match(paged, /pipe IdPipe \[param; @IntParam id; via @Param;.*\n.* pipe LimitPipe \[param; @Query limit;/);
+  assert.match(paged, /# partial: pipe order across parameter decorators not verified \(main.ts:\d+\)/);
+  assert.doesNotMatch(paged, /# complete:/);
+});
+
 test('Nest setup helpers apply once per call, and an escaped application reference is partial', t => {
   const { edit, query } = project(t, unseen);
   edit('main.ts', content => content.replace('await setupApp(app);', 'await setupApp(app);\n  await setupApp(app);'));
   const twice = query('GET /items/:id');
   assert.match(twice, /^1 setup.ts:9 middleware helmet\(\) .*\n2 setup.ts:9 middleware helmet\(\) .*\n3 setup.ts:10 guard StartupGuard\(new\) .*\n4 setup.ts:10 guard StartupGuard\(new\) /m);
-  assert.match(twice, /# complete:/);
+  onlyPipeOrderPartial(twice);
   edit('setup.ts', content => content.replace('app.use(helmet());', 'app.use(helmet());\n  const box = { app };\n  box.app.useGlobalGuards(new StartupGuard());'));
   const escaped = query('GET /items/:id');
   assert.match(escaped, /# partial: application reference unresolved \(setup.ts:10\)/);
@@ -303,13 +333,13 @@ test('Nest follows fluent application calls in setup helpers and the bootstrap b
     .replace('export class StartupGuard {}', 'export class StartupGuard {}\nfunction requestLog(req, res, next) { next(); }'));
   const helper = query('GET /items/:id');
   assert.match(helper, /^1 setup.ts:\d+ middleware helmet\(\) .*\n2 setup.ts:\d+ middleware requestLog \[app; app.use; def setup.ts:\d+\]/m);
-  assert.match(helper, /# complete:/);
+  onlyPipeOrderPartial(helper);
   edit('setup.ts', content => content.replace('app.use(helmet()).use(requestLog);', ''));
   edit('main.ts', content => content.replace('await setupApp(app);', 'app.use(helmet()).useGlobalGuards(new StartupGuard());\n  await setupApp(app);')
     .replace("import { setupApp } from './setup';", "import helmet from 'helmet';\nimport { setupApp, StartupGuard } from './setup';"));
   const inline = query('GET /items/:id');
   assert.match(inline, /^1 main.ts:\d+ middleware helmet\(\) .*\n2 main.ts:\d+ guard StartupGuard\(new\) .*\n3 setup.ts:\d+ guard StartupGuard\(new\) /m);
-  assert.match(inline, /# complete:/);
+  onlyPipeOrderPartial(inline);
   // A link whose result is not known to be the application hides the rest of the chain.
   edit('main.ts', content => content.replace('app.use(helmet()).useGlobalGuards', 'app.use(helmet()).getHttpAdapter().useGlobalGuards'));
   const opaque = query('GET /items/:id');

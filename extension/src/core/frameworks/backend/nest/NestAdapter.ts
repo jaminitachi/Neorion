@@ -68,7 +68,9 @@ export function analyzeNest(root: string, project: Project): BackendIndex {
   model.versioned = !!app.versioning;
   const modules = nestModules(app.root, model);
   const endpoints: BackendEndpoint[] = [];
-  const methods = new Map<number, { local: Record<Enhancer, number[]>; parameterPipes: number[]; pipeableArgs: number }>();
+  const methods = new Map<number, {
+    local: Record<Enhancer, number[]>; parameterPipes: number[]; pipeableArgs: number; unorderedSite?: Decorator
+  }>();
   const classes = new Map<number, Record<Enhancer, number[]>>();
   const controllerRoutes = new Map<ClassDeclaration, BackendEndpoint[]>();
   if (verified && app.excludes.length) model.issue('global prefix exclusions require a newer Nest major', app.prefixSite!);
@@ -168,6 +170,7 @@ export function analyzeNest(root: string, project: Project): BackendIndex {
         const local = model.decorators(method, 'method', ids);
         const parameterPipes: number[] = [];
         let pipeableArgs = 0;
+        let unorderedSite: Decorator | undefined;
         for (const parameter of method.getParameters()) {
           const routeDecorators = parameter.getDecorators().filter(decorator =>
             !imported(decorator.getCallExpression()?.getExpression() ?? decorator.getExpression(), '@nestjs/swagger'));
@@ -188,7 +191,8 @@ export function analyzeNest(root: string, project: Project): BackendIndex {
             continue;
           }
           pipeableArgs++;
-
+          // Nest starts argument pipelines in metadata order, which wrapped or factory decorators do not keep tied to declaration order.
+          if (custom || target.via) unorderedSite ??= decorator;
           if (init && init.getArguments().length > 1) {
             model.issue('custom parameter decorator enhancers unresolved', decorator, ids);
           }
@@ -210,7 +214,7 @@ export function analyzeNest(root: string, project: Project): BackendIndex {
           parameterPipes.push(...model.bind(hasData && name !== 'UploadedFiles' ? args.slice(1) : args, 'pipe', 'param', decorator,
             [`@${decorator.getName()} ${parameter.getName()}`, ...target.via ? [`via ${target.via}`] : []], { ids }, false));
         }
-        for (const endpoint of own) methods.set(endpoint.id, { local, parameterPipes, pipeableArgs });
+        for (const endpoint of own) methods.set(endpoint.id, { local, parameterPipes, pipeableArgs, unorderedSite });
       }
       const ids = endpoints.slice(controllerStart).map(endpoint => endpoint.id);
       for (const issue of controllerIssues) if (!issue.endpoints?.length) issue.endpoints = ids;
@@ -228,6 +232,7 @@ export function analyzeNest(root: string, project: Project): BackendIndex {
       : [];
     if (method.pipeableArgs > 1 && (routePipes.length || method.parameterPipes.length)) {
       endpoint.notes = ['# pipes: route-level pipes are listed once and run for each pipeable argument. Argument pipelines can interleave.'];
+      if (method.unorderedSite) model.issue('pipe order across parameter decorators not verified', method.unorderedSite, [endpoint.id]);
     }
     endpoint.chain = [
       ...app.hooks.early,
