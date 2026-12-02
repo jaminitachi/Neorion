@@ -983,7 +983,9 @@ test('FastAPI reports unresolved expressions and refreshes Python sources and ma
     .replace('    app.include_router', '    app.mount("/static", assets)\n    app.foo()\n    if enabled:\n        app.include_router')
     .replace('prefix=settings.prefix', 'prefix=runtime_prefix()'));
   const conditional = query(target);
-  assert.match(conditional, /# partial: mounted sub-application not indexed/);
+  // The unresolved mount answers only requests under its own path.
+  assert.doesNotMatch(conditional, /mounted sub-application not indexed/);
+  assert.match(query('GET /static/app.js'), /^# partial: mounted sub-application not indexed \(service\/main.py:\d+\)$/m);
   assert.match(conditional, /# partial: unrecognized app call app\.foo/);
   assert.match(conditional, /# partial: conditional registration/);
   assert.match(conditional, /# partial: prefix unresolved/);
@@ -1318,6 +1320,83 @@ test('Starlette constructor and added middleware wrap native routes without Fast
   assert.match(output, /1 .* middleware Last .*\n2 .* middleware Constructor .*\nhandler .* health/m);
   assert.doesNotMatch(output, /dependency ignored/);
   assert.match(output, /# complete: indexed backend chains/);
+});
+
+test('FastAPI indexes mounted sub-applications in route order behind the parent middleware', t => {
+  // Checked against fastapi 0.79.1 / starlette 0.19.1 by calling the ASGI app with recording middleware, dependencies
+  // and handlers: each answer below runs exactly these layers in this order (see the PR for the script).
+  const { query } = wasmProject(t, 'fastapi-mounts');
+  const parent = '1 app/main.py:13 middleware ParentTiming [app; add_middleware; def app/trace.py:16]\n' +
+    '2 app/main.py:12 middleware ParentAudit [app; add_middleware; def app/trace.py:20]\n';
+  const complete = '# complete: indexed backend chains';
+  // Parent routes keep the parent's app dependencies; one registered before a mount wins under its path.
+  assert.equal(chainOf(query('GET /health')), '# route: app/main.py:16 GET /health\n' + parent +
+    '3 app/main.py:11 dependency parent_key [app; via app dependencies; def app/deps.py:4]\nhandler app/main.py:17 health\n' + complete);
+  assert.equal(chainOf(query('GET /admin/api/status')), '# route: app/main.py:22 GET /admin/api/status\n' + parent +
+    '3 app/main.py:11 dependency parent_key [app; via app dependencies; def app/deps.py:4]\nhandler app/main.py:23 status\n' + complete);
+  // Mounted FastAPI app: its middleware and dependencies, not the parent's dependencies. The parent route registered
+  // after the mount for the same path loses.
+  const api = '3 app/admin_api.py:7 middleware ApiCors [app; add_middleware; def app/trace.py:24]\n';
+  assert.equal(chainOf(query('GET /admin/api/users')), '# route: app/admin_api.py:12 GET /admin/api/users\n' + parent + api +
+    '4 app/admin_api.py:6 dependency api_key [app; via app dependencies; def app/deps.py:8]\n' +
+    '5 app/admin_api.py:9 dependency require_admin [router; via router dependencies; def app/deps.py:12]\n' +
+    'handler app/admin_api.py:13 list_users\n' + complete);
+  // Unmatched paths and methods under a mount are answered by the mounted app (404/405), never by later routes.
+  for (const target of ['GET /admin/api/nope', 'POST /admin/api/users']) {
+    assert.equal(chainOf(query(target)), '# route: app/main.py:28 * /admin/api/:path\n' + parent + api +
+      'handler app/main.py:28 mount api_app\n# partial: no indexed route of the mounted application matches (app/main.py:28)');
+  }
+  // Mounted Starlette app with a named routes list; /admin/api (no slash) is not under the /admin/api mount.
+  const admin = '3 app/admin.py:16 middleware AdminSession [app; middleware=; def app/trace.py:28]\n';
+  assert.equal(chainOf(query('GET /admin/dashboard')), '# route: app/admin.py:15 GET /admin/dashboard\n' + parent + admin +
+    'handler app/admin.py:10 dashboard\n' + complete);
+  assert.equal(chainOf(query('GET /admin/api')), '# route: app/main.py:29 * /admin/:path\n' + parent + admin +
+    'handler app/main.py:29 mount admin_app\n# partial: no indexed route of the mounted application matches (app/main.py:29)');
+  // A mount inside the mounted app that is not a project app stays partial under its path only.
+  const old = query('GET /admin/old/x');
+  assert.equal(chainOf(old), '# route: app/admin.py:15 * /admin/old/:path\n' + parent + admin +
+    'handler app/admin.py:15 mount LegacyASGI()\n# partial: mounted sub-application not indexed (app/admin.py:15)');
+  // StaticFiles answers everything under its path, including its own 404.
+  assert.equal(chainOf(query('GET /static/hello.txt')), '# route: app/main.py:30 * /static/:path\n' + parent +
+    'handler app/main.py:30 mount StaticFiles\n' + complete);
+  const legacy = query('GET /legacy/x');
+  assert.equal(chainOf(legacy), '# route: app/main.py:31 * /legacy/:path\n' + parent +
+    'handler app/main.py:31 mount LegacyASGI()\n# partial: mounted sub-application not indexed (app/main.py:31)');
+  // The root mount answers everything no earlier route matched fully: /late registered after it loses, and POST
+  // /health goes to the mounted app (404), not the parent's 405.
+  assert.equal(chainOf(query('GET /me')), '# route: app/auth.py:10 GET /me\n' + parent +
+    '3 app/auth.py:7 middleware AuthRateLimit [app; add_middleware; def app/trace.py:32]\n' +
+    '4 app/auth.py:11 dependency current_user [param; via me.user; def app/deps.py:16]\nhandler app/auth.py:11 me\n' + complete);
+  for (const target of ['GET /late', 'POST /health', 'GET /static']) {
+    assert.equal(chainOf(query(target)), '# route: app/main.py:40 * /:path\n' + parent +
+      '3 app/auth.py:7 middleware AuthRateLimit [app; add_middleware; def app/trace.py:32]\n' +
+      'handler app/main.py:40 mount auth_app\n# partial: no indexed route of the mounted application matches (app/main.py:40)');
+  }
+});
+
+test('FastAPI keeps conditional, wrapped and unresolved mounts partial under their path', t => {
+  const { query, edit } = wasmProject(t, 'fastapi-mounts');
+  edit('app/main.py', text => text.replace('import Depends, FastAPI', 'import Depends, FastAPI\nimport os')
+    .replace('app.mount("/admin/api", api_app)', 'if os.environ.get("ADMIN"):\n    app.mount("/admin/api", api_app)')
+    .replace('app.mount("/admin", admin_app)', 'app.mount("/admin", CORSMiddleware(admin_app, allow_origins=["*"]))')
+    .replace('from fastapi.staticfiles', 'from starlette.middleware.cors import CORSMiddleware\nfrom fastapi.staticfiles'));
+  const users = query('GET /admin/api/users');
+  assert.match(users, /^handler app\/admin_api.py:13 list_users \[cond\]$/m);
+  assert.match(users, /^# partial: conditional registration \(app\/main.py:\d+\)$/m);
+  assert.doesNotMatch(users, /^# complete/m);
+  const dashboard = query('GET /admin/dashboard');
+  assert.match(dashboard, /^handler app\/main.py:\d+ mount CORSMiddleware\(admin_app, allow_origins=\["\*"\]\)$/m);
+  assert.match(dashboard, /^# partial: mounted sub-application not indexed \(app\/main.py:\d+\)$/m);
+  // Outside every mount path the parent routes stay complete.
+  assert.match(query('GET /health'), /^# complete: indexed backend chains$/m);
+  // A mount path that cannot be read covers every request no earlier route matched: /health, registered before it,
+  // still answers; /me, behind it, is not complete.
+  edit('app/main.py', text => text.replace('app.mount("/legacy", LegacyASGI())', 'app.mount(os.environ["LEGACY"], LegacyASGI())'));
+  assert.match(query('GET /health'), /^# complete: indexed backend chains$/m);
+  const me = query('GET /me');
+  assert.doesNotMatch(me, /^# complete/m, me);
+  assert.match(me, /^handler app\/main.py:\d+ mount LegacyASGI\(\)$/m, me);
+  assert.match(me, /^# partial: mount path unresolved \(app\/main.py:\d+\)$/m, me);
 });
 
 test('FastAPI loads dotted module imports before copying routers at include sites', t => {
