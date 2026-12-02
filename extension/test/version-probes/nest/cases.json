@@ -304,5 +304,53 @@
     "app": "head",
     "method": "HEAD",
     "path": "/h/b"
+  },
+  {
+    "id": "prefix-order:GET:/health/check",
+    "app": "optional_v8_prefix-order",
+    "method": "GET",
+    "path": "/health/check",
+    "since": "8.0.0"
+  },
+  {
+    "id": "prefix-order:GET:/health",
+    "app": "optional_v8_prefix-order",
+    "method": "GET",
+    "path": "/health",
+    "since": "8.0.0"
+  },
+  {
+    "id": "prefix-order:GET:/api/o",
+    "app": "optional_v8_prefix-order",
+    "method": "GET",
+    "path": "/api/o",
+    "since": "8.0.0"
+  },
+  {
+    "id": "prefix-root:GET:/api/x",
+    "app": "optional_v8_prefix-root",
+    "method": "GET",
+    "path": "/api/x",
+    "since": "8.0.0"
+  },
+  {
+    "id": "prefix-root:POST:/api/x",
+    "app": "optional_v8_prefix-root",
+    "method": "POST",
+    "path": "/api/x",
+    "since": "8.0.0"
+  },
+  {
+    "id": "prefix-root:GET:/",
+    "app": "optional_v8_prefix-root",
+    "method": "GET",
+    "path": "/",
+    "since": "8.0.0"
+  },
+  {
+    "id": "mw-early-return:GET:/r",
+    "app": "mw-early-return",
+    "method": "GET",
+    "path": "/r"
   }
 ]

@@ -248,3 +248,50 @@ test('Nest reads installed packages through ancestor node_modules, and an adapte
   assert.match(changed, /# partial: @nestjs\/platform-express 10\.4\.21 does not match @nestjs\/core 10\.4\.22/);
   assert.doesNotMatch(changed, /# complete:/);
 });
+
+// Round-2 review shapes, checked against the exact rows the runtime trace
+// recorded (see the prefix-order, prefix-root and mw-early-return probes).
+test('Nest reports multi-mount wildcard middleware, a root prefix exclusion with method-bound wildcards, and an early return as partial', t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'neorion-nest-r2-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const env = { ...process.env, XDG_CACHE_HOME: path.join(root, 'cache'), HOME: path.join(root, 'home') };
+  const tuple = version => ({ core: version, common: version, platformExpress: version });
+  const run = (version, app, target) => {
+    const cwd = nestProbe.neorionProject(path.join(root, version), app, tuple(version));
+    const output = execFileSync(process.execPath, [cli, 'query', 'wrappers', target], { cwd, env, encoding: 'utf8' });
+    const layers = [...output.matchAll(/^\d+ \S+:\d+ \S+ (.+?) \[/gm)].map(match => match[1].replace(/\(.*\)$/s, ''));
+    return { output, layers, complete: /^# complete: /m.test(output) };
+  };
+  // Overlapping prefix-exclusion mounts: StarMw on both mounts, then AuditMw.
+  // More than one mount is partial; a single mount stays complete.
+  for (const version of ['9.4.3', '10.4.22', '11.1.29']) {
+    const order = run(version, 'optional_v8_prefix-order', 'GET /health/check');
+    assert.deepEqual(order.layers, ['StarMw', 'StarMw', 'AuditMw', 'AuditMw'], version);
+    assert.match(order.output, /^# partial: middleware mount order uncertain/m, version);
+    assert.ok(!order.complete, version);
+    assert.ok(run(version, 'optional_v8_prefix-order', 'GET /health').complete, version);
+  }
+  // `exclude: ['/']`: 9.4 keeps both mounts; 10 and 11 mount only `/`, where a
+  // GET-bound wildcard no longer reaches `/api/x`.
+  // Either way the method-bound wildcard is partial.
+  const root94 = run('9.4.3', 'optional_v8_prefix-root', 'GET /api/x');
+  assert.deepEqual(root94.layers, ['StrMw', 'StrMw', 'GetMw']);
+  assert.ok(!root94.complete);
+  for (const version of ['10.4.22', '11.1.29']) {
+    const api = run(version, 'optional_v8_prefix-root', 'GET /api/x');
+    assert.deepEqual(api.layers, ['StrMw'], version);
+    assert.match(api.output, /^# partial: middleware mount uncertain with root prefix exclusion/m, version);
+    const home = run(version, 'optional_v8_prefix-root', 'GET /');
+    assert.deepEqual(home.layers, ['StrMw', 'GetMw'], version);
+    assert.ok(!home.complete, version);
+    // The string form alone mounts once at `/` and stays complete.
+    assert.ok(run(version, 'optional_v8_prefix-root', 'POST /api/x').complete, version);
+  }
+  // A return before a registration in configure() makes it conditional.
+  const early = run('11.1.29', 'mw-early-return', 'GET /r');
+  assert.deepEqual(early.layers, ['EarlyMw', 'LateMw']);
+  assert.match(early.output, /LateMw[^\n]*\[cond\]/);
+  assert.match(early.output, /^# partial: conditional middleware registration/m);
+  assert.doesNotMatch(early.output, /EarlyMw[^\n]*\[cond\]/);
+  assert.ok(!early.complete);
+});

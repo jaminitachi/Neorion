@@ -74,8 +74,11 @@ export function nestMiddleware(modules: { type: ClassDeclaration }[], controller
       // Nest 10 and later also register `prefix$`. Express 4 reads `$` as the
       // end of the path, while Express 5 matches it literally. Nest 9.4 has no
       // `prefix$` entry. Every prefix exclusion is a separate mount.
-      return [...major === 10 ? [{ pattern: joinPath(prefix), prefix: false }] : [], { pattern: joinPath(prefix, '*'), prefix: use },
+      const mounts = [...major === 10 ? [{ pattern: joinPath(prefix), prefix: false }] : [], { pattern: joinPath(prefix, '*'), prefix: use },
         ...prefixExcludes.map(info => ({ pattern: info.path, prefix: use }))];
+      // From Nest 10, a root path among the mounts replaces all of them with a
+      // single `/` mount (a method router matches `/` exactly).
+      return major >= 10 && mounts.some(target => joinPath(target.pattern) === '/') ? [{ pattern: '/', prefix: use }] : mounts;
     }
     return [{ pattern: joinPath(prefixExcluded(route.path, route.method) ? '' : prefix, route.path), prefix: use }];
   };
@@ -126,6 +129,9 @@ export function nestMiddleware(modules: { type: ClassDeclaration }[], controller
       return (Node.isPropertyAccessExpression(access) || Node.isElementAccessExpression(access)) &&
         rootedInConsumer(access.getExpression(), seen);
     };
+    // return or throw statements that leave configure() itself.
+    const exits = body.getDescendants().filter(node => (Node.isReturnStatement(node) || Node.isThrowStatement(node)) &&
+      node.getFirstAncestor(parent => parent === body || Node.isFunctionLikeDeclaration(parent)) === body);
     // A receiver call evaluates before the call that uses its result.
     const calls = body.getDescendantsOfKind(SyntaxKind.CallExpression).sort((a, b) => a.getEnd() - b.getEnd());
     const read = (node: Node, allowClass: boolean, unresolved: (node: Node) => void): Route[] => {
@@ -157,7 +163,9 @@ export function nestMiddleware(modules: { type: ClassDeclaration }[], controller
       recognized.add(previous);
       recognized.add(call);
       if (exclude) recognized.add(exclude);
-      const cond = conditional(call, body) || conditional(previous, body) || !!exclude && conditional(exclude, body);
+      // An exit from configure() before the registration skips it on some runs.
+      const cond = conditional(call, body) || conditional(previous, body) || !!exclude && conditional(exclude, body) ||
+        exits.some(exit => exit.getStart() < call.getStart());
       if (cond) model.issue('conditional middleware registration', call);
       const unknownRoute = (node: Node) => model.issue('middleware forRoutes unresolved', node);
       const routes = removeOverlapped(elements(call.getArguments(), unknownRoute)
@@ -207,14 +215,23 @@ export function nestMiddleware(modules: { type: ClassDeclaration }[], controller
           }
           const path = endpoint.path;
           const candidates = targets(route);
+          // Excluding `/` from the prefix changes where a method-bound wildcard
+          // mounts between versions.
+          if (wildcardRoot(route.path) && prefix && route.kind !== 'string' &&
+              prefixExcludes.some(info => joinPath(info.path) === '/')) {
+            model.issue('middleware mount uncertain with root prefix exclusion', node, ids);
+          }
           // `x/*` does not match `x` itself, but a request for `x/` reaches the
           // same handler. Such a mount cannot decide the endpoint.
           const edge = (target: Target) => simpleWildcard(target.pattern) && target.pattern !== '/*' &&
             joinPath(path) === joinPath(target.pattern.slice(0, -1));
+          // Express `use('/')` runs on every path.
+          const mounted = (target: Target) => target.prefix && joinPath(target.pattern) === '/' ||
+            matchPath(target.pattern, path, target.prefix, true);
           // Each mount that matches runs the middleware once.
           const runs = path.includes('<?>')
             ? matchPath(route.path, endpoint.rawPath, route.method === '*', true) ? 1 : 0
-            : candidates.filter(target => !edge(target) && matchPath(target.pattern, path, target.prefix, true)).length;
+            : candidates.filter(target => !edge(target) && mounted(target)).length;
           if (!runs) {
             if (path.includes('<?>') || candidates.some(edge) || candidates.some(target => matchPath(path, target.pattern, false, true) &&
                 !shadowed(endpoint, target.pattern))) {
@@ -253,10 +270,15 @@ export function nestMiddleware(modules: { type: ClassDeclaration }[], controller
           const site = model.site(node);
           const prefixSite = app.prefixSite && model.site(app.prefixSite);
           matchingModules.add(registration.module);
-          for (let run = 0; run < runs; run++) result.push(...model.bind(registration.apply.getArguments(), 'middleware', 'module',
+          const mounts = Array.from({ length: runs }, () => model.bind(registration.apply.getArguments(), 'middleware', 'module',
             registration.applySite, [`forRoutes ${node.getText()} at ${site.file}:${site.line}`,
               ...prefixSite ? [`prefix ${JSON.stringify(prefix)} at ${prefixSite.file}:${prefixSite.line}`] : []],
             { ids, conditional: registration.cond }));
+          // Nest registers each middleware of apply() on every mount before the
+          // next middleware, so a path under two mounts runs A, A, B, B. Only a
+          // single mount is reported as complete.
+          if (runs > 1) model.issue('middleware mount order uncertain', registration.applySite, ids);
+          mounts[0].forEach((_, index) => mounts.forEach(layers => { if (index < layers.length) result.push(layers[index]); }));
         }
       }
       if (matchingModules.size > 1) model.issue('middleware order across modules uncertain', endpoint.site, ids);

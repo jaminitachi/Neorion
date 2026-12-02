@@ -1,8 +1,8 @@
 {
   "framework": "nestjs",
   "probe": "test/version-probes/nest",
-  "casesHash": "0c92154c474df789c4e0865376c63d291afc0e83f5850beee2bca3451d746869",
-  "modelHash": "e6e80d72273d1c00ee9af46f291c29d79384a3e22e7b644165a25b47f9dbdbcc",
+  "casesHash": "3b0d09d8f1acef18c04fedf14819dca2f0e7006b2e66ca497efffc914def1558",
+  "modelHash": "ee0110427ed8dbf08e8d7858f1e678aaa534b2eabc4640b303788a0cc9c42b7a",
   "versions": {
     "7.6.18": {
       "profile": "nest7",
@@ -602,6 +602,52 @@
           ],
           "route": "GET /h/b",
           "complete": true,
+          "match": true
+        },
+        "prefix-order:GET:/health/check": {
+          "runtime": "absent",
+          "neorion": "absent",
+          "match": "absent"
+        },
+        "prefix-order:GET:/health": {
+          "runtime": "absent",
+          "neorion": "absent",
+          "match": "absent"
+        },
+        "prefix-order:GET:/api/o": {
+          "runtime": "absent",
+          "neorion": "absent",
+          "match": "absent"
+        },
+        "prefix-root:GET:/api/x": {
+          "runtime": "absent",
+          "neorion": "absent",
+          "match": "absent"
+        },
+        "prefix-root:POST:/api/x": {
+          "runtime": "absent",
+          "neorion": "absent",
+          "match": "absent"
+        },
+        "prefix-root:GET:/": {
+          "runtime": "absent",
+          "neorion": "absent",
+          "match": "absent"
+        },
+        "mw-early-return:GET:/r": {
+          "runtime": [
+            "EarlyMw",
+            "LateMw",
+            "R.get"
+          ],
+          "status": 200,
+          "neorion": [
+            "EarlyMw",
+            "LateMw",
+            "R.get"
+          ],
+          "route": "GET /r",
+          "complete": false,
           "match": true
         }
       },
@@ -1321,6 +1367,116 @@
           "route": "GET /h/b",
           "complete": true,
           "match": true
+        },
+        "prefix-order:GET:/health/check": {
+          "runtime": [
+            "StarMw",
+            "AuditMw",
+            "Health.check"
+          ],
+          "status": 200,
+          "neorion": [
+            "StarMw",
+            "AuditMw",
+            "Health.check"
+          ],
+          "route": "GET /health/check",
+          "complete": true,
+          "match": true
+        },
+        "prefix-order:GET:/health": {
+          "runtime": [
+            "StarMw",
+            "AuditMw",
+            "Health.root"
+          ],
+          "status": 200,
+          "neorion": [
+            "StarMw",
+            "AuditMw",
+            "Health.root"
+          ],
+          "route": "GET /health",
+          "complete": true,
+          "match": true
+        },
+        "prefix-order:GET:/api/o": {
+          "runtime": [
+            "StarMw",
+            "AuditMw",
+            "Other.list"
+          ],
+          "status": 200,
+          "neorion": [
+            "StarMw",
+            "AuditMw",
+            "Other.list"
+          ],
+          "route": "GET /api/o",
+          "complete": true,
+          "match": true
+        },
+        "prefix-root:GET:/api/x": {
+          "runtime": [
+            "StrMw",
+            "GetMw",
+            "X.get"
+          ],
+          "status": 200,
+          "neorion": [
+            "StrMw",
+            "GetMw",
+            "X.get"
+          ],
+          "route": "GET /api/x",
+          "complete": false,
+          "match": true
+        },
+        "prefix-root:POST:/api/x": {
+          "runtime": [
+            "StrMw",
+            "X.post"
+          ],
+          "status": 201,
+          "neorion": [
+            "StrMw",
+            "X.post"
+          ],
+          "route": "POST /api/x",
+          "complete": true,
+          "match": true
+        },
+        "prefix-root:GET:/": {
+          "runtime": [
+            "StrMw",
+            "GetMw",
+            "Home.home"
+          ],
+          "status": 200,
+          "neorion": [
+            "StrMw",
+            "GetMw",
+            "Home.home"
+          ],
+          "route": "GET /",
+          "complete": false,
+          "match": true
+        },
+        "mw-early-return:GET:/r": {
+          "runtime": [
+            "EarlyMw",
+            "LateMw",
+            "R.get"
+          ],
+          "status": 200,
+          "neorion": [
+            "EarlyMw",
+            "LateMw",
+            "R.get"
+          ],
+          "route": "GET /r",
+          "complete": false,
+          "match": true
         }
       },
       "match": true
@@ -2039,6 +2195,116 @@
           "route": "GET /h/b",
           "complete": true,
           "match": true
+        },
+        "prefix-order:GET:/health/check": {
+          "runtime": [
+            "StarMw",
+            "AuditMw",
+            "Health.check"
+          ],
+          "status": 200,
+          "neorion": [
+            "StarMw",
+            "AuditMw",
+            "Health.check"
+          ],
+          "route": "GET /health/check",
+          "complete": true,
+          "match": true
+        },
+        "prefix-order:GET:/health": {
+          "runtime": [
+            "StarMw",
+            "AuditMw",
+            "Health.root"
+          ],
+          "status": 200,
+          "neorion": [
+            "StarMw",
+            "AuditMw",
+            "Health.root"
+          ],
+          "route": "GET /health",
+          "complete": true,
+          "match": true
+        },
+        "prefix-order:GET:/api/o": {
+          "runtime": [
+            "StarMw",
+            "AuditMw",
+            "Other.list"
+          ],
+          "status": 200,
+          "neorion": [
+            "StarMw",
+            "AuditMw",
+            "Other.list"
+          ],
+          "route": "GET /api/o",
+          "complete": true,
+          "match": true
+        },
+        "prefix-root:GET:/api/x": {
+          "runtime": [
+            "StrMw",
+            "GetMw",
+            "X.get"
+          ],
+          "status": 200,
+          "neorion": [
+            "StrMw",
+            "GetMw",
+            "X.get"
+          ],
+          "route": "GET /api/x",
+          "complete": false,
+          "match": true
+        },
+        "prefix-root:POST:/api/x": {
+          "runtime": [
+            "StrMw",
+            "X.post"
+          ],
+          "status": 201,
+          "neorion": [
+            "StrMw",
+            "X.post"
+          ],
+          "route": "POST /api/x",
+          "complete": true,
+          "match": true
+        },
+        "prefix-root:GET:/": {
+          "runtime": [
+            "StrMw",
+            "GetMw",
+            "Home.home"
+          ],
+          "status": 200,
+          "neorion": [
+            "StrMw",
+            "GetMw",
+            "Home.home"
+          ],
+          "route": "GET /",
+          "complete": false,
+          "match": true
+        },
+        "mw-early-return:GET:/r": {
+          "runtime": [
+            "EarlyMw",
+            "LateMw",
+            "R.get"
+          ],
+          "status": 200,
+          "neorion": [
+            "EarlyMw",
+            "LateMw",
+            "R.get"
+          ],
+          "route": "GET /r",
+          "complete": false,
+          "match": true
         }
       },
       "match": true
@@ -2661,7 +2927,7 @@
             "Health.check"
           ],
           "route": "GET /health/check",
-          "complete": true,
+          "complete": false,
           "match": true
         },
         "prefix-multi:GET:/health": {
@@ -2746,6 +3012,124 @@
           ],
           "route": "GET /h/b",
           "complete": true,
+          "match": true
+        },
+        "prefix-order:GET:/health/check": {
+          "runtime": [
+            "StarMw",
+            "StarMw",
+            "AuditMw",
+            "AuditMw",
+            "Health.check"
+          ],
+          "status": 200,
+          "neorion": [
+            "StarMw",
+            "StarMw",
+            "AuditMw",
+            "AuditMw",
+            "Health.check"
+          ],
+          "route": "GET /health/check",
+          "complete": false,
+          "match": true
+        },
+        "prefix-order:GET:/health": {
+          "runtime": [
+            "StarMw",
+            "AuditMw",
+            "Health.root"
+          ],
+          "status": 200,
+          "neorion": [
+            "StarMw",
+            "AuditMw",
+            "Health.root"
+          ],
+          "route": "GET /health",
+          "complete": true,
+          "match": true
+        },
+        "prefix-order:GET:/api/o": {
+          "runtime": [
+            "StarMw",
+            "AuditMw",
+            "Other.list"
+          ],
+          "status": 200,
+          "neorion": [
+            "StarMw",
+            "AuditMw",
+            "Other.list"
+          ],
+          "route": "GET /api/o",
+          "complete": true,
+          "match": true
+        },
+        "prefix-root:GET:/api/x": {
+          "runtime": [
+            "StrMw",
+            "StrMw",
+            "GetMw",
+            "X.get"
+          ],
+          "status": 200,
+          "neorion": [
+            "StrMw",
+            "StrMw",
+            "GetMw",
+            "X.get"
+          ],
+          "route": "GET /api/x",
+          "complete": false,
+          "match": true
+        },
+        "prefix-root:POST:/api/x": {
+          "runtime": [
+            "StrMw",
+            "StrMw",
+            "X.post"
+          ],
+          "status": 201,
+          "neorion": [
+            "StrMw",
+            "StrMw",
+            "X.post"
+          ],
+          "route": "POST /api/x",
+          "complete": false,
+          "match": true
+        },
+        "prefix-root:GET:/": {
+          "runtime": [
+            "StrMw",
+            "GetMw",
+            "Home.home"
+          ],
+          "status": 200,
+          "neorion": [
+            "StrMw",
+            "GetMw",
+            "Home.home"
+          ],
+          "route": "GET /",
+          "complete": false,
+          "match": true
+        },
+        "mw-early-return:GET:/r": {
+          "runtime": [
+            "EarlyMw",
+            "LateMw",
+            "R.get"
+          ],
+          "status": 200,
+          "neorion": [
+            "EarlyMw",
+            "LateMw",
+            "R.get"
+          ],
+          "route": "GET /r",
+          "complete": false,
           "match": true
         }
       },
@@ -3396,7 +3780,7 @@
             "Health.check"
           ],
           "route": "GET /health/check",
-          "complete": true,
+          "complete": false,
           "match": true
         },
         "prefix-multi:GET:/health": {
@@ -3481,6 +3865,118 @@
           ],
           "route": "GET /h/b",
           "complete": true,
+          "match": true
+        },
+        "prefix-order:GET:/health/check": {
+          "runtime": [
+            "StarMw",
+            "StarMw",
+            "AuditMw",
+            "AuditMw",
+            "Health.check"
+          ],
+          "status": 200,
+          "neorion": [
+            "StarMw",
+            "StarMw",
+            "AuditMw",
+            "AuditMw",
+            "Health.check"
+          ],
+          "route": "GET /health/check",
+          "complete": false,
+          "match": true
+        },
+        "prefix-order:GET:/health": {
+          "runtime": [
+            "StarMw",
+            "AuditMw",
+            "Health.root"
+          ],
+          "status": 200,
+          "neorion": [
+            "StarMw",
+            "AuditMw",
+            "Health.root"
+          ],
+          "route": "GET /health",
+          "complete": true,
+          "match": true
+        },
+        "prefix-order:GET:/api/o": {
+          "runtime": [
+            "StarMw",
+            "AuditMw",
+            "Other.list"
+          ],
+          "status": 200,
+          "neorion": [
+            "StarMw",
+            "AuditMw",
+            "Other.list"
+          ],
+          "route": "GET /api/o",
+          "complete": true,
+          "match": true
+        },
+        "prefix-root:GET:/api/x": {
+          "runtime": [
+            "StrMw",
+            "X.get"
+          ],
+          "status": 200,
+          "neorion": [
+            "StrMw",
+            "X.get"
+          ],
+          "route": "GET /api/x",
+          "complete": false,
+          "match": true
+        },
+        "prefix-root:POST:/api/x": {
+          "runtime": [
+            "StrMw",
+            "X.post"
+          ],
+          "status": 201,
+          "neorion": [
+            "StrMw",
+            "X.post"
+          ],
+          "route": "POST /api/x",
+          "complete": true,
+          "match": true
+        },
+        "prefix-root:GET:/": {
+          "runtime": [
+            "StrMw",
+            "GetMw",
+            "Home.home"
+          ],
+          "status": 200,
+          "neorion": [
+            "StrMw",
+            "GetMw",
+            "Home.home"
+          ],
+          "route": "GET /",
+          "complete": false,
+          "match": true
+        },
+        "mw-early-return:GET:/r": {
+          "runtime": [
+            "EarlyMw",
+            "LateMw",
+            "R.get"
+          ],
+          "status": 200,
+          "neorion": [
+            "EarlyMw",
+            "LateMw",
+            "R.get"
+          ],
+          "route": "GET /r",
+          "complete": false,
           "match": true
         }
       },
@@ -4145,7 +4641,7 @@
             "Health.check"
           ],
           "route": "GET /health/check",
-          "complete": true,
+          "complete": false,
           "match": true
         },
         "prefix-multi:GET:/health": {
@@ -4236,6 +4732,118 @@
           ],
           "route": "GET /h/b",
           "complete": true,
+          "match": true
+        },
+        "prefix-order:GET:/health/check": {
+          "runtime": [
+            "StarMw",
+            "StarMw",
+            "AuditMw",
+            "AuditMw",
+            "Health.check"
+          ],
+          "status": 200,
+          "neorion": [
+            "StarMw",
+            "StarMw",
+            "AuditMw",
+            "AuditMw",
+            "Health.check"
+          ],
+          "route": "GET /health/check",
+          "complete": false,
+          "match": true
+        },
+        "prefix-order:GET:/health": {
+          "runtime": [
+            "StarMw",
+            "AuditMw",
+            "Health.root"
+          ],
+          "status": 200,
+          "neorion": [
+            "StarMw",
+            "AuditMw",
+            "Health.root"
+          ],
+          "route": "GET /health",
+          "complete": true,
+          "match": true
+        },
+        "prefix-order:GET:/api/o": {
+          "runtime": [
+            "StarMw",
+            "AuditMw",
+            "Other.list"
+          ],
+          "status": 200,
+          "neorion": [
+            "StarMw",
+            "AuditMw",
+            "Other.list"
+          ],
+          "route": "GET /api/o",
+          "complete": true,
+          "match": true
+        },
+        "prefix-root:GET:/api/x": {
+          "runtime": [
+            "StrMw",
+            "X.get"
+          ],
+          "status": 200,
+          "neorion": [
+            "StrMw",
+            "X.get"
+          ],
+          "route": "GET /api/x",
+          "complete": false,
+          "match": true
+        },
+        "prefix-root:POST:/api/x": {
+          "runtime": [
+            "StrMw",
+            "X.post"
+          ],
+          "status": 201,
+          "neorion": [
+            "StrMw",
+            "X.post"
+          ],
+          "route": "POST /api/x",
+          "complete": true,
+          "match": true
+        },
+        "prefix-root:GET:/": {
+          "runtime": [
+            "StrMw",
+            "GetMw",
+            "Home.home"
+          ],
+          "status": 200,
+          "neorion": [
+            "StrMw",
+            "GetMw",
+            "Home.home"
+          ],
+          "route": "GET /",
+          "complete": false,
+          "match": true
+        },
+        "mw-early-return:GET:/r": {
+          "runtime": [
+            "EarlyMw",
+            "LateMw",
+            "R.get"
+          ],
+          "status": 200,
+          "neorion": [
+            "EarlyMw",
+            "LateMw",
+            "R.get"
+          ],
+          "route": "GET /r",
+          "complete": false,
           "match": true
         }
       },
@@ -4994,6 +5602,117 @@
           "route": "GET /h/b",
           "complete": false,
           "match": true
+        },
+        "prefix-order:GET:/health/check": {
+          "runtime": [
+            "StarMw",
+            "AuditMw",
+            "Health.check"
+          ],
+          "status": 200,
+          "neorion": [
+            "StarMw",
+            "StarMw",
+            "AuditMw",
+            "AuditMw",
+            "Health.check"
+          ],
+          "route": "GET /health/check",
+          "complete": false,
+          "match": false
+        },
+        "prefix-order:GET:/health": {
+          "runtime": [
+            "StarMw",
+            "AuditMw",
+            "Health.root"
+          ],
+          "status": 200,
+          "neorion": [
+            "StarMw",
+            "AuditMw",
+            "Health.root"
+          ],
+          "route": "GET /health",
+          "complete": false,
+          "match": true
+        },
+        "prefix-order:GET:/api/o": {
+          "runtime": [
+            "StarMw",
+            "AuditMw",
+            "Other.list"
+          ],
+          "status": 200,
+          "neorion": [
+            "StarMw",
+            "AuditMw",
+            "Other.list"
+          ],
+          "route": "GET /api/o",
+          "complete": false,
+          "match": true
+        },
+        "prefix-root:GET:/api/x": {
+          "runtime": [
+            "StrMw",
+            "GetMw",
+            "X.get"
+          ],
+          "status": 200,
+          "neorion": [
+            "StrMw",
+            "X.get"
+          ],
+          "route": "GET /api/x",
+          "complete": false,
+          "match": false
+        },
+        "prefix-root:POST:/api/x": {
+          "runtime": [
+            "StrMw",
+            "X.post"
+          ],
+          "status": 201,
+          "neorion": [
+            "StrMw",
+            "X.post"
+          ],
+          "route": "POST /api/x",
+          "complete": false,
+          "match": true
+        },
+        "prefix-root:GET:/": {
+          "runtime": [
+            "StrMw",
+            "GetMw",
+            "Home.home"
+          ],
+          "status": 200,
+          "neorion": [
+            "StrMw",
+            "GetMw",
+            "Home.home"
+          ],
+          "route": "GET /",
+          "complete": false,
+          "match": true
+        },
+        "mw-early-return:GET:/r": {
+          "runtime": [
+            "EarlyMw",
+            "LateMw",
+            "R.get"
+          ],
+          "status": 200,
+          "neorion": [
+            "EarlyMw",
+            "LateMw",
+            "R.get"
+          ],
+          "route": "GET /r",
+          "complete": false,
+          "match": true
         }
       },
       "match": false,
@@ -5040,6 +5759,33 @@
             "StarMw",
             "StarMw",
             "Health.check"
+          ]
+        },
+        {
+          "case": "prefix-order:GET:/health/check",
+          "runtime": [
+            "StarMw",
+            "AuditMw",
+            "Health.check"
+          ],
+          "neorion": [
+            "StarMw",
+            "StarMw",
+            "AuditMw",
+            "AuditMw",
+            "Health.check"
+          ]
+        },
+        {
+          "case": "prefix-root:GET:/api/x",
+          "runtime": [
+            "StrMw",
+            "GetMw",
+            "X.get"
+          ],
+          "neorion": [
+            "StrMw",
+            "X.get"
           ]
         }
       ]
@@ -5796,6 +6542,117 @@
           "route": "GET /h/b",
           "complete": false,
           "match": false
+        },
+        "prefix-order:GET:/health/check": {
+          "runtime": [
+            "StarMw",
+            "AuditMw",
+            "Health.check"
+          ],
+          "status": 200,
+          "neorion": [
+            "StarMw",
+            "StarMw",
+            "AuditMw",
+            "AuditMw",
+            "Health.check"
+          ],
+          "route": "GET /health/check",
+          "complete": false,
+          "match": false
+        },
+        "prefix-order:GET:/health": {
+          "runtime": [
+            "StarMw",
+            "AuditMw",
+            "Health.root"
+          ],
+          "status": 200,
+          "neorion": [
+            "StarMw",
+            "AuditMw",
+            "Health.root"
+          ],
+          "route": "GET /health",
+          "complete": false,
+          "match": true
+        },
+        "prefix-order:GET:/api/o": {
+          "runtime": [
+            "StarMw",
+            "AuditMw",
+            "Other.list"
+          ],
+          "status": 200,
+          "neorion": [
+            "StarMw",
+            "AuditMw",
+            "Other.list"
+          ],
+          "route": "GET /api/o",
+          "complete": false,
+          "match": true
+        },
+        "prefix-root:GET:/api/x": {
+          "runtime": [
+            "StrMw",
+            "GetMw",
+            "X.get"
+          ],
+          "status": 200,
+          "neorion": [
+            "StrMw",
+            "X.get"
+          ],
+          "route": "GET /api/x",
+          "complete": false,
+          "match": false
+        },
+        "prefix-root:POST:/api/x": {
+          "runtime": [
+            "StrMw",
+            "X.post"
+          ],
+          "status": 201,
+          "neorion": [
+            "StrMw",
+            "X.post"
+          ],
+          "route": "POST /api/x",
+          "complete": false,
+          "match": true
+        },
+        "prefix-root:GET:/": {
+          "runtime": [
+            "StrMw",
+            "GetMw",
+            "Home.home"
+          ],
+          "status": 200,
+          "neorion": [
+            "StrMw",
+            "GetMw",
+            "Home.home"
+          ],
+          "route": "GET /",
+          "complete": false,
+          "match": true
+        },
+        "mw-early-return:GET:/r": {
+          "runtime": [
+            "EarlyMw",
+            "LateMw",
+            "R.get"
+          ],
+          "status": 200,
+          "neorion": [
+            "EarlyMw",
+            "LateMw",
+            "R.get"
+          ],
+          "route": "GET /r",
+          "complete": false,
+          "match": true
         }
       },
       "match": false,
@@ -5852,6 +6709,33 @@
           "neorion": [
             "ExMw",
             "H.b"
+          ]
+        },
+        {
+          "case": "prefix-order:GET:/health/check",
+          "runtime": [
+            "StarMw",
+            "AuditMw",
+            "Health.check"
+          ],
+          "neorion": [
+            "StarMw",
+            "StarMw",
+            "AuditMw",
+            "AuditMw",
+            "Health.check"
+          ]
+        },
+        {
+          "case": "prefix-root:GET:/api/x",
+          "runtime": [
+            "StrMw",
+            "GetMw",
+            "X.get"
+          ],
+          "neorion": [
+            "StrMw",
+            "X.get"
           ]
         }
       ]
