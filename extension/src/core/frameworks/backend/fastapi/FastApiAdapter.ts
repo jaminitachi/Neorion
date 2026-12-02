@@ -5,7 +5,7 @@ import { BACKEND_INDEX_REVISION } from '../../../../mcp/Index';
 import { pythonManifests, readPythonManifest } from '../../BackendProbe';
 import type { BackendEndpoint, BackendIndex, BackendIssue, BackendLayer, Site } from '../BackendTypes';
 import { loadParser } from '../treesitter/Load';
-import { argumentsOf, callee, callText, children, definition, field, keyword, nameOf, positional, statements, stringLiteral, type PyModule, type PyNode } from '../treesitter/PySyntax';
+import { argumentsOf, callee, callText, children, definition, field, keyword, nameOf, positional, statements, stringLiteral, unwrap, type PyModule, type PyNode } from '../treesitter/PySyntax';
 import { bindFunction, classMember, dependencyList, Depends, type Dependency } from './Depends';
 import { identity, PyModules, ref, site, type Ref, type Scope } from './PyModules';
 
@@ -240,9 +240,28 @@ class Registration {
     const body = field(target.node, 'body');
     const last = body && statements(body).at(-1);
     if (!local || !body || last?.type !== 'return_statement' || [...returns(body)].length !== 1) return;
-    const value = children(last)[0];
+    const value = unwrap(children(last)[0]);
     const list = this.value(value && ref(local, value));
-    return list && ['list', 'tuple'].includes(list.node.type) ? list : undefined;
+    if (!value || !list || !['list', 'tuple'].includes(list.node.type)) return;
+    // A returned name must not be used apart from its bindings and the return: a helper call, alias, or closure
+    // could add layers, e.g. `middleware = [...]; add_cors(middleware); return middleware`.
+    const names = new Set<string>();
+    for (let name: PyNode | undefined = value; name?.type === 'identifier' && !names.has(name.text);) {
+      names.add(name.text);
+      const bound = local.locals.get(name.text);
+      name = bound?.scope === local ? unwrap(bound.node) : undefined;
+    }
+    const uses = (node: PyNode): boolean => children(node).some(child => {
+      if (child.type === 'identifier' && names.has(child.text)) {
+        if (child.id === value.id) return false;
+        if (node.type === 'assignment' && field(node, 'left')?.id === child.id) return false;
+        if (node.type === 'assignment' && field(node, 'right')?.id === child.id && names.has(field(node, 'left')?.text ?? '')) return false;
+        if (['keyword_argument', 'attribute'].includes(node.type) && field(node, node.type === 'attribute' ? 'attribute' : 'name')?.id === child.id) return false;
+        return true;
+      }
+      return uses(child);
+    });
+    return names.size && uses(body) ? undefined : list;
   }
 
   // Runs a local helper such as `def init_routers(app_): app_.include_router(r)` or a parameterless helper that
@@ -506,6 +525,19 @@ class Registration {
           const binding = ref(scope, node);
           if (main && this.modules.constructorName(binding) === 'uvicorn.run') this.launches.push(binding);
           else this.operation(binding, conditional, undefined, undefined, main);
+        }
+      } else if (entry.type === 'return_statement') {
+        // `return configure_cors(app)` runs the helper like a statement; other calls in a return expression stay partial.
+        const value = unwrap(children(entry)[0]);
+        const fn = value?.type === 'call' ? callee(value) : undefined;
+        const object = field(fn, 'object');
+        if (value && fn && (object && this.router(ref(scope, object)) || this.value(ref(scope, fn))?.node.type === 'function_definition')) {
+          this.operation(ref(scope, value), conditional, undefined, undefined, main);
+        } else if (value) {
+          const cut = { hit: false };
+          if (this.registers(scope, value, new Set(), cut, new Set()) || cut.hit) {
+            this.cutoff('FastAPI registration in return expression unresolved', ref(scope, value));
+          }
         }
       } else if (!['function_definition', 'class_definition'].includes(entry.type)) {
         const mainGuard = entry.type === 'if_statement' &&

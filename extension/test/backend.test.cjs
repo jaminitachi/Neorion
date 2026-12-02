@@ -537,6 +537,20 @@ test('FastAPI runs registration helpers and middleware list factories', t => {
   factory.edit('main.py', content => content.replace('init_routers(app_=app_)', 'init_routers(app_, *extra)'));
   const call = factory.query('GET /api/v1/user').split('\n').map(line => line.trim());
   assert.ok(call.includes('# partial: router passed to an unresolved call (main.py:57)'), call.join('\n'));
+  const fixture = path.join(__dirname, 'fixtures/fastapi-review/helpers-factory/main.py');
+  factory.edit('main.py', () => fs.readFileSync(fixture, 'utf8').replace(
+    '    return [Middleware(Outer, label="Outer"), Middleware(Inner)]',
+    '    middleware = [Middleware(Outer, label="Outer")]\n    add_inner(middleware)\n    return middleware\n\n' +
+    'def add_inner(middleware):\n    middleware.append(Middleware(Inner))'));
+  const appended = factory.query('GET /api/v1/user');
+  assert.match(appended, /^# partial: middleware list unresolved \(main.py:\d+\)$/m);
+  assert.doesNotMatch(appended, /^# complete:/m);
+  factory.edit('main.py', () => fs.readFileSync(fixture, 'utf8').replace(
+    '    init_layers(app_)\n', '    return_layers(app_)\n').replace(
+    'def create_app():', 'def return_layers(app_):\n    return init_layers(app_)\n\ndef create_app():'));
+  const returned = factory.query('GET /api/v1/user');
+  assert.match(returned, /middleware Added/);
+  assert.match(returned, /^# complete:/m);
 
   const global = wasmProject(t, 'fastapi-review/helpers-global');
   golden('fastapi-review-helpers-global', global.query('GET /api/users/self'));
