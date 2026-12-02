@@ -1,18 +1,96 @@
-import { Node, SyntaxKind, type CallExpression, type ClassDeclaration } from 'ts-morph';
+import { Node, SyntaxKind, type CallExpression, type ClassDeclaration, type Decorator } from 'ts-morph';
 import type { BackendIssue, BackendLayer, Site } from '../BackendTypes';
-import { common, definition, elements, imported, value } from './NestSyntax';
+import { bindArguments, common, core, definition, elements, imported, literal, localFunction, opaqueObject, prop, returned,
+  substitute, value, type Arguments } from './NestSyntax';
 
 export type Enhancer = 'guard' | 'interceptor' | 'pipe';
 export type Binding = { conditional?: boolean; ids?: number[] };
 
 const enhancerKinds: Record<string, Enhancer> = { UseGuards: 'guard', UseInterceptors: 'interceptor', UsePipes: 'pipe' };
-const inert = new Set(['Controller', 'Version', 'HttpCode', 'Header', 'Redirect', 'SetMetadata', 'Render',
-  'Get', 'Post', 'Put', 'Patch', 'Delete', 'Head', 'Options', 'All', 'Search', 'Sse']);
+// @nestjs/common decorators that only define reflect metadata. SerializeOptions returns
+// SetMetadata(CLASS_SERIALIZER_OPTIONS, options) (serializer/decorators/serialize-options.decorator.js).
+const inert = new Set(['Controller', 'Version', 'HttpCode', 'Header', 'Redirect', 'Render',
+  'SerializeOptions', 'Get', 'Post', 'Put', 'Patch', 'Delete', 'Head', 'Options', 'All', 'Search', 'Sse']);
+// Route-method and Controller decorators set path/method/host metadata; inside applyDecorators they
+// can overwrite the route the class or method's own decorator declares, so a composite containing
+// one is not modeled.
+const routeMethods = new Set(['Get', 'Post', 'Put', 'Patch', 'Delete', 'Head', 'Options', 'All', 'Search',
+  'Sse', 'RequestMapping', 'Controller']);
+// Metadata keys Nest itself reads (@nestjs/common 12.6.2 constants.js): enhancers (__guards__,
+// __interceptors__, __pipes__, __exceptionFilters__), route args, path/method/host, module
+// metadata and watermarks. SetMetadata with one of these keys changes the request pipeline.
+const reservedKeys = new Set(['imports', 'providers', 'controllers', 'exports', 'host', 'path', 'method']);
+const reservedKey = (key: string) => reservedKeys.has(key) || /^__.*__$/.test(key) || key.includes(':');
+
+// A SetMetadata key that is a string literal Nest does not read. Anything else is unknown.
+function inertKey(node: Node | undefined) {
+  const key = literal(node);
+  return key !== undefined && !reservedKey(key);
+}
+
+// The decorator factory body: a function returning one expression, or a const initializer.
+function factoryOf(callee: Node | undefined) {
+  const decl = definition(callee);
+  const initializer = Node.isVariableDeclaration(decl) ? value(decl.getInitializer()) : undefined;
+  const factory = Node.isFunctionDeclaration(decl) ? decl :
+    Node.isArrowFunction(initializer) || Node.isFunctionExpression(initializer) ? initializer : undefined;
+  const body = factory?.getBody();
+  const statements = Node.isBlock(body) ? body.getStatements() : [];
+  const inner = Node.isBlock(body) ?
+    statements.length === 1 && Node.isReturnStatement(statements[0]) ? statements[0].getExpression() : undefined : body;
+  return { factory, initializer, inner };
+}
+
+// Reflector.createDecorator(options?) (core/services/reflector.service.js) calls only SetMetadata,
+// with a generated key unless options.key is given.
+function createDecorator(call: CallExpression) {
+  const target = call.getExpression();
+  if (!Node.isPropertyAccessExpression(target) || target.getName() !== 'createDecorator' ||
+      core(target.getExpression()) !== 'Reflector') return false;
+  const args = call.getArguments();
+  if (!args.length) return true;
+  const options = value(args[0]);
+  if (args.length > 1 || !Node.isObjectLiteralExpression(options) || opaqueObject(options)) return false;
+  return options.getProperties().every(field => {
+    const name = Node.isPropertyAssignment(field) || Node.isShorthandPropertyAssignment(field) ? field.getName() : '';
+    return name === 'transform' || name === 'key' && inertKey(prop(options, 'key'));
+  });
+}
+
+// A decorator call that only sets metadata Nest does not read for routing or enhancers.
+export function metadataCall(call: CallExpression, depth = 0): boolean {
+  if (depth > 8) return false;
+  const name = common(call.getExpression());
+  if (name === 'SetMetadata') return inertKey(call.getArguments()[0]);
+  if (name === 'applyDecorators') return call.getArguments().every(child => {
+    const resolved = value(child);
+    return Node.isCallExpression(resolved) && !routeMethods.has(common(resolved.getExpression()) ?? '') &&
+      metadataCall(resolved, depth + 1);
+  });
+  if (name) return inert.has(name);
+  return metadataDecorator(call.getExpression(), depth + 1);
+}
+
+// A decorator that only sets metadata adds no request layer: a verified metadata-only
+// @nestjs/common decorator, Reflector.createDecorator, or a factory returning SetMetadata with an
+// unreserved literal key or applyDecorators of only those.
+export function metadataDecorator(callee: Node | undefined, depth = 0): boolean {
+  const name = common(callee);
+  if (name) return inert.has(name);
+  if (!callee || depth > 8) return false;
+  const { initializer, inner } = factoryOf(callee);
+  if (Node.isCallExpression(initializer)) return createDecorator(initializer);
+  return Node.isCallExpression(inner) && metadataCall(inner, depth + 1);
+}
 
 export class NestModel {
   layers: BackendLayer[] = [];
   issues: BackendIssue[] = [];
   notes = new Set<string>(['# not shown: Nest default body parsers']);
+  // Whether the application enables versioning (set before decorators are read).
+  versioned = false;
+  // Installed package files that decided an inert-module verdict (index freshness inputs).
+  packageInputs = new Set<string>();
   private layerKeys = new Map<string, number>();
   private issueKeys = new Set<string>();
 
@@ -45,11 +123,18 @@ export class NestModel {
       const invocation = Node.isCallExpression(resolved) || Node.isNewExpression(resolved);
       const callee = invocation ? resolved.getExpression() : resolved;
       const decl = definition(callee);
-      const external = callee?.getSymbol()?.getDeclarations().some(entry => {
-        if (!Node.isImportSpecifier(entry) && !Node.isImportClause(entry)) return false;
+      // A binding imported from a package (not a relative or path-mapped project file) is shown
+      // as a library-provided layer.
+      const library = callee?.getSymbol()?.getDeclarations().map(entry => {
+        if (!Node.isImportSpecifier(entry) && !Node.isImportClause(entry) && !Node.isNamespaceImport(entry)) return;
         const path = entry.getFirstAncestorByKind(SyntaxKind.ImportDeclaration)?.getModuleSpecifierValue() ?? "";
-        return !path.startsWith('.') && !path.startsWith('/');
-      });
+        const target = definition(Node.isPropertyAccessExpression(callee) ? callee.getExpression() : callee);
+        const local = target && !target.getSourceFile().isDeclarationFile() &&
+          !/[\\/]node_modules[\\/]/.test(target.getSourceFile().getFilePath());
+        return path.startsWith('.') || path.startsWith('/') || local ? undefined :
+          /^(?:@[\w.-]+\/)?[\w.-]+(?:\/.*)?$/.test(path) ? `library ${path}` : `import ${path}`;
+      }).find(Boolean);
+      const external = !!library;
       const callable = Node.isFunctionDeclaration(decl) || Node.isClassDeclaration(decl) ||
         Node.isFunctionExpression(resolved) || Node.isArrowFunction(resolved);
       if (!callee || !(callable || external || invocation && decl && !Node.isParameterDeclaration(decl))) {
@@ -66,7 +151,7 @@ export class NestModel {
       output.push(this.add({
         ...this.site(site), kind, scope, name: callee.getText(),
         call: args !== undefined ? `(${Node.isNewExpression(resolved) ? 'new' + (args ? ' ' : '') : ''}${args})` : undefined,
-        def: defSite && [defSite.file, defSite.line], via,
+        def: defSite && [defSite.file, defSite.line], via: library ? [...via, library] : via,
         flags: context.conditional ? ['cond'] : undefined
       }));
     }
@@ -75,41 +160,76 @@ export class NestModel {
 
   decorators(node: { getDecorators(): import('ts-morph').Decorator[] }, scope: 'controller' | 'method', ids: number[]) {
     const out: Record<Enhancer, number[]> = { guard: [], interceptor: [], pipe: [] };
-    const read = (call: CallExpression, binding: Node, composite?: string) => {
-      const name = common(call.getExpression());
-      const kind = name && enhancerKinds[name];
-      if (kind) out[kind].push(...this.bind(call.getArguments(), kind, scope, binding,
-        [`@${name}`, ...composite ? [`via @${composite}`] : []], { ids }));
-      return !!kind || !!name && inert.has(name);
+    // Applies one decorator expression. `call` is the decorator call (absent for a bare
+    // decorator), `chain` the custom decorators it was reached through, and `params` the
+    // arguments bound to the enclosing factory's parameters.
+    const apply = (decorator: Decorator, callee: Node, call: CallExpression | undefined, chain: string[],
+                   params: Arguments | undefined, depth: number): boolean => {
+      const name = common(callee);
+      if (name) {
+        const kind = enhancerKinds[name];
+        if (kind) {
+          const args = call && substitute(call.getArguments(), params);
+          if (!args) return false;
+          out[kind].push(...this.bind(args, kind, scope, decorator,
+            [`@${name}`, ...chain.length ? [`via ${chain.map(entry => '@' + entry).join(' > ')}`] : []], { ids }));
+          return true;
+        }
+        if (name === 'UseFilters') {
+          this.notes.add('# not shown: exception filters (error path)');
+          return true;
+        }
+        // applyDecorators applies its decorators in argument order
+        // (@nestjs/common decorators/core/apply-decorators.js:15-20).
+        if (name === 'applyDecorators') {
+          const children = call && substitute(call.getArguments(), params);
+          if (!children) return false;
+          let resolved = true;
+          for (const child of children) {
+            const inner = Node.isSpreadElement(child) ? undefined : value(child);
+            if (Node.isCallExpression(inner)) resolved = apply(decorator, inner.getExpression(), inner, chain, params, depth + 1) && resolved;
+            else resolved = false;
+          }
+          return resolved;
+        }
+        // Route paths read only a direct @Version, so a version applied through a composite
+        // would leave the indexed path wrong once versioning is enabled.
+        if (name === 'Version' && depth > 0 && this.versioned) {
+          this.issue('route version set through a composite decorator unresolved', decorator, ids);
+          return true;
+        }
+        // A route-method or Controller decorator inside a composite can overwrite the declared route.
+        if (depth > 0 && routeMethods.has(name)) return false;
+        // SetMetadata with a key Nest does not read only sets metadata (see metadataCall).
+        return call ? metadataCall(call) : inert.has(name);
+      }
+      if (imported(callee, '@nestjs/swagger')) return true;
+      // Reflector.createDecorator or a factory that only sets unreserved metadata.
+      if (metadataDecorator(callee)) return true;
+      if (depth > 8) return false;
+      if (Node.isCallExpression(callee)) return false;
+      const label = Node.isIdentifier(callee) || Node.isPropertyAccessExpression(callee) ? callee.getText() : '?';
+      const factory = localFunction(callee);
+      if (!call) {
+        // A bare decorator that names a const holding a decorator expression.
+        const decl = definition(callee);
+        const init = Node.isVariableDeclaration(decl) && decl.getVariableStatement()?.getDeclarationKind() === 'const' ?
+          value(decl.getInitializer()) : undefined;
+        return Node.isCallExpression(init) && apply(decorator, init.getExpression(), init, [...chain, label], undefined, depth + 1);
+      }
+      const inner = returned(factory);
+      const args = substitute(call.getArguments(), params);
+      const bound = factory && args && bindArguments(factory, args);
+      return !!bound && Node.isCallExpression(inner) &&
+        apply(decorator, inner.getExpression(), inner, [...chain, label], bound, depth + 1);
     };
     // TypeScript invokes stacked decorators from bottom to top.
     for (const decorator of node.getDecorators().reverse()) {
       const call = decorator.getCallExpression();
-      if (call && read(call, decorator)) continue;
       const callee = call?.getExpression() ?? decorator.getExpression();
-      const name = common(callee);
-      if (name === 'UseFilters') {
-        this.notes.add('# not shown: exception filters (error path)');
-        continue;
+      if (!apply(decorator, callee, call, [], undefined, 0)) {
+        this.issue(`custom decorator ${decorator.getName()} not resolved`, decorator, ids);
       }
-      if (name && inert.has(name) || imported(callee, '@nestjs/swagger')) continue;
-      const decl = definition(callee);
-      const initializer = Node.isVariableDeclaration(decl) ? value(decl.getInitializer()) : undefined;
-      const factory = Node.isFunctionDeclaration(decl) ? decl :
-        Node.isArrowFunction(initializer) || Node.isFunctionExpression(initializer) ? initializer : undefined;
-      const body = factory?.getBody();
-      const statements = Node.isBlock(body) ? body.getStatements() : [];
-      const inner = Node.isBlock(body) ?
-        statements.length === 1 && Node.isReturnStatement(statements[0]) ? statements[0].getExpression() : undefined : body;
-      if (Node.isCallExpression(inner) && common(inner.getExpression()) === 'SetMetadata') continue;
-      if (Node.isCallExpression(inner) && factory && !factory.getParameters().length &&
-          common(inner.getExpression()) === 'applyDecorators') {
-        for (const child of inner.getArguments()) {
-          if (!Node.isCallExpression(child) || !read(child, decorator, decorator.getName())) {
-            this.issue(`custom decorator ${decorator.getName()} not resolved`, decorator, ids);
-          }
-        }
-      } else this.issue(`custom decorator ${decorator.getName()} not resolved`, decorator, ids);
     }
     return out;
   }

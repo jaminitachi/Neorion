@@ -97,8 +97,11 @@ export class PyModules {
     for (const path of this.location(scope, module)) {
       const local = this.moduleAt(path);
       if (local && !member) return { module: local };
-      if (member && local && (local.locals.has(member) || local.imports.has(member))) return this.lookup(local, member, seen);
       const submodule = member && this.moduleAt(posix.join(path, member));
+      // `from . import name` inside a package __init__ returns the package attribute when the initializer already bound
+      // it, else the submodule. With both present the answer depends on statement order, so it stays unresolved.
+      if (member && local?.module === scope.module && local.locals.has(member)) return submodule ? undefined : this.lookup(local, member, seen);
+      if (member && local && local.module !== scope.module && (local.locals.has(member) || local.imports.has(member))) return this.lookup(local, member, seen);
       if (submodule) return { module: submodule };
     }
     if (!module.startsWith('.')) return { external: member ? `${module}.${member}` : module };

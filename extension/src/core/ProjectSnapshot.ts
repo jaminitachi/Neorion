@@ -1,8 +1,8 @@
 import { createHash } from 'node:crypto';
-import { readFileSync, readdirSync, realpathSync, statSync } from 'node:fs';
+import { lstatSync, readFileSync, readdirSync, realpathSync, statSync } from 'node:fs';
 import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 
-import { pythonManifests } from './frameworks/BackendProbe';
+import { pythonManifestPaths } from './frameworks/BackendProbe';
 import { nestPackages, packageCandidates } from './frameworks/backend/nest/NestVersion';
 import { workspaceDirectories } from './FindProject';
 
@@ -38,11 +38,27 @@ export function projectSnapshot(root: string, backend?: import('./frameworks/Bac
     return hash.digest('hex');
 }
 
-export function backendDependencySnapshot(root: string, framework?: import('./frameworks/BackendProbe').BackendFramework) {
+// packageInputs: installed package files a Nest inert-module verdict was read from, so a
+// JavaScript-only edit inside node_modules refreshes the index.
+export function backendDependencySnapshot(root: string, framework?: import('./frameworks/BackendProbe').BackendFramework,
+    packageInputs?: readonly string[]) {
     const hash = createHash('sha256');
+    for (const file of Array.isArray(packageInputs) ? packageInputs : []) {
+        if (typeof file !== 'string') continue;
+        let info;
+        let target = '';
+        try {
+            info = lstatSync(resolve(root, file), { throwIfNoEntry: false });
+            // The resolved location too, so a retargeted package link is noticed.
+            if (info) target = realpathSync(resolve(root, file));
+        } catch {
+            target = 'unresolved';
+        }
+        hash.update(JSON.stringify([file, info ? [info.isSymbolicLink(), info.size, info.mtimeMs, info.ctimeMs, target] : null]));
+    }
     // Nest packages resolve through ancestor node_modules too.
     const nest = nestPackages.flatMap(name => packageCandidates(root, name));
-    for (const file of framework === 'fastapi' ? pythonManifests(root) : framework === 'gin' ? ['go.mod', 'go.sum'] : ['package-lock.json', 'npm-shrinkwrap.json', 'pnpm-lock.yaml', 'yarn.lock', ...nest]) {
+    for (const file of framework === 'fastapi' ? pythonManifestPaths(root) : framework === 'gin' ? ['go.mod', 'go.sum'] : ['package-lock.json', 'npm-shrinkwrap.json', 'pnpm-lock.yaml', 'yarn.lock', ...nest]) {
         try {
             hash.update(file).update(readFileSync(resolve(root, file)));
         } catch (error) {

@@ -24,10 +24,18 @@ export function matchPath(pattern: string, target: string, prefix = false, insen
 }
 
 // Starlette matches the registered path before trying a slash redirect.
-export function matchStarlettePath(pattern: string, target: string) {
+// Starlette 0.41.3 and earlier accept only lowercase hyphenated UUIDs.
+// 0.46.2 and later also accept uppercase hex and missing hyphens.
+const uuidConverters = {
+  current: '[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}',
+  strict: '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}',
+  loose: '[0-9a-fA-F]{8}-?[0-9a-fA-F]{4}-?[0-9a-fA-F]{4}-?[0-9a-fA-F]{4}-?[0-9a-fA-F]{12}'
+};
+
+export function matchStarlettePath(pattern: string, target: string, uuid: keyof typeof uuidConverters = 'current') {
   const converters: Record<string, string> = {
     str: '[^/]+', int: '[0-9]+', float: '[0-9]+(?:\\.[0-9]+)?', path: '.*',
-    uuid: '[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}'
+    uuid: uuidConverters[uuid]
   };
   const tokens = /<\?>|\{\w+(?::(\w+))?\}/g;
   const escape = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -41,6 +49,11 @@ export function matchStarlettePath(pattern: string, target: string) {
     cursor = start + token[0].length;
   }
   return new RegExp(source + escape(pattern.slice(cursor)) + '$').test(target);
+}
+
+export function starletteUuidDependent(pattern: string, target: string) {
+  return pattern.includes(':uuid}') &&
+    matchStarlettePath(pattern, target, 'strict') !== matchStarlettePath(pattern, target, 'loose');
 }
 
 // Gin distinguishes a trailing slash from an empty relative path. A catch-all
