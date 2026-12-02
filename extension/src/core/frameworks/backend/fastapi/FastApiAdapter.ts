@@ -34,12 +34,14 @@ function* pythonFiles(root: string, directory = ''): Generator<string> {
   }
 }
 
-function lockPin(content: string) {
-  for (const record of content.split(/^\[\[package\]\]/m).slice(1)) {
-    if (!/^name\s*=\s*["']fastapi["']/m.test(record)) continue;
-    const value = /^version\s*=\s*["']([^"']+)/m.exec(record)?.[1];
-    if (value) return value;
-  }
+// The fastapi version a lockfile pins: undefined when it has no fastapi record, null when it has
+// several (forked resolutions, other projects) or one without a version, since the record this
+// project uses cannot be told apart.
+function lockPin(content: string): string | null | undefined {
+  const records = content.split(/^\[\[package\]\]/m).slice(1).filter(record => /^name\s*=\s*["']fastapi["']/m.test(record));
+  if (!records.length) return;
+  const value = records.length === 1 ? /^version\s*=\s*["']([^"']+)/m.exec(records[0])?.[1] : undefined;
+  return value ?? null;
 }
 
 // An ancestor lockfile applies only when it resolves this project: a uv workspace member or path
@@ -68,6 +70,7 @@ function version(root: string): BackendIndex['version'] {
       continue;
     }
     const pinned = /^(?:poetry|uv)\.lock$/.test(file) ? lockPin(content) : undefined;
+    if (pinned === null) return { basis: 'unknown', verified: false };
     if (pinned) return { value: pinned, basis: 'lockfile', verified: classify('fastapi', pinned).verified };
     const found = /\bfastapi(?:\[[\w,-]+\])?\s*==\s*(\d+\.\d+\.\d+)\b/i.exec(content)?.[1] ??
       /^\s*fastapi\s*=\s*["']([^"']+)/im.exec(content)?.[1] ??
@@ -79,6 +82,7 @@ function version(root: string): BackendIndex['version'] {
   if (!exact) {
     for (const [file, content] of ancestors) {
       const pinned = lockCovers(root, file, content) ? lockPin(content) : undefined;
+      if (pinned === null) return { basis: 'unknown', verified: false };
       if (pinned) return { value: pinned, basis: 'lockfile', verified: classify('fastapi', pinned).verified };
     }
   }

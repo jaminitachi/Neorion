@@ -1,1 +1,1 @@
-exports.note = "consumer.apply(x).forRoutes(y) is unrelated to Nest";
+exports.note = "a plain library";

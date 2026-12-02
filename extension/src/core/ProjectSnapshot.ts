@@ -45,12 +45,15 @@ export function backendDependencySnapshot(root: string, framework?: import('./fr
     for (const file of Array.isArray(packageInputs) ? packageInputs : []) {
         if (typeof file !== 'string') continue;
         let info;
+        let target = '';
         try {
             info = lstatSync(resolve(root, file), { throwIfNoEntry: false });
+            // The resolved location too, so a retargeted package link is noticed.
+            if (info) target = realpathSync(resolve(root, file));
         } catch {
-            info = undefined;
+            target = 'unresolved';
         }
-        hash.update(JSON.stringify([file, info ? [info.isSymbolicLink(), info.size, info.mtimeMs, info.ctimeMs] : null]));
+        hash.update(JSON.stringify([file, info ? [info.isSymbolicLink(), info.size, info.mtimeMs, info.ctimeMs, target] : null]));
     }
     for (const file of framework === 'fastapi' ? pythonManifestPaths(root) : framework === 'gin' ? ['go.mod', 'go.sum'] : ['package-lock.json', 'npm-shrinkwrap.json', 'pnpm-lock.yaml', 'yarn.lock', 'node_modules/@nestjs/core/package.json']) {
         try {

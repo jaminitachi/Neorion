@@ -3,32 +3,51 @@ import { builtinModules } from 'node:module';
 import { dirname, join, resolve, sep } from 'node:path';
 
 // Source text that can bind an HTTP layer or reshape routes from a Nest package: global enhancer
-// providers (APP_* tokens), middleware consumers, useGlobal*/addGlobal* calls, the application
-// config / HTTP adapter (getInstance().use(...)), RouterModule and global prefix/versioning.
+// providers (APP_* tokens, or a fragment of one), middleware consumers and NestModule.configure,
+// useGlobal*/addGlobal* calls, the application config / HTTP adapter (getInstance().use(...)),
+// RouterModule and global prefix/versioning.
 const hooks = new RegExp([
-  /\bAPP_[A-Z_]+\b/, /\bMiddlewareConsumer\b/, /\bconfigure\s*\(\s*consumer\b/, /\.forRoutes\s*\(/,
+  /\bAPP_[A-Z_]*/, /\bMiddlewareConsumer\b/, /\bconfigure\s*(?:\([^()]*\)\s*\{|[:=])/, /\bforRoutes\b/,
   /\buseGlobal\w+/, /\baddGlobal\w+/, /\bApplicationConfig\b/, /\bHttpAdapterHost\b/, /\bgetInstance\s*\(/,
   /\bRouterModule\b/, /\bsetGlobalPrefix\b/, /\benableVersioning\b/,
 ].map(pattern => pattern.source).join('|'));
-const specifiers = /(?:\brequire\s*\(\s*|\bimport\s*\(\s*|\bfrom\s*|\bimport\s+)["']([^"']+)["']/g;
-// require(expr) / import(expr) whose target is not a string literal cannot be followed.
-const dynamicLoad = /\brequire\s*\(\s*(?!["'][^"']*["']\s*\))|\bimport\s*\(\s*(?!["'][^"']*["']\s*\))/;
-// The framework itself: its modules are resolved by the adapter.
+// A quoted "from" is a string, not an import clause.
+const specifiers = /(?:\brequire\s*\(\s*|\bimport\s*\(\s*|(?<!["'`]\s*)\bfrom\s*|\bimport\s+)["']([^"'\n]+)["']/g;
+// Loads the scan cannot follow: require used other than as require("literal") (an alias,
+// require(expr)), import(expr), createRequire, eval / Function on anything but string literals
+// (whose code is then part of the scanned text) or aliased, and the module loader internals.
+const literalRequire = /^\s*\(\s*["'][^"']*["']\s*\)|^\s*\.\s*(?:resolve|main)\b/;
+// A call whose arguments are not all plain string literals.
+const opaqueCall = String.raw`\s*\((?!\s*(?:["'][^"'\n]*["']\s*,\s*)*["'][^"'\n]*["']\s*\))`;
+const opaqueLoad = new RegExp([
+  /\bimport\s*\(\s*(?!["'][^"']*["']\s*\))/.source, /\bcreateRequire\b/.source,
+  String.raw`\b(?:eval|Function)${opaqueCall}`, /\beval\b(?!\s*\()/.source, /[=:,(]\s*Function\s*[;,)\n]/.source,
+  /\.constructor\s*\(/.source, /\bmodule\.constructor\b/.source, /\bmodule\s*\[/.source, /\b_load\b/.source,
+  /\b_resolveFilename\b/.source, /\bprocess\.(?:binding|dlopen)\b/.source, /\bdlopen\b/.source,
+].join('|'));
+// The framework itself: its modules are resolved by the adapter, not followed. @nestjs/core
+// exports the enhancer tokens, so every binding of it must be a plain `name.member` access.
 const framework = new Set(['@nestjs/common', '@nestjs/core']);
 const builtins = new Set(builtinModules);
 const fileLimit = 4000;
 const byteLimit = 32 * 1024 * 1024;
-const packageLimit = 2000;
-const extensions = ['', '.js', '.cjs', '.mjs', '.json', '/index.js', '/index.cjs', '/index.mjs', '/index.json'];
 
 type Stamp = string;
 type Verdict = { inert: boolean; inputs: Map<string, Stamp> };
 const cache = new Map<string, Verdict>();
 
-function stamp(path: string): Stamp {
+// lstat plus the resolved location, so retargeting a link anywhere on the path changes the stamp.
+export function pathStamp(path: string): Stamp {
   try {
     const info = lstatSync(path, { throwIfNoEntry: false });
-    return info ? JSON.stringify([info.isSymbolicLink(), info.size, info.mtimeMs, info.ctimeMs]) : 'missing';
+    if (!info) return 'missing';
+    let target = '';
+    try {
+      target = realpathSync(path);
+    } catch {
+      target = 'dangling';
+    }
+    return JSON.stringify([info.isSymbolicLink(), info.size, info.mtimeMs, info.ctimeMs, target]);
   } catch {
     return 'unreadable';
   }
@@ -41,11 +60,14 @@ export function packageName(specifier: string) {
   return name && !builtins.has(name) && /^(?:@[\w.-]+\/)?[\w.-]+$/.test(name) ? name : undefined;
 }
 
-// Node module resolution: the nearest node_modules/<name> above the importing directory.
-export function installedPackage(from: string, name: string) {
+// Node module resolution: the nearest node_modules/<name> above the importing directory. Every
+// candidate looked at is reported to `use`, so adding, removing or retargeting a link is noticed.
+export function installedPackage(from: string, name: string, use?: (path: string) => void) {
   for (let directory = resolve(from); ; directory = dirname(directory)) {
     const candidate = join(directory, 'node_modules', name);
+    use?.(join(candidate, 'package.json'));
     if (statSync(join(candidate, 'package.json'), { throwIfNoEntry: false })?.isFile()) {
+      use?.(candidate);
       try {
         return realpathSync(candidate);
       } catch {
@@ -56,10 +78,7 @@ export function installedPackage(from: string, name: string) {
   }
 }
 
-type Manifest = {
-  main?: unknown; exports?: unknown;
-  dependencies?: Record<string, string>; peerDependencies?: Record<string, string>; optionalDependencies?: Record<string, string>;
-};
+type Manifest = { main?: unknown; exports?: unknown };
 
 function manifest(directory: string): Manifest | undefined {
   try {
@@ -70,18 +89,14 @@ function manifest(directory: string): Manifest | undefined {
   }
 }
 
-const dependencyNames = (pkg: Manifest) => [pkg.dependencies, pkg.peerDependencies, pkg.optionalDependencies]
-  .flatMap(deps => deps && typeof deps === 'object' ? Object.keys(deps) : []);
-
-function nestAware(pkg: Manifest) {
-  return dependencyNames(pkg).some(name => framework.has(name));
-}
-
-// Every string target of an exports value, under any condition (require, import, node, default, ...).
+// Every string target of an exports value, under any runtime condition (require, import, node,
+// default, ...). `types` only points TypeScript at declarations; Node never loads it.
 function targets(value: unknown, out: string[] = []) {
   if (typeof value === 'string') out.push(value);
   else if (Array.isArray(value)) value.forEach(item => targets(item, out));
-  else if (value && typeof value === 'object') Object.values(value).forEach(item => targets(item, out));
+  else if (value && typeof value === 'object') {
+    Object.entries(value).forEach(([condition, item]) => condition !== 'types' && targets(item, out));
+  }
   return out;
 }
 
@@ -107,77 +122,145 @@ function entryFiles(pkg: Manifest, subpath: string): string[] | undefined {
   return [typeof pkg.main === 'string' && pkg.main ? pkg.main : './index.js'];
 }
 
+const escape = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+// Every `require` must be a literal call, and every binding of @nestjs/core a plain
+// `name.member` access; anything else (aliases, computed members, re-exports) is unknown.
+function opaque(text: string) {
+  if (opaqueLoad.test(text)) return true;
+  for (const match of text.matchAll(/\brequire\b/g)) {
+    if (/\btypeof\s+$/.test(text.slice(Math.max(0, match.index - 12), match.index))) continue;
+    const after = text.slice(match.index + 'require'.length);
+    // Prose in a comment or string ("routes that require authentication") is not a load.
+    if (/^[ \t]+(?!in(?:stanceof)?\b)[A-Za-z]/.test(after)) continue;
+    // The string "require" alone loads nothing; computed module[...] access is unknown above.
+    const quote = text[match.index - 1];
+    if (/["'`]/.test(quote ?? '') && after[0] === quote) continue;
+    if (!literalRequire.test(after)) return true;
+  }
+  const core = /["']@nestjs\/core["']/g;
+  const loads = [...text.matchAll(core)].length;
+  if (!loads) return false;
+  const quoted = `["']@nestjs/core["']`;
+  const names: string[] = [];
+  let bound = 0;
+  let rest = text;
+  const forms = [
+    new RegExp(`\\b(?:const|let|var)\\s+([\\w$]+)\\s*=\\s*(?:[\\w$.]+\\(\\s*)?require\\(\\s*${quoted}\\s*\\)\\s*\\)?`, 'g'),
+    new RegExp(`\\b(?:const|let|var)\\s*\\{[\\w$\\s,:]*\\}\\s*=\\s*require\\(\\s*${quoted}\\s*\\)`, 'g'),
+    new RegExp(`\\bimport\\s+(?:([\\w$]+)\\s*,?\\s*)?(?:\\{[\\w$\\s,]*\\}\\s*)?from\\s*${quoted}`, 'g'),
+    new RegExp(`\\bimport\\s*\\*\\s*as\\s+([\\w$]+)\\s+from\\s*${quoted}`, 'g'),
+  ];
+  for (const form of forms) {
+    rest = rest.replace(form, (_all, name?: string) => {
+      bound++;
+      if (name) names.push(name);
+      return ' ';
+    });
+  }
+  if (bound !== loads) return true;
+  return names.some(name => [...rest.matchAll(new RegExp(`(?<![\\w$.])${escape(name)}(?![\\w$])`, 'g'))]
+    .some(use => !/^\s*\.\s*[A-Za-z_$]/.test(rest.slice(use.index + name.length))));
+}
+
 /**
- * True only when the runtime code Node loads for `specifier` from an installed package has no
- * source that can register guards, interceptors, pipes, filters, middleware or route prefixes.
- * Anything the scan cannot follow (symlinks, files outside the package, dynamic or unresolvable
- * loads, other Nest-aware packages, limits) makes the package not inert.
- * Every file the verdict depends on is added to `inputs` for index freshness.
+ * True only when every file Node can load for `specifier` from an installed package, including
+ * the JavaScript of the packages it loads, is scanned and has no source that can register guards,
+ * interceptors, pipes, filters, middleware or route prefixes. Anything the scan cannot follow
+ * (symlinked files, loads leaving a package, aliased or computed loads, computed access to
+ * @nestjs/core, native or non-JS files, limits) makes the package not inert.
+ * Every path the verdict depends on is added to `inputs` for index freshness.
  */
 export function inertPackage(from: string, specifier: string, inputs?: Set<string>): boolean {
   const name = packageName(specifier);
-  const directory = name && installedPackage(from, name);
-  if (!name || !directory) return false;
+  if (!name) return false;
+  const links = new Map<string, Stamp>();
+  const directory = installedPackage(from, name, path => links.set(path, pathStamp(path)));
+  for (const path of links.keys()) inputs?.add(path);
+  if (!directory) return false;
   const subpath = '.' + specifier.slice(name.length);
   const key = JSON.stringify([directory, subpath]);
   const known = cache.get(key);
-  if (known && [...known.inputs].every(([path, value]) => stamp(path) === value)) {
+  if (known && [...known.inputs].every(([path, value]) => pathStamp(path) === value)) {
     for (const path of known.inputs.keys()) inputs?.add(path);
     return known.inert;
   }
   const verdict: Verdict = { inert: false, inputs: new Map() };
-  verdict.inert = scan(directory, name, subpath, path => verdict.inputs.set(path, stamp(path)));
+  verdict.inert = scan(directory, subpath, path => verdict.inputs.set(path, pathStamp(path)));
   cache.set(key, verdict);
   for (const path of verdict.inputs.keys()) inputs?.add(path);
   return verdict.inert;
 }
 
-function scan(directory: string, name: string, subpath: string, use: (path: string) => void): boolean {
-  use(join(directory, 'package.json'));
-  const pkg = manifest(directory);
-  const entries = pkg && entryFiles(pkg, subpath);
-  if (!pkg || !entries?.length) return false;
-  const inside = (path: string) => path.startsWith(directory + sep);
+function scan(start: string, subpath: string, use: (path: string) => void): boolean {
   const budget = { files: fileLimit, bytes: byteLimit };
   const seen = new Set<string>();
-  const queue: string[] = [];
-  // A relative load resolved like Node's CommonJS resolver; false when it cannot be followed.
-  const load = (base: string, request: string) => {
+  const queue: { file: string; root: string }[] = [];
+  const packages = new Set<string>();
+
+  // A file or directory load resolved like Node's CommonJS resolver; false when it cannot be followed.
+  const add = (candidate: string, root: string): boolean | undefined => {
+    use(candidate);
+    let info;
+    try {
+      info = lstatSync(candidate, { throwIfNoEntry: false });
+    } catch {
+      return false;
+    }
+    if (!info) return;
+    if (info.isSymbolicLink() || realpathSync(candidate) !== candidate) return false;
+    if (!info.isFile()) return;
+    if (!seen.has(candidate)) {
+      seen.add(candidate);
+      queue.push({ file: candidate, root });
+    }
+    return true;
+  };
+  const load = (base: string, request: string, root: string, depth = 0): boolean => {
     const target = resolve(base, request);
-    if (!inside(target)) return false;
-    for (const extension of extensions) {
-      const candidate = target + extension;
-      use(candidate);
-      let info;
-      try {
-        info = lstatSync(candidate, { throwIfNoEntry: false });
-      } catch {
-        continue;
-      }
-      if (!info?.isFile() && !info?.isSymbolicLink()) continue;
-      if (info.isSymbolicLink() || realpathSync(candidate) !== candidate) return false;
-      if (!seen.has(candidate)) {
-        seen.add(candidate);
-        queue.push(candidate);
-      }
-      return true;
+    if (!target.startsWith(root + sep) || depth > 4) return false;
+    for (const extension of ['', '.js', '.json', '.node', '.cjs', '.mjs']) {
+      const found = add(target + extension, root);
+      if (found !== undefined) return found;
+    }
+    // A directory: its own package.json main, then index.
+    const nested = join(target, 'package.json');
+    use(nested);
+    if (statSync(nested, { throwIfNoEntry: false })) {
+      const pkg = manifest(target);
+      if (!pkg) return false;
+      if (typeof pkg.main === 'string' && pkg.main) return load(target, pkg.main, root, depth + 1);
+      if (pkg.main !== undefined) return false;
+    }
+    for (const index of ['index.js', 'index.json', 'index.node', 'index.cjs', 'index.mjs']) {
+      const found = add(join(target, index), root);
+      if (found !== undefined) return found;
     }
     return false;
   };
-  if (!entries.every(entry => load(directory, entry))) return false;
-  const dependencies = new Set<string>();
+  const enter = (directory: string, sub: string) => {
+    const key = JSON.stringify([directory, sub]);
+    if (packages.has(key)) return true;
+    packages.add(key);
+    use(join(directory, 'package.json'));
+    const pkg = manifest(directory);
+    const entries = pkg && entryFiles(pkg, sub);
+    return !!entries?.length && entries.every(entry => load(directory, entry, directory));
+  };
+
+  if (!enter(start, subpath)) return false;
   while (queue.length) {
-    const file = queue.shift()!;
+    const { file, root } = queue.shift()!;
     if (!/\.(?:[cm]?js|json)$/.test(file)) return false;
     const size = statSync(file).size;
     if (--budget.files < 0 || (budget.bytes -= size) < 0) return false;
     if (file.endsWith('.json')) continue;
     const text = readFileSync(file, 'utf8');
-    if (hooks.test(text) || dynamicLoad.test(text)) return false;
+    if (hooks.test(text) || opaque(text)) return false;
     for (const match of text.matchAll(specifiers)) {
       const request = match[1];
       if (request.startsWith('.') || request.startsWith('/')) {
-        if (!load(dirname(file), request)) return false;
+        if (!load(dirname(file), request, root)) return false;
         continue;
       }
       if (request.startsWith('node:')) continue;
@@ -186,35 +269,11 @@ function scan(directory: string, name: string, subpath: string, use: (path: stri
         if (builtins.has(request.split('/')[0])) continue;
         return false;
       }
-      if (!framework.has(dependency)) dependencies.add(dependency);
+      if (framework.has(dependency)) continue;
+      // Another package's code runs too: scan it under the same rules.
+      const location = installedPackage(dirname(file), dependency, use);
+      if (!location || !enter(location, '.' + request.slice(dependency.length))) return false;
     }
-  }
-  // Another package can re-export a module that binds layers. A Nest-aware one, or one whose
-  // declared dependencies reach a Nest-aware package, is not followed: the module is not inert.
-  for (const dependency of [...dependencies].sort()) {
-    if (dependency === name) return false;
-    const location = installedPackage(directory, dependency);
-    if (!location) return false;
-    if (reachesNest(location, use)) return false;
   }
   return true;
-}
-
-function reachesNest(start: string, use: (path: string) => void) {
-  const seen = new Set<string>([start]);
-  const queue = [start];
-  while (queue.length) {
-    const directory = queue.shift()!;
-    use(join(directory, 'package.json'));
-    const pkg = manifest(directory);
-    if (!pkg || nestAware(pkg)) return true;
-    for (const name of dependencyNames(pkg)) {
-      const location = installedPackage(directory, name);
-      if (!location || seen.has(location)) continue;
-      if (seen.size >= packageLimit) return true;
-      seen.add(location);
-      queue.push(location);
-    }
-  }
-  return false;
 }

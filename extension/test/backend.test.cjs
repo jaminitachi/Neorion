@@ -255,6 +255,49 @@ test('Nest modules from installed packages are inert only when their JavaScript 
   assert.doesNotMatch(edited, /^# complete:/m);
 });
 
+test('Nest package scans follow every file Node can load, including dependencies', t => {
+  const { cwd, edit, query } = packagesProject(t);
+  const target = 'GET /items/read';
+  const original = fs.readFileSync(path.join(cwd, 'main.ts'), 'utf8');
+  const withPackage = (name, specifier) => edit('main.ts', () => `import { ${name} } from '${specifier}';\n` +
+    original.replace(/imports: \[InertModule, [^\n]*\] \}\)\nclass Inert/,
+      `imports: [InertModule, InertModule.register({ imports: [Feature] }), TypedModule, ${name}] })\nclass Inert`));
+  const partial = label => {
+    const output = query(target);
+    assert.match(output, /^# partial: module import unresolved \(main\.ts:\d+\)$/m, label);
+    assert.doesNotMatch(output, /^# complete:/m, label);
+  };
+  for (const [name, specifier] of [
+    // A dependency registering APP_GUARD whose manifest declares Nest only as a devDependency,
+    // and a hoisted dependency the re-exporting package does not declare at all.
+    ['DevWrapModule', 'dev-wrap'], ['BareWrapModule', 'bare-wrap'],
+    // Loads the scan cannot follow: an aliased require and createRequire.
+    ['AliasModule', 'alias-mod'], ['CreateModule', 'create-mod'],
+    // require("./lib") loads lib/real.js through lib/package.json main, not lib/index.js.
+    ['DirModule', 'dir-mod'],
+    // Computed access to @nestjs/core, and a configure(consumer) with a computed forRoutes.
+    ['ComputedModule', 'computed-mod'], ['ConsumerModule', 'consumer-mod'],
+  ]) {
+    withPackage(name, specifier);
+    partial(name);
+  }
+  // A dependency and a directory main that are scanned and inert keep the answer complete.
+  withPackage('DeepModule', 'deep-mod');
+  assert.match(query(target), /^# complete:/m);
+  // Retargeting a package link from an inert copy to a hooked one refreshes the cached answer.
+  const modules = path.join(cwd, 'node_modules');
+  fs.cpSync(path.join(modules, 'deep-mod'), path.join(modules, '.store/inert'), { recursive: true });
+  fs.cpSync(path.join(modules, 'deep-mod'), path.join(modules, '.store/hooked'), { recursive: true });
+  fs.appendFileSync(path.join(modules, '.store/hooked/lib/main.js'),
+    'require("@nestjs/common").Module({ providers: [{ provide: require("@nestjs/core").APP_GUARD, useValue: {} }] })(exports);\n');
+  fs.rmSync(path.join(modules, 'deep-mod'), { recursive: true });
+  fs.symlinkSync(path.join(modules, '.store/inert'), path.join(modules, 'deep-mod'));
+  assert.match(query(target), /^# complete:/m);
+  fs.unlinkSync(path.join(modules, 'deep-mod'));
+  fs.symlinkSync(path.join(modules, '.store/hooked'), path.join(modules, 'deep-mod'));
+  partial('retargeted link');
+});
+
 test('Nest package verdicts are cached per scanned file and independent of order', t => {
   const { outputFiles } = require('esbuild').buildSync({
     entryPoints: [path.join(__dirname, '../src/core/frameworks/backend/nest/NestPackages.ts')],
@@ -280,6 +323,26 @@ test('Nest package verdicts are cached per scanned file and independent of order
   assert.equal(inertPackage(cwd, 'typed-mod'), false);
   assert.equal(inertPackage(cwd, 'inert-mod'), true);
   assert.equal(inertPackage(cwd, 'exports-mod'), false);
+  // Loads that cannot be followed are unknown; literal-only code strings, prose and a `types`
+  // export condition (never loaded by Node) are not.
+  const verdict = (name, files, extra = {}) => {
+    const directory = path.join(modules, name);
+    fs.mkdirSync(directory, { recursive: true });
+    fs.writeFileSync(path.join(directory, 'package.json'), JSON.stringify({ name, version: '1.0.0', ...extra }));
+    for (const [file, text] of Object.entries(files)) fs.writeFileSync(path.join(directory, file), text);
+    return load().inertPackage(cwd, name);
+  };
+  for (const [name, text] of [
+    ['eval-expr', 'const code = "requ" + "ire"; module.exports = eval(code)("./x.js");'],
+    ['function-expr', 'module.exports = new Function("r", "return r(" + JSON.stringify("./x.js") + ")")(require);'],
+    ['function-alias', 'const F = Function; module.exports = F("return 1")();'],
+    ['module-computed', 'module.exports = module["req" + "uire"]("./x.js");'],
+    ['import-expr', 'module.exports = import("./x" + ".js");'],
+  ]) assert.equal(verdict(name, { 'index.js': text, 'x.js': 'exports.x = 1;' }), false, name);
+  assert.equal(verdict('literal-code', { 'index.js':
+    '// Routes that require authentication, or `require`-ing this file.\nconst root = Function("return this")();\nexports.root = root;' }), true);
+  assert.equal(verdict('typed-exports', { 'index.js': 'exports.x = 1;', 'index.d.ts': 'export declare const x: number;' },
+    { exports: { '.': { types: './index.d.ts', require: './index.js' } } }), true);
 });
 function wasmProject(t, name = 'fastapi-chain') {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'neorion-wasm-fixture-'));
@@ -415,6 +478,21 @@ test('FastAPI ignores ancestor lockfiles that do not belong to the project', t =
     fs.renameSync(lock, path.join(root, 'outside.lock'));
     fs.symlinkSync(path.join(root, 'outside.lock'), lock);
     rangeOnly(query('GET /api/me'));
+  }
+  {
+    // A covering lock with two fastapi records (forked resolutions): which one this project
+    // runs is not known, so the version is unknown, never the first record.
+    const { repo, query } = monorepoProject(t);
+    const lock = path.join(repo, 'uv.lock');
+    fs.appendFileSync(lock, '\n[[package]]\nname = "fastapi"\nversion = "0.115.14"\nsource = { registry = "https://pypi.org/simple" }\n');
+    const output = query('GET /api/me');
+    assert.doesNotMatch(output, /fastapi 0\.79\.1|fastapi 0\.115\.14/);
+    assert.doesNotMatch(output, /^# complete:/m);
+    // The same holds for a lock at the project root.
+    fs.renameSync(lock, path.join(repo, 'backend/uv.lock'));
+    const local = query('GET /api/me');
+    assert.doesNotMatch(local, /fastapi 0\.79\.1|fastapi 0\.115\.14/);
+    assert.doesNotMatch(local, /^# complete:/m);
   }
 });
 
