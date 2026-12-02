@@ -195,6 +195,13 @@ test('Nest setup helpers apply once per call, and an escaped application referen
   const listed = query('GET /items/:id');
   assert.match(listed, /# partial: application reference unresolved \(main.ts:\d+\)/);
   assert.doesNotMatch(listed, /# complete:/);
+  // A registration in a helper's default parameter value runs at the call and is not walked.
+  edit('main.ts', content => content.replace('const holder = [app];\n  await setupApp(holder[0]);', 'await setupApp(app);'));
+  edit('setup.ts', content => content.replace('setupApp(app: INestApplication)',
+    'setupApp(app: INestApplication, _registration = app.useGlobalGuards(new StartupGuard()))'));
+  const defaulted = query('GET /items/:id');
+  assert.match(defaulted, /# partial: setup helper parameter default unresolved \(setup.ts:\d+\)/);
+  assert.doesNotMatch(defaulted, /# complete:/);
 });
 
 test('Nest computed imports stay partial for environment defaults and unrecognized statements', t => {
@@ -463,6 +470,15 @@ export const httpAdapter = new HookedAdapter();
   edit('setup.ts', content => content.replace('app.use(helmet());', 'app.use(helmet());\n  app.enableCors();'));
   assert.match(query('GET /items/uuid/:uuid'), /# partial: Fastify CORS order relative to hooks unresolved \(main.ts:\d+\)/);
   edit('setup.ts', content => content.replace('\n  app.enableCors();', ''));
+  // @fastify/cors with hook: 'preHandler' runs after preValidation hooks, not with onRequest.
+  edit('main.ts', content => content.replace("  adapter.getInstance().addHook('preHandler', stamp);",
+    "  app.enableCors({ hook: 'preHandler' });\n  adapter.getInstance().addHook('preValidation', stamp);"));
+  const handler = query('GET /items/uuid/:uuid');
+  assert.match(handler, /^\d+ main.ts:\d+ middleware stamp \[app; fastify addHook "preValidation"; def adapter.ts:2\] \[cond\]\n\d+ main.ts:\d+ middleware cors\(\{ hook: 'preHandler' \}\) \[app; enableCors\]\n/m);
+  assert.match(handler, /# partial: Fastify CORS hook option \(main.ts:\d+\)/);
+  edit('main.ts', content => content.replace("app.enableCors({ hook: 'preHandler' });", 'app.enableCors({ hook: process.env.HOOK });'));
+  assert.match(query('GET /items/uuid/:uuid'), /# partial: Fastify CORS hook unresolved \(main.ts:\d+\)/);
+  edit('main.ts', content => content.replace("  app.enableCors({ hook: process.env.HOOK });\n", ''));
   // A subclass without a constructor passes its arguments to FastifyAdapter unchanged.
   fs.writeFileSync(path.join(cwd, 'adapter.ts'), `import { FastifyAdapter } from '@nestjs/platform-fastify';
 export function stamp(request: unknown, reply: unknown, done: () => void) { done(); }

@@ -44,7 +44,7 @@ function applicationEntryPoints(root: string): string[][] {
 // Fastify request hooks around Nest middleware: `early` onRequest hooks added before
 // NestFactory.create, `post` onRequest hooks (and CORS) registered after it, `late` the
 // preParsing/preValidation/preHandler hooks.
-type Hooks = { early: number[]; post: number[]; late: number[]; postSites: Node[] };
+type Hooks = { early: number[]; post: number[]; late: number[]; lateStages: number[]; postSites: Node[] };
 
 // Fastify options that only tune the server and register no request hooks
 // (FastifyAdapter spreads them into fastify(), platform-fastify adapters/fastify-adapter.js:89-96).
@@ -184,7 +184,30 @@ function fastifyHooks(adapter: import('ts-morph').NewExpression, fastify: { subc
       hooks.postSites.push(call);
     } else hooks.early.push(id);
   }
-  hooks.late.push(...late.sort((a, b) => a.stage - b.stage).map(({ id }) => id));
+  late.sort((a, b) => a.stage - b.stage);
+  hooks.late.push(...late.map(({ id }) => id));
+  hooks.lateStages.push(...late.map(({ stage }) => stage));
+}
+
+// The Fastify hook @fastify/cors registers on: onRequest unless the options name another
+// (`hook: 'preHandler'`, fastify-cors index.js). Returns -1 for onRequest, the lateHooks index for
+// a modelled later hook, or undefined when the options or hook name are not statically known.
+function corsHook(options: Node | undefined, model: NestModel, site: Node): number | undefined {
+  if (!options) return -1;
+  const resolved = value(options);
+  if (resolved?.getKind() === SyntaxKind.TrueKeyword) return -1;
+  if (!Node.isObjectLiteralExpression(resolved) || opaqueObject(resolved)) {
+    model.issue('Fastify CORS hook unresolved', site);
+    return;
+  }
+  const hook = prop(resolved, 'hook');
+  if (!hook) return -1;
+  const name = literal(hook);
+  // A hook name moves CORS out of the onRequest group; its order is reported but kept partial.
+  model.issue('Fastify CORS hook option', hook);
+  if (name === 'onRequest') return -1;
+  if (name && lateHooks.includes(name)) return lateHooks.indexOf(name);
+  model.issue('Fastify CORS hook unresolved', hook);
 }
 
 // Calls placed after a return or throw of `frame` (other than its final statement) run only on some paths.
@@ -204,9 +227,9 @@ export function nestApplication(projectRoot: string, files: SourceFile[], model:
   const globals: Record<Enhancer, number[]> = { guard: [], interceptor: [], pipe: [] };
   const excludes: Node[] = [];
   const mounted: { path?: string; ids: number[] }[] = [];
-  const hooks: Hooks = { early: [], post: [], late: [], postSites: [] };
+  const hooks: Hooks = { early: [], post: [], late: [], lateStages: [], postSites: [] };
   // CORS on Fastify is an onRequest hook added after middie (see lateHooks above).
-  const fastifyCors: { id: number; call: Node; direct: boolean }[] = [];
+  const fastifyCors: { id: number; call: Node; direct: boolean; stage?: number }[] = [];
   let prefix = '';
   let prefixSite: Node | undefined;
   let versioning: Node | undefined;
@@ -353,6 +376,9 @@ export function nestApplication(projectRoot: string, files: SourceFile[], model:
           model.issue('application passed to unresolved call', call);
           continue;
         }
+        // Default parameter values run when the helper is called and are not walked.
+        const defaults = helper.getParameters().find(param => param.getDescendantsOfKind(SyntaxKind.CallExpression).length);
+        if (defaults) model.issue('setup helper parameter default unresolved', defaults);
         // Registrations inside a conditionally invoked helper are reported as conditional at their sites.
         const cond = outer || conditional(call, boundary);
         // Registrations after an early return or throw in the helper run only on some paths.
@@ -405,7 +431,7 @@ export function nestApplication(projectRoot: string, files: SourceFile[], model:
         const cors = model.add({ ...model.site(call), scope: 'app', kind: 'middleware', name: 'cors',
           call: args.length ? `(${args.map(arg => arg.getText()).join(', ')})` : undefined, via: ['enableCors'],
           flags: cond ? ['cond'] : undefined });
-        if (fastify) fastifyCors.push({ id: cors, call, direct: boundary === body && !outer });
+        if (fastify) fastifyCors.push({ id: cors, call, direct: boundary === body && !outer, stage: corsHook(args[0], model, call) });
         else mounted.push({ ids: [cors] });
       } else if (name === 'use') {
         const mount = literal(args[0]);
@@ -434,14 +460,26 @@ export function nestApplication(projectRoot: string, files: SourceFile[], model:
   if (fastify) {
     // enableCors and post-create hooks interleave in call order, which may span setup helpers.
     // Call order is source order only when every call is a statement of the bootstrap body itself.
-    const post = [...hooks.post.map((id, index) => ({ id, call: hooks.postSites[index], direct: true })), ...fastifyCors];
-    if (fastifyCors.length && hooks.post.length) {
+    // CORS on a later hook joins that stage after the hooks registered before NestFactory.create.
+    // An unresolved hook name stays with onRequest, reported partial by corsHook.
+    const optionStage = corsOption !== undefined ? corsHook(value(optionCors), model, optionCors!) : -1;
+    for (const { id, stage } of [...fastifyCors, ...corsOption !== undefined ? [{ id: corsOption, stage: optionStage }] : []]) {
+      if (stage === undefined || stage < 0) continue;
+      const index = hooks.lateStages.findIndex(entry => entry > stage);
+      const at = index === -1 ? hooks.late.length : index;
+      hooks.late.splice(at, 0, id);
+      hooks.lateStages.splice(at, 0, stage);
+    }
+    const onRequest = fastifyCors.filter(({ stage }) => stage === undefined || stage < 0);
+    const post = [...hooks.post.map((id, index) => ({ id, call: hooks.postSites[index], direct: true })), ...onRequest];
+    if (onRequest.length && hooks.post.length) {
       const frame = (node: Node) => node.getFirstAncestor(parent => Node.isFunctionLikeDeclaration(parent));
       if (post.every(({ call, direct }) => direct && call.getSourceFile() === factory.getSourceFile() &&
           frame(call) === frame(factory))) post.sort((a, b) => a.call.getStart() - b.call.getStart());
       else model.issue('Fastify CORS order relative to hooks unresolved', factory);
     }
-    hooks.post.splice(0, hooks.post.length, ...post.map(({ id }) => id), ...corsOption !== undefined ? [corsOption] : []);
+    hooks.post.splice(0, hooks.post.length, ...post.map(({ id }) => id),
+      ...corsOption !== undefined && !(optionStage !== undefined && optionStage >= 0) ? [corsOption] : []);
   } else if (corsOption !== undefined) mounted.push({ ids: [corsOption] });
   return { root, globals, mounted, hooks, excludes, prefix, prefixSite, versioning, defaultVersion, versionPrefix, uriVersioning };
 }
