@@ -315,6 +315,41 @@ test('Nest package scans follow every file Node can load, including dependencies
   assert.doesNotMatch(evaluated, /^# complete:/m, 'eval require');
 });
 
+test('Nest workspace packages shipping TypeScript source are not inert', t => {
+  // Review round 4: node_modules/@acme/auth links to a workspace package whose main is
+  // src/index.ts; forRoot() in src/auth.module.ts registers APP_GUARD.
+  const { cwd, edit, query } = packagesProject(t);
+  const target = 'GET /items/read';
+  const auth = path.join(cwd, 'workspace/auth');
+  fs.mkdirSync(path.join(auth, 'src'), { recursive: true });
+  fs.writeFileSync(path.join(auth, 'src/index.ts'), "export * from './auth.module';\n");
+  fs.writeFileSync(path.join(auth, 'src/auth.module.ts'), "import { DynamicModule, Module } from '@nestjs/common';\n" +
+    "import { APP_GUARD } from '@nestjs/core';\nclass AuthGuard { canActivate() { return true; } }\n" +
+    '@Module({})\nexport class AuthModule {\n  static forRoot(): DynamicModule {\n' +
+    '    return { module: AuthModule, providers: [{ provide: APP_GUARD, useClass: AuthGuard }] };\n  }\n}\n');
+  fs.mkdirSync(path.join(cwd, 'node_modules/@acme'), { recursive: true });
+  fs.symlinkSync(auth, path.join(cwd, 'node_modules/@acme/auth'));
+  const original = fs.readFileSync(path.join(cwd, 'main.ts'), 'utf8');
+  edit('main.ts', () => "import { AuthModule } from '@acme/auth';\n" +
+    original.replace(/imports: \[InertModule, [^\n]*\] \}\)\nclass Inert/,
+      'imports: [InertModule, InertModule.register({ imports: [Feature] }), TypedModule, AuthModule.forRoot()] })\nclass Inert'));
+  for (const [label, manifest] of [
+    ['main src/index.ts', { name: '@acme/auth', version: '0.0.0', main: './src/index.ts', peerDependencies: { '@nestjs/common': '*' } }],
+    ['main ts, types d.ts', { name: '@acme/auth', version: '0.0.0', main: 'src/index.ts', types: 'dist/index.d.ts', peerDependencies: { '@nestjs/common': '*' } }],
+  ]) {
+    fs.writeFileSync(path.join(auth, 'package.json'), JSON.stringify(manifest));
+    if (manifest.types) {
+      fs.mkdirSync(path.join(auth, 'dist'), { recursive: true });
+      fs.writeFileSync(path.join(auth, 'dist/index.d.ts'), "export * from './auth.module';\n");
+      fs.writeFileSync(path.join(auth, 'dist/auth.module.d.ts'), "import { DynamicModule } from '@nestjs/common';\n" +
+        'export declare class AuthModule {\n  static forRoot(): DynamicModule;\n}\n');
+    }
+    const output = query(target);
+    assert.match(output, /^# partial: module (?:import|metadata) unresolved \(main\.ts:\d+\)$/m, label);
+    assert.doesNotMatch(output, /^# complete:/m, label);
+  }
+});
+
 test('Nest package verdicts are cached per scanned file and independent of order', t => {
   const { outputFiles } = require('esbuild').buildSync({
     entryPoints: [path.join(__dirname, '../src/core/frameworks/backend/nest/NestPackages.ts')],
@@ -340,6 +375,7 @@ test('Nest package verdicts are cached per scanned file and independent of order
   assert.equal(inertPackage(cwd, 'typed-mod'), false);
   assert.equal(inertPackage(cwd, 'inert-mod'), true);
   assert.equal(inertPackage(cwd, 'exports-mod'), false);
+  const guardText = 'import { APP_GUARD } from "@nestjs/core";\nexport const providers = [{ provide: APP_GUARD, useValue: {} }];\n';
   // Loads that cannot be followed are unknown; literal-only code strings, prose and a `types`
   // export condition (never loaded by Node) are not.
   const verdict = (name, files, extra = {}) => {
@@ -363,6 +399,10 @@ test('Nest package verdicts are cached per scanned file and independent of order
     '// Routes that require authentication, or `require`-ing this file.\nconst root = Function("return this")();\nexports.root = root;' }), true);
   assert.equal(verdict('typed-exports', { 'index.js': 'exports.x = 1;', 'index.d.ts': 'export declare const x: number;' },
     { exports: { '.': { types: './index.d.ts', require: './index.js' } } }), true);
+  // Review round 4: a TypeScript entry (even without a hook) and a relative file nothing answers.
+  assert.equal(verdict('r4-ts-main', { 'src/index.ts': 'export const x = 1;\n' }, { main: './src/index.ts' }), false);
+  assert.equal(verdict('r4-ts-hook', { 'index.js': 'exports.x = 1;', 'src/guard.ts': guardText }), false);
+  assert.equal(verdict('r4-unresolved', { 'index.js': 'exports.x = require("./auth.module");' }), false);
 
   // Review round 3: each of these loaded an APP_GUARD provider in Node while the CLI said complete.
   const guard = 'const { APP_GUARD } = require("@nestjs/core");\n' +

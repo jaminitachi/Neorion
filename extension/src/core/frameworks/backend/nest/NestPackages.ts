@@ -7,21 +7,27 @@ import { ts } from 'ts-morph';
 // coarse so that it does not depend on modelling Node's loader:
 //  1. Node's own resolver (createRequire(<importing file>).resolve) picks the package directory,
 //     plus the first existing node_modules/<name> directory (the ESM resolver's pick).
-//  2. EVERY .js/.cjs/.mjs file under that directory (nested node_modules excluded) is read as plain
-//     text, comments included. A hook pattern or an opaque-loader marker anywhere => not inert.
+//  2. EVERY .js/.cjs/.mjs file, and every TypeScript source file (.ts/.tsx/.mts/.cts, not
+//     declarations), under that directory (nested node_modules excluded) is read as plain text,
+//     comments included. A hook pattern or an opaque-loader marker anywhere => not inert.
 //  3. Every string literal in those files that Node could load (bare, #imports, relative,
 //     absolute) is resolved the same way; the packages and files it reaches are scanned under the
 //     same rules (@nestjs/common and @nestjs/core are the framework and are not followed).
 //  4. Verdicts are re-validated against the stamp of every file, directory and lookup location read.
-// Anything that cannot be resolved or exceeds the limits is not inert.
+// Anything that cannot be resolved or exceeds the limits is not inert, and so is a package whose
+// entry or any loaded file is not .js/.cjs/.mjs/.json (TypeScript source run through a loader or a
+// bundler, whose resolution the scan does not model), or that names a relative file nothing answers.
 
 // Source text that can bind an HTTP layer or reshape routes: global enhancer providers (APP_*
 // tokens, or a fragment of one), middleware consumers and NestModule.configure, useGlobal*/
-// addGlobal* calls, the application config / HTTP adapter, RouterModule and global prefix/versioning.
+// addGlobal* calls, the application config / HTTP adapter, RouterModule and global prefix/versioning,
+// and enhancer metadata keys.
 const hooks = new RegExp([
   /\bAPP_[A-Z_]*/, /\bMiddlewareConsumer\b/, /\bconfigure\s*(?:\([^()]*\)\s*\{|[:=])/, /\bforRoutes\b/,
   /\buseGlobal\w+/, /\baddGlobal\w+/, /\bApplicationConfig\b/, /\bHttpAdapterHost\b/, /\bgetInstance\s*\(/,
   /\bRouterModule\b/, /\bsetGlobalPrefix\b/, /\benableVersioning\b/,
+  // Enhancer metadata written directly (Reflect.defineMetadata(GUARDS_METADATA, ...)), by name or value.
+  /\b(?:GUARDS|INTERCEPTORS|PIPES|EXCEPTION_FILTERS)_METADATA\b/, /__(?:guards|interceptors|pipes|exceptionFilters)__/,
 ].map(pattern => pattern.source).join('|'));
 
 // Loads or code the scan cannot follow, matched anywhere in the text (strings and comments too):
@@ -49,6 +55,9 @@ const literalRequire = /^\s*\(\s*["'][^"'\\]*["']\s*\)|^\s*\.\s*resolve\b|^\s*\.
 const framework = new Set(['@nestjs/common', '@nestjs/core']);
 const builtins = new Set(builtinModules);
 const scripts = /\.(?:js|cjs|mjs)$/;
+// Workspace packages often ship TypeScript source; it is scanned like JavaScript.
+const sources = /(?<!\.d)\.(?:ts|tsx|mts|cts)$/;
+const loadable = /\.(?:js|cjs|mjs|json)$/;
 const fileLimit = 12000;
 const byteLimit = 64 * 1024 * 1024;
 const entryLimit = 60000;
@@ -142,7 +151,8 @@ function opaque(text: string) {
 // parser cannot read cleanly counts as using it.
 function wrapperArguments(file: string, text: string) {
   if (!/\barguments\b/.test(text)) return false;
-  const source = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, false, ts.ScriptKind.JS);
+  const kind = /\.tsx$/.test(file) ? ts.ScriptKind.TSX : sources.test(file) ? ts.ScriptKind.TS : ts.ScriptKind.JS;
+  const source = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, false, kind);
   if ((source as unknown as { parseDiagnostics?: unknown[] }).parseDiagnostics?.length) return true;
   const stack: [ts.Node, boolean][] = [[source, false]];
   while (stack.length) {
@@ -265,7 +275,7 @@ function walk(root: string): Walk {
       if (entry.isDirectory()) {
         // Nested packages are reached through their specifiers.
         if (entry.name !== 'node_modules') stack.push(path);
-      } else if (entry.isFile() && scripts.test(entry.name)) result.scripts.push(path);
+      } else if (entry.isFile() && (scripts.test(entry.name) || sources.test(entry.name))) result.scripts.push(path);
     }
   }
   result.scripts.sort();
@@ -344,6 +354,9 @@ function locate(fromDirectory: string, specifier: string, use: (path: string) =>
   if (!resolved) {
     // A relative/absolute path or #import nothing answers is never loaded; package.json import
     // targets under other conditions are resolved from the package root separately.
+    // A relative file nothing answers may be one a TypeScript loader or bundler finds
+    // (`./auth.module` for auth.module.ts): unknown.
+    if (/^\.{1,2}\//.test(specifier)) return 'unknown';
     if (failure?.code === 'MODULE_NOT_FOUND' || failure?.code === 'ERR_PACKAGE_IMPORT_NOT_DEFINED') {
       if (!specifier.startsWith('#')) use(dirname(resolve(fromDirectory, specifier)));
       return 'skip';
@@ -395,7 +408,7 @@ function closure(start: Target, use: (path: string) => void): boolean {
     for (const next of target.roots) if (!enterRoot(next)) return false;
     // A file loaded outside the scripts walked (another extension, a nested node_modules path).
     if (target.file && !framework.has(frameworkName(target.roots[0]))) {
-      if (target.file.endsWith('.node')) return false;
+      if (!loadable.test(target.file)) return false;
       if (!target.file.endsWith('.json')) enterFile(target.file, owner(target.file) ?? target.roots[0]);
     }
     return true;
@@ -403,7 +416,7 @@ function closure(start: Target, use: (path: string) => void): boolean {
 
   for (const root of start.roots) if (!enterRoot(root)) return false;
   if (start.file && !start.file.endsWith('.json')) {
-    if (start.file.endsWith('.node')) return false;
+    if (!loadable.test(start.file)) return false;
     enterFile(start.file, start.roots[0]);
   }
   while (queue.length) {
