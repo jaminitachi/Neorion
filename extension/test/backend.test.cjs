@@ -593,6 +593,10 @@ test('FastAPI keeps a helper called in a return expression or a call argument pa
   const inert = query('GET /health');
   assert.match(inert, /^# complete:/m, inert);
   assert.match(inert, /middleware GZipMiddleware/, inert);
+  // A helper run as a factory that returns a registration on a module-level app.
+  edit('main.py', () => imports + 'app = FastAPI()\n\ndef setup():\n    return app.add_middleware(GZipMiddleware)\n\n' +
+    'result = setup()\n\n@app.get("/health")\ndef health():\n    return {"ok": True}\n');
+  partial(query('GET /health'), 8);
 });
 
 test('FastAPI resolves a middleware list factory only for a list built in the factory', t => {

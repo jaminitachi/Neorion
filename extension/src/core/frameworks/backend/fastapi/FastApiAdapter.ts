@@ -384,15 +384,17 @@ class Registration {
   // and registers nothing; another call that registers (e.g. on a module-level app) adds a global partial.
   private nested(scope: Scope, expression: PyNode, served = new Set<number>()) {
     for (const node of executed(expression)) {
-      if (node.type !== 'call' || served.has(node.id)) continue;
+      if (node.type !== 'call') continue;
       const call = ref(scope, node);
       const fn = callee(node);
       const object = field(fn, 'object');
+      // A method call on a router registers on it even when it is the returned value, e.g. `return app.add_middleware(...)`.
       const receiver = object && this.router(ref(scope, object));
       if (receiver) {
         this.issue(receiver.issues, 'router passed to an unresolved call', call);
         continue;
       }
+      if (served.has(node.id)) continue;
       const routers = this.passedRouters(scope, node);
       if (routers.length) {
         if (!this.inert(scope, node, new Set(), new Set())) {
