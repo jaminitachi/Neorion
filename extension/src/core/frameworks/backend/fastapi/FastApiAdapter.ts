@@ -254,9 +254,18 @@ class Registration {
     const key = identity(target);
     const local = bindFunction(this.modules, target, binding);
     const body = field(target.node, 'body');
-    if (!local || !body) return false;
+    if (!body) return false;
+    if (!local) {
+      // *args/**kwargs cannot be bound. A helper that may still reach a router (e.g. a module-level app) is partial.
+      const unbound = bindFunction(this.modules, target, binding, true);
+      const cut = { hit: false };
+      if (unbound && (this.registers(unbound, body, new Set(), cut, new Set([key])) || cut.hit)) {
+        this.cutoff('FastAPI registration helper arguments unresolved', binding);
+      }
+      return false;
+    }
     const cut = { hit: false };
-    const registers = targets.length > 0 || this.registers(local, body, new Set([key]), cut);
+    const registers = targets.length > 0 || this.registers(local, body, new Set(), cut, new Set([key]));
     if (this.activeHelpers.has(key) || this.activeFactories.has(key) || this.activeHelpers.size >= 8) {
       // Callers report routers passed as arguments. A helper reaching a module-level app is reported here.
       if (!targets.length && (registers || cut.hit)) this.cutoff('FastAPI registration helper depth exceeded', binding);
@@ -277,23 +286,29 @@ class Registration {
   }
 
   // Whether a helper body calls a method on a known router, directly or through other local helpers it calls.
-  // Searches at most 64 functions. Sets cut.hit when the search stops at that limit without an answer.
-  private registers(scope: Scope, body: PyNode, seen: Set<string>, cut: { hit: boolean }): boolean {
+  // Each call site binds its own arguments, so a helper called twice is searched once per call; a helper already on
+  // the search path (recursion) is not searched again. Searches at most 64 calls. Sets cut.hit when the search stops
+  // at that limit without an answer.
+  private registers(scope: Scope, body: PyNode, seen: Set<string>, cut: { hit: boolean }, path: Set<string>): boolean {
     return [...executed(body)].some(node => {
       if (node.type !== 'call') return false;
       const fn = callee(node);
       const object = field(fn, 'object');
       if (object && this.router(ref(scope, object))) return true;
       const target = this.value(fn && ref(scope, fn));
-      if (target?.node.type !== 'function_definition' || seen.has(identity(target))) return false;
+      if (target?.node.type !== 'function_definition' || path.has(identity(target))) return false;
+      const call = ref(scope, node);
+      const visit = `${identity(target)}@${identity(call)}`;
+      if (seen.has(visit)) return false;
       if (seen.size >= 64) {
         cut.hit = true;
         return false;
       }
-      seen.add(identity(target));
-      const local = bindFunction(this.modules, target, ref(scope, node));
+      seen.add(visit);
+      // Arguments that cannot be bound (*args/**kwargs) leave every parameter unknown.
+      const local = bindFunction(this.modules, target, call) ?? bindFunction(this.modules, target, call, true);
       const inner = field(target.node, 'body');
-      return !!local && !!inner && this.registers(local, inner, seen, cut);
+      return !!local && !!inner && this.registers(local, inner, seen, cut, new Set(path).add(identity(target)));
     });
   }
 

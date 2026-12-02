@@ -712,3 +712,50 @@ test('FastAPI keeps a partial where registration helper traversal stops', t => {
   assert.match(cut, /# partial: FastAPI registration helper depth exceeded/, cut);
   assert.doesNotMatch(cut, /^# complete:/m, cut);
 });
+
+test('Gin keeps routes after a serve-and-return conditional, and leaves escaped strings undecided', t => {
+  const { cwd, query } = wasmProject(t, 'gin-cond');
+  const write = body => {
+    for (const file of fs.readdirSync(cwd).filter(file => file.endsWith('.go'))) fs.rmSync(path.join(cwd, file));
+    fs.writeFileSync(path.join(cwd, 'main.go'), 'package main\nimport ("os"; "github.com/gin-gonic/gin")\nvar _ = os.Getenv\n' +
+      'func Auth(c *gin.Context) { c.Next() }\nfunc Endpoint(c *gin.Context) {}\n' + body);
+    return query('GET /x');
+  };
+  // main serves the engine and returns before adding later layers and routes.
+  const served = write('func main() { r := gin.New(); if os.Getenv("HEALTH_ONLY") != "" { r.Run(); return }\n' +
+    'r.Use(Auth); r.GET("/x", Endpoint); r.Run() }\n');
+  assert.match(served, /^1 main.go:\d+ engine-middleware Auth /m, served);
+  assert.match(served, /^handler main.go:\d+ Endpoint .*\[cond\]$/m, served);
+  assert.doesNotMatch(served, /^# complete:/m, served);
+  // The same in a helper that creates and serves the engine.
+  const helper = write('func start() { r := gin.New(); if os.Getenv("HEALTH_ONLY") != "" { r.Run(); return }\n' +
+    'r.Use(Auth); r.GET("/x", Endpoint); r.Run() }\nfunc main() { start() }\n');
+  assert.match(helper, /^handler main.go:\d+ Endpoint .*\[cond\]$/m, helper);
+  assert.doesNotMatch(helper, /^# complete:/m, helper);
+  // A return in main before anything is served still ends the program.
+  const exits = write('func main() { r := gin.New(); if os.Getenv("X") != "" { return }\n' +
+    'r.Use(Auth); r.GET("/x", Endpoint); r.Run() }\n');
+  assert.match(exits, /^1 main.go:\d+ engine-middleware Auth \[app; r.Use; def main.go:\d+\]$/m, exits);
+  assert.match(exits, /^# complete:/m, exits);
+  // Byte escapes are not folded: "caf\xc3\xa9" equals "café" in Go.
+  const escaped = write('func main() { r := gin.New(); if "café" == "caf\\xc3\\xa9" { r.Use(Auth) }; r.GET("/x", Endpoint); r.Run() }\n');
+  assert.match(escaped, /^1 main.go:\d+ engine-middleware Auth .*\[cond\]$/m, escaped);
+  assert.doesNotMatch(escaped, /^# complete:/m, escaped);
+});
+
+test('FastAPI searches a helper once per call binding and keeps splat-called global helpers partial', t => {
+  const { cwd, query } = wasmProject(t, 'fastapi-review/helpers-global');
+  const header = 'from fastapi import FastAPI\nfrom starlette.middleware.gzip import GZipMiddleware\n\napp = FastAPI()\n\n' +
+    '@app.get("/x")\ndef x():\n    return {}\n\n';
+  const write = source => fs.writeFileSync(path.join(cwd, 'main.py'), header + source);
+  // The first call binds a non-router; the second binds the app.
+  write('registry = {}\n\ndef install(target):\n    target.add_middleware(GZipMiddleware)\n\n' +
+    'def configure():\n    install(registry)\n    install(app)\n\nconfigure()\n');
+  const twice = query('GET /x');
+  assert.match(twice, /^1 main.py:\d+ middleware GZipMiddleware /m, twice);
+  // A helper called with **options can still register on the module-level app.
+  write('options = {}\n\ndef configure(**kwargs):\n    app.add_middleware(GZipMiddleware)\n\nconfigure(**options)\n');
+  const splat = query('GET /x');
+  assert.match(splat, /# partial: FastAPI registration helper arguments unresolved \(main.py:\d+\)/, splat);
+  assert.doesNotMatch(splat, /^# complete:/m, splat);
+});

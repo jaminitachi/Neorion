@@ -7,7 +7,9 @@ import { declarationName, type Declaration, type GoFile, type GoPackages } from 
 
 // A guard marks code that may not run: a branch body, or the rest of an invocation after a possible early return.
 // A return guard records the engines its early return may hand back to callers (returned or stored where tracked).
-type Guard = { id: number; kind: 'branch' | 'return'; call: number; leaks?: Set<Origin> };
+// A return guard created after any call that may serve an engine never exempts later registrations: the served engine
+// already lacks them on that path.
+type Guard = { id: number; kind: 'branch' | 'return'; call: number; leaks?: Set<Origin>; served?: boolean };
 // Guards active where an engine was created, and the invocations enclosing it. They cannot separate its routes.
 type Origin = { guards: Set<number>; calls: Set<number> };
 type RawLayer = { layer: BackendLayer; guards: Guard[] };
@@ -48,6 +50,7 @@ const isGroup = (value: Value): value is Group => typeof value === 'object' && v
 const goOperator = (node: Node) => field(node, 'operator')?.text ?? node.text[0];
 const copyGroup = (group: Group): Group => ({ ...group, layers: [...group.layers], issues: [...group.issues], byValue: true });
 const text = (node: Node) => node.text.replace(/\s*\r?\n[ \t]*/g, ' ');
+const literal = (node: Node) => node.type === 'interpreted_string_literal' && node.text.includes('\\') ? undefined : goString(node.text);
 const callName = (value: Value) => typeof value === 'object' && value.kind === 'reference' ? value.name : undefined;
 
 function joinGin(base: string, relative: string) {
@@ -73,6 +76,8 @@ export class GroupFlow {
   private methodsByName?: Map<string, Declaration[]>;
   // Returning early from main ends the program, so it never separates a served route from its layers.
   private readonly entryCalls = new Set<number>();
+  // Set once any call named like a server start (Run*, Serve*, ListenAndServe*) has been evaluated.
+  private served = false;
 
   constructor(private readonly packages: GoPackages, private readonly index: BackendIndex) {}
 
@@ -129,7 +134,7 @@ export class GroupFlow {
   // An early return in main ends the program. One in the engine's creating call chain separates nothing only when the
   // engine stays unreachable to the caller on that path: otherwise the caller may serve it without the skipped layers.
   private relevant(guards: Guard[], group: Group) {
-    return guards.filter(guard => !group.origin.guards.has(guard.id) && !(guard.kind === 'return' &&
+    return guards.filter(guard => !group.origin.guards.has(guard.id) && !(guard.kind === 'return' && !guard.served &&
       (this.entryCalls.has(guard.call) || group.origin.calls.has(guard.call) && !guard.leaks?.has(group.origin))));
   }
 
@@ -328,6 +333,8 @@ export class GroupFlow {
 
   private call(node: Node, frame: Frame): Value {
     const callee = field(node, 'function')!;
+    const name = callee.type === 'selector_expression' ? field(callee, 'field')?.text : callee.text;
+    if (name && /^(?:Run|Serve|ListenAndServe)/.test(name)) this.served = true;
     const receiver = callee.type === 'selector_expression' ?
       this.dereference(this.evaluate(field(callee, 'operand')!, frame)) : undefined;
     const args = children(field(node, 'arguments')).map(arg => {
@@ -594,8 +601,9 @@ export class GroupFlow {
   }
 
   // A string literal, or a package constant whose single declaration is a string or boolean literal.
+  // Interpreted strings with escapes are not folded: byte escapes do not map to JavaScript code points.
   private constant(node: Node, frame: Frame): string | boolean | undefined {
-    if (node.type === 'interpreted_string_literal' || node.type === 'raw_string_literal') return goString(node.text);
+    if (node.type === 'interpreted_string_literal' || node.type === 'raw_string_literal') return literal(node);
     if (node.type === 'parenthesized_expression') {
       const inner = children(node)[0];
       return inner && this.constant(inner, frame);
@@ -614,7 +622,7 @@ export class GroupFlow {
     const binding = this.packages.globals.get(key);
     const value = binding?.node.type === 'const_spec' ? binding.value : undefined;
     if (!binding || !value) return;
-    if (value.type === 'interpreted_string_literal' || value.type === 'raw_string_literal') return goString(value.text);
+    if (value.type === 'interpreted_string_literal' || value.type === 'raw_string_literal') return literal(value);
     if ((value.type === 'true' || value.type === 'false') && !this.declaredIn(binding.file.pkg, value.type)) return value.type === 'true';
   }
 
@@ -685,7 +693,7 @@ export class GroupFlow {
       }
     }
     frame.conditional ||= mayReturn;
-    if (mayReturn) frame.guards = [...frame.guards, { ...this.guard('return', frame), leaks }];
+    if (mayReturn) frame.guards = [...frame.guards, { ...this.guard('return', frame), leaks, served: this.served }];
     for (const [group, changes] of alternatives) {
       this.mutable(group, frame);
       for (const change of changes) {
