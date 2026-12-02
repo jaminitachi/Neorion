@@ -31,6 +31,8 @@ type Mount = {
 type Router = {
   app: boolean; starlette: boolean; binding: Ref; prefix: string; dependencies: Dependency[];
   routes: Route[]; mounts: Mount[]; middleware: BackendLayer[]; issues: BackendIssue[]; notes: string[];
+  // FastAPI built-in docs routes, relative to the app (see docsPaths).
+  docs: string[];
 };
 
 function* pythonFiles(root: string, directory = ''): Generator<string> {
@@ -396,9 +398,39 @@ class Registration {
         this.issue(router.issues, 'constructor options spread unresolved', ref(binding.scope, arg));
       }
     }
+    if (router.app && !router.starlette) router.docs = this.docsPaths(binding);
     const routes = keyword(binding.node, 'routes');
     if (routes) this.constructorRoutes(router, ref(binding.scope, routes));
     if (keyword(binding.node, 'route_class')) this.issue(router.issues, 'custom route class unresolved', binding);
+  }
+
+  // FastAPI.__init__ calls setup() (fastapi 0.79.1 applications.py:146 -> 213-264; 0.165.0 applications.py:1059 ->
+  // 1150-1203), which adds GET/HEAD Starlette routes for openapi_url, docs_url (and swagger_ui_oauth2_redirect_url
+  // under it) and redoc_url, the last two only when openapi_url is set, ahead of every route registered afterwards.
+  // root_path / openapi_prefix only change the URLs inside the pages, not these route paths. A value that is not a
+  // literal string or None (or a `**options` spread that may set one) can be any path: '/{path:path}' then stands for
+  // every GET/HEAD request to the app.
+  private docsPaths(binding: Ref) {
+    const unknown = argumentsOf(binding.node).some(arg => arg.type.endsWith('_splat'));
+    const values = (name: string, fallback: string): (string | null)[] => {
+      const node = keyword(binding.node, name);
+      if (!node) return [fallback];
+      const resolved = this.value(ref(binding.scope, node));
+      const value = unwrap(resolved?.node);
+      const branches = value?.type === 'conditional_expression' ? [children(value)[0], children(value)[2]] : [value];
+      return branches.map(branch => {
+        const literal = stringLiteral(unwrap(branch));
+        if (literal !== undefined && !literal.includes('\\')) return literal || null;
+        return unwrap(branch)?.type === 'none' ? null : '/{path:path}';
+      });
+    };
+    const set = (values: (string | null)[]) => values.filter((value): value is string => value !== null);
+    const openapi = set(values('openapi_url', '/openapi.json'));
+    const docs = openapi.length ? set(values('docs_url', '/docs')) : [];
+    const paths = [...openapi, ...docs, ...docs.length ? set(values('swagger_ui_oauth2_redirect_url', '/docs/oauth2-redirect')) : [],
+      ...openapi.length ? set(values('redoc_url', '/redoc')) : []];
+    if (unknown) paths.push('/openapi.json', '/docs', '/docs/oauth2-redirect', '/redoc', '/{path:path}');
+    return [...new Set(paths)];
   }
 
   // `routes=[Route(...), Mount(...)]`: a list written inline, or a name bound to a list literal in the same scope that
@@ -726,7 +758,7 @@ class Registration {
     const node = keyword(resolved.node, 'prefix');
     const prefix = this.path(node && ref(resolved.scope, node), issues, notes, 'prefix');
     const router: Router = { app, starlette: name.startsWith('starlette.'), binding: resolved, prefix,
-      dependencies: this.dependencies(resolved, app ? 'app' : 'router', issues), routes: [], mounts: [], middleware: [], issues, notes };
+      dependencies: this.dependencies(resolved, app ? 'app' : 'router', issues), routes: [], mounts: [], middleware: [], issues, notes, docs: [] };
     this.routers.set(key, router);
     this.constructorOptions(router);
     return router;
@@ -1240,6 +1272,14 @@ function* entries(router: Router, prefix = '', middleware = router.middleware, i
   }
 }
 
+// The built-in docs routes of an app and of every app mounted in it, under their mount paths.
+function* docsRoutes(router: Router, prefix = '', path = new Set([router])): Generator<[string, Router]> {
+  for (const docs of router.docs) yield [prefix + docs, router];
+  for (const mount of router.mounts) {
+    if (mount.target && !path.has(mount.target) && path.size <= 4) yield* docsRoutes(mount.target, prefix + mount.path, new Set(path).add(mount.target));
+  }
+}
+
 export async function analyzeFastApi(root: string) {
   const parser = await loadParser('python');
   const parsed: PyModule[] = [];
@@ -1291,6 +1331,9 @@ export async function analyzeFastApi(root: string) {
       .filter(issue => coverage.test(issue.reason) && !apps.some(app => app.issues.includes(issue))));
     for (const issue of hidden) backend.issues.push({ ...issue, endpoints: [] });
     for (const app of apps) {
+      for (const [rawPath, owner] of docsRoutes(app)) {
+        (backend.builtins ??= []).push({ ...site(owner.binding), rawPath, methods: ['GET', 'HEAD'], reason: 'FastAPI built-in docs route may answer this path' });
+      }
       for (const entry of served.get(app)!) {
         const { route, mount } = entry;
         const issues = [...apps.length > 1 ? app.issues : [], ...entry.issues];

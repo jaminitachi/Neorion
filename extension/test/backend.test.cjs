@@ -1399,6 +1399,35 @@ test('FastAPI keeps conditional, wrapped and unresolved mounts partial under the
   assert.match(me, /^# partial: mount path unresolved \(app\/main.py:\d+\)$/m, me);
 });
 
+test('FastAPI built-in docs routes keep requests to their paths partial', t => {
+  // Checked against fastapi 0.79.1 / starlette 0.19.1 by calling the ASGI app: FastAPI.__init__ adds the docs routes
+  // (setup()) before any decorated route, so GET /portal/docs, /api-docs and /redoc are answered by the docs pages
+  // without require_user or visitor; /portal/about and /docs (docs_url moved, then None) reach the user routes.
+  const { query, edit } = wasmProject(t, 'fastapi-docs');
+  const docs = '# partial: FastAPI built-in docs route may answer this path';
+  const complete = '# complete: indexed backend chains';
+  const portalPage = '# route: app/portal.py:10 GET /portal/:page\n' +
+    '1 app/portal.py:10 dependency require_user [route; via route dependencies; def app/portal.py:6]\nhandler app/portal.py:11 portal_page\n';
+  assert.equal(chainOf(query('GET /portal/docs')), portalPage + docs + ' (app/portal.py:3)');
+  assert.equal(chainOf(query('GET /portal/about')), portalPage + complete);
+  const slug = '# route: app/main.py:12 GET /:slug\n' +
+    '1 app/main.py:12 dependency visitor [route; via route dependencies; def app/main.py:8]\nhandler app/main.py:13 page\n';
+  for (const target of ['GET /api-docs', 'HEAD /openapi.json', 'GET /redoc']) {
+    assert.match(query(target), new RegExp(`^${docs} \\(app/main.py:5\\)$`, 'm'), target);
+  }
+  assert.equal(chainOf(query('GET /docs')), slug + complete);
+  assert.equal(chainOf(query('GET /api-docs')), slug + docs + ' (app/main.py:5)');
+  assert.doesNotMatch(query('POST /portal/docs'), new RegExp(docs));
+  edit('app/main.py', text => text.replace('docs_url="/api-docs"', 'docs_url=None'));
+  assert.equal(chainOf(query('GET /docs')), slug + complete);
+  assert.equal(chainOf(query('GET /api-docs')), slug + complete);
+  assert.match(query('GET /redoc'), new RegExp(`^${docs}`, 'm'));
+  // A docs path that cannot be read may be any path of the app, including one under the mount registered after it.
+  edit('app/main.py', text => text.replace('docs_url=None', 'docs_url=__import__("os").environ["DOCS"]'));
+  assert.equal(chainOf(query('GET /about')), slug + docs + ' (app/main.py:5)');
+  assert.equal(chainOf(query('GET /portal/about')), portalPage + docs + ' (app/main.py:5)');
+});
+
 test('FastAPI loads dotted module imports before copying routers at include sites', t => {
   const { cwd, query } = wasmProject(t);
   fs.renameSync(path.join(cwd, 'service/main.py'), path.join(cwd, 'main.py'));
