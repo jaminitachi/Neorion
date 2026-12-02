@@ -194,7 +194,9 @@ test('Nest metadata-only decorators add no layer and stay complete', t => {
   // Keys Nest reads itself (__guards__, __interceptors__, __pipes__) and keys that are not
   // literals are not metadata-only: the decorator stays unresolved.
   for (const [target, decorator] of [['GET /items/sneaky', 'Sneaky'], ['GET /items/direct', 'SetMetadata'],
-    ['GET /items/intercepted', 'Intercepted'], ['GET /items/keyed', 'Keyed']]) {
+    ['GET /items/intercepted', 'Intercepted'], ['GET /items/keyed', 'Keyed'],
+    // applyDecorators around a route-method decorator can rewrite the route: not modeled.
+    ['GET /items/reported', 'Alias'], ['GET /items/routed', 'Routed']]) {
     const output = query(target);
     assert.match(output, new RegExp(`^# partial: custom decorator ${decorator} not resolved \\(main\\.ts:\\d+\\)$`, 'm'), target);
     assert.doesNotMatch(output, /^# complete:/m, target);
@@ -572,6 +574,28 @@ test('FastAPI reads the version from an ancestor lockfile up to the git root', t
   assert.match(range, /^# framework: fastapi >=0\.79,<1\.0 \(manifest-range\)$/m);
   assert.doesNotMatch(range, /0\.141\.1/);
   fs.writeFileSync(path.join(repo, 'backend/uv.lock'), '[[package]]\nname = "fastapi"\nversion = "0.79.1"\n');
+  assert.match(query('GET /api/me'), /^# framework: fastapi 0\.79\.1 \(lockfile\)$/m);
+});
+
+test('FastAPI ignores an ancestor lock pin outside the project manifest constraint', t => {
+  const { repo, query } = monorepoProject(t);
+  const manifest = path.join(repo, 'backend/pyproject.toml');
+  const original = fs.readFileSync(manifest, 'utf8');
+  // Manifest upgraded without refreshing the workspace lock (still 0.79.1): the lock is stale.
+  fs.writeFileSync(manifest, original.replace('fastapi>=0.79,<1.0', 'fastapi[standard] >= 0.115, < 0.116'));
+  const stale = query('GET /api/me');
+  assert.doesNotMatch(stale, /fastapi 0\.79\.1/);
+  assert.doesNotMatch(stale, /^# complete:/m);
+  // Poetry syntax the pin satisfies keeps the lock version; one it does not, drops it.
+  fs.writeFileSync(manifest, original.replace('dependencies = ["fastapi>=0.79,<1.0"]',
+    'dependencies = []\n\n[tool.poetry.dependencies]\nfastapi = { version = "^0.79", extras = ["all"] }'));
+  assert.match(query('GET /api/me'), /^# framework: fastapi 0\.79\.1 \(lockfile\)$/m);
+  fs.writeFileSync(manifest, original.replace('dependencies = ["fastapi>=0.79,<1.0"]',
+    'dependencies = []\n\n[tool.poetry.dependencies]\nfastapi = "~0.80"'));
+  assert.doesNotMatch(query('GET /api/me'), /fastapi 0\.79\.1|^# complete:/m);
+  // Only fastapi itself constrains: a fastapi-* package's range is not read as fastapi's.
+  fs.writeFileSync(path.join(repo, 'backend/requirements.txt'), 'fastapi-users>=13\nfastapi\n');
+  fs.writeFileSync(manifest, original);
   assert.match(query('GET /api/me'), /^# framework: fastapi 0\.79\.1 \(lockfile\)$/m);
 });
 

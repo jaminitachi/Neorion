@@ -59,10 +59,88 @@ function lockCovers(root: string, file: string, content: string) {
   return false;
 }
 
+// Release segments of a plain version (`0.115.14`); undefined for pre/post/dev or local labels.
+function release(text: string) {
+  return /^\d+(?:\.\d+)*$/.test(text) ? text.split('.').map(Number) : undefined;
+}
+
+function compare(a: number[], b: number[]) {
+  for (let index = 0; index < Math.max(a.length, b.length); index++) {
+    const difference = (a[index] ?? 0) - (b[index] ?? 0);
+    if (difference) return Math.sign(difference);
+  }
+  return 0;
+}
+
+// Whether `pin` satisfies one specifier list (PEP 440 clauses, or poetry `^`/`~`/bare/`*`).
+// Anything not understood is unsatisfied, so a doubtful lock pin is never applied.
+function satisfies(pin: string, specifier: string, poetry: boolean): boolean {
+  const version = release(pin);
+  if (!version) return false;
+  if (!specifier.trim()) return true;
+  return specifier.split(',').map(clause => clause.trim()).every(clause => {
+    if (clause === '*') return true;
+    const match = /^(===|==|!=|~=|>=|<=|>|<|\^|~)?\s*(\d+(?:\.\d+)*)(\.\*)?$/.exec(clause);
+    if (!match) return false;
+    const [, given, text, wildcard] = match;
+    const op = given ?? (poetry ? '^' : '');
+    const bound = text.split('.').map(Number);
+    if (wildcard) {
+      if (op !== '==' && op !== '!=') return false;
+      const same = bound.every((part, index) => (version[index] ?? 0) === part);
+      return op === '==' ? same : !same;
+    }
+    const order = compare(version, bound);
+    const upper = (segments: number) => {
+      const top = bound.slice(0, segments);
+      top[top.length - 1] += 1;
+      return compare(version, top) < 0;
+    };
+    switch (op) {
+      case '==': case '===': return order === 0;
+      case '!=': return order !== 0;
+      case '>=': return order >= 0;
+      case '<=': return order <= 0;
+      case '>': return order > 0;
+      case '<': return order < 0;
+      case '~=': return bound.length >= 2 && order >= 0 && upper(bound.length - 1);
+      case '~': return order >= 0 && upper(bound.length >= 2 ? 2 : 1);
+      case '^': {
+        const first = bound.findIndex(part => part !== 0);
+        return order >= 0 && upper(first < 0 ? bound.length : first + 1);
+      }
+      default: return false;
+    }
+  });
+}
+
+// Every fastapi requirement the project's own manifests declare, as [specifier, poetry syntax].
+// A mention whose specifier cannot be read yields undefined.
+function constraints(content: string): [string, boolean][] | undefined {
+  const found: [string, boolean][] = [];
+  const mention = /(?<![\w.-])fastapi(?:\[[^\]\n]*\])?(?![\w.-])/gi;
+  for (let match; (match = mention.exec(content));) {
+    const rest = content.slice(match.index + match[0].length);
+    const assignment = /^["']?\s*=\s*/.exec(rest);
+    if (assignment && !/^["']?\s*==/.test(rest)) {
+      // TOML key (poetry, Pipfile): a string, or an inline table with a version.
+      const value = rest.slice(assignment[0].length);
+      const text = /^["']([^"'\n]*)["']/.exec(value)?.[1] ??
+        (/^\{[^}\n]*\}/.test(value) ? /\bversion\s*=\s*["']([^"'\n]*)["']/.exec(/^\{[^}\n]*\}/.exec(value)![0])?.[1] : undefined);
+      if (text === undefined) return;
+      found.push([text, true]);
+    } else {
+      found.push([/^[^"'\n;#]*/.exec(rest)![0].trim(), false]);
+    }
+  }
+  return found;
+}
+
 function version(root: string): BackendIndex['version'] {
   let range: string | undefined;
   let exact: string | undefined;
   const ancestors: [string, string][] = [];
+  let declared: [string, boolean][] | undefined = [];
   for (const file of pythonManifestPaths(root)) {
     const content = readPythonManifest(root, file) ?? '';
     if (file.includes('/')) {
@@ -72,17 +150,23 @@ function version(root: string): BackendIndex['version'] {
     const pinned = /^(?:poetry|uv)\.lock$/.test(file) ? lockPin(content) : undefined;
     if (pinned === null) return { basis: 'unknown', verified: false };
     if (pinned) return { value: pinned, basis: 'lockfile', verified: classify('fastapi', pinned).verified };
+    const own = constraints(content);
+    declared = own && declared && [...declared, ...own];
     const found = /\bfastapi(?:\[[\w,-]+\])?\s*==\s*(\d+\.\d+\.\d+)\b/i.exec(content)?.[1] ??
       /^\s*fastapi\s*=\s*["']([^"']+)/im.exec(content)?.[1] ??
       /["']fastapi\s*([<>=~!^][^"']+)/i.exec(content)?.[1];
     if (found && /^(?:==\s*)?\d+(?:\.\d+)+$/.test(found.trim())) exact ??= found;
     range ??= found;
   }
-  // Nearest ancestor lock first; never over an exact pin at the root, and only when it covers the root.
+  // Nearest ancestor lock first; never over an exact pin at the root, and only when it covers the
+  // root. A pin outside a constraint the project declares is a stale lock: the version is unknown.
   if (!exact) {
     for (const [file, content] of ancestors) {
       const pinned = lockCovers(root, file, content) ? lockPin(content) : undefined;
       if (pinned === null) return { basis: 'unknown', verified: false };
+      if (pinned && !declared?.every(([specifier, poetry]) => satisfies(pinned, specifier, poetry))) {
+        return { basis: 'unknown', verified: false };
+      }
       if (pinned) return { value: pinned, basis: 'lockfile', verified: classify('fastapi', pinned).verified };
     }
   }

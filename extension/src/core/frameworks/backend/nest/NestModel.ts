@@ -10,6 +10,10 @@ const enhancerKinds: Record<string, Enhancer> = { UseGuards: 'guard', UseInterce
 // SetMetadata(CLASS_SERIALIZER_OPTIONS, options) (serializer/decorators/serialize-options.decorator.js).
 const inert = new Set(['Controller', 'Version', 'HttpCode', 'Header', 'Redirect', 'Render',
   'SerializeOptions', 'Get', 'Post', 'Put', 'Patch', 'Delete', 'Head', 'Options', 'All', 'Search', 'Sse']);
+// Route-method decorators set path/method metadata; inside applyDecorators they can overwrite the
+// route the method's own decorator declares, so a composite containing one is not modeled.
+const routeMethods = new Set(['Get', 'Post', 'Put', 'Patch', 'Delete', 'Head', 'Options', 'All', 'Search',
+  'Sse', 'RequestMapping']);
 // Metadata keys Nest itself reads (@nestjs/common 12.6.2 constants.js): enhancers (__guards__,
 // __interceptors__, __pipes__, __exceptionFilters__), route args, path/method/host, module
 // metadata and watermarks. SetMetadata with one of these keys changes the request pipeline.
@@ -58,7 +62,8 @@ export function metadataCall(call: CallExpression, depth = 0): boolean {
   if (name === 'SetMetadata') return inertKey(call.getArguments()[0]);
   if (name === 'applyDecorators') return call.getArguments().every(child => {
     const resolved = value(child);
-    return Node.isCallExpression(resolved) && metadataCall(resolved, depth + 1);
+    return Node.isCallExpression(resolved) && !routeMethods.has(common(resolved.getExpression()) ?? '') &&
+      metadataCall(resolved, depth + 1);
   });
   if (name) return inert.has(name);
   return metadataDecorator(call.getExpression(), depth + 1);
@@ -166,8 +171,8 @@ export class NestModel {
       if (Node.isCallExpression(inner) && factory && !factory.getParameters().length &&
           common(inner.getExpression()) === 'applyDecorators') {
         for (const child of inner.getArguments()) {
-          if (!Node.isCallExpression(child) || !read(child, decorator, decorator.getName()) &&
-              !metadataCall(child)) {
+          if (!Node.isCallExpression(child) || routeMethods.has(common(child.getExpression()) ?? '') ||
+              !read(child, decorator, decorator.getName()) && !metadataCall(child)) {
             this.issue(`custom decorator ${decorator.getName()} not resolved`, decorator, ids);
           }
         }

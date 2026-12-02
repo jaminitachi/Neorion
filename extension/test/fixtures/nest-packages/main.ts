@@ -25,6 +25,9 @@ export function Opaque() { return () => {}; }
 export function Sneaky() { return applyDecorators(SetMetadata('__guards__', [RoleGuard])); }
 export const Intercepted = Reflector.createDecorator<string>({ key: '__interceptors__' });
 export const Keyed = (key: string) => SetMetadata(key, true);
+// A composed route decorator overwrites the path/method the method's own decorator declares.
+export const Alias = (path: string) => applyDecorators(Get(path));
+export function Routed() { return applyDecorators(SetMetadata('routed', true), Get('other')); }
 function options() { return {}; }
 
 @Controller('items')
@@ -60,6 +63,14 @@ class Items {
   @Get('keyed')
   @Keyed('__pipes__')
   keyed() {}
+
+  @Alias('actual')
+  @Get('reported')
+  aliased() {}
+
+  @Routed()
+  @Get('routed')
+  routed() {}
 }
 
 @Module({ controllers: [Items] })
