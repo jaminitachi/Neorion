@@ -1,10 +1,17 @@
 import { applyDecorators, Controller, Get, Module, Post, SerializeOptions, SetMetadata, UseGuards } from '@nestjs/common';
-import { NestFactory, Reflector } from '@nestjs/core';
+import { APP_GUARD, NestFactory, Reflector } from '@nestjs/core';
 import { InertModule } from 'inert-mod';
 import { TypedModule } from 'typed-mod';
 import { HookedModule } from 'hooked-mod';
 import { WrapperModule } from 'wrapper-mod';
 import { MissingModule } from 'missing-mod';
+import { ExportsModule } from 'exports-mod';
+import { AModule } from 'cyc-a';
+import { BModule } from 'cyc-b';
+import { EscapeModule } from 'escape-mod';
+import { GlobalModule } from 'global-mod';
+import { AdapterModule } from 'adapter-mod';
+import { ReexportModule } from 'reexport-mod';
 
 class RoleGuard {}
 
@@ -14,6 +21,10 @@ export function Tagged(name: string) { return SetMetadata('tag', name); }
 export const Described = (text: string) => applyDecorators(SetMetadata('description', text), Roles(['reader']), Public());
 export function Guarded() { return applyDecorators(SetMetadata('guarded', true), UseGuards(RoleGuard)); }
 export function Opaque() { return () => {}; }
+// Nest reads these keys itself (__guards__ etc.): not metadata-only.
+export function Sneaky() { return applyDecorators(SetMetadata('__guards__', [RoleGuard])); }
+export const Intercepted = Reflector.createDecorator<string>({ key: '__interceptors__' });
+export const Keyed = (key: string) => SetMetadata(key, true);
 function options() { return {}; }
 
 @Controller('items')
@@ -33,6 +44,22 @@ class Items {
   @Post('opaque')
   @Opaque()
   opaque() {}
+
+  @Get('sneaky')
+  @Sneaky()
+  sneaky() {}
+
+  @Get('direct')
+  @SetMetadata('__guards__', [RoleGuard])
+  direct() {}
+
+  @Get('intercepted')
+  @Intercepted('x')
+  intercepted() {}
+
+  @Get('keyed')
+  @Keyed('__pipes__')
+  keyed() {}
 }
 
 @Module({ controllers: [Items] })

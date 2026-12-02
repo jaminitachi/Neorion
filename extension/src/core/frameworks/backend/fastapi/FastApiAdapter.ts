@@ -1,6 +1,6 @@
 import { classify } from '../VerifiedVersions';
 import { readFileSync, readdirSync, statSync } from 'node:fs';
-import { join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { BACKEND_INDEX_REVISION } from '../../../../mcp/Index';
 import { pythonManifestPaths, readPythonManifest } from '../../BackendProbe';
 import type { BackendEndpoint, BackendIndex, BackendIssue, BackendLayer, Site } from '../BackendTypes';
@@ -34,24 +34,65 @@ function* pythonFiles(root: string, directory = ''): Generator<string> {
   }
 }
 
+function lockPin(content: string) {
+  for (const record of content.split(/^\[\[package\]\]/m).slice(1)) {
+    if (!/^name\s*=\s*["']fastapi["']/m.test(record)) continue;
+    const value = /^version\s*=\s*["']([^"']+)/m.exec(record)?.[1];
+    if (value) return value;
+  }
+}
+
+// An ancestor lockfile applies only when it resolves this project: a uv workspace member or path
+// source (`source = { editable|virtual|directory = "<dir>" }`) or a poetry directory source whose
+// path is the indexed root.
+function lockCovers(root: string, file: string, content: string) {
+  const directory = resolve(root, dirname(file));
+  const target = resolve(root);
+  for (const record of content.split(/^\[\[package\]\]/m).slice(1)) {
+    const paths = file.endsWith('uv.lock') ?
+      [/\bsource\s*=\s*\{[^}\n]*\b(?:editable|virtual|directory)\s*=\s*"([^"]+)"/.exec(record)?.[1] ?? ''] :
+      /^type\s*=\s*["']directory["']/m.test(record) ? [/^url\s*=\s*["']([^"']+)/m.exec(record)?.[1] ?? ''] : [];
+    if (paths.some(path => path && resolve(directory, path) === target)) return true;
+  }
+  return false;
+}
+
 function version(root: string): BackendIndex['version'] {
   let range: string | undefined;
-  // Root manifests come first, then ancestors nearest first; any lockfile pin beats a range.
+  let exact: string | undefined;
+  const ancestors: [string, string][] = [];
   for (const file of pythonManifestPaths(root)) {
     const content = readPythonManifest(root, file) ?? '';
-    if (/(?:^|\/)(?:poetry|uv)\.lock$/.test(file)) {
-      for (const record of content.split(/^\[\[package\]\]/m).slice(1)) {
-        if (!/^name\s*=\s*["']fastapi["']/m.test(record)) continue;
-        const value = /^version\s*=\s*["']([^"']+)/m.exec(record)?.[1];
-        if (value) return { value, basis: 'lockfile', verified: classify('fastapi', value).verified };
-      }
+    if (file.includes('/')) {
+      ancestors.push([file, content]);
+      continue;
     }
-    range ??= /\bfastapi(?:\[[\w,-]+\])?\s*==\s*(\d+\.\d+\.\d+)\b/i.exec(content)?.[1] ??
+    const pinned = /^(?:poetry|uv)\.lock$/.test(file) ? lockPin(content) : undefined;
+    if (pinned) return { value: pinned, basis: 'lockfile', verified: classify('fastapi', pinned).verified };
+    const found = /\bfastapi(?:\[[\w,-]+\])?\s*==\s*(\d+\.\d+\.\d+)\b/i.exec(content)?.[1] ??
       /^\s*fastapi\s*=\s*["']([^"']+)/im.exec(content)?.[1] ??
       /["']fastapi\s*([<>=~!^][^"']+)/i.exec(content)?.[1];
+    if (found && /^(?:==\s*)?\d+(?:\.\d+)+$/.test(found.trim())) exact ??= found;
+    range ??= found;
+  }
+  // Nearest ancestor lock first; never over an exact pin at the root, and only when it covers the root.
+  if (!exact) {
+    for (const [file, content] of ancestors) {
+      const pinned = lockCovers(root, file, content) ? lockPin(content) : undefined;
+      if (pinned) return { value: pinned, basis: 'lockfile', verified: classify('fastapi', pinned).verified };
+    }
   }
   return range ? { value: range, basis: 'manifest-range', verified: classify('fastapi', range).verified } :
     { basis: 'unknown', verified: false };
+}
+
+// FastAPI.frontend / APIRouter.frontend first ship in fastapi 0.138.0 (absent in 0.137.0
+// applications.py and routing.py; 0.138.0 applications.py:1222, routing.py:2436).
+function hasFrontend(version: BackendIndex['version']) {
+  const parts = version.value && /^(?:==\s*)?(\d+)\.(\d+)\.(\d+)$/.exec(version.value.trim());
+  if (!parts) return false;
+  const [major, minor] = [Number(parts[1]), Number(parts[2])];
+  return major > 0 || minor >= 138;
 }
 
 function* returns(node: PyNode): Generator<PyNode> {
@@ -74,7 +115,7 @@ class Registration {
   private readonly registrationFiles = new Map<Router, Set<string>>();
   private readonly routeDecorators = new Set<string>();
 
-  constructor(private readonly modules: PyModules, private readonly root: string) {}
+  constructor(private readonly modules: PyModules, private readonly root: string, private readonly frontend = false) {}
 
   private value(value: Ref | undefined) {
     return this.modules.local(value);
@@ -332,9 +373,10 @@ class Registration {
       return;
     }
     if (inert.has(operation)) return;
-    if (operation === 'frontend') {
+    if (operation === 'frontend' && this.frontend) {
       // FastAPI matches frontend routes only after every normal route missed, and adds no
-      // middleware or dependencies to normal routes (fastapi/routing.py APIRouter.frontend).
+      // middleware or dependencies to normal routes (fastapi 0.138.0 routing.py APIRouter.frontend
+      // appends to _low_priority_routes, matched by _match_low_priority after self.routes).
       const at = site(binding);
       const note = `# not shown: frontend static fallback (${at.file}:${at.line})`;
       if (!router.notes.includes(note)) router.notes.push(note);
@@ -571,7 +613,7 @@ export async function analyzeFastApi(root: string) {
       }
     }
     const modules = new PyModules(parsed);
-    const registration = new Registration(modules, root);
+    const registration = new Registration(modules, root, hasFrontend(backend.version));
     for (const module of modules.modules.values()) registration.module(module);
     const apps = registration.applications();
     const layerIds = new Map<string, number>();

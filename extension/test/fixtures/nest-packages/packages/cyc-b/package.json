@@ -1,0 +1,1 @@
+{"name":"cyc-b","version":"1.0.0","peerDependencies":{"@nestjs/common":"*"},"dependencies":{"cyc-a":"1.0.0"}}

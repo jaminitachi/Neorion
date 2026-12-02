@@ -15,7 +15,7 @@ const enabled = () => process.env.NEORION_AUTOBUILD !== '0';
 const firstLine = (message: string) => message.split(/\r?\n/, 1)[0];
 
 type BuildInputs = Pick<QueryIndex, 'projectSnapshot' | 'pagesWorkspaceInputs' | 'workspaceSources'> & {
-  backend?: Pick<NonNullable<QueryIndex['backend']>, 'framework' | 'revision' | 'dependencies'>;
+  backend?: Pick<NonNullable<QueryIndex['backend']>, 'framework' | 'revision' | 'dependencies' | 'packageInputs'>;
   router?: Pick<NonNullable<QueryIndex['router']>, 'revision' | 'dependencies'>;
 };
 let lastIndex: { path: string; signature: string; inputs: BuildInputs } | undefined;
@@ -49,7 +49,8 @@ async function buildInputs(path: string): Promise<BuildInputs | undefined> {
         (!Array.isArray(index.detailFacts?.requests) || !Array.isArray(index.detailFacts.untracedStateOwners))) return;
     const { projectSnapshot, pagesWorkspaceInputs, workspaceSources, router, backend } = index;
     const inputs = { projectSnapshot, pagesWorkspaceInputs, workspaceSources,
-      backend: backend && { framework: backend.framework, revision: backend.revision, dependencies: backend.dependencies },
+      backend: backend && { framework: backend.framework, revision: backend.revision, dependencies: backend.dependencies,
+        packageInputs: backend.packageInputs },
       router: router && { revision: router.revision, dependencies: router.dependencies } };
     lastIndex = { path, signature: readSignature, inputs };
     return inputs;
@@ -64,7 +65,7 @@ async function fresh(root: string, indexPath: string) {
   if (index.router && (index.router.revision !== ROUTER_INDEX_REVISION ||
     index.router.dependencies !== routerDependencySnapshot(root))) return false;
   if (index.backend && (index.backend.revision !== BACKEND_INDEX_REVISION ||
-    index.backend.dependencies !== backendDependencySnapshot(root, index.backend.framework))) return false;
+    index.backend.dependencies !== backendDependencySnapshot(root, index.backend.framework, index.backend.packageInputs))) return false;
   const inputs = index.pagesWorkspaceInputs;
   if (inputs && (!inputs.hash || inputs.hash !== workspaceInputsHash(root, inputs.offset, inputs.files))) return false;
   if (index.workspaceSources && index.workspaceSources.hash !== workspaceSourcesHash(root, index.workspaceSources)) return false;

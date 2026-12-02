@@ -1,6 +1,6 @@
 import { Node, SyntaxKind, type CallExpression, type ClassDeclaration } from 'ts-morph';
 import type { BackendIssue, BackendLayer, Site } from '../BackendTypes';
-import { common, core, definition, elements, imported, value } from './NestSyntax';
+import { common, core, definition, elements, imported, literal, opaqueObject, prop, value } from './NestSyntax';
 
 export type Enhancer = 'guard' | 'interceptor' | 'pipe';
 export type Binding = { conditional?: boolean; ids?: number[] };
@@ -8,8 +8,19 @@ export type Binding = { conditional?: boolean; ids?: number[] };
 const enhancerKinds: Record<string, Enhancer> = { UseGuards: 'guard', UseInterceptors: 'interceptor', UsePipes: 'pipe' };
 // @nestjs/common decorators that only define reflect metadata. SerializeOptions returns
 // SetMetadata(CLASS_SERIALIZER_OPTIONS, options) (serializer/decorators/serialize-options.decorator.js).
-const inert = new Set(['Controller', 'Version', 'HttpCode', 'Header', 'Redirect', 'SetMetadata', 'Render',
+const inert = new Set(['Controller', 'Version', 'HttpCode', 'Header', 'Redirect', 'Render',
   'SerializeOptions', 'Get', 'Post', 'Put', 'Patch', 'Delete', 'Head', 'Options', 'All', 'Search', 'Sse']);
+// Metadata keys Nest itself reads (@nestjs/common 12.6.2 constants.js): enhancers (__guards__,
+// __interceptors__, __pipes__, __exceptionFilters__), route args, path/method/host, module
+// metadata and watermarks. SetMetadata with one of these keys changes the request pipeline.
+const reservedKeys = new Set(['imports', 'providers', 'controllers', 'exports', 'host', 'path', 'method']);
+const reservedKey = (key: string) => reservedKeys.has(key) || /^__.*__$/.test(key) || key.includes(':');
+
+// A SetMetadata key that is a string literal Nest does not read. Anything else is unknown.
+function inertKey(node: Node | undefined) {
+  const key = literal(node);
+  return key !== undefined && !reservedKey(key);
+}
 
 // The decorator factory body: a function returning one expression, or a const initializer.
 function factoryOf(callee: Node | undefined) {
@@ -24,29 +35,53 @@ function factoryOf(callee: Node | undefined) {
   return { factory, initializer, inner };
 }
 
-// A decorator that only sets metadata adds no request layer: SetMetadata, a verified
-// metadata-only @nestjs/common decorator, Reflector.createDecorator (core/services/reflector.service.js
-// calls only SetMetadata), or a factory returning one of those or applyDecorators of only those.
+// Reflector.createDecorator(options?) (core/services/reflector.service.js) calls only SetMetadata,
+// with a generated key unless options.key is given.
+function createDecorator(call: CallExpression) {
+  const target = call.getExpression();
+  if (!Node.isPropertyAccessExpression(target) || target.getName() !== 'createDecorator' ||
+      core(target.getExpression()) !== 'Reflector') return false;
+  const args = call.getArguments();
+  if (!args.length) return true;
+  const options = value(args[0]);
+  if (args.length > 1 || !Node.isObjectLiteralExpression(options) || opaqueObject(options)) return false;
+  return options.getProperties().every(field => {
+    const name = Node.isPropertyAssignment(field) || Node.isShorthandPropertyAssignment(field) ? field.getName() : '';
+    return name === 'transform' || name === 'key' && inertKey(prop(options, 'key'));
+  });
+}
+
+// A decorator call that only sets metadata Nest does not read for routing or enhancers.
+export function metadataCall(call: CallExpression, depth = 0): boolean {
+  if (depth > 8) return false;
+  const name = common(call.getExpression());
+  if (name === 'SetMetadata') return inertKey(call.getArguments()[0]);
+  if (name === 'applyDecorators') return call.getArguments().every(child => {
+    const resolved = value(child);
+    return Node.isCallExpression(resolved) && metadataCall(resolved, depth + 1);
+  });
+  if (name) return inert.has(name);
+  return metadataDecorator(call.getExpression(), depth + 1);
+}
+
+// A decorator that only sets metadata adds no request layer: a verified metadata-only
+// @nestjs/common decorator, Reflector.createDecorator, or a factory returning SetMetadata with an
+// unreserved literal key or applyDecorators of only those.
 export function metadataDecorator(callee: Node | undefined, depth = 0): boolean {
   const name = common(callee);
   if (name) return inert.has(name);
   if (!callee || depth > 8) return false;
   const { initializer, inner } = factoryOf(callee);
-  if (Node.isCallExpression(initializer)) {
-    const target = initializer.getExpression();
-    return Node.isPropertyAccessExpression(target) && target.getName() === 'createDecorator' &&
-      core(target.getExpression()) === 'Reflector';
-  }
-  if (!Node.isCallExpression(inner)) return false;
-  if (common(inner.getExpression()) === 'SetMetadata') return true;
-  return common(inner.getExpression()) === 'applyDecorators' && inner.getArguments().every(child =>
-    Node.isCallExpression(child) ? metadataDecorator(child.getExpression(), depth + 1) : metadataDecorator(child, depth + 1));
+  if (Node.isCallExpression(initializer)) return createDecorator(initializer);
+  return Node.isCallExpression(inner) && metadataCall(inner, depth + 1);
 }
 
 export class NestModel {
   layers: BackendLayer[] = [];
   issues: BackendIssue[] = [];
   notes = new Set<string>(['# not shown: Nest default body parsers']);
+  // Installed package files that decided an inert-module verdict (index freshness inputs).
+  packageInputs = new Set<string>();
   private layerKeys = new Map<string, number>();
   private issueKeys = new Set<string>();
 
@@ -114,7 +149,7 @@ export class NestModel {
       const kind = name && enhancerKinds[name];
       if (kind) out[kind].push(...this.bind(call.getArguments(), kind, scope, binding,
         [`@${name}`, ...composite ? [`via @${composite}`] : []], { ids }));
-      return !!kind || !!name && inert.has(name);
+      return !!kind || !!name && metadataCall(call);
     };
     // TypeScript invokes stacked decorators from bottom to top.
     for (const decorator of node.getDecorators().reverse()) {
@@ -132,7 +167,7 @@ export class NestModel {
           common(inner.getExpression()) === 'applyDecorators') {
         for (const child of inner.getArguments()) {
           if (!Node.isCallExpression(child) || !read(child, decorator, decorator.getName()) &&
-              !metadataDecorator(child.getExpression())) {
+              !metadataCall(child)) {
             this.issue(`custom decorator ${decorator.getName()} not resolved`, decorator, ids);
           }
         }

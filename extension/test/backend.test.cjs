@@ -191,6 +191,14 @@ test('Nest metadata-only decorators add no layer and stay complete', t => {
   assert.match(guarded, /^# complete:/m);
   const opaque = query('POST /items/opaque');
   assert.match(opaque, /^# partial: custom decorator Opaque not resolved \(main\.ts:\d+\)$/m);
+  // Keys Nest reads itself (__guards__, __interceptors__, __pipes__) and keys that are not
+  // literals are not metadata-only: the decorator stays unresolved.
+  for (const [target, decorator] of [['GET /items/sneaky', 'Sneaky'], ['GET /items/direct', 'SetMetadata'],
+    ['GET /items/intercepted', 'Intercepted'], ['GET /items/keyed', 'Keyed']]) {
+    const output = query(target);
+    assert.match(output, new RegExp(`^# partial: custom decorator ${decorator} not resolved \\(main\\.ts:\\d+\\)$`, 'm'), target);
+    assert.doesNotMatch(output, /^# complete:/m, target);
+  }
 });
 
 test('Nest modules from installed packages are inert only when their JavaScript binds no HTTP layer', t => {
@@ -199,29 +207,80 @@ test('Nest modules from installed packages are inert only when their JavaScript 
   // Feature is registered only through InertModule.register({ imports }).
   assert.match(query(target), /^handler main\.ts:\d+ Items\.read$/m);
   const imports = 'imports: [InertModule, InertModule.register({ imports: [Feature] }), TypedModule]';
+  const withModule = module => edit('main.ts', content => content.replace(/imports: \[InertModule, [^\n]*\] \}\)\nclass Inert/,
+    `${imports.slice(0, -1)}${module ? `, ${module}` : ''}] })\nclass Inert`));
   for (const [module, reason] of [
     ['HookedModule', 'module import unresolved'],
     ['WrapperModule', 'module import unresolved'],
     ['MissingModule', 'module import unresolved'],
+    // package.json main is inert, but Node loads exports["."].require, which registers APP_GUARD.
+    ['ExportsModule', 'module import unresolved'],
+    // A relative require that leaves the package.
+    ['EscapeModule', 'module import unresolved'],
+    // ApplicationConfig.addGlobalGuard and HttpAdapterHost.getInstance().use(...).
+    ['GlobalModule', 'module import unresolved'],
+    ['AdapterModule', 'module import unresolved'],
+    // A package without Nest dependencies re-exporting a Nest-aware package's module.
+    ['ReexportModule', 'module import unresolved'],
+    // Nest-aware packages that require each other, in both orders.
+    ['BModule', 'module import unresolved'],
+    ['AModule, BModule', 'module import unresolved'],
+    ['BModule, AModule', 'module import unresolved'],
     ['InertModule.register(options())', 'module options unresolved'],
+    ['InertModule.register({ providers: [{ provide: APP_GUARD, useClass: RoleGuard }] })', 'module options unresolved'],
+    ['InertModule.register({ useFactory: () => ({}) })', 'module options unresolved'],
   ]) {
-    edit('main.ts', content => content.replace(/imports: \[InertModule, [^\n]*\] \}\)\nclass Inert/,
-      `${imports.slice(0, -1)}, ${module}] })\nclass Inert`));
+    withModule(module);
     const output = query(target);
     assert.match(output, new RegExp(`^# partial: ${reason} \\(main\\.ts:\\d+\\)$`, 'm'), module);
     assert.doesNotMatch(output, /^# complete:/m, module);
   }
-  edit('main.ts', content => content.replace(', InertModule.register(options())] })', '] })'));
+  withModule("InertModule.register({ name: 'x', retries: 3, flags: [true], env: process.env.MODE })");
   assert.match(query(target), /^# complete:/m);
-  // A changed install is rescanned instead of reusing the earlier verdict.
-  fs.appendFileSync(path.join(cwd, 'node_modules/typed-mod/index.js'), '\nconst { APP_GUARD } = require("@nestjs/core");\n');
-  fs.writeFileSync(path.join(cwd, 'package-lock.json'),
-    fs.readFileSync(path.join(cwd, 'package-lock.json'), 'utf8').replace('"version":"7.6.18"}', '"version":"7.6.18"},"node_modules/typed-mod":{"version":"1.0.1"}'));
-  fs.writeFileSync(path.join(cwd, 'node_modules/typed-mod/package.json'),
-    fs.readFileSync(path.join(cwd, 'node_modules/typed-mod/package.json'), 'utf8').replace('1.0.0', '1.0.1'));
-  assert.match(query(target), /^# partial: module (?:import|metadata) unresolved \(main\.ts:\d+\)$/m);
+  withModule('');
+  assert.match(query(target), /^# complete:/m);
+  // A symlinked file inside the package is not followed.
+  const lib = path.join(cwd, 'node_modules/inert-mod/lib');
+  fs.symlinkSync(path.join(cwd, 'node_modules/plain-lib/index.js'), path.join(lib, 'linked.js'));
+  fs.appendFileSync(path.join(lib, 'index.js'), 'require("./linked");\n');
+  assert.match(query(target), /^# partial: module import unresolved \(main\.ts:\d+\)$/m);
+  fs.writeFileSync(path.join(lib, 'index.js'), fs.readFileSync(path.join(lib, 'index.js'), 'utf8').replace('require("./linked");\n', ''));
+  fs.unlinkSync(path.join(lib, 'linked.js'));
+  assert.match(query(target), /^# complete:/m);
+  // A JavaScript-only edit (no package.json or lockfile change) refreshes the cached index.
+  fs.appendFileSync(path.join(cwd, 'node_modules/typed-mod/index.js'),
+    '\nconst { APP_GUARD } = require("@nestjs/core");\nrequire("@nestjs/common").Module({ providers: [{ provide: APP_GUARD, useValue: {} }] })(exports.TypedModule);\n');
+  const edited = query(target);
+  assert.match(edited, /^# partial: module (?:import|metadata) unresolved \(main\.ts:\d+\)$/m);
+  assert.doesNotMatch(edited, /^# complete:/m);
 });
 
+test('Nest package verdicts are cached per scanned file and independent of order', t => {
+  const { outputFiles } = require('esbuild').buildSync({
+    entryPoints: [path.join(__dirname, '../src/core/frameworks/backend/nest/NestPackages.ts')],
+    bundle: true, packages: 'external', platform: 'node', write: false
+  });
+  const load = () => {
+    const module = { exports: {} };
+    new Function('module', 'require', outputFiles[0].text)(module, require);
+    return module.exports;
+  };
+  const { cwd } = packagesProject(t);
+  const modules = path.join(cwd, 'node_modules');
+  for (const order of [['cyc-a', 'cyc-b'], ['cyc-b', 'cyc-a']]) {
+    const { inertPackage } = load();
+    for (const name of order) assert.equal(inertPackage(cwd, name), false, `${order} ${name}`);
+  }
+  const { inertPackage } = load();
+  const inputs = new Set();
+  assert.equal(inertPackage(cwd, 'typed-mod', inputs), true);
+  assert.ok(inputs.has(path.join(modules, 'typed-mod/index.js')));
+  // Same process, same package.json: the cached verdict is re-validated against the scanned files.
+  fs.appendFileSync(path.join(modules, 'typed-mod/index.js'), '\nexports.hook = "APP_INTERCEPTOR";\n');
+  assert.equal(inertPackage(cwd, 'typed-mod'), false);
+  assert.equal(inertPackage(cwd, 'inert-mod'), true);
+  assert.equal(inertPackage(cwd, 'exports-mod'), false);
+});
 function wasmProject(t, name = 'fastapi-chain') {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'neorion-wasm-fixture-'));
   const cwd = path.join(root, 'app');
@@ -308,7 +367,8 @@ test('FastAPI reads the version from an ancestor lockfile up to the git root', t
   fs.writeFileSync(path.join(root, 'uv.lock'), '[[package]]\nname = "fastapi"\nversion = "0.141.1"\n');
   golden('fastapi-monorepo', query('GET /api/me'));
   const lock = path.join(repo, 'uv.lock');
-  fs.writeFileSync(lock, fs.readFileSync(lock, 'utf8').replace('version = "0.79.1"', 'version = "0.100.0"'));
+  const original = fs.readFileSync(lock, 'utf8');
+  fs.writeFileSync(lock, original.replace('version = "0.79.1"', 'version = "0.100.0"'));
   assert.match(query('GET /api/me'), /^# partial: semantics not verified for fastapi 0\.100\.0 \(app\/main\.py:\d+\)$/m);
   fs.unlinkSync(lock);
   const range = query('GET /api/me');
@@ -318,13 +378,68 @@ test('FastAPI reads the version from an ancestor lockfile up to the git root', t
   assert.match(query('GET /api/me'), /^# framework: fastapi 0\.79\.1 \(lockfile\)$/m);
 });
 
-test('FastAPI frontend static fallbacks are notes, not partial answers', t => {
+test('FastAPI ignores ancestor lockfiles that do not belong to the project', t => {
+  const rangeOnly = output => {
+    assert.match(output, /^# framework: fastapi >=0\.79,<1\.0 \(manifest-range\)$/m);
+    assert.doesNotMatch(output, /^# complete:/m);
+  };
+  {
+    // No .git marker: no ancestor lookup at all, even with a decoy lock one level up.
+    const { root, repo, query } = monorepoProject(t);
+    fs.rmSync(path.join(repo, '.git'), { recursive: true });
+    fs.writeFileSync(path.join(root, 'uv.lock'), fs.readFileSync(path.join(repo, 'uv.lock'), 'utf8')
+      .replace('editable = "backend"', 'editable = "repo/backend"'));
+    rangeOnly(query('GET /api/me'));
+  }
+  {
+    // An exact pin at the root wins over the ancestor lock.
+    const { repo, query } = monorepoProject(t);
+    fs.writeFileSync(path.join(repo, 'backend/requirements.txt'), 'fastapi==0.115.14\n');
+    rangeOnly(query('GET /api/me'));
+    fs.rmSync(path.join(repo, 'backend/pyproject.toml'));
+    const output = query('GET /api/me');
+    assert.match(output, /^# framework: fastapi 0\.115\.14 \(manifest-range\)$/m);
+    assert.doesNotMatch(output, /^# complete:/m);
+  }
+  {
+    // The ancestor lock does not list this directory as a workspace member or path source.
+    const { repo, query } = monorepoProject(t);
+    const lock = path.join(repo, 'uv.lock');
+    fs.writeFileSync(lock, fs.readFileSync(lock, 'utf8').replace('editable = "backend"', 'editable = "other"'));
+    rangeOnly(query('GET /api/me'));
+  }
+  {
+    // A symlinked ancestor lockfile pointing outside the checkout is not read.
+    const { root, repo, query } = monorepoProject(t);
+    const lock = path.join(repo, 'uv.lock');
+    fs.renameSync(lock, path.join(root, 'outside.lock'));
+    fs.symlinkSync(path.join(root, 'outside.lock'), lock);
+    rangeOnly(query('GET /api/me'));
+  }
+});
+
+test('FastAPI frontend static fallbacks are notes only for versions that have frontend()', t => {
   const { repo, query } = monorepoProject(t);
   const main = path.join(repo, 'backend/app/main.py');
+  const lock = path.join(repo, 'uv.lock');
+  const pin = version => fs.writeFileSync(lock, fs.readFileSync(lock, 'utf8').replace(/version = "0\.\d+\.\d+"\nsource = \{ registry/,
+    `version = "${version}"\nsource = { registry`));
+  fs.writeFileSync(main, fs.readFileSync(main, 'utf8').replace('app = FastAPI()', 'router.frontend("/docs-site", directory="site")\n\napp = FastAPI()') +
+    'app.frontend("/", directory="dist")\n');
+  // fastapi 0.138.0 is the first release with FastAPI.frontend / APIRouter.frontend.
+  pin('0.141.1');
   const output = query('GET /api/me');
-  assert.match(output, /^# not shown: frontend static fallback \(app\/main\.py:20\)$/m);
   assert.match(output, /^# not shown: frontend static fallback \(app\/main\.py:16\)$/m);
+  assert.match(output, /^# not shown: frontend static fallback \(app\/main\.py:20\)$/m);
   assert.doesNotMatch(output, /unrecognized app call/);
+  assert.match(output, /^# partial: semantics not verified for fastapi 0\.141\.1 \(app\/main\.py:\d+\)$/m);
+  pin('0.137.0');
+  assert.match(query('GET /api/me'), /^# partial: unrecognized app call app\.frontend \(app\/main\.py:20\)$/m);
+  pin('0.79.1');
+  const legacy = query('GET /api/me');
+  assert.match(legacy, /^# partial: unrecognized app call app\.frontend \(app\/main\.py:20\)$/m);
+  assert.doesNotMatch(legacy, /^# complete:/m);
+  pin('0.141.1');
   fs.writeFileSync(main, fs.readFileSync(main, 'utf8').replace('app.frontend("/", directory="dist")', 'app.frontier("/", directory="dist")'));
   assert.match(query('GET /api/me'), /^# partial: unrecognized app call app\.frontier \(app\/main\.py:20\)$/m);
 });

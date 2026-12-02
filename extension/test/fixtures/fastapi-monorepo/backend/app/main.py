@@ -13,8 +13,5 @@ def me(user: str = Depends(current_user)):
     return {"user": user}
 
 
-router.frontend("/docs-site", directory="site")
-
 app = FastAPI()
 app.include_router(router)
-app.frontend("/", directory="dist")

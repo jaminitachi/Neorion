@@ -1,0 +1,1 @@
+{"name":"exports-mod","version":"1.0.0","main":"lib/legacy.js","exports":{".":{"types":"./lib/index.d.ts","require":"./lib/runtime.js","default":"./lib/runtime.js"}},"peerDependencies":{"@nestjs/common":"*","@nestjs/core":"*"}}

@@ -18,7 +18,39 @@ function packageModule(node: Node | undefined) {
   const specifier = declaration?.getFirstAncestorByKind(SyntaxKind.ImportDeclaration)?.getModuleSpecifierValue();
   const name = specifier && packageName(specifier);
   if (!name || name === '@nestjs/common' || name === '@nestjs/core') return;
-  return { name, from: dirname(root.getSourceFile().getFilePath()) };
+  return { specifier, from: dirname(root.getSourceFile().getFilePath()) };
+}
+
+function fieldName(field: Node) {
+  const name = Node.isPropertyAssignment(field) || Node.isShorthandPropertyAssignment(field) ? field.getNameNode() : undefined;
+  return Node.isStringLiteral(name) || Node.isNoSubstitutionTemplateLiteral(name) ? name.getLiteralText() :
+    Node.isIdentifier(name) ? name.getText() : undefined;
+}
+
+function fieldValue(object: Node, field: Node) {
+  if (Node.isPropertyAssignment(field)) return field.getInitializer();
+  if (Node.isShorthandPropertyAssignment(field)) return prop(object, field.getName());
+}
+
+// Literal data that cannot name a provider, class or function: strings, numbers, booleans,
+// null/undefined, process.env reads, and arrays/objects of those.
+function plainData(node: Node | undefined, depth = 0): boolean {
+  if (depth > 8) return false;
+  const resolved = value(node);
+  if (!resolved) return false;
+  if (Node.isStringLiteral(resolved) || Node.isNoSubstitutionTemplateLiteral(resolved) || Node.isNumericLiteral(resolved) ||
+      Node.isTrueLiteral(resolved) || Node.isFalseLiteral(resolved) || Node.isNullLiteral(resolved)) return true;
+  if (Node.isIdentifier(resolved)) return resolved.getText() === 'undefined' && !definition(resolved);
+  if (Node.isPrefixUnaryExpression(resolved)) return Node.isNumericLiteral(resolved.getOperand());
+  if (Node.isPropertyAccessExpression(resolved)) {
+    const object = resolved.getExpression();
+    return Node.isPropertyAccessExpression(object) && object.getName() === 'env' && object.getExpression().getText() === 'process';
+  }
+  if (Node.isArrayLiteralExpression(resolved)) return resolved.getElements().every(element => plainData(element, depth + 1));
+  if (Node.isObjectLiteralExpression(resolved)) {
+    return !opaqueObject(resolved) && resolved.getProperties().every(field => plainData(fieldValue(resolved, field), depth + 1));
+  }
+  return false;
 }
 
 export function nestModules(root: Node | undefined, model: NestModel) {
@@ -51,11 +83,14 @@ export function nestModules(root: Node | undefined, model: NestModel) {
   // Modules passed through its dynamic-module options are still registered by Nest.
   const installedInert = (resolved: Node | undefined) => {
     const pkg = packageModule(resolved);
-    if (!pkg || !inertPackage(pkg.from, pkg.name)) return false;
+    if (!pkg || !inertPackage(pkg.from, pkg.specifier, model.packageInputs)) return false;
     if (Node.isCallExpression(resolved)) {
       for (const argument of resolved.getArguments()) {
         const options = value(argument);
-        if (!Node.isObjectLiteralExpression(options) || opaqueObject(options)) {
+        // Options can carry providers (APP_GUARD, extraProviders, useFactory/useClass ...) the
+        // package registers verbatim, so only plain data and visited imports are accepted.
+        if (!Node.isObjectLiteralExpression(options) || opaqueObject(options) || options.getProperties().some(field =>
+          fieldName(field) !== 'imports' && !plainData(fieldValue(options, field)))) {
           model.issue('module options unresolved', argument);
           continue;
         }
