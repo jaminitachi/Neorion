@@ -239,6 +239,8 @@ class Registration {
   private readonly routeDecorators = new Set<string>();
   // Registration traversal stopped at a depth or size limit: every app keeps a partial at the call site.
   private readonly cutoffs: BackendIssue[] = [];
+  // Per-iteration scopes of unrolled `for` loops (see unroll): names they do not bind resolve in the enclosing scope.
+  private readonly loops = new Set<Scope>();
 
   constructor(private readonly modules: PyModules, private readonly root: string, private readonly frontend = false) {}
 
@@ -340,7 +342,9 @@ class Registration {
     }
     const at = 'node' in target ? site(target) : undefined;
     const call = args.length ? '(' + args.map(arg => arg.text.replace(/\s*\r?\n\s*/g, ' ')).join(', ') + ')' : undefined;
-    const layer: BackendLayer = { ...site(binding), kind: 'middleware', name: name.text, call, scope: 'app', via: [via],
+    // A loop target shows the element it is bound to in this iteration.
+    const element = name.type === 'identifier' && this.loops.has(binding.scope) ? binding.scope.args?.get(name.text) : undefined;
+    const layer: BackendLayer = { ...site(binding), kind: 'middleware', name: element?.node.text ?? name.text, call, scope: 'app', via: [via],
       def: at && [at.file, at.line], flags: conditional ? ['cond'] : undefined };
     if (via === 'middleware=') router.middleware.push(layer);
     else router.middleware.unshift(layer);
@@ -579,7 +583,7 @@ class Registration {
 
   private router(value: Ref | undefined): Router | undefined {
     if (value?.node.type === 'identifier') {
-      const bindings = this.bindings.get(value.scope);
+      const bindings = this.bindings.get(this.binder(value));
       if (bindings?.has(value.node.text)) return bindings.get(value.node.text);
     }
     const resolved = this.value(value);
@@ -791,7 +795,24 @@ class Registration {
           return this.value(fn && ref(scope, fn))?.node.type === 'function_definition';
         };
         if (value) this.nested(scope, value, this.factoryScopes.has(scope) ? servedSpine(value, local) : undefined);
+      } else if (entry.type === 'for_statement' && this.unroll(scope, entry, conditional, main)) {
+        continue;
       } else if (!['function_definition', 'class_definition'].includes(entry.type)) {
+        if (entry.type === 'for_statement') {
+          // A loop that is not unrolled runs its body an unknown number of times with unknown targets.
+          // Calls of inert router methods (exception handlers, events) add nothing a chain shows.
+          const cut = { hit: false };
+          const registering = [...executed(entry)].some(node => {
+            if (node.type !== 'call') return false;
+            const fn = callee(node);
+            const object = field(fn, 'object');
+            if (object && this.router(ref(scope, object))) return !inert.has(field(fn, 'attribute')?.text ?? '');
+            return this.registers(scope, node, new Set(), cut, new Set());
+          });
+          if (registering || cut.hit) {
+            this.cutoff('FastAPI loop registration unresolved', ref(scope, entry));
+          }
+        }
         const mainGuard = entry.type === 'if_statement' &&
           /^(?:__name__\s*==\s*['"]__main__['"]|['"]__main__['"]\s*==\s*__name__)$/.test(field(entry, 'condition')?.text ?? '');
         const primary = field(entry, 'consequence');
@@ -801,6 +822,151 @@ class Registration {
         }
       }
     }
+  }
+
+  // The scope that holds the registration binding of a name read in an unrolled loop body.
+  private binder({ scope, node }: Ref) {
+    while (this.loops.has(scope) && scope.parent && !scope.args?.has(node.text) && !scope.locals.has(node.text) &&
+        !this.bindings.get(scope)?.has(node.text)) scope = scope.parent;
+    return scope;
+  }
+
+  // A list, tuple or dictionary literal a loop iterates: written inline, or a name bound once to it earlier in the same
+  // scope whose every other use reads it (len(), `in`, f-strings, comprehension or loop iterables, .keys()/.values()/
+  // .items()). Any other use (mutation, alias, call argument, attribute store, del, global) may change the elements.
+  private literal(scope: Scope, loop: PyNode, source: PyNode): Ref | undefined {
+    if (source.type !== 'identifier') return ref(scope, source);
+    const name = source.text;
+    const bound = !scope.args?.has(name) ? scope.locals.get(name) : undefined;
+    const assignment = bound?.node.parent;
+    const left = assignment?.type === 'assignment' ? field(assignment, 'left') : undefined;
+    if (!bound || bound.scope !== scope || left?.type !== 'identifier' || bound.node.startIndex > loop.startIndex) return;
+    let container: PyNode = loop;
+    while (container.parent && container.type !== 'function_definition') container = container.parent;
+    const read = (node: PyNode) => {
+      const parent = node.parent;
+      if (!parent || node.id === left.id || node.id === source.id) return true;
+      if (parent.type === 'attribute' && field(parent, 'attribute')?.id === node.id) return true;
+      if (parent.type === 'keyword_argument' && field(parent, 'name')?.id === node.id) return true;
+      if (parent.type === 'attribute' && /^(?:keys|values|items)$/.test(field(parent, 'attribute')?.text ?? '') &&
+          parent.parent?.type === 'call' && !argumentsOf(parent.parent).length) return true;
+      if (parent.type === 'argument_list' && parent.parent?.type === 'call' && callee(parent.parent)?.text === 'len' &&
+          argumentsOf(parent.parent).length === 1) return true;
+      if (parent.type === 'comparison_operator' && parent.children.some(child => child && /^(?:in|not in)$/.test(child.type))) return true;
+      if (parent.type === 'interpolation') return true;
+      return ['for_in_clause', 'for_statement'].includes(parent.type) && field(parent, 'right')?.id === node.id;
+    };
+    const escapes = (node: PyNode): boolean => node.type === 'identifier' ? node.text === name && !read(node) :
+      node.children.some(child => !!child && escapes(child));
+    return escapes(container) ? undefined : bound;
+  }
+
+  // Runs a `for` loop over a literal collection once per element (at most 64) in source order, with the loop targets
+  // bound to the element, its key or value, or the parts of a tuple element, so its registrations are ordered like
+  // straight-line code. Only straight-line bodies are unrolled: expression statements, assignments to new plain names
+  // read after they are assigned, assert and pass. Returns false (the caller keeps the loop partial) otherwise.
+  private unroll(scope: Scope, loop: PyNode, conditional: boolean, main: boolean) {
+    const left = field(loop, 'left');
+    const right = unwrap(field(loop, 'right'));
+    const body = field(loop, 'body');
+    if (!left || !right || !body || loop.text.startsWith('async') || children(loop).some(child => child.type === 'else_clause')) return false;
+    const targets = left.type === 'identifier' ? [left] :
+      ['pattern_list', 'tuple_pattern', 'list_pattern'].includes(left.type) ? children(left) : [];
+    if (!targets.length || targets.some(target => target.type !== 'identifier')) return false;
+    const names = targets.map(target => target.text);
+    // The body: straight-line statements; names it assigns are new and assigned before they are read (a read before
+    // the assignment would see the previous iteration's value).
+    const pending = new Set<string>();
+    for (const statement of statements(body)) {
+      if (['pass_statement', 'assert_statement'].includes(statement.type)) continue;
+      if (statement.type !== 'expression_statement' || children(statement).length !== 1) return false;
+      const node = children(statement)[0];
+      if (node.type === 'augmented_assignment' || [...executed(node)].some(inner => inner.type === 'named_expression')) return false;
+      if (node.type === 'assignment') {
+        const target = field(node, 'left');
+        const value = field(node, 'right');
+        if (target?.type !== 'identifier' || !value || value.type === 'assignment' || names.includes(target.text) ||
+            pending.has(target.text)) return false;
+        pending.add(target.text);
+      }
+    }
+    // A method call on a loop target or body name (`deps.append(...)`) can change what each iteration registers, and a
+    // call in an assert runs too: only read-only checks are accepted.
+    const local = new Set([...names, ...pending]);
+    const readOnly = /^(?:isinstance|issubclass|len|hasattr|callable|startswith|endswith|lower|upper|strip)$/;
+    for (const statement of statements(body)) {
+      for (const inner of executed(statement)) {
+        if (inner.type === 'identifier' && local.has(inner.text) && inner.parent?.type === 'attribute' &&
+            field(inner.parent, 'object')?.id === inner.id && inner.parent.parent?.type === 'call' &&
+            callee(inner.parent.parent)?.id === inner.parent.id) return false;
+        if (statement.type === 'assert_statement' && inner.type === 'call') {
+          const fn = callee(inner);
+          const label = fn?.type === 'attribute' ? field(fn, 'attribute')?.text : fn?.text;
+          if (!readOnly.test(label ?? '')) return false;
+        }
+      }
+    }
+    const assigned = new Set<string>();
+    const early = (node: PyNode): boolean => node.type === 'identifier' ? pending.has(node.text) && !assigned.has(node.text) :
+      node.children.some(child => !!child && early(child));
+    for (const statement of statements(body)) {
+      const node = children(statement)[0];
+      const target = node?.type === 'assignment' ? field(node, 'left') : undefined;
+      const read = target ? field(node!, 'right') : statement;
+      if (read && early(read)) return false;
+      if (target) assigned.add(target.text);
+    }
+    // The iterable and the values each iteration binds.
+    let mode: string | undefined;
+    let source = right;
+    if (right.type === 'call') {
+      const fn = callee(right);
+      mode = field(fn, 'attribute')?.text;
+      const object = unwrap(field(fn, 'object'));
+      if (fn?.type !== 'attribute' || !/^(?:keys|values|items)$/.test(mode ?? '') || argumentsOf(right).length || !object) return false;
+      source = object;
+    }
+    const literal = this.literal(scope, loop, source);
+    if (!literal) return false;
+    const elements = children(literal.node);
+    let items: Ref[][];
+    if (['list', 'tuple'].includes(literal.node.type) && !mode) {
+      if (elements.some(element => element.type.endsWith('splat'))) return false;
+      items = elements.map(element => [ref(literal.scope, element)]);
+    } else if (literal.node.type === 'dictionary') {
+      // Keys that may compare equal collapse into one entry: only distinct string literal keys are unrolled.
+      const keys = elements.map(element => element.type === 'pair' ? stringLiteral(field(element, 'key')) : undefined);
+      if (keys.some(key => key === undefined || key.includes('\\')) || new Set(keys).size !== keys.length) return false;
+      items = elements.map(pair => {
+        const [key, value] = [field(pair, 'key'), field(pair, 'value')].map(node => node && ref(literal.scope, node));
+        return !key || !value ? [] : mode === 'items' ? [key, value] : mode === 'values' ? [value] : [key];
+      });
+      if (items.some(item => !item.length)) return false;
+    } else return false;
+    if (items.length > 64) return false;
+    const bindings: Map<string, Ref>[] = [];
+    for (const item of items) {
+      let parts = item;
+      if (names.length > 1 && item.length === 1) {
+        const node = unwrap(item[0].node);
+        if (!node || !['tuple', 'list'].includes(node.type) || children(node).some(part => part.type.endsWith('splat'))) return false;
+        parts = children(node).map(part => ref(item[0].scope, part));
+      }
+      if (parts.length !== names.length) return false;
+      bindings.push(new Map(names.map((name, index) => [name, parts[index]])));
+    }
+    bindings.forEach((args, index) => {
+      const iteration = this.modules.scope(scope.module, body, `${scope.key}#for${loop.startIndex}[${index}]`, scope, args);
+      this.loops.add(iteration);
+      this.scan(iteration, body, conditional, main);
+    });
+    // After the loop the targets and body names hold the last iteration's values: later reads stay unresolved.
+    if (!this.bindings.has(scope)) this.bindings.set(scope, new Map());
+    for (const name of [...names, ...pending]) {
+      this.bindings.get(scope)?.set(name, undefined);
+      this.wrappedBindings.get(scope)?.delete(name);
+    }
+    return true;
   }
 
   private appArguments(binding: Ref, depth = 0): Router[] {
@@ -822,7 +988,7 @@ class Registration {
   }
 
   private wrapped(value: Ref) {
-    const bound = value.node.type === 'identifier' && this.wrappedBindings.get(value.scope)?.get(value.node.text);
+    const bound = value.node.type === 'identifier' && this.wrappedBindings.get(this.binder(value))?.get(value.node.text);
     if (bound) return bound;
     const object = field(value.node, 'object');
     const receiver = object && this.modules.resolve(ref(value.scope, object));

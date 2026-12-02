@@ -1150,6 +1150,91 @@ test('FastAPI frontend static fallbacks are notes only for versions that have fr
   assert.match(query('GET /api/me'), /^# partial: unrecognized app call app\.frontier \(app\/main\.py:20\)$/m);
 });
 
+// Chain rows, handler and trailers without the index header lines.
+function chainOf(output) {
+  return output.split('\n').filter(line => /^(?:\d+ |handler |# (?:route|complete|partial))/.test(line)).join('\n');
+}
+
+test('FastAPI unrolls include_router loops over literal collections in registration order', t => {
+  // Checked against fastapi 0.79.1 / starlette 0.19.1 by calling the ASGI app: every path below is answered by the
+  // handler shown, with the dependencies in this order, and user_middleware is [TrustedHost, GZip].
+  const { run, query } = wasmProject(t, 'fastapi-loops/resolved');
+  assert.match(run('graph'), /fastapi router/);
+  const middleware = '1 app/main.py:12 middleware TrustedHostMiddleware [app; add_middleware]\n' +
+    '2 app/main.py:12 middleware GZipMiddleware [app; add_middleware]\n';
+  const complete = '# complete: indexed backend chains';
+  // Dict literal via .items(): /api/me is matched by auth before the users `/{user_id}` route included after it.
+  assert.equal(chainOf(query('GET /api/me')), '# route: app/routers/auth.py:6 GET /api/me\n' + middleware +
+    '3 app/main.py:17 dependency verify_token [router; via router dependencies; def app/deps.py:4]\n' +
+    'handler app/routers/auth.py:7 me\n' + complete);
+  assert.equal(chainOf(query('GET /api/42')), '# route: app/routers/users.py:8 GET /api/:user_id\n' + middleware +
+    '3 app/main.py:17 dependency verify_token [router; via router dependencies; def app/deps.py:4]\n' +
+    '4 app/routers/users.py:5 dependency tenant [router; via router dependencies; def app/deps.py:8]\n' +
+    'handler app/routers/users.py:9 get_user\n' + complete);
+  // List of (prefix, router) tuples.
+  assert.equal(chainOf(query('GET /items/')), '# route: app/routers/items.py:6 GET /items/\n' + middleware +
+    'handler app/routers/items.py:7 list_items\n' + complete);
+  assert.equal(chainOf(query('POST /orders/7')), '# route: app/routers/orders.py:6 POST /orders/:order_id\n' + middleware +
+    'handler app/routers/orders.py:7 create_order\n' + complete);
+  // A read-only list name, with assert and a body assignment.
+  for (const name of ['reports', 'admin']) {
+    assert.equal(chainOf(query(`GET /x/${name}`)), `# route: app/routers/${name}.py:6 GET /x/${name}\n` + middleware +
+      '3 app/main.py:29 dependency audit [router; via router dependencies; def app/deps.py:12]\n' +
+      `handler app/routers/${name}.py:7 ${name}\n` + complete);
+  }
+  // A helper run once per element.
+  assert.equal(chainOf(query('GET /helper/hooks')), '# route: app/routers/hooks.py:6 GET /helper/hooks\n' + middleware +
+    'handler app/routers/hooks.py:7 hooks\n' + complete);
+  // The catch-all registered after the loops only answers what they do not.
+  assert.equal(chainOf(query('GET /nothing/here')), '# route: app/main.py:42 GET /:path\n' + middleware +
+    'handler app/main.py:43 catch_all\n# partial: path match uncertain (app/main.py:42)');
+});
+
+test('FastAPI keeps loops over mutated collections, branching bodies and unknown elements partial', t => {
+  const { query } = wasmProject(t, 'fastapi-loops/partial');
+  const partials = ['# partial: included router unresolved (app/main.py:58)',
+    '# partial: included router unresolved (app/main.py:62)',
+    '# partial: FastAPI loop registration unresolved (app/main.py:52)',
+    '# partial: FastAPI loop registration unresolved (app/main.py:56)',
+    '# partial: included router unresolved (app/main.py:53)'];
+  // Routes the unrolled loops resolve keep their chain, but no answer is complete.
+  const me = query('GET /api/me');
+  assert.match(me, /^handler app\/routers\/auth.py:7 me$/m);
+  assert.doesNotMatch(me, /^# complete/m);
+  for (const line of partials) assert.ok(me.split('\n').includes(line), line);
+  // Routes behind the loops that are not unrolled are missing: the catch-all answers, partial.
+  for (const target of ['GET /late/items/', 'GET /gated/reports', 'GET /plugins/x']) {
+    const output = query(target);
+    assert.match(output, /^handler app\/main.py:45 catch_all$/m);
+    assert.doesNotMatch(output, /^# complete/m);
+    for (const line of partials) assert.ok(output.split('\n').includes(line), `${target}: ${line}`);
+  }
+});
+
+test('FastAPI does not unroll loops whose body mutates an element or calls a helper in an assert', t => {
+  const { cwd, query } = wasmProject(t, 'fastapi-loops/resolved');
+  const head = 'from fastapi import APIRouter, Depends, FastAPI\nfrom starlette.middleware.gzip import GZipMiddleware\n' +
+    'from starlette.middleware.trustedhost import TrustedHostMiddleware\n\n' +
+    'def require_admin():\n    pass\n\ndef audit():\n    pass\n\n' +
+    'public = APIRouter()\nadmin = APIRouter()\n\n@public.get("/health")\ndef health():\n    return {}\n\n' +
+    '@admin.get("/users")\ndef users():\n    return {}\n\napp = FastAPI()\n\n';
+  const write = body => fs.writeFileSync(path.join(cwd, 'app/main.py'), head + body);
+  // Each iteration appends to the element's dependency list before including the router.
+  write('for router, dependencies in [(public, []), (admin, [Depends(require_admin)])]:\n' +
+    '    dependencies.append(Depends(audit))\n    app.include_router(router, dependencies=dependencies)\n');
+  for (const target of ['GET /health', 'GET /users']) {
+    const output = query(target);
+    assert.match(output, /^# partial: FastAPI loop registration unresolved/m, output);
+    assert.doesNotMatch(output, /^# complete/m, output);
+  }
+  // An assert runs its call: a registering helper there is not skipped silently.
+  write('def register(app):\n    app.add_middleware(TrustedHostMiddleware, allowed_hosts=["*"])\n    return True\n\n' +
+    'for router in [public, admin]:\n    assert register(app)\n    app.include_router(router)\n');
+  const asserted = query('GET /health');
+  assert.match(asserted, /^# partial: FastAPI loop registration unresolved/m, asserted);
+  assert.doesNotMatch(asserted, /^# complete/m, asserted);
+});
+
 test('Starlette constructor and added middleware wrap native routes without FastAPI injection', t => {
   const { query } = wasmProject(t, 'fastapi-starlette');
   const output = query('HEAD /health');
