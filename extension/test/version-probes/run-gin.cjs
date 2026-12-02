@@ -2,14 +2,13 @@
 'use strict';
 
 const { spawnSync } = require('node:child_process');
-const crypto = require('node:crypto');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 
-const repo = path.resolve(__dirname, '../../..');
+const { cli, hashFiles, query } = require('./common.cjs');
+
 const probeDir = path.join(__dirname, 'gin');
-const cli = path.resolve(repo, 'neorion/dist/neorion.cjs');
 const defaultEvidence = path.resolve(__dirname, '../version-evidence/gin.json');
 const defaultVersions = ['v1.4.0', 'v1.5.0', 'v1.6.3', 'v1.7.7', 'v1.8.2', 'v1.9.1', 'v1.10.0', 'latest'];
 const cases = JSON.parse(fs.readFileSync(path.join(probeDir, 'cases.json'), 'utf8'));
@@ -31,14 +30,7 @@ function sourceFiles() {
 }
 
 function casesHash() {
-  const hash = crypto.createHash('sha256');
-  for (const name of sourceFiles()) {
-    hash.update(name);
-    hash.update('\0');
-    hash.update(fs.readFileSync(path.join(probeDir, name)));
-    hash.update('\0');
-  }
-  return hash.digest('hex');
+  return hashFiles(probeDir, sourceFiles());
 }
 
 function resolveLatest() {
@@ -109,29 +101,6 @@ function parseRuntime(output) {
     }
   }
   return { layers, handlers, meta, panics };
-}
-
-function parseNeorion(stdout) {
-  const layers = [];
-  let handler;
-  let route;
-  for (const line of stdout.split(/\r?\n/)) {
-    const routeLine = /^# route: \S+:\d+ (.+)$/.exec(line);
-    if (routeLine) route = routeLine[1];
-    const layer = /^\d+ \S+:\d+ \S+ (.+?) \[/.exec(line);
-    if (layer) layers.push(layer[1]);
-    const hand = /^handler \S+:\d+ (\S+)/.exec(line);
-    if (hand) handler = hand[1];
-  }
-  return { layers, handler, route, text: stdout };
-}
-
-function query(root, method, urlPath) {
-  const result = spawnSync(process.execPath, [cli, 'query', 'wrappers', `${method} ${urlPath}`], {
-    cwd: root, encoding: 'utf8', timeout: 60_000,
-    env: { ...process.env, HOME: path.join(root, '.home'), XDG_CACHE_HOME: path.join(root, '.cache'), NEORION_AUTOBUILD: '0' }
-  });
-  return parseNeorion(result.stdout || '');
 }
 
 function compareCase(spec, runtime, neorion) {

@@ -6,8 +6,8 @@ import { joinPath, matchPath } from '../PathMatch';
 import { nestApplication } from './NestApplication';
 import { NestModel, type Enhancer } from './NestModel';
 import { nestModules } from './NestModules';
-import { nestMiddleware, routeInfo } from './NestMiddleware';
-import { nestVersion } from './NestVersion';
+import { nestMiddleware, routeInfo, type RouteMeta } from './NestMiddleware';
+import { nestPlatformMismatch, nestVersion } from './NestVersion';
 import { common, definition, elements, imported, literal, opaqueObject, prop, value } from './NestSyntax';
 
 const verbs: Record<string, string> = {
@@ -27,26 +27,30 @@ export function analyzeNest(root: string, project: Project): BackendIndex {
   const model = new NestModel(node => ({ file: relative(root, node.getSourceFile().getFilePath()).split('\\').join('/'), line: node.getStartLineNumber() }));
   const version = nestVersion(root);
   const verified = version.verified;
+  const nest7 = version.profile === 'nest7';
   const packageSite = { file: 'package.json', line: 1 };
   if (!verified) model.issue(version.value
     ? `semantics not verified for @nestjs/core ${/^\D*(\d+)/.exec(version.value)?.[1] ?? version.value}`
     : '@nestjs/core version unknown', packageSite);
   if (!verified && !version.value) model.issue('HTTP adapter semantics unresolved', packageSite);
+  const platform = nestPlatformMismatch(root, version);
+  if (platform) model.issue(`@nestjs/platform-express ${platform} does not match @nestjs/core ${version.value}`, packageSite);
   const app = nestApplication(root, files, model);
   const modules = nestModules(app.root, model);
   const endpoints: BackendEndpoint[] = [];
   const methods = new Map<number, { local: Record<Enhancer, number[]>; parameterPipes: number[]; pipeableArgs: number }>();
   const classes = new Map<number, Record<Enhancer, number[]>>();
   const controllerRoutes = new Map<ClassDeclaration, BackendEndpoint[]>();
-  if (verified && app.excludes.length) model.issue('global prefix exclusions require a newer Nest major', app.prefixSite!);
-  if (verified && app.versioning) model.issue('versioning requires a newer Nest major', app.versioning);
+  const routeMeta = new Map<number, RouteMeta>();
+  if (nest7 && app.excludes.length) model.issue('global prefix exclusions require a newer Nest major', app.prefixSite!);
+  if (nest7 && app.versioning) model.issue('versioning requires a newer Nest major', app.versioning);
   const prefixExcludes = app.excludes.flatMap(node => {
     const info = routeInfo(node);
     if (!info || complexPath(info.path)) {
       model.issue('prefix exclusion unresolved', node);
       return [];
     }
-    return verified ? [] : [info];
+    return nest7 ? [] : [info];
   });
   const paths = (node: Node | undefined, fallback: string, ids: number[]) => {
     if (!node) return [fallback];
@@ -73,7 +77,7 @@ export function analyzeNest(root: string, project: Project): BackendIndex {
       const controllerPaths = paths(meta ? prop(meta, 'path') : options, '', []);
       const controllerIssues = model.issues.filter(issue => issue.endpoints?.length === 0);
       const controllerVersion = prop(meta, 'version');
-      if (controllerVersion && !app.versioning && !verified) model.issue('controller versioning unresolved', controllerVersion);
+      if (controllerVersion && !app.versioning && !nest7) model.issue('controller versioning unresolved', controllerVersion);
       const classConcern = controller.getExtends() ? 'inherited controller routes unresolved' :
         prop(meta, 'host') ? 'host-scoped controller' : meta && opaqueObject(meta) ? 'controller metadata unresolved' : undefined;
       if (classConcern) model.issue(classConcern, controller);
@@ -93,8 +97,11 @@ export function analyzeNest(root: string, project: Project): BackendIndex {
           const verb = verbs[common(decorator.getCallExpression()?.getExpression())!];
           const methodPaths = paths(decorator.getArguments()[0], '', []);
           let versions = [''];
+          // Nest 9 maps controller middleware with the handler's own version
+          // only. From 10 it uses the same version as the router.
+          const middlewareVersioned = !/^\D*9\./.test(version.value ?? '') || !!methodVersion;
           const versionNode = methodVersion ?? controllerVersion ?? app.defaultVersion;
-          if (!verified && app.uriVersioning && versionNode) {
+          if (!nest7 && app.uriVersioning && versionNode) {
             const resolved = value(versionNode);
             const entries = Node.isArrayLiteralExpression(resolved) ? resolved.getElements() : [versionNode];
             versions = entries.map(node => {
@@ -118,6 +125,7 @@ export function analyzeNest(root: string, project: Project): BackendIndex {
               handler: { ...model.site(method.getNameNode()), name: `${controller.getName()}.${method.getName()}` },
               site: model.site(decorator), chain: []
             };
+            routeMeta.set(endpoint.id, { prefixExcluded: excluded, uriVersion, middlewareVersion: middlewareVersioned ? uriVersion : '' });
             ownRoutes.push(endpoint);
             endpoints.push(endpoint);
             if (complexPath(rawPath)) model.issue('path match uncertain', decorator, [endpoint.id]);
@@ -128,7 +136,9 @@ export function analyzeNest(root: string, project: Project): BackendIndex {
         for (const issue of model.issues.slice(methodIssuesStart)) if (issue.endpoints?.length === 0) issue.endpoints = ids;
         if (!own.length) continue;
         const local = model.decorators(method, 'method', ids);
-        const parameterPipes: number[] = [];
+        // TypeScript applies parameter decorators from the last parameter to the
+        // first, so Nest stores and resolves arguments in that order.
+        const parameterPipes: number[][] = [];
         let pipeableArgs = 0;
         for (const parameter of method.getParameters()) {
           const routeDecorators = parameter.getDecorators().filter(decorator =>
@@ -146,7 +156,7 @@ export function analyzeNest(root: string, project: Project): BackendIndex {
           const init = Node.isVariableDeclaration(decl) ? value(decl.getInitializer()) : undefined;
           const custom = Node.isCallExpression(init) && common(init.getExpression()) === 'createParamDecorator';
           if (call && name && nonPipeParams.has(name)) continue;
-          const pipeable = name && (pipeParams.has(name) || name === 'RawBody' && !verified);
+          const pipeable = name && (pipeParams.has(name) || name === 'RawBody' && !nest7);
           if (!call || !custom && !pipeable) {
             model.issue('parameter decorator unresolved', decorator, ids);
             continue;
@@ -171,10 +181,10 @@ export function analyzeNest(root: string, project: Project): BackendIndex {
             model.issue('parameter data or pipe unresolved', decorator, ids);
             continue;
           }
-          parameterPipes.push(...model.bind(hasData && name !== 'UploadedFiles' ? args.slice(1) : args, 'pipe', 'param', decorator,
+          parameterPipes.unshift(model.bind(hasData && name !== 'UploadedFiles' ? args.slice(1) : args, 'pipe', 'param', decorator,
             [`@${decorator.getName()} ${parameter.getName()}`], { ids }, false));
         }
-        for (const endpoint of own) methods.set(endpoint.id, { local, parameterPipes, pipeableArgs });
+        for (const endpoint of own) methods.set(endpoint.id, { local, parameterPipes: parameterPipes.flat(), pipeableArgs });
       }
       const ids = endpoints.slice(controllerStart).map(endpoint => endpoint.id);
       for (const issue of controllerIssues) if (!issue.endpoints?.length) issue.endpoints = ids;
@@ -183,7 +193,7 @@ export function analyzeNest(root: string, project: Project): BackendIndex {
       controllerRoutes.set(controller, [...controllerRoutes.get(controller) ?? [], ...ownRoutes]);
     }
   }
-  const middlewareBindings = nestMiddleware(modules.modules, controllerRoutes, app, version, model);
+  const middlewareBindings = nestMiddleware(modules.modules, controllerRoutes, routeMeta, prefixExcludes, app, version, model);
   for (const endpoint of endpoints) {
     const method = methods.get(endpoint.id)!;
     const controller = classes.get(endpoint.id)!;

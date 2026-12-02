@@ -1,0 +1,245 @@
+[
+  {
+    "id": "app-use:GET:/m/x",
+    "app": "app-use",
+    "method": "GET",
+    "path": "/m/x"
+  },
+  {
+    "id": "app-use:GET:/x",
+    "app": "app-use",
+    "method": "GET",
+    "path": "/x"
+  },
+  {
+    "id": "cors-order:GET:/c",
+    "app": "cors-order",
+    "method": "GET",
+    "path": "/c"
+  },
+  {
+    "id": "prefix-for:GET:/api/cats",
+    "app": "prefix-for",
+    "method": "GET",
+    "path": "/api/cats"
+  },
+  {
+    "id": "prefix-for:GET:/api/cats/sub",
+    "app": "prefix-for",
+    "method": "GET",
+    "path": "/api/cats/sub"
+  },
+  {
+    "id": "mw-exclude:GET:/cats/a",
+    "app": "mw-exclude",
+    "method": "GET",
+    "path": "/cats/a"
+  },
+  {
+    "id": "mw-exclude:GET:/cats/b",
+    "app": "mw-exclude",
+    "method": "GET",
+    "path": "/cats/b"
+  },
+  {
+    "id": "mw-exclude:POST:/cats/a",
+    "app": "mw-exclude",
+    "method": "POST",
+    "path": "/cats/a"
+  },
+  {
+    "id": "mw-exclude:POST:/cats/b",
+    "app": "mw-exclude",
+    "method": "POST",
+    "path": "/cats/b"
+  },
+  {
+    "id": "mw-exclude-prefix:GET:/api/cats/a",
+    "app": "mw-exclude-prefix",
+    "method": "GET",
+    "path": "/api/cats/a"
+  },
+  {
+    "id": "mw-exclude-prefix:GET:/api/cats/b",
+    "app": "mw-exclude-prefix",
+    "method": "GET",
+    "path": "/api/cats/b"
+  },
+  {
+    "id": "mw-exclude-prefix:POST:/api/cats/a",
+    "app": "mw-exclude-prefix",
+    "method": "POST",
+    "path": "/api/cats/a"
+  },
+  {
+    "id": "mw-exclude-prefix:POST:/api/cats/b",
+    "app": "mw-exclude-prefix",
+    "method": "POST",
+    "path": "/api/cats/b"
+  },
+  {
+    "id": "mw-exclude-ver:GET:/api/v1/cats/a",
+    "app": "optional_v8_mw-exclude-ver",
+    "method": "GET",
+    "path": "/api/v1/cats/a",
+    "since": "8.0.0"
+  },
+  {
+    "id": "mw-exclude-ver:GET:/api/v1/cats/b",
+    "app": "optional_v8_mw-exclude-ver",
+    "method": "GET",
+    "path": "/api/v1/cats/b",
+    "since": "8.0.0"
+  },
+  {
+    "id": "mw-exclude-ver:POST:/api/v1/cats/a",
+    "app": "optional_v8_mw-exclude-ver",
+    "method": "POST",
+    "path": "/api/v1/cats/a",
+    "since": "8.0.0"
+  },
+  {
+    "id": "mw-exclude-ver:POST:/api/v1/cats/b",
+    "app": "optional_v8_mw-exclude-ver",
+    "method": "POST",
+    "path": "/api/v1/cats/b",
+    "since": "8.0.0"
+  },
+  {
+    "id": "wildcard:GET:/api/w",
+    "app": "wildcard",
+    "method": "GET",
+    "path": "/api/w"
+  },
+  {
+    "id": "wildcard:GET:/api/w/x",
+    "app": "wildcard",
+    "method": "GET",
+    "path": "/api/w/x"
+  },
+  {
+    "id": "wildcard:GET:/api/w/x/y",
+    "app": "wildcard",
+    "method": "GET",
+    "path": "/api/w/x/y"
+  },
+  {
+    "id": "wildcard:GET:/api/top",
+    "app": "wildcard",
+    "method": "GET",
+    "path": "/api/top"
+  },
+  {
+    "id": "v11-wildcard:GET:/api/w",
+    "app": "optional_v11_wildcard",
+    "method": "GET",
+    "path": "/api/w",
+    "since": "11.0.0"
+  },
+  {
+    "id": "v11-wildcard:GET:/api/w/x",
+    "app": "optional_v11_wildcard",
+    "method": "GET",
+    "path": "/api/w/x",
+    "since": "11.0.0"
+  },
+  {
+    "id": "prefix-excluded:GET:/health",
+    "app": "optional_v8_prefix-excluded",
+    "method": "GET",
+    "path": "/health",
+    "since": "8.0.0"
+  },
+  {
+    "id": "prefix-excluded:GET:/api/cats",
+    "app": "optional_v8_prefix-excluded",
+    "method": "GET",
+    "path": "/api/cats",
+    "since": "8.0.0"
+  },
+  {
+    "id": "versioning:GET:/api/v1/d",
+    "app": "optional_v8_versioning",
+    "method": "GET",
+    "path": "/api/v1/d",
+    "since": "8.0.0"
+  },
+  {
+    "id": "versioning:GET:/api/v3/d/pinned",
+    "app": "optional_v8_versioning",
+    "method": "GET",
+    "path": "/api/v3/d/pinned",
+    "since": "8.0.0"
+  },
+  {
+    "id": "versioning:GET:/api/n",
+    "app": "optional_v8_versioning",
+    "method": "GET",
+    "path": "/api/n",
+    "since": "8.0.0"
+  },
+  {
+    "id": "versioning:GET:/api/v1/m",
+    "app": "optional_v8_versioning",
+    "method": "GET",
+    "path": "/api/v1/m",
+    "since": "8.0.0"
+  },
+  {
+    "id": "versioning:GET:/api/v2/m",
+    "app": "optional_v8_versioning",
+    "method": "GET",
+    "path": "/api/v2/m",
+    "since": "8.0.0"
+  },
+  {
+    "id": "versioning-noprefix:GET:/3/q",
+    "app": "optional_v8_versioning-noprefix",
+    "method": "GET",
+    "path": "/3/q",
+    "since": "8.0.0"
+  },
+  {
+    "id": "global-enh:POST:/e",
+    "app": "global-enh",
+    "method": "POST",
+    "path": "/e"
+  },
+  {
+    "id": "local-enh:POST:/l",
+    "app": "local-enh",
+    "method": "POST",
+    "path": "/l"
+  },
+  {
+    "id": "local-enh:POST:/l/stacked",
+    "app": "local-enh",
+    "method": "POST",
+    "path": "/l/stacked"
+  },
+  {
+    "id": "param-pipes:POST:/p/one",
+    "app": "param-pipes",
+    "method": "POST",
+    "path": "/p/one"
+  },
+  {
+    "id": "param-pipes:POST:/p/two",
+    "app": "param-pipes",
+    "method": "POST",
+    "path": "/p/two"
+  },
+  {
+    "id": "param-pipes:POST:/p/none",
+    "app": "param-pipes",
+    "method": "POST",
+    "path": "/p/none"
+  },
+  {
+    "id": "rawbody:POST:/raw",
+    "app": "optional_rawbody",
+    "method": "POST",
+    "path": "/raw",
+    "since": "10.3.4"
+  }
+]

@@ -72,8 +72,9 @@ test('Nest version, prefix and unsafe bootstrap inputs refresh and report partia
   edit('package-lock.json', content => content.replace('7.6.18', '11.1.18'));
   const wildcard = query('GET /api/records/wild/example');
   assert.equal(wildcard.match(/# partial: semantics not verified for @nestjs\/core 11/g)?.length, 1);
-  assert.match(wildcard, /# partial: path match uncertain in middleware forRoutes/);
-  assert.doesNotMatch(wildcard, /^\d+ .* WildcardMiddleware |^# complete:/m);
+  // Measured on 11.1.29: `x/*` still requires a segment after `x/` under Express 5.
+  assert.match(wildcard, /^\d+ .* WildcardMiddleware /m);
+  assert.doesNotMatch(wildcard, /^# complete:/m);
   edit('main.ts', content => content
     .replace("app.setGlobalPrefix('api');", "app.setGlobalPrefix(process.env.PREFIX);")
     .replace('await app.listen(3000);', 'await app.listen(3000);\n  app.use(startup);'));

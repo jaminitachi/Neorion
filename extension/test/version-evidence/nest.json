@@ -1,0 +1,4387 @@
+{
+  "framework": "nestjs",
+  "probe": "test/version-probes/nest",
+  "casesHash": "673b8db03248ed188c18dae42aae206e397d7706c48c63fecaf255794bf926e4",
+  "versions": {
+    "7.6.18": {
+      "profile": "nest7",
+      "installed": {
+        "core": "7.6.18",
+        "common": "7.6.18",
+        "platformExpress": "7.6.18",
+        "express": "4.17.1"
+      },
+      "cases": {
+        "app-use:GET:/m/x": {
+          "runtime": [
+            "UseA",
+            "UseB",
+            "cors",
+            "UseC",
+            "Ctl.mx"
+          ],
+          "status": 200,
+          "neorion": [
+            "UseA",
+            "UseB",
+            "cors",
+            "UseC",
+            "Ctl.mx"
+          ],
+          "route": "GET /m/x",
+          "match": true
+        },
+        "app-use:GET:/x": {
+          "runtime": [
+            "UseA",
+            "cors",
+            "UseC",
+            "Ctl.x"
+          ],
+          "status": 200,
+          "neorion": [
+            "UseA",
+            "cors",
+            "UseC",
+            "Ctl.x"
+          ],
+          "route": "GET /x",
+          "match": true
+        },
+        "cors-order:GET:/c": {
+          "runtime": [
+            "UseA",
+            "cors",
+            "ModMw",
+            "Ctl.get"
+          ],
+          "status": 200,
+          "neorion": [
+            "UseA",
+            "cors",
+            "ModMw",
+            "Ctl.get"
+          ],
+          "route": "GET /c",
+          "match": true
+        },
+        "prefix-for:GET:/api/cats": {
+          "runtime": [
+            "StrMw",
+            "CtlMw",
+            "AllMw",
+            "GetMw",
+            "Cats.list"
+          ],
+          "status": 200,
+          "neorion": [
+            "StrMw",
+            "CtlMw",
+            "AllMw",
+            "GetMw",
+            "Cats.list"
+          ],
+          "route": "GET /api/cats",
+          "match": true
+        },
+        "prefix-for:GET:/api/cats/sub": {
+          "runtime": [
+            "StrMw",
+            "CtlMw",
+            "AllMw",
+            "Cats.sub"
+          ],
+          "status": 200,
+          "neorion": [
+            "StrMw",
+            "CtlMw",
+            "AllMw",
+            "Cats.sub"
+          ],
+          "route": "GET /api/cats/sub",
+          "match": true
+        },
+        "mw-exclude:GET:/cats/a": {
+          "runtime": [
+            "Cats.getA"
+          ],
+          "status": 200,
+          "neorion": [
+            "Cats.getA"
+          ],
+          "route": "GET /cats/a",
+          "match": true
+        },
+        "mw-exclude:GET:/cats/b": {
+          "runtime": [
+            "Cats.getOne"
+          ],
+          "status": 200,
+          "neorion": [
+            "Cats.getOne"
+          ],
+          "route": "GET /cats/:id",
+          "match": true
+        },
+        "mw-exclude:POST:/cats/a": {
+          "runtime": [
+            "Cats.postA"
+          ],
+          "status": 201,
+          "neorion": [
+            "Cats.postA"
+          ],
+          "route": "POST /cats/a",
+          "match": true
+        },
+        "mw-exclude:POST:/cats/b": {
+          "runtime": [
+            "ExMw",
+            "Cats.postOne"
+          ],
+          "status": 201,
+          "neorion": [
+            "ExMw",
+            "Cats.postOne"
+          ],
+          "route": "POST /cats/:id",
+          "match": true
+        },
+        "mw-exclude-prefix:GET:/api/cats/a": {
+          "runtime": [
+            "ExMw",
+            "ExMw",
+            "Cats.getA"
+          ],
+          "status": 200,
+          "neorion": [
+            "ExMw",
+            "ExMw",
+            "Cats.getA"
+          ],
+          "route": "GET /api/cats/a",
+          "match": true
+        },
+        "mw-exclude-prefix:GET:/api/cats/b": {
+          "runtime": [
+            "ExMw",
+            "Cats.getOne"
+          ],
+          "status": 200,
+          "neorion": [
+            "ExMw",
+            "Cats.getOne"
+          ],
+          "route": "GET /api/cats/:id",
+          "match": true
+        },
+        "mw-exclude-prefix:POST:/api/cats/a": {
+          "runtime": [
+            "ExMw",
+            "ExMw",
+            "Cats.postA"
+          ],
+          "status": 201,
+          "neorion": [
+            "ExMw",
+            "ExMw",
+            "Cats.postA"
+          ],
+          "route": "POST /api/cats/a",
+          "match": true
+        },
+        "mw-exclude-prefix:POST:/api/cats/b": {
+          "runtime": [
+            "ExMw",
+            "Cats.postOne"
+          ],
+          "status": 201,
+          "neorion": [
+            "ExMw",
+            "Cats.postOne"
+          ],
+          "route": "POST /api/cats/:id",
+          "match": true
+        },
+        "mw-exclude-ver:GET:/api/v1/cats/a": {
+          "runtime": "absent",
+          "neorion": "absent",
+          "match": "absent"
+        },
+        "mw-exclude-ver:GET:/api/v1/cats/b": {
+          "runtime": "absent",
+          "neorion": "absent",
+          "match": "absent"
+        },
+        "mw-exclude-ver:POST:/api/v1/cats/a": {
+          "runtime": "absent",
+          "neorion": "absent",
+          "match": "absent"
+        },
+        "mw-exclude-ver:POST:/api/v1/cats/b": {
+          "runtime": "absent",
+          "neorion": "absent",
+          "match": "absent"
+        },
+        "wildcard:GET:/api/w": {
+          "runtime": [
+            "StarMw",
+            "W.root"
+          ],
+          "status": 200,
+          "neorion": [
+            "StarMw",
+            "W.root"
+          ],
+          "route": "GET /api/w",
+          "match": true
+        },
+        "wildcard:GET:/api/w/x": {
+          "runtime": [
+            "WildMw",
+            "StarMw",
+            "W.x"
+          ],
+          "status": 200,
+          "neorion": [
+            "WildMw",
+            "StarMw",
+            "W.x"
+          ],
+          "route": "GET /api/w/x",
+          "match": true
+        },
+        "wildcard:GET:/api/w/x/y": {
+          "runtime": [
+            "WildMw",
+            "StarMw",
+            "W.deep"
+          ],
+          "status": 200,
+          "neorion": [
+            "WildMw",
+            "StarMw",
+            "W.deep"
+          ],
+          "route": "GET /api/w/x/y",
+          "match": true
+        },
+        "wildcard:GET:/api/top": {
+          "runtime": [
+            "StarMw",
+            "Top.top"
+          ],
+          "status": 200,
+          "neorion": [
+            "StarMw",
+            "Top.top"
+          ],
+          "route": "GET /api/top",
+          "match": true
+        },
+        "v11-wildcard:GET:/api/w": {
+          "runtime": "absent",
+          "neorion": "absent",
+          "match": "absent"
+        },
+        "v11-wildcard:GET:/api/w/x": {
+          "runtime": "absent",
+          "neorion": "absent",
+          "match": "absent"
+        },
+        "prefix-excluded:GET:/health": {
+          "runtime": "absent",
+          "neorion": "absent",
+          "match": "absent"
+        },
+        "prefix-excluded:GET:/api/cats": {
+          "runtime": "absent",
+          "neorion": "absent",
+          "match": "absent"
+        },
+        "versioning:GET:/api/v1/d": {
+          "runtime": "absent",
+          "neorion": "absent",
+          "match": "absent"
+        },
+        "versioning:GET:/api/v3/d/pinned": {
+          "runtime": "absent",
+          "neorion": "absent",
+          "match": "absent"
+        },
+        "versioning:GET:/api/n": {
+          "runtime": "absent",
+          "neorion": "absent",
+          "match": "absent"
+        },
+        "versioning:GET:/api/v1/m": {
+          "runtime": "absent",
+          "neorion": "absent",
+          "match": "absent"
+        },
+        "versioning:GET:/api/v2/m": {
+          "runtime": "absent",
+          "neorion": "absent",
+          "match": "absent"
+        },
+        "versioning-noprefix:GET:/3/q": {
+          "runtime": "absent",
+          "neorion": "absent",
+          "match": "absent"
+        },
+        "global-enh:POST:/e": {
+          "runtime": [
+            "GuardRoot",
+            "GuardA",
+            "GuardB",
+            "StartGuard1",
+            "StartGuard2",
+            "InterA",
+            "InterB",
+            "StartInter",
+            "PipeA",
+            "PipeB",
+            "StartPipe",
+            "Ctl.create"
+          ],
+          "status": 201,
+          "neorion": [
+            "GuardRoot",
+            "GuardA",
+            "GuardB",
+            "StartGuard1",
+            "StartGuard2",
+            "InterA",
+            "InterB",
+            "StartInter",
+            "PipeA",
+            "PipeB",
+            "StartPipe",
+            "Ctl.create"
+          ],
+          "route": "POST /e",
+          "match": true
+        },
+        "local-enh:POST:/l": {
+          "runtime": [
+            "ClassGuard1",
+            "ClassGuard2",
+            "MethodGuard",
+            "ClassInter",
+            "MethodInter1",
+            "MethodInter2",
+            "ClassPipe",
+            "MethodPipe1",
+            "MethodPipe2",
+            "Ctl.create"
+          ],
+          "status": 201,
+          "neorion": [
+            "ClassGuard1",
+            "ClassGuard2",
+            "MethodGuard",
+            "ClassInter",
+            "MethodInter1",
+            "MethodInter2",
+            "ClassPipe",
+            "MethodPipe1",
+            "MethodPipe2",
+            "Ctl.create"
+          ],
+          "route": "POST /l",
+          "match": true
+        },
+        "local-enh:POST:/l/stacked": {
+          "runtime": [
+            "ClassGuard1",
+            "ClassGuard2",
+            "InnerGuard",
+            "OuterGuard",
+            "ClassInter",
+            "ClassPipe",
+            "Ctl.stacked"
+          ],
+          "status": 201,
+          "neorion": [
+            "ClassGuard1",
+            "ClassGuard2",
+            "InnerGuard",
+            "OuterGuard",
+            "ClassInter",
+            "ClassPipe",
+            "Ctl.stacked"
+          ],
+          "route": "POST /l/stacked",
+          "match": true
+        },
+        "param-pipes:POST:/p/one": {
+          "runtime": [
+            "RoutePipe",
+            "BodyPipe",
+            "Ctl.one"
+          ],
+          "status": 201,
+          "neorion": [
+            "RoutePipe",
+            "BodyPipe",
+            "Ctl.one"
+          ],
+          "route": "POST /p/one",
+          "match": true
+        },
+        "param-pipes:POST:/p/two": {
+          "runtime": [
+            "QueryPipe",
+            "BodyPipe",
+            "Ctl.two"
+          ],
+          "status": 201,
+          "neorion": [
+            "QueryPipe",
+            "BodyPipe",
+            "Ctl.two"
+          ],
+          "route": "POST /p/two",
+          "match": true
+        },
+        "param-pipes:POST:/p/none": {
+          "runtime": [
+            "Ctl.none"
+          ],
+          "status": 201,
+          "neorion": [
+            "Ctl.none"
+          ],
+          "route": "POST /p/none",
+          "match": true
+        },
+        "rawbody:POST:/raw": {
+          "runtime": "absent",
+          "neorion": "absent",
+          "match": "absent"
+        }
+      },
+      "match": true
+    },
+    "8.4.7": {
+      "profile": "nest8",
+      "installed": {
+        "core": "8.4.7",
+        "common": "8.4.7",
+        "platformExpress": "8.4.7",
+        "express": "4.18.1"
+      },
+      "cases": {
+        "app-use:GET:/m/x": {
+          "runtime": [
+            "UseA",
+            "UseB",
+            "cors",
+            "UseC",
+            "Ctl.mx"
+          ],
+          "status": 200,
+          "neorion": [
+            "UseA",
+            "UseB",
+            "cors",
+            "UseC",
+            "Ctl.mx"
+          ],
+          "route": "GET /m/x",
+          "match": true
+        },
+        "app-use:GET:/x": {
+          "runtime": [
+            "UseA",
+            "cors",
+            "UseC",
+            "Ctl.x"
+          ],
+          "status": 200,
+          "neorion": [
+            "UseA",
+            "cors",
+            "UseC",
+            "Ctl.x"
+          ],
+          "route": "GET /x",
+          "match": true
+        },
+        "cors-order:GET:/c": {
+          "runtime": [
+            "UseA",
+            "cors",
+            "ModMw",
+            "Ctl.get"
+          ],
+          "status": 200,
+          "neorion": [
+            "UseA",
+            "cors",
+            "ModMw",
+            "Ctl.get"
+          ],
+          "route": "GET /c",
+          "match": true
+        },
+        "prefix-for:GET:/api/cats": {
+          "runtime": [
+            "StrMw",
+            "CtlMw",
+            "AllMw",
+            "GetMw",
+            "Cats.list"
+          ],
+          "status": 200,
+          "neorion": [
+            "StrMw",
+            "CtlMw",
+            "AllMw",
+            "GetMw",
+            "Cats.list"
+          ],
+          "route": "GET /api/cats",
+          "match": true
+        },
+        "prefix-for:GET:/api/cats/sub": {
+          "runtime": [
+            "StrMw",
+            "CtlMw",
+            "Cats.sub"
+          ],
+          "status": 200,
+          "neorion": [
+            "StrMw",
+            "CtlMw",
+            "Cats.sub"
+          ],
+          "route": "GET /api/cats/sub",
+          "match": true
+        },
+        "mw-exclude:GET:/cats/a": {
+          "runtime": [
+            "Cats.getA"
+          ],
+          "status": 200,
+          "neorion": [
+            "Cats.getA"
+          ],
+          "route": "GET /cats/a",
+          "match": true
+        },
+        "mw-exclude:GET:/cats/b": {
+          "runtime": [
+            "Cats.getOne"
+          ],
+          "status": 200,
+          "neorion": [
+            "Cats.getOne"
+          ],
+          "route": "GET /cats/:id",
+          "match": true
+        },
+        "mw-exclude:POST:/cats/a": {
+          "runtime": [
+            "Cats.postA"
+          ],
+          "status": 201,
+          "neorion": [
+            "Cats.postA"
+          ],
+          "route": "POST /cats/a",
+          "match": true
+        },
+        "mw-exclude:POST:/cats/b": {
+          "runtime": [
+            "ExMw",
+            "Cats.postOne"
+          ],
+          "status": 201,
+          "neorion": [
+            "ExMw",
+            "Cats.postOne"
+          ],
+          "route": "POST /cats/:id",
+          "match": true
+        },
+        "mw-exclude-prefix:GET:/api/cats/a": {
+          "runtime": [
+            "ExMw",
+            "ExMw",
+            "Cats.getA"
+          ],
+          "status": 200,
+          "neorion": [
+            "ExMw",
+            "ExMw",
+            "Cats.getA"
+          ],
+          "route": "GET /api/cats/a",
+          "match": true
+        },
+        "mw-exclude-prefix:GET:/api/cats/b": {
+          "runtime": [
+            "ExMw",
+            "Cats.getOne"
+          ],
+          "status": 200,
+          "neorion": [
+            "ExMw",
+            "Cats.getOne"
+          ],
+          "route": "GET /api/cats/:id",
+          "match": true
+        },
+        "mw-exclude-prefix:POST:/api/cats/a": {
+          "runtime": [
+            "ExMw",
+            "ExMw",
+            "Cats.postA"
+          ],
+          "status": 201,
+          "neorion": [
+            "ExMw",
+            "ExMw",
+            "Cats.postA"
+          ],
+          "route": "POST /api/cats/a",
+          "match": true
+        },
+        "mw-exclude-prefix:POST:/api/cats/b": {
+          "runtime": [
+            "ExMw",
+            "Cats.postOne"
+          ],
+          "status": 201,
+          "neorion": [
+            "ExMw",
+            "Cats.postOne"
+          ],
+          "route": "POST /api/cats/:id",
+          "match": true
+        },
+        "mw-exclude-ver:GET:/api/v1/cats/a": {
+          "runtime": [
+            "Cats.getA"
+          ],
+          "status": 200,
+          "neorion": [
+            "Cats.getA"
+          ],
+          "route": "GET /api/v1/cats/a",
+          "match": true
+        },
+        "mw-exclude-ver:GET:/api/v1/cats/b": {
+          "runtime": [
+            "Cats.getOne"
+          ],
+          "status": 200,
+          "neorion": [
+            "Cats.getOne"
+          ],
+          "route": "GET /api/v1/cats/:id",
+          "match": true
+        },
+        "mw-exclude-ver:POST:/api/v1/cats/a": {
+          "runtime": [
+            "Cats.postA"
+          ],
+          "status": 201,
+          "neorion": [
+            "Cats.postA"
+          ],
+          "route": "POST /api/v1/cats/a",
+          "match": true
+        },
+        "mw-exclude-ver:POST:/api/v1/cats/b": {
+          "runtime": [
+            "Cats.postOne"
+          ],
+          "status": 201,
+          "neorion": [
+            "Cats.postOne"
+          ],
+          "route": "POST /api/v1/cats/:id",
+          "match": true
+        },
+        "wildcard:GET:/api/w": {
+          "runtime": [
+            "StarMw",
+            "W.root"
+          ],
+          "status": 200,
+          "neorion": [
+            "StarMw",
+            "W.root"
+          ],
+          "route": "GET /api/w",
+          "match": true
+        },
+        "wildcard:GET:/api/w/x": {
+          "runtime": [
+            "WildMw",
+            "StarMw",
+            "W.x"
+          ],
+          "status": 200,
+          "neorion": [
+            "WildMw",
+            "StarMw",
+            "W.x"
+          ],
+          "route": "GET /api/w/x",
+          "match": true
+        },
+        "wildcard:GET:/api/w/x/y": {
+          "runtime": [
+            "WildMw",
+            "StarMw",
+            "W.deep"
+          ],
+          "status": 200,
+          "neorion": [
+            "WildMw",
+            "StarMw",
+            "W.deep"
+          ],
+          "route": "GET /api/w/x/y",
+          "match": true
+        },
+        "wildcard:GET:/api/top": {
+          "runtime": [
+            "StarMw",
+            "Top.top"
+          ],
+          "status": 200,
+          "neorion": [
+            "StarMw",
+            "Top.top"
+          ],
+          "route": "GET /api/top",
+          "match": true
+        },
+        "v11-wildcard:GET:/api/w": {
+          "runtime": "absent",
+          "neorion": "absent",
+          "match": "absent"
+        },
+        "v11-wildcard:GET:/api/w/x": {
+          "runtime": "absent",
+          "neorion": "absent",
+          "match": "absent"
+        },
+        "prefix-excluded:GET:/health": {
+          "runtime": [
+            "StarMw",
+            "HealthMw",
+            "StrMw",
+            "GetMw",
+            "Health.check"
+          ],
+          "status": 200,
+          "neorion": [
+            "StarMw",
+            "HealthMw",
+            "StrMw",
+            "GetMw",
+            "Health.check"
+          ],
+          "route": "GET /health",
+          "match": true
+        },
+        "prefix-excluded:GET:/api/cats": {
+          "runtime": [
+            "StarMw",
+            "Cats.list"
+          ],
+          "status": 200,
+          "neorion": [
+            "StarMw",
+            "Cats.list"
+          ],
+          "route": "GET /api/cats",
+          "match": true
+        },
+        "versioning:GET:/api/v1/d": {
+          "runtime": [
+            "D.get"
+          ],
+          "status": 200,
+          "neorion": [
+            "D.get"
+          ],
+          "route": "GET /api/v1/d",
+          "match": true
+        },
+        "versioning:GET:/api/v3/d/pinned": {
+          "runtime": [
+            "D.pinned"
+          ],
+          "status": 200,
+          "neorion": [
+            "D.pinned"
+          ],
+          "route": "GET /api/v3/d/pinned",
+          "match": true
+        },
+        "versioning:GET:/api/n": {
+          "runtime": [
+            "NeutralMw",
+            "N.get"
+          ],
+          "status": 200,
+          "neorion": [
+            "NeutralMw",
+            "N.get"
+          ],
+          "route": "GET /api/n",
+          "match": true
+        },
+        "versioning:GET:/api/v1/m": {
+          "runtime": [
+            "M.get"
+          ],
+          "status": 200,
+          "neorion": [
+            "M.get"
+          ],
+          "route": "GET /api/v1/m",
+          "match": true
+        },
+        "versioning:GET:/api/v2/m": {
+          "runtime": [
+            "M.get"
+          ],
+          "status": 200,
+          "neorion": [
+            "M.get"
+          ],
+          "route": "GET /api/v2/m",
+          "match": true
+        },
+        "versioning-noprefix:GET:/3/q": {
+          "runtime": [
+            "Q.get"
+          ],
+          "status": 200,
+          "neorion": [
+            "Q.get"
+          ],
+          "route": "GET /3/q",
+          "match": true
+        },
+        "global-enh:POST:/e": {
+          "runtime": [
+            "GuardRoot",
+            "GuardA",
+            "GuardB",
+            "StartGuard1",
+            "StartGuard2",
+            "InterA",
+            "InterB",
+            "StartInter",
+            "PipeA",
+            "PipeB",
+            "StartPipe",
+            "Ctl.create"
+          ],
+          "status": 201,
+          "neorion": [
+            "GuardRoot",
+            "GuardA",
+            "GuardB",
+            "StartGuard1",
+            "StartGuard2",
+            "InterA",
+            "InterB",
+            "StartInter",
+            "PipeA",
+            "PipeB",
+            "StartPipe",
+            "Ctl.create"
+          ],
+          "route": "POST /e",
+          "match": true
+        },
+        "local-enh:POST:/l": {
+          "runtime": [
+            "ClassGuard1",
+            "ClassGuard2",
+            "MethodGuard",
+            "ClassInter",
+            "MethodInter1",
+            "MethodInter2",
+            "ClassPipe",
+            "MethodPipe1",
+            "MethodPipe2",
+            "Ctl.create"
+          ],
+          "status": 201,
+          "neorion": [
+            "ClassGuard1",
+            "ClassGuard2",
+            "MethodGuard",
+            "ClassInter",
+            "MethodInter1",
+            "MethodInter2",
+            "ClassPipe",
+            "MethodPipe1",
+            "MethodPipe2",
+            "Ctl.create"
+          ],
+          "route": "POST /l",
+          "match": true
+        },
+        "local-enh:POST:/l/stacked": {
+          "runtime": [
+            "ClassGuard1",
+            "ClassGuard2",
+            "InnerGuard",
+            "OuterGuard",
+            "ClassInter",
+            "ClassPipe",
+            "Ctl.stacked"
+          ],
+          "status": 201,
+          "neorion": [
+            "ClassGuard1",
+            "ClassGuard2",
+            "InnerGuard",
+            "OuterGuard",
+            "ClassInter",
+            "ClassPipe",
+            "Ctl.stacked"
+          ],
+          "route": "POST /l/stacked",
+          "match": true
+        },
+        "param-pipes:POST:/p/one": {
+          "runtime": [
+            "RoutePipe",
+            "BodyPipe",
+            "Ctl.one"
+          ],
+          "status": 201,
+          "neorion": [
+            "RoutePipe",
+            "BodyPipe",
+            "Ctl.one"
+          ],
+          "route": "POST /p/one",
+          "match": true
+        },
+        "param-pipes:POST:/p/two": {
+          "runtime": [
+            "QueryPipe",
+            "BodyPipe",
+            "Ctl.two"
+          ],
+          "status": 201,
+          "neorion": [
+            "QueryPipe",
+            "BodyPipe",
+            "Ctl.two"
+          ],
+          "route": "POST /p/two",
+          "match": true
+        },
+        "param-pipes:POST:/p/none": {
+          "runtime": [
+            "Ctl.none"
+          ],
+          "status": 201,
+          "neorion": [
+            "Ctl.none"
+          ],
+          "route": "POST /p/none",
+          "match": true
+        },
+        "rawbody:POST:/raw": {
+          "runtime": "absent",
+          "neorion": "absent",
+          "match": "absent"
+        }
+      },
+      "match": true
+    },
+    "9.3.0": {
+      "profile": "nest8",
+      "installed": {
+        "core": "9.3.0",
+        "common": "9.3.0",
+        "platformExpress": "9.3.0",
+        "express": "4.18.2"
+      },
+      "cases": {
+        "app-use:GET:/m/x": {
+          "runtime": [
+            "UseA",
+            "UseB",
+            "cors",
+            "UseC",
+            "Ctl.mx"
+          ],
+          "status": 200,
+          "neorion": [
+            "UseA",
+            "UseB",
+            "cors",
+            "UseC",
+            "Ctl.mx"
+          ],
+          "route": "GET /m/x",
+          "match": true
+        },
+        "app-use:GET:/x": {
+          "runtime": [
+            "UseA",
+            "cors",
+            "UseC",
+            "Ctl.x"
+          ],
+          "status": 200,
+          "neorion": [
+            "UseA",
+            "cors",
+            "UseC",
+            "Ctl.x"
+          ],
+          "route": "GET /x",
+          "match": true
+        },
+        "cors-order:GET:/c": {
+          "runtime": [
+            "UseA",
+            "cors",
+            "ModMw",
+            "Ctl.get"
+          ],
+          "status": 200,
+          "neorion": [
+            "UseA",
+            "cors",
+            "ModMw",
+            "Ctl.get"
+          ],
+          "route": "GET /c",
+          "match": true
+        },
+        "prefix-for:GET:/api/cats": {
+          "runtime": [
+            "StrMw",
+            "CtlMw",
+            "AllMw",
+            "GetMw",
+            "Cats.list"
+          ],
+          "status": 200,
+          "neorion": [
+            "StrMw",
+            "CtlMw",
+            "AllMw",
+            "GetMw",
+            "Cats.list"
+          ],
+          "route": "GET /api/cats",
+          "match": true
+        },
+        "prefix-for:GET:/api/cats/sub": {
+          "runtime": [
+            "StrMw",
+            "CtlMw",
+            "Cats.sub"
+          ],
+          "status": 200,
+          "neorion": [
+            "StrMw",
+            "CtlMw",
+            "Cats.sub"
+          ],
+          "route": "GET /api/cats/sub",
+          "match": true
+        },
+        "mw-exclude:GET:/cats/a": {
+          "runtime": [
+            "Cats.getA"
+          ],
+          "status": 200,
+          "neorion": [
+            "Cats.getA"
+          ],
+          "route": "GET /cats/a",
+          "match": true
+        },
+        "mw-exclude:GET:/cats/b": {
+          "runtime": [
+            "Cats.getOne"
+          ],
+          "status": 200,
+          "neorion": [
+            "Cats.getOne"
+          ],
+          "route": "GET /cats/:id",
+          "match": true
+        },
+        "mw-exclude:POST:/cats/a": {
+          "runtime": [
+            "Cats.postA"
+          ],
+          "status": 201,
+          "neorion": [
+            "Cats.postA"
+          ],
+          "route": "POST /cats/a",
+          "match": true
+        },
+        "mw-exclude:POST:/cats/b": {
+          "runtime": [
+            "ExMw",
+            "Cats.postOne"
+          ],
+          "status": 201,
+          "neorion": [
+            "ExMw",
+            "Cats.postOne"
+          ],
+          "route": "POST /cats/:id",
+          "match": true
+        },
+        "mw-exclude-prefix:GET:/api/cats/a": {
+          "runtime": [
+            "ExMw",
+            "ExMw",
+            "Cats.getA"
+          ],
+          "status": 200,
+          "neorion": [
+            "ExMw",
+            "ExMw",
+            "Cats.getA"
+          ],
+          "route": "GET /api/cats/a",
+          "match": true
+        },
+        "mw-exclude-prefix:GET:/api/cats/b": {
+          "runtime": [
+            "ExMw",
+            "Cats.getOne"
+          ],
+          "status": 200,
+          "neorion": [
+            "ExMw",
+            "Cats.getOne"
+          ],
+          "route": "GET /api/cats/:id",
+          "match": true
+        },
+        "mw-exclude-prefix:POST:/api/cats/a": {
+          "runtime": [
+            "ExMw",
+            "ExMw",
+            "Cats.postA"
+          ],
+          "status": 201,
+          "neorion": [
+            "ExMw",
+            "ExMw",
+            "Cats.postA"
+          ],
+          "route": "POST /api/cats/a",
+          "match": true
+        },
+        "mw-exclude-prefix:POST:/api/cats/b": {
+          "runtime": [
+            "ExMw",
+            "Cats.postOne"
+          ],
+          "status": 201,
+          "neorion": [
+            "ExMw",
+            "Cats.postOne"
+          ],
+          "route": "POST /api/cats/:id",
+          "match": true
+        },
+        "mw-exclude-ver:GET:/api/v1/cats/a": {
+          "runtime": [
+            "Cats.getA"
+          ],
+          "status": 200,
+          "neorion": [
+            "Cats.getA"
+          ],
+          "route": "GET /api/v1/cats/a",
+          "match": true
+        },
+        "mw-exclude-ver:GET:/api/v1/cats/b": {
+          "runtime": [
+            "Cats.getOne"
+          ],
+          "status": 200,
+          "neorion": [
+            "Cats.getOne"
+          ],
+          "route": "GET /api/v1/cats/:id",
+          "match": true
+        },
+        "mw-exclude-ver:POST:/api/v1/cats/a": {
+          "runtime": [
+            "Cats.postA"
+          ],
+          "status": 201,
+          "neorion": [
+            "Cats.postA"
+          ],
+          "route": "POST /api/v1/cats/a",
+          "match": true
+        },
+        "mw-exclude-ver:POST:/api/v1/cats/b": {
+          "runtime": [
+            "Cats.postOne"
+          ],
+          "status": 201,
+          "neorion": [
+            "Cats.postOne"
+          ],
+          "route": "POST /api/v1/cats/:id",
+          "match": true
+        },
+        "wildcard:GET:/api/w": {
+          "runtime": [
+            "StarMw",
+            "W.root"
+          ],
+          "status": 200,
+          "neorion": [
+            "StarMw",
+            "W.root"
+          ],
+          "route": "GET /api/w",
+          "match": true
+        },
+        "wildcard:GET:/api/w/x": {
+          "runtime": [
+            "WildMw",
+            "StarMw",
+            "W.x"
+          ],
+          "status": 200,
+          "neorion": [
+            "WildMw",
+            "StarMw",
+            "W.x"
+          ],
+          "route": "GET /api/w/x",
+          "match": true
+        },
+        "wildcard:GET:/api/w/x/y": {
+          "runtime": [
+            "WildMw",
+            "StarMw",
+            "W.deep"
+          ],
+          "status": 200,
+          "neorion": [
+            "WildMw",
+            "StarMw",
+            "W.deep"
+          ],
+          "route": "GET /api/w/x/y",
+          "match": true
+        },
+        "wildcard:GET:/api/top": {
+          "runtime": [
+            "StarMw",
+            "Top.top"
+          ],
+          "status": 200,
+          "neorion": [
+            "StarMw",
+            "Top.top"
+          ],
+          "route": "GET /api/top",
+          "match": true
+        },
+        "v11-wildcard:GET:/api/w": {
+          "runtime": "absent",
+          "neorion": "absent",
+          "match": "absent"
+        },
+        "v11-wildcard:GET:/api/w/x": {
+          "runtime": "absent",
+          "neorion": "absent",
+          "match": "absent"
+        },
+        "prefix-excluded:GET:/health": {
+          "runtime": [
+            "StarMw",
+            "HealthMw",
+            "StrMw",
+            "GetMw",
+            "Health.check"
+          ],
+          "status": 200,
+          "neorion": [
+            "StarMw",
+            "HealthMw",
+            "StrMw",
+            "GetMw",
+            "Health.check"
+          ],
+          "route": "GET /health",
+          "match": true
+        },
+        "prefix-excluded:GET:/api/cats": {
+          "runtime": [
+            "StarMw",
+            "Cats.list"
+          ],
+          "status": 200,
+          "neorion": [
+            "StarMw",
+            "Cats.list"
+          ],
+          "route": "GET /api/cats",
+          "match": true
+        },
+        "versioning:GET:/api/v1/d": {
+          "runtime": [
+            "D.get"
+          ],
+          "status": 200,
+          "neorion": [
+            "D.get"
+          ],
+          "route": "GET /api/v1/d",
+          "match": true
+        },
+        "versioning:GET:/api/v3/d/pinned": {
+          "runtime": [
+            "D.pinned"
+          ],
+          "status": 200,
+          "neorion": [
+            "D.pinned"
+          ],
+          "route": "GET /api/v3/d/pinned",
+          "match": true
+        },
+        "versioning:GET:/api/n": {
+          "runtime": [
+            "NeutralMw",
+            "N.get"
+          ],
+          "status": 200,
+          "neorion": [
+            "NeutralMw",
+            "N.get"
+          ],
+          "route": "GET /api/n",
+          "match": true
+        },
+        "versioning:GET:/api/v1/m": {
+          "runtime": [
+            "M.get"
+          ],
+          "status": 200,
+          "neorion": [
+            "M.get"
+          ],
+          "route": "GET /api/v1/m",
+          "match": true
+        },
+        "versioning:GET:/api/v2/m": {
+          "runtime": [
+            "M.get"
+          ],
+          "status": 200,
+          "neorion": [
+            "M.get"
+          ],
+          "route": "GET /api/v2/m",
+          "match": true
+        },
+        "versioning-noprefix:GET:/3/q": {
+          "runtime": [
+            "Q.get"
+          ],
+          "status": 200,
+          "neorion": [
+            "Q.get"
+          ],
+          "route": "GET /3/q",
+          "match": true
+        },
+        "global-enh:POST:/e": {
+          "runtime": [
+            "GuardRoot",
+            "GuardA",
+            "GuardB",
+            "StartGuard1",
+            "StartGuard2",
+            "InterA",
+            "InterB",
+            "StartInter",
+            "PipeA",
+            "PipeB",
+            "StartPipe",
+            "Ctl.create"
+          ],
+          "status": 201,
+          "neorion": [
+            "GuardRoot",
+            "GuardA",
+            "GuardB",
+            "StartGuard1",
+            "StartGuard2",
+            "InterA",
+            "InterB",
+            "StartInter",
+            "PipeA",
+            "PipeB",
+            "StartPipe",
+            "Ctl.create"
+          ],
+          "route": "POST /e",
+          "match": true
+        },
+        "local-enh:POST:/l": {
+          "runtime": [
+            "ClassGuard1",
+            "ClassGuard2",
+            "MethodGuard",
+            "ClassInter",
+            "MethodInter1",
+            "MethodInter2",
+            "ClassPipe",
+            "MethodPipe1",
+            "MethodPipe2",
+            "Ctl.create"
+          ],
+          "status": 201,
+          "neorion": [
+            "ClassGuard1",
+            "ClassGuard2",
+            "MethodGuard",
+            "ClassInter",
+            "MethodInter1",
+            "MethodInter2",
+            "ClassPipe",
+            "MethodPipe1",
+            "MethodPipe2",
+            "Ctl.create"
+          ],
+          "route": "POST /l",
+          "match": true
+        },
+        "local-enh:POST:/l/stacked": {
+          "runtime": [
+            "ClassGuard1",
+            "ClassGuard2",
+            "InnerGuard",
+            "OuterGuard",
+            "ClassInter",
+            "ClassPipe",
+            "Ctl.stacked"
+          ],
+          "status": 201,
+          "neorion": [
+            "ClassGuard1",
+            "ClassGuard2",
+            "InnerGuard",
+            "OuterGuard",
+            "ClassInter",
+            "ClassPipe",
+            "Ctl.stacked"
+          ],
+          "route": "POST /l/stacked",
+          "match": true
+        },
+        "param-pipes:POST:/p/one": {
+          "runtime": [
+            "RoutePipe",
+            "BodyPipe",
+            "Ctl.one"
+          ],
+          "status": 201,
+          "neorion": [
+            "RoutePipe",
+            "BodyPipe",
+            "Ctl.one"
+          ],
+          "route": "POST /p/one",
+          "match": true
+        },
+        "param-pipes:POST:/p/two": {
+          "runtime": [
+            "QueryPipe",
+            "BodyPipe",
+            "Ctl.two"
+          ],
+          "status": 201,
+          "neorion": [
+            "QueryPipe",
+            "BodyPipe",
+            "Ctl.two"
+          ],
+          "route": "POST /p/two",
+          "match": true
+        },
+        "param-pipes:POST:/p/none": {
+          "runtime": [
+            "Ctl.none"
+          ],
+          "status": 201,
+          "neorion": [
+            "Ctl.none"
+          ],
+          "route": "POST /p/none",
+          "match": true
+        },
+        "rawbody:POST:/raw": {
+          "runtime": "absent",
+          "neorion": "absent",
+          "match": "absent"
+        }
+      },
+      "match": true
+    },
+    "9.4.3": {
+      "profile": "nest94",
+      "installed": {
+        "core": "9.4.3",
+        "common": "9.4.3",
+        "platformExpress": "9.4.3",
+        "express": "4.18.2"
+      },
+      "cases": {
+        "app-use:GET:/m/x": {
+          "runtime": [
+            "UseA",
+            "UseB",
+            "cors",
+            "UseC",
+            "Ctl.mx"
+          ],
+          "status": 200,
+          "neorion": [
+            "UseA",
+            "UseB",
+            "cors",
+            "UseC",
+            "Ctl.mx"
+          ],
+          "route": "GET /m/x",
+          "match": true
+        },
+        "app-use:GET:/x": {
+          "runtime": [
+            "UseA",
+            "cors",
+            "UseC",
+            "Ctl.x"
+          ],
+          "status": 200,
+          "neorion": [
+            "UseA",
+            "cors",
+            "UseC",
+            "Ctl.x"
+          ],
+          "route": "GET /x",
+          "match": true
+        },
+        "cors-order:GET:/c": {
+          "runtime": [
+            "UseA",
+            "cors",
+            "ModMw",
+            "Ctl.get"
+          ],
+          "status": 200,
+          "neorion": [
+            "UseA",
+            "cors",
+            "ModMw",
+            "Ctl.get"
+          ],
+          "route": "GET /c",
+          "match": true
+        },
+        "prefix-for:GET:/api/cats": {
+          "runtime": [
+            "StrMw",
+            "CtlMw",
+            "AllMw",
+            "GetMw",
+            "Cats.list"
+          ],
+          "status": 200,
+          "neorion": [
+            "StrMw",
+            "CtlMw",
+            "AllMw",
+            "GetMw",
+            "Cats.list"
+          ],
+          "route": "GET /api/cats",
+          "match": true
+        },
+        "prefix-for:GET:/api/cats/sub": {
+          "runtime": [
+            "StrMw",
+            "CtlMw",
+            "Cats.sub"
+          ],
+          "status": 200,
+          "neorion": [
+            "StrMw",
+            "CtlMw",
+            "Cats.sub"
+          ],
+          "route": "GET /api/cats/sub",
+          "match": true
+        },
+        "mw-exclude:GET:/cats/a": {
+          "runtime": [
+            "Cats.getA"
+          ],
+          "status": 200,
+          "neorion": [
+            "Cats.getA"
+          ],
+          "route": "GET /cats/a",
+          "match": true
+        },
+        "mw-exclude:GET:/cats/b": {
+          "runtime": [
+            "Cats.getOne"
+          ],
+          "status": 200,
+          "neorion": [
+            "Cats.getOne"
+          ],
+          "route": "GET /cats/:id",
+          "match": true
+        },
+        "mw-exclude:POST:/cats/a": {
+          "runtime": [
+            "Cats.postA"
+          ],
+          "status": 201,
+          "neorion": [
+            "Cats.postA"
+          ],
+          "route": "POST /cats/a",
+          "match": true
+        },
+        "mw-exclude:POST:/cats/b": {
+          "runtime": [
+            "ExMw",
+            "Cats.postOne"
+          ],
+          "status": 201,
+          "neorion": [
+            "ExMw",
+            "Cats.postOne"
+          ],
+          "route": "POST /cats/:id",
+          "match": true
+        },
+        "mw-exclude-prefix:GET:/api/cats/a": {
+          "runtime": [
+            "Cats.getA"
+          ],
+          "status": 200,
+          "neorion": [
+            "Cats.getA"
+          ],
+          "route": "GET /api/cats/a",
+          "match": true
+        },
+        "mw-exclude-prefix:GET:/api/cats/b": {
+          "runtime": [
+            "Cats.getOne"
+          ],
+          "status": 200,
+          "neorion": [
+            "Cats.getOne"
+          ],
+          "route": "GET /api/cats/:id",
+          "match": true
+        },
+        "mw-exclude-prefix:POST:/api/cats/a": {
+          "runtime": [
+            "Cats.postA"
+          ],
+          "status": 201,
+          "neorion": [
+            "Cats.postA"
+          ],
+          "route": "POST /api/cats/a",
+          "match": true
+        },
+        "mw-exclude-prefix:POST:/api/cats/b": {
+          "runtime": [
+            "ExMw",
+            "Cats.postOne"
+          ],
+          "status": 201,
+          "neorion": [
+            "ExMw",
+            "Cats.postOne"
+          ],
+          "route": "POST /api/cats/:id",
+          "match": true
+        },
+        "mw-exclude-ver:GET:/api/v1/cats/a": {
+          "runtime": [
+            "Cats.getA"
+          ],
+          "status": 200,
+          "neorion": [
+            "Cats.getA"
+          ],
+          "route": "GET /api/v1/cats/a",
+          "match": true
+        },
+        "mw-exclude-ver:GET:/api/v1/cats/b": {
+          "runtime": [
+            "Cats.getOne"
+          ],
+          "status": 200,
+          "neorion": [
+            "Cats.getOne"
+          ],
+          "route": "GET /api/v1/cats/:id",
+          "match": true
+        },
+        "mw-exclude-ver:POST:/api/v1/cats/a": {
+          "runtime": [
+            "Cats.postA"
+          ],
+          "status": 201,
+          "neorion": [
+            "Cats.postA"
+          ],
+          "route": "POST /api/v1/cats/a",
+          "match": true
+        },
+        "mw-exclude-ver:POST:/api/v1/cats/b": {
+          "runtime": [
+            "Cats.postOne"
+          ],
+          "status": 201,
+          "neorion": [
+            "Cats.postOne"
+          ],
+          "route": "POST /api/v1/cats/:id",
+          "match": true
+        },
+        "wildcard:GET:/api/w": {
+          "runtime": [
+            "StarMw",
+            "W.root"
+          ],
+          "status": 200,
+          "neorion": [
+            "StarMw",
+            "W.root"
+          ],
+          "route": "GET /api/w",
+          "match": true
+        },
+        "wildcard:GET:/api/w/x": {
+          "runtime": [
+            "WildMw",
+            "StarMw",
+            "W.x"
+          ],
+          "status": 200,
+          "neorion": [
+            "WildMw",
+            "StarMw",
+            "W.x"
+          ],
+          "route": "GET /api/w/x",
+          "match": true
+        },
+        "wildcard:GET:/api/w/x/y": {
+          "runtime": [
+            "WildMw",
+            "StarMw",
+            "W.deep"
+          ],
+          "status": 200,
+          "neorion": [
+            "WildMw",
+            "StarMw",
+            "W.deep"
+          ],
+          "route": "GET /api/w/x/y",
+          "match": true
+        },
+        "wildcard:GET:/api/top": {
+          "runtime": [
+            "StarMw",
+            "Top.top"
+          ],
+          "status": 200,
+          "neorion": [
+            "StarMw",
+            "Top.top"
+          ],
+          "route": "GET /api/top",
+          "match": true
+        },
+        "v11-wildcard:GET:/api/w": {
+          "runtime": "absent",
+          "neorion": "absent",
+          "match": "absent"
+        },
+        "v11-wildcard:GET:/api/w/x": {
+          "runtime": "absent",
+          "neorion": "absent",
+          "match": "absent"
+        },
+        "prefix-excluded:GET:/health": {
+          "runtime": [
+            "StarMw",
+            "HealthMw",
+            "StrMw",
+            "GetMw",
+            "Health.check"
+          ],
+          "status": 200,
+          "neorion": [
+            "StarMw",
+            "HealthMw",
+            "StrMw",
+            "GetMw",
+            "Health.check"
+          ],
+          "route": "GET /health",
+          "match": true
+        },
+        "prefix-excluded:GET:/api/cats": {
+          "runtime": [
+            "StarMw",
+            "Cats.list"
+          ],
+          "status": 200,
+          "neorion": [
+            "StarMw",
+            "Cats.list"
+          ],
+          "route": "GET /api/cats",
+          "match": true
+        },
+        "versioning:GET:/api/v1/d": {
+          "runtime": [
+            "D.get"
+          ],
+          "status": 200,
+          "neorion": [
+            "D.get"
+          ],
+          "route": "GET /api/v1/d",
+          "match": true
+        },
+        "versioning:GET:/api/v3/d/pinned": {
+          "runtime": [
+            "DefaultMw",
+            "D.pinned"
+          ],
+          "status": 200,
+          "neorion": [
+            "DefaultMw",
+            "D.pinned"
+          ],
+          "route": "GET /api/v3/d/pinned",
+          "match": true
+        },
+        "versioning:GET:/api/n": {
+          "runtime": [
+            "NeutralMw",
+            "N.get"
+          ],
+          "status": 200,
+          "neorion": [
+            "NeutralMw",
+            "N.get"
+          ],
+          "route": "GET /api/n",
+          "match": true
+        },
+        "versioning:GET:/api/v1/m": {
+          "runtime": [
+            "M.get"
+          ],
+          "status": 200,
+          "neorion": [
+            "M.get"
+          ],
+          "route": "GET /api/v1/m",
+          "match": true
+        },
+        "versioning:GET:/api/v2/m": {
+          "runtime": [
+            "M.get"
+          ],
+          "status": 200,
+          "neorion": [
+            "M.get"
+          ],
+          "route": "GET /api/v2/m",
+          "match": true
+        },
+        "versioning-noprefix:GET:/3/q": {
+          "runtime": [
+            "Q.get"
+          ],
+          "status": 200,
+          "neorion": [
+            "Q.get"
+          ],
+          "route": "GET /3/q",
+          "match": true
+        },
+        "global-enh:POST:/e": {
+          "runtime": [
+            "GuardRoot",
+            "GuardA",
+            "GuardB",
+            "StartGuard1",
+            "StartGuard2",
+            "InterA",
+            "InterB",
+            "StartInter",
+            "PipeA",
+            "PipeB",
+            "StartPipe",
+            "Ctl.create"
+          ],
+          "status": 201,
+          "neorion": [
+            "GuardRoot",
+            "GuardA",
+            "GuardB",
+            "StartGuard1",
+            "StartGuard2",
+            "InterA",
+            "InterB",
+            "StartInter",
+            "PipeA",
+            "PipeB",
+            "StartPipe",
+            "Ctl.create"
+          ],
+          "route": "POST /e",
+          "match": true
+        },
+        "local-enh:POST:/l": {
+          "runtime": [
+            "ClassGuard1",
+            "ClassGuard2",
+            "MethodGuard",
+            "ClassInter",
+            "MethodInter1",
+            "MethodInter2",
+            "ClassPipe",
+            "MethodPipe1",
+            "MethodPipe2",
+            "Ctl.create"
+          ],
+          "status": 201,
+          "neorion": [
+            "ClassGuard1",
+            "ClassGuard2",
+            "MethodGuard",
+            "ClassInter",
+            "MethodInter1",
+            "MethodInter2",
+            "ClassPipe",
+            "MethodPipe1",
+            "MethodPipe2",
+            "Ctl.create"
+          ],
+          "route": "POST /l",
+          "match": true
+        },
+        "local-enh:POST:/l/stacked": {
+          "runtime": [
+            "ClassGuard1",
+            "ClassGuard2",
+            "InnerGuard",
+            "OuterGuard",
+            "ClassInter",
+            "ClassPipe",
+            "Ctl.stacked"
+          ],
+          "status": 201,
+          "neorion": [
+            "ClassGuard1",
+            "ClassGuard2",
+            "InnerGuard",
+            "OuterGuard",
+            "ClassInter",
+            "ClassPipe",
+            "Ctl.stacked"
+          ],
+          "route": "POST /l/stacked",
+          "match": true
+        },
+        "param-pipes:POST:/p/one": {
+          "runtime": [
+            "RoutePipe",
+            "BodyPipe",
+            "Ctl.one"
+          ],
+          "status": 201,
+          "neorion": [
+            "RoutePipe",
+            "BodyPipe",
+            "Ctl.one"
+          ],
+          "route": "POST /p/one",
+          "match": true
+        },
+        "param-pipes:POST:/p/two": {
+          "runtime": [
+            "QueryPipe",
+            "BodyPipe",
+            "Ctl.two"
+          ],
+          "status": 201,
+          "neorion": [
+            "QueryPipe",
+            "BodyPipe",
+            "Ctl.two"
+          ],
+          "route": "POST /p/two",
+          "match": true
+        },
+        "param-pipes:POST:/p/none": {
+          "runtime": [
+            "Ctl.none"
+          ],
+          "status": 201,
+          "neorion": [
+            "Ctl.none"
+          ],
+          "route": "POST /p/none",
+          "match": true
+        },
+        "rawbody:POST:/raw": {
+          "runtime": "absent",
+          "neorion": "absent",
+          "match": "absent"
+        }
+      },
+      "match": true
+    },
+    "10.4.22": {
+      "profile": "nest94",
+      "installed": {
+        "core": "10.4.22",
+        "common": "10.4.22",
+        "platformExpress": "10.4.22",
+        "express": "4.22.1"
+      },
+      "cases": {
+        "app-use:GET:/m/x": {
+          "runtime": [
+            "UseA",
+            "UseB",
+            "cors",
+            "UseC",
+            "Ctl.mx"
+          ],
+          "status": 200,
+          "neorion": [
+            "UseA",
+            "UseB",
+            "cors",
+            "UseC",
+            "Ctl.mx"
+          ],
+          "route": "GET /m/x",
+          "match": true
+        },
+        "app-use:GET:/x": {
+          "runtime": [
+            "UseA",
+            "cors",
+            "UseC",
+            "Ctl.x"
+          ],
+          "status": 200,
+          "neorion": [
+            "UseA",
+            "cors",
+            "UseC",
+            "Ctl.x"
+          ],
+          "route": "GET /x",
+          "match": true
+        },
+        "cors-order:GET:/c": {
+          "runtime": [
+            "UseA",
+            "cors",
+            "ModMw",
+            "Ctl.get"
+          ],
+          "status": 200,
+          "neorion": [
+            "UseA",
+            "cors",
+            "ModMw",
+            "Ctl.get"
+          ],
+          "route": "GET /c",
+          "match": true
+        },
+        "prefix-for:GET:/api/cats": {
+          "runtime": [
+            "StrMw",
+            "CtlMw",
+            "AllMw",
+            "GetMw",
+            "Cats.list"
+          ],
+          "status": 200,
+          "neorion": [
+            "StrMw",
+            "CtlMw",
+            "AllMw",
+            "GetMw",
+            "Cats.list"
+          ],
+          "route": "GET /api/cats",
+          "match": true
+        },
+        "prefix-for:GET:/api/cats/sub": {
+          "runtime": [
+            "StrMw",
+            "CtlMw",
+            "Cats.sub"
+          ],
+          "status": 200,
+          "neorion": [
+            "StrMw",
+            "CtlMw",
+            "Cats.sub"
+          ],
+          "route": "GET /api/cats/sub",
+          "match": true
+        },
+        "mw-exclude:GET:/cats/a": {
+          "runtime": [
+            "Cats.getA"
+          ],
+          "status": 200,
+          "neorion": [
+            "Cats.getA"
+          ],
+          "route": "GET /cats/a",
+          "match": true
+        },
+        "mw-exclude:GET:/cats/b": {
+          "runtime": [
+            "Cats.getOne"
+          ],
+          "status": 200,
+          "neorion": [
+            "Cats.getOne"
+          ],
+          "route": "GET /cats/:id",
+          "match": true
+        },
+        "mw-exclude:POST:/cats/a": {
+          "runtime": [
+            "Cats.postA"
+          ],
+          "status": 201,
+          "neorion": [
+            "Cats.postA"
+          ],
+          "route": "POST /cats/a",
+          "match": true
+        },
+        "mw-exclude:POST:/cats/b": {
+          "runtime": [
+            "ExMw",
+            "Cats.postOne"
+          ],
+          "status": 201,
+          "neorion": [
+            "ExMw",
+            "Cats.postOne"
+          ],
+          "route": "POST /cats/:id",
+          "match": true
+        },
+        "mw-exclude-prefix:GET:/api/cats/a": {
+          "runtime": [
+            "Cats.getA"
+          ],
+          "status": 200,
+          "neorion": [
+            "Cats.getA"
+          ],
+          "route": "GET /api/cats/a",
+          "match": true
+        },
+        "mw-exclude-prefix:GET:/api/cats/b": {
+          "runtime": [
+            "Cats.getOne"
+          ],
+          "status": 200,
+          "neorion": [
+            "Cats.getOne"
+          ],
+          "route": "GET /api/cats/:id",
+          "match": true
+        },
+        "mw-exclude-prefix:POST:/api/cats/a": {
+          "runtime": [
+            "Cats.postA"
+          ],
+          "status": 201,
+          "neorion": [
+            "Cats.postA"
+          ],
+          "route": "POST /api/cats/a",
+          "match": true
+        },
+        "mw-exclude-prefix:POST:/api/cats/b": {
+          "runtime": [
+            "ExMw",
+            "Cats.postOne"
+          ],
+          "status": 201,
+          "neorion": [
+            "ExMw",
+            "Cats.postOne"
+          ],
+          "route": "POST /api/cats/:id",
+          "match": true
+        },
+        "mw-exclude-ver:GET:/api/v1/cats/a": {
+          "runtime": [
+            "ExMw",
+            "Cats.getA"
+          ],
+          "status": 200,
+          "neorion": [
+            "ExMw",
+            "Cats.getA"
+          ],
+          "route": "GET /api/v1/cats/a",
+          "match": true
+        },
+        "mw-exclude-ver:GET:/api/v1/cats/b": {
+          "runtime": [
+            "ExMw",
+            "Cats.getOne"
+          ],
+          "status": 200,
+          "neorion": [
+            "ExMw",
+            "Cats.getOne"
+          ],
+          "route": "GET /api/v1/cats/:id",
+          "match": true
+        },
+        "mw-exclude-ver:POST:/api/v1/cats/a": {
+          "runtime": [
+            "ExMw",
+            "Cats.postA"
+          ],
+          "status": 201,
+          "neorion": [
+            "ExMw",
+            "Cats.postA"
+          ],
+          "route": "POST /api/v1/cats/a",
+          "match": true
+        },
+        "mw-exclude-ver:POST:/api/v1/cats/b": {
+          "runtime": [
+            "ExMw",
+            "Cats.postOne"
+          ],
+          "status": 201,
+          "neorion": [
+            "ExMw",
+            "Cats.postOne"
+          ],
+          "route": "POST /api/v1/cats/:id",
+          "match": true
+        },
+        "wildcard:GET:/api/w": {
+          "runtime": [
+            "StarMw",
+            "W.root"
+          ],
+          "status": 200,
+          "neorion": [
+            "StarMw",
+            "W.root"
+          ],
+          "route": "GET /api/w",
+          "match": true
+        },
+        "wildcard:GET:/api/w/x": {
+          "runtime": [
+            "WildMw",
+            "StarMw",
+            "W.x"
+          ],
+          "status": 200,
+          "neorion": [
+            "WildMw",
+            "StarMw",
+            "W.x"
+          ],
+          "route": "GET /api/w/x",
+          "match": true
+        },
+        "wildcard:GET:/api/w/x/y": {
+          "runtime": [
+            "WildMw",
+            "StarMw",
+            "W.deep"
+          ],
+          "status": 200,
+          "neorion": [
+            "WildMw",
+            "StarMw",
+            "W.deep"
+          ],
+          "route": "GET /api/w/x/y",
+          "match": true
+        },
+        "wildcard:GET:/api/top": {
+          "runtime": [
+            "StarMw",
+            "Top.top"
+          ],
+          "status": 200,
+          "neorion": [
+            "StarMw",
+            "Top.top"
+          ],
+          "route": "GET /api/top",
+          "match": true
+        },
+        "v11-wildcard:GET:/api/w": {
+          "runtime": "absent",
+          "neorion": "absent",
+          "match": "absent"
+        },
+        "v11-wildcard:GET:/api/w/x": {
+          "runtime": "absent",
+          "neorion": "absent",
+          "match": "absent"
+        },
+        "prefix-excluded:GET:/health": {
+          "runtime": [
+            "StarMw",
+            "HealthMw",
+            "StrMw",
+            "GetMw",
+            "Health.check"
+          ],
+          "status": 200,
+          "neorion": [
+            "StarMw",
+            "HealthMw",
+            "StrMw",
+            "GetMw",
+            "Health.check"
+          ],
+          "route": "GET /health",
+          "match": true
+        },
+        "prefix-excluded:GET:/api/cats": {
+          "runtime": [
+            "StarMw",
+            "Cats.list"
+          ],
+          "status": 200,
+          "neorion": [
+            "StarMw",
+            "Cats.list"
+          ],
+          "route": "GET /api/cats",
+          "match": true
+        },
+        "versioning:GET:/api/v1/d": {
+          "runtime": [
+            "DefaultMw",
+            "D.get"
+          ],
+          "status": 200,
+          "neorion": [
+            "DefaultMw",
+            "D.get"
+          ],
+          "route": "GET /api/v1/d",
+          "match": true
+        },
+        "versioning:GET:/api/v3/d/pinned": {
+          "runtime": [
+            "DefaultMw",
+            "D.pinned"
+          ],
+          "status": 200,
+          "neorion": [
+            "DefaultMw",
+            "D.pinned"
+          ],
+          "route": "GET /api/v3/d/pinned",
+          "match": true
+        },
+        "versioning:GET:/api/n": {
+          "runtime": [
+            "NeutralMw",
+            "N.get"
+          ],
+          "status": 200,
+          "neorion": [
+            "NeutralMw",
+            "N.get"
+          ],
+          "route": "GET /api/n",
+          "match": true
+        },
+        "versioning:GET:/api/v1/m": {
+          "runtime": [
+            "MultiMw",
+            "M.get"
+          ],
+          "status": 200,
+          "neorion": [
+            "MultiMw",
+            "M.get"
+          ],
+          "route": "GET /api/v1/m",
+          "match": true
+        },
+        "versioning:GET:/api/v2/m": {
+          "runtime": [
+            "MultiMw",
+            "M.get"
+          ],
+          "status": 200,
+          "neorion": [
+            "MultiMw",
+            "M.get"
+          ],
+          "route": "GET /api/v2/m",
+          "match": true
+        },
+        "versioning-noprefix:GET:/3/q": {
+          "runtime": [
+            "Q.get"
+          ],
+          "status": 200,
+          "neorion": [
+            "Q.get"
+          ],
+          "route": "GET /3/q",
+          "match": true
+        },
+        "global-enh:POST:/e": {
+          "runtime": [
+            "GuardRoot",
+            "GuardA",
+            "GuardB",
+            "StartGuard1",
+            "StartGuard2",
+            "InterA",
+            "InterB",
+            "StartInter",
+            "PipeA",
+            "PipeB",
+            "StartPipe",
+            "Ctl.create"
+          ],
+          "status": 201,
+          "neorion": [
+            "GuardRoot",
+            "GuardA",
+            "GuardB",
+            "StartGuard1",
+            "StartGuard2",
+            "InterA",
+            "InterB",
+            "StartInter",
+            "PipeA",
+            "PipeB",
+            "StartPipe",
+            "Ctl.create"
+          ],
+          "route": "POST /e",
+          "match": true
+        },
+        "local-enh:POST:/l": {
+          "runtime": [
+            "ClassGuard1",
+            "ClassGuard2",
+            "MethodGuard",
+            "ClassInter",
+            "MethodInter1",
+            "MethodInter2",
+            "ClassPipe",
+            "MethodPipe1",
+            "MethodPipe2",
+            "Ctl.create"
+          ],
+          "status": 201,
+          "neorion": [
+            "ClassGuard1",
+            "ClassGuard2",
+            "MethodGuard",
+            "ClassInter",
+            "MethodInter1",
+            "MethodInter2",
+            "ClassPipe",
+            "MethodPipe1",
+            "MethodPipe2",
+            "Ctl.create"
+          ],
+          "route": "POST /l",
+          "match": true
+        },
+        "local-enh:POST:/l/stacked": {
+          "runtime": [
+            "ClassGuard1",
+            "ClassGuard2",
+            "InnerGuard",
+            "OuterGuard",
+            "ClassInter",
+            "ClassPipe",
+            "Ctl.stacked"
+          ],
+          "status": 201,
+          "neorion": [
+            "ClassGuard1",
+            "ClassGuard2",
+            "InnerGuard",
+            "OuterGuard",
+            "ClassInter",
+            "ClassPipe",
+            "Ctl.stacked"
+          ],
+          "route": "POST /l/stacked",
+          "match": true
+        },
+        "param-pipes:POST:/p/one": {
+          "runtime": [
+            "RoutePipe",
+            "BodyPipe",
+            "Ctl.one"
+          ],
+          "status": 201,
+          "neorion": [
+            "RoutePipe",
+            "BodyPipe",
+            "Ctl.one"
+          ],
+          "route": "POST /p/one",
+          "match": true
+        },
+        "param-pipes:POST:/p/two": {
+          "runtime": [
+            "QueryPipe",
+            "BodyPipe",
+            "Ctl.two"
+          ],
+          "status": 201,
+          "neorion": [
+            "QueryPipe",
+            "BodyPipe",
+            "Ctl.two"
+          ],
+          "route": "POST /p/two",
+          "match": true
+        },
+        "param-pipes:POST:/p/none": {
+          "runtime": [
+            "Ctl.none"
+          ],
+          "status": 201,
+          "neorion": [
+            "Ctl.none"
+          ],
+          "route": "POST /p/none",
+          "match": true
+        },
+        "rawbody:POST:/raw": {
+          "runtime": [
+            "RawPipe",
+            "Ctl.create"
+          ],
+          "status": 201,
+          "neorion": [
+            "RawPipe",
+            "Ctl.create"
+          ],
+          "route": "POST /raw",
+          "match": true
+        }
+      },
+      "match": true
+    },
+    "11.1.29": {
+      "profile": "nest11",
+      "installed": {
+        "core": "11.1.29",
+        "common": "11.1.29",
+        "platformExpress": "11.1.29",
+        "express": "5.2.1"
+      },
+      "cases": {
+        "app-use:GET:/m/x": {
+          "runtime": [
+            "UseA",
+            "UseB",
+            "cors",
+            "UseC",
+            "Ctl.mx"
+          ],
+          "status": 200,
+          "neorion": [
+            "UseA",
+            "UseB",
+            "cors",
+            "UseC",
+            "Ctl.mx"
+          ],
+          "route": "GET /m/x",
+          "match": true
+        },
+        "app-use:GET:/x": {
+          "runtime": [
+            "UseA",
+            "cors",
+            "UseC",
+            "Ctl.x"
+          ],
+          "status": 200,
+          "neorion": [
+            "UseA",
+            "cors",
+            "UseC",
+            "Ctl.x"
+          ],
+          "route": "GET /x",
+          "match": true
+        },
+        "cors-order:GET:/c": {
+          "runtime": [
+            "UseA",
+            "cors",
+            "ModMw",
+            "Ctl.get"
+          ],
+          "status": 200,
+          "neorion": [
+            "UseA",
+            "cors",
+            "ModMw",
+            "Ctl.get"
+          ],
+          "route": "GET /c",
+          "match": true
+        },
+        "prefix-for:GET:/api/cats": {
+          "runtime": [
+            "StrMw",
+            "CtlMw",
+            "AllMw",
+            "GetMw",
+            "Cats.list"
+          ],
+          "status": 200,
+          "neorion": [
+            "StrMw",
+            "CtlMw",
+            "AllMw",
+            "GetMw",
+            "Cats.list"
+          ],
+          "route": "GET /api/cats",
+          "match": true
+        },
+        "prefix-for:GET:/api/cats/sub": {
+          "runtime": [
+            "StrMw",
+            "CtlMw",
+            "Cats.sub"
+          ],
+          "status": 200,
+          "neorion": [
+            "StrMw",
+            "CtlMw",
+            "Cats.sub"
+          ],
+          "route": "GET /api/cats/sub",
+          "match": true
+        },
+        "mw-exclude:GET:/cats/a": {
+          "runtime": [
+            "Cats.getA"
+          ],
+          "status": 200,
+          "neorion": [
+            "Cats.getA"
+          ],
+          "route": "GET /cats/a",
+          "match": true
+        },
+        "mw-exclude:GET:/cats/b": {
+          "runtime": [
+            "Cats.getOne"
+          ],
+          "status": 200,
+          "neorion": [
+            "Cats.getOne"
+          ],
+          "route": "GET /cats/:id",
+          "match": true
+        },
+        "mw-exclude:POST:/cats/a": {
+          "runtime": [
+            "Cats.postA"
+          ],
+          "status": 201,
+          "neorion": [
+            "Cats.postA"
+          ],
+          "route": "POST /cats/a",
+          "match": true
+        },
+        "mw-exclude:POST:/cats/b": {
+          "runtime": [
+            "ExMw",
+            "Cats.postOne"
+          ],
+          "status": 201,
+          "neorion": [
+            "ExMw",
+            "Cats.postOne"
+          ],
+          "route": "POST /cats/:id",
+          "match": true
+        },
+        "mw-exclude-prefix:GET:/api/cats/a": {
+          "runtime": [
+            "Cats.getA"
+          ],
+          "status": 200,
+          "neorion": [
+            "Cats.getA"
+          ],
+          "route": "GET /api/cats/a",
+          "match": true
+        },
+        "mw-exclude-prefix:GET:/api/cats/b": {
+          "runtime": [
+            "Cats.getOne"
+          ],
+          "status": 200,
+          "neorion": [
+            "Cats.getOne"
+          ],
+          "route": "GET /api/cats/:id",
+          "match": true
+        },
+        "mw-exclude-prefix:POST:/api/cats/a": {
+          "runtime": [
+            "Cats.postA"
+          ],
+          "status": 201,
+          "neorion": [
+            "Cats.postA"
+          ],
+          "route": "POST /api/cats/a",
+          "match": true
+        },
+        "mw-exclude-prefix:POST:/api/cats/b": {
+          "runtime": [
+            "ExMw",
+            "Cats.postOne"
+          ],
+          "status": 201,
+          "neorion": [
+            "ExMw",
+            "Cats.postOne"
+          ],
+          "route": "POST /api/cats/:id",
+          "match": true
+        },
+        "mw-exclude-ver:GET:/api/v1/cats/a": {
+          "runtime": [
+            "ExMw",
+            "Cats.getA"
+          ],
+          "status": 200,
+          "neorion": [
+            "ExMw",
+            "Cats.getA"
+          ],
+          "route": "GET /api/v1/cats/a",
+          "match": true
+        },
+        "mw-exclude-ver:GET:/api/v1/cats/b": {
+          "runtime": [
+            "ExMw",
+            "Cats.getOne"
+          ],
+          "status": 200,
+          "neorion": [
+            "ExMw",
+            "Cats.getOne"
+          ],
+          "route": "GET /api/v1/cats/:id",
+          "match": true
+        },
+        "mw-exclude-ver:POST:/api/v1/cats/a": {
+          "runtime": [
+            "ExMw",
+            "Cats.postA"
+          ],
+          "status": 201,
+          "neorion": [
+            "ExMw",
+            "Cats.postA"
+          ],
+          "route": "POST /api/v1/cats/a",
+          "match": true
+        },
+        "mw-exclude-ver:POST:/api/v1/cats/b": {
+          "runtime": [
+            "ExMw",
+            "Cats.postOne"
+          ],
+          "status": 201,
+          "neorion": [
+            "ExMw",
+            "Cats.postOne"
+          ],
+          "route": "POST /api/v1/cats/:id",
+          "match": true
+        },
+        "wildcard:GET:/api/w": {
+          "runtime": [
+            "StarMw",
+            "W.root"
+          ],
+          "status": 200,
+          "neorion": [
+            "StarMw",
+            "W.root"
+          ],
+          "route": "GET /api/w",
+          "match": true
+        },
+        "wildcard:GET:/api/w/x": {
+          "runtime": [
+            "WildMw",
+            "StarMw",
+            "W.x"
+          ],
+          "status": 200,
+          "neorion": [
+            "WildMw",
+            "StarMw",
+            "W.x"
+          ],
+          "route": "GET /api/w/x",
+          "match": true
+        },
+        "wildcard:GET:/api/w/x/y": {
+          "runtime": [
+            "WildMw",
+            "StarMw",
+            "W.deep"
+          ],
+          "status": 200,
+          "neorion": [
+            "WildMw",
+            "StarMw",
+            "W.deep"
+          ],
+          "route": "GET /api/w/x/y",
+          "match": true
+        },
+        "wildcard:GET:/api/top": {
+          "runtime": [
+            "StarMw",
+            "Top.top"
+          ],
+          "status": 200,
+          "neorion": [
+            "StarMw",
+            "Top.top"
+          ],
+          "route": "GET /api/top",
+          "match": true
+        },
+        "v11-wildcard:GET:/api/w": {
+          "runtime": [
+            "W.root"
+          ],
+          "status": 200,
+          "neorion": [
+            "W.root"
+          ],
+          "route": "GET /api/w",
+          "match": true
+        },
+        "v11-wildcard:GET:/api/w/x": {
+          "runtime": [
+            "SplatMw",
+            "BraceMw",
+            "W.x"
+          ],
+          "status": 200,
+          "neorion": [
+            "SplatMw",
+            "BraceMw",
+            "W.x"
+          ],
+          "route": "GET /api/w/x",
+          "match": true
+        },
+        "prefix-excluded:GET:/health": {
+          "runtime": [
+            "StarMw",
+            "HealthMw",
+            "StrMw",
+            "GetMw",
+            "Health.check"
+          ],
+          "status": 200,
+          "neorion": [
+            "StarMw",
+            "HealthMw",
+            "StrMw",
+            "GetMw",
+            "Health.check"
+          ],
+          "route": "GET /health",
+          "match": true
+        },
+        "prefix-excluded:GET:/api/cats": {
+          "runtime": [
+            "StarMw",
+            "Cats.list"
+          ],
+          "status": 200,
+          "neorion": [
+            "StarMw",
+            "Cats.list"
+          ],
+          "route": "GET /api/cats",
+          "match": true
+        },
+        "versioning:GET:/api/v1/d": {
+          "runtime": [
+            "DefaultMw",
+            "D.get"
+          ],
+          "status": 200,
+          "neorion": [
+            "DefaultMw",
+            "D.get"
+          ],
+          "route": "GET /api/v1/d",
+          "match": true
+        },
+        "versioning:GET:/api/v3/d/pinned": {
+          "runtime": [
+            "DefaultMw",
+            "D.pinned"
+          ],
+          "status": 200,
+          "neorion": [
+            "DefaultMw",
+            "D.pinned"
+          ],
+          "route": "GET /api/v3/d/pinned",
+          "match": true
+        },
+        "versioning:GET:/api/n": {
+          "runtime": [
+            "NeutralMw",
+            "N.get"
+          ],
+          "status": 200,
+          "neorion": [
+            "NeutralMw",
+            "N.get"
+          ],
+          "route": "GET /api/n",
+          "match": true
+        },
+        "versioning:GET:/api/v1/m": {
+          "runtime": [
+            "MultiMw",
+            "M.get"
+          ],
+          "status": 200,
+          "neorion": [
+            "MultiMw",
+            "M.get"
+          ],
+          "route": "GET /api/v1/m",
+          "match": true
+        },
+        "versioning:GET:/api/v2/m": {
+          "runtime": [
+            "MultiMw",
+            "M.get"
+          ],
+          "status": 200,
+          "neorion": [
+            "MultiMw",
+            "M.get"
+          ],
+          "route": "GET /api/v2/m",
+          "match": true
+        },
+        "versioning-noprefix:GET:/3/q": {
+          "runtime": [
+            "Q.get"
+          ],
+          "status": 200,
+          "neorion": [
+            "Q.get"
+          ],
+          "route": "GET /3/q",
+          "match": true
+        },
+        "global-enh:POST:/e": {
+          "runtime": [
+            "GuardRoot",
+            "GuardA",
+            "GuardB",
+            "StartGuard1",
+            "StartGuard2",
+            "InterA",
+            "InterB",
+            "StartInter",
+            "PipeA",
+            "PipeB",
+            "StartPipe",
+            "Ctl.create"
+          ],
+          "status": 201,
+          "neorion": [
+            "GuardRoot",
+            "GuardA",
+            "GuardB",
+            "StartGuard1",
+            "StartGuard2",
+            "InterA",
+            "InterB",
+            "StartInter",
+            "PipeA",
+            "PipeB",
+            "StartPipe",
+            "Ctl.create"
+          ],
+          "route": "POST /e",
+          "match": true
+        },
+        "local-enh:POST:/l": {
+          "runtime": [
+            "ClassGuard1",
+            "ClassGuard2",
+            "MethodGuard",
+            "ClassInter",
+            "MethodInter1",
+            "MethodInter2",
+            "ClassPipe",
+            "MethodPipe1",
+            "MethodPipe2",
+            "Ctl.create"
+          ],
+          "status": 201,
+          "neorion": [
+            "ClassGuard1",
+            "ClassGuard2",
+            "MethodGuard",
+            "ClassInter",
+            "MethodInter1",
+            "MethodInter2",
+            "ClassPipe",
+            "MethodPipe1",
+            "MethodPipe2",
+            "Ctl.create"
+          ],
+          "route": "POST /l",
+          "match": true
+        },
+        "local-enh:POST:/l/stacked": {
+          "runtime": [
+            "ClassGuard1",
+            "ClassGuard2",
+            "InnerGuard",
+            "OuterGuard",
+            "ClassInter",
+            "ClassPipe",
+            "Ctl.stacked"
+          ],
+          "status": 201,
+          "neorion": [
+            "ClassGuard1",
+            "ClassGuard2",
+            "InnerGuard",
+            "OuterGuard",
+            "ClassInter",
+            "ClassPipe",
+            "Ctl.stacked"
+          ],
+          "route": "POST /l/stacked",
+          "match": true
+        },
+        "param-pipes:POST:/p/one": {
+          "runtime": [
+            "RoutePipe",
+            "BodyPipe",
+            "Ctl.one"
+          ],
+          "status": 201,
+          "neorion": [
+            "RoutePipe",
+            "BodyPipe",
+            "Ctl.one"
+          ],
+          "route": "POST /p/one",
+          "match": true
+        },
+        "param-pipes:POST:/p/two": {
+          "runtime": [
+            "QueryPipe",
+            "BodyPipe",
+            "Ctl.two"
+          ],
+          "status": 201,
+          "neorion": [
+            "QueryPipe",
+            "BodyPipe",
+            "Ctl.two"
+          ],
+          "route": "POST /p/two",
+          "match": true
+        },
+        "param-pipes:POST:/p/none": {
+          "runtime": [
+            "Ctl.none"
+          ],
+          "status": 201,
+          "neorion": [
+            "Ctl.none"
+          ],
+          "route": "POST /p/none",
+          "match": true
+        },
+        "rawbody:POST:/raw": {
+          "runtime": [
+            "RawPipe",
+            "Ctl.create"
+          ],
+          "status": 201,
+          "neorion": [
+            "RawPipe",
+            "Ctl.create"
+          ],
+          "route": "POST /raw",
+          "match": true
+        }
+      },
+      "match": true
+    },
+    "11.2.12": {
+      "profile": "nest11",
+      "installed": {
+        "core": "11.2.12",
+        "common": "11.2.12",
+        "platformExpress": "11.2.12",
+        "express": "5.2.1"
+      },
+      "cases": {
+        "app-use:GET:/m/x": {
+          "runtime": [
+            "UseA",
+            "UseB",
+            "cors",
+            "UseC",
+            "Ctl.mx"
+          ],
+          "status": 200,
+          "neorion": [
+            "UseA",
+            "UseB",
+            "cors",
+            "UseC",
+            "Ctl.mx"
+          ],
+          "route": "GET /m/x",
+          "match": true
+        },
+        "app-use:GET:/x": {
+          "runtime": [
+            "UseA",
+            "cors",
+            "UseC",
+            "Ctl.x"
+          ],
+          "status": 200,
+          "neorion": [
+            "UseA",
+            "cors",
+            "UseC",
+            "Ctl.x"
+          ],
+          "route": "GET /x",
+          "match": true
+        },
+        "cors-order:GET:/c": {
+          "runtime": [
+            "UseA",
+            "cors",
+            "ModMw",
+            "Ctl.get"
+          ],
+          "status": 200,
+          "neorion": [
+            "UseA",
+            "cors",
+            "ModMw",
+            "Ctl.get"
+          ],
+          "route": "GET /c",
+          "match": true
+        },
+        "prefix-for:GET:/api/cats": {
+          "runtime": [
+            "StrMw",
+            "CtlMw",
+            "AllMw",
+            "GetMw",
+            "Cats.list"
+          ],
+          "status": 200,
+          "neorion": [
+            "StrMw",
+            "CtlMw",
+            "AllMw",
+            "GetMw",
+            "Cats.list"
+          ],
+          "route": "GET /api/cats",
+          "match": true
+        },
+        "prefix-for:GET:/api/cats/sub": {
+          "runtime": [
+            "StrMw",
+            "CtlMw",
+            "Cats.sub"
+          ],
+          "status": 200,
+          "neorion": [
+            "StrMw",
+            "CtlMw",
+            "Cats.sub"
+          ],
+          "route": "GET /api/cats/sub",
+          "match": true
+        },
+        "mw-exclude:GET:/cats/a": {
+          "runtime": [
+            "Cats.getA"
+          ],
+          "status": 200,
+          "neorion": [
+            "Cats.getA"
+          ],
+          "route": "GET /cats/a",
+          "match": true
+        },
+        "mw-exclude:GET:/cats/b": {
+          "runtime": [
+            "Cats.getOne"
+          ],
+          "status": 200,
+          "neorion": [
+            "Cats.getOne"
+          ],
+          "route": "GET /cats/:id",
+          "match": true
+        },
+        "mw-exclude:POST:/cats/a": {
+          "runtime": [
+            "Cats.postA"
+          ],
+          "status": 201,
+          "neorion": [
+            "Cats.postA"
+          ],
+          "route": "POST /cats/a",
+          "match": true
+        },
+        "mw-exclude:POST:/cats/b": {
+          "runtime": [
+            "ExMw",
+            "Cats.postOne"
+          ],
+          "status": 201,
+          "neorion": [
+            "ExMw",
+            "Cats.postOne"
+          ],
+          "route": "POST /cats/:id",
+          "match": true
+        },
+        "mw-exclude-prefix:GET:/api/cats/a": {
+          "runtime": [
+            "Cats.getA"
+          ],
+          "status": 200,
+          "neorion": [
+            "Cats.getA"
+          ],
+          "route": "GET /api/cats/a",
+          "match": true
+        },
+        "mw-exclude-prefix:GET:/api/cats/b": {
+          "runtime": [
+            "Cats.getOne"
+          ],
+          "status": 200,
+          "neorion": [
+            "Cats.getOne"
+          ],
+          "route": "GET /api/cats/:id",
+          "match": true
+        },
+        "mw-exclude-prefix:POST:/api/cats/a": {
+          "runtime": [
+            "Cats.postA"
+          ],
+          "status": 201,
+          "neorion": [
+            "Cats.postA"
+          ],
+          "route": "POST /api/cats/a",
+          "match": true
+        },
+        "mw-exclude-prefix:POST:/api/cats/b": {
+          "runtime": [
+            "ExMw",
+            "Cats.postOne"
+          ],
+          "status": 201,
+          "neorion": [
+            "ExMw",
+            "Cats.postOne"
+          ],
+          "route": "POST /api/cats/:id",
+          "match": true
+        },
+        "mw-exclude-ver:GET:/api/v1/cats/a": {
+          "runtime": [
+            "ExMw",
+            "Cats.getA"
+          ],
+          "status": 200,
+          "neorion": [
+            "ExMw",
+            "Cats.getA"
+          ],
+          "route": "GET /api/v1/cats/a",
+          "match": true
+        },
+        "mw-exclude-ver:GET:/api/v1/cats/b": {
+          "runtime": [
+            "ExMw",
+            "Cats.getOne"
+          ],
+          "status": 200,
+          "neorion": [
+            "ExMw",
+            "Cats.getOne"
+          ],
+          "route": "GET /api/v1/cats/:id",
+          "match": true
+        },
+        "mw-exclude-ver:POST:/api/v1/cats/a": {
+          "runtime": [
+            "ExMw",
+            "Cats.postA"
+          ],
+          "status": 201,
+          "neorion": [
+            "ExMw",
+            "Cats.postA"
+          ],
+          "route": "POST /api/v1/cats/a",
+          "match": true
+        },
+        "mw-exclude-ver:POST:/api/v1/cats/b": {
+          "runtime": [
+            "ExMw",
+            "Cats.postOne"
+          ],
+          "status": 201,
+          "neorion": [
+            "ExMw",
+            "Cats.postOne"
+          ],
+          "route": "POST /api/v1/cats/:id",
+          "match": true
+        },
+        "wildcard:GET:/api/w": {
+          "runtime": [
+            "StarMw",
+            "W.root"
+          ],
+          "status": 200,
+          "neorion": [
+            "StarMw",
+            "W.root"
+          ],
+          "route": "GET /api/w",
+          "match": true
+        },
+        "wildcard:GET:/api/w/x": {
+          "runtime": [
+            "WildMw",
+            "StarMw",
+            "W.x"
+          ],
+          "status": 200,
+          "neorion": [
+            "WildMw",
+            "StarMw",
+            "W.x"
+          ],
+          "route": "GET /api/w/x",
+          "match": true
+        },
+        "wildcard:GET:/api/w/x/y": {
+          "runtime": [
+            "WildMw",
+            "StarMw",
+            "W.deep"
+          ],
+          "status": 200,
+          "neorion": [
+            "WildMw",
+            "StarMw",
+            "W.deep"
+          ],
+          "route": "GET /api/w/x/y",
+          "match": true
+        },
+        "wildcard:GET:/api/top": {
+          "runtime": [
+            "StarMw",
+            "Top.top"
+          ],
+          "status": 200,
+          "neorion": [
+            "StarMw",
+            "Top.top"
+          ],
+          "route": "GET /api/top",
+          "match": true
+        },
+        "v11-wildcard:GET:/api/w": {
+          "runtime": [
+            "W.root"
+          ],
+          "status": 200,
+          "neorion": [
+            "W.root"
+          ],
+          "route": "GET /api/w",
+          "match": true
+        },
+        "v11-wildcard:GET:/api/w/x": {
+          "runtime": [
+            "SplatMw",
+            "BraceMw",
+            "W.x"
+          ],
+          "status": 200,
+          "neorion": [
+            "SplatMw",
+            "BraceMw",
+            "W.x"
+          ],
+          "route": "GET /api/w/x",
+          "match": true
+        },
+        "prefix-excluded:GET:/health": {
+          "runtime": [
+            "StarMw",
+            "HealthMw",
+            "StrMw",
+            "GetMw",
+            "Health.check"
+          ],
+          "status": 200,
+          "neorion": [
+            "StarMw",
+            "HealthMw",
+            "StrMw",
+            "GetMw",
+            "Health.check"
+          ],
+          "route": "GET /health",
+          "match": true
+        },
+        "prefix-excluded:GET:/api/cats": {
+          "runtime": [
+            "StarMw",
+            "Cats.list"
+          ],
+          "status": 200,
+          "neorion": [
+            "StarMw",
+            "Cats.list"
+          ],
+          "route": "GET /api/cats",
+          "match": true
+        },
+        "versioning:GET:/api/v1/d": {
+          "runtime": [
+            "DefaultMw",
+            "D.get"
+          ],
+          "status": 200,
+          "neorion": [
+            "DefaultMw",
+            "D.get"
+          ],
+          "route": "GET /api/v1/d",
+          "match": true
+        },
+        "versioning:GET:/api/v3/d/pinned": {
+          "runtime": [
+            "DefaultMw",
+            "D.pinned"
+          ],
+          "status": 200,
+          "neorion": [
+            "DefaultMw",
+            "D.pinned"
+          ],
+          "route": "GET /api/v3/d/pinned",
+          "match": true
+        },
+        "versioning:GET:/api/n": {
+          "runtime": [
+            "NeutralMw",
+            "N.get"
+          ],
+          "status": 200,
+          "neorion": [
+            "NeutralMw",
+            "N.get"
+          ],
+          "route": "GET /api/n",
+          "match": true
+        },
+        "versioning:GET:/api/v1/m": {
+          "runtime": [
+            "MultiMw",
+            "PathMw",
+            "M.get"
+          ],
+          "status": 200,
+          "neorion": [
+            "MultiMw",
+            "M.get"
+          ],
+          "route": "GET /api/v1/m",
+          "match": false
+        },
+        "versioning:GET:/api/v2/m": {
+          "runtime": [
+            "MultiMw",
+            "M.get"
+          ],
+          "status": 200,
+          "neorion": [
+            "MultiMw",
+            "M.get"
+          ],
+          "route": "GET /api/v2/m",
+          "match": true
+        },
+        "versioning-noprefix:GET:/3/q": {
+          "runtime": [
+            "Q.get"
+          ],
+          "status": 200,
+          "neorion": [
+            "Q.get"
+          ],
+          "route": "GET /3/q",
+          "match": true
+        },
+        "global-enh:POST:/e": {
+          "runtime": [
+            "GuardRoot",
+            "GuardA",
+            "GuardB",
+            "StartGuard1",
+            "StartGuard2",
+            "InterA",
+            "InterB",
+            "StartInter",
+            "PipeA",
+            "PipeB",
+            "StartPipe",
+            "Ctl.create"
+          ],
+          "status": 201,
+          "neorion": [
+            "GuardRoot",
+            "GuardA",
+            "GuardB",
+            "StartGuard1",
+            "StartGuard2",
+            "InterA",
+            "InterB",
+            "StartInter",
+            "PipeA",
+            "PipeB",
+            "StartPipe",
+            "Ctl.create"
+          ],
+          "route": "POST /e",
+          "match": true
+        },
+        "local-enh:POST:/l": {
+          "runtime": [
+            "ClassGuard1",
+            "ClassGuard2",
+            "MethodGuard",
+            "ClassInter",
+            "MethodInter1",
+            "MethodInter2",
+            "ClassPipe",
+            "MethodPipe1",
+            "MethodPipe2",
+            "Ctl.create"
+          ],
+          "status": 201,
+          "neorion": [
+            "ClassGuard1",
+            "ClassGuard2",
+            "MethodGuard",
+            "ClassInter",
+            "MethodInter1",
+            "MethodInter2",
+            "ClassPipe",
+            "MethodPipe1",
+            "MethodPipe2",
+            "Ctl.create"
+          ],
+          "route": "POST /l",
+          "match": true
+        },
+        "local-enh:POST:/l/stacked": {
+          "runtime": [
+            "ClassGuard1",
+            "ClassGuard2",
+            "InnerGuard",
+            "OuterGuard",
+            "ClassInter",
+            "ClassPipe",
+            "Ctl.stacked"
+          ],
+          "status": 201,
+          "neorion": [
+            "ClassGuard1",
+            "ClassGuard2",
+            "InnerGuard",
+            "OuterGuard",
+            "ClassInter",
+            "ClassPipe",
+            "Ctl.stacked"
+          ],
+          "route": "POST /l/stacked",
+          "match": true
+        },
+        "param-pipes:POST:/p/one": {
+          "runtime": [
+            "RoutePipe",
+            "BodyPipe",
+            "Ctl.one"
+          ],
+          "status": 201,
+          "neorion": [
+            "RoutePipe",
+            "BodyPipe",
+            "Ctl.one"
+          ],
+          "route": "POST /p/one",
+          "match": true
+        },
+        "param-pipes:POST:/p/two": {
+          "runtime": [
+            "QueryPipe",
+            "BodyPipe",
+            "Ctl.two"
+          ],
+          "status": 201,
+          "neorion": [
+            "QueryPipe",
+            "BodyPipe",
+            "Ctl.two"
+          ],
+          "route": "POST /p/two",
+          "match": true
+        },
+        "param-pipes:POST:/p/none": {
+          "runtime": [
+            "Ctl.none"
+          ],
+          "status": 201,
+          "neorion": [
+            "Ctl.none"
+          ],
+          "route": "POST /p/none",
+          "match": true
+        },
+        "rawbody:POST:/raw": {
+          "runtime": [
+            "RawPipe",
+            "Ctl.create"
+          ],
+          "status": 201,
+          "neorion": [
+            "RawPipe",
+            "Ctl.create"
+          ],
+          "route": "POST /raw",
+          "match": true
+        }
+      },
+      "match": false,
+      "diff": [
+        {
+          "case": "versioning:GET:/api/v1/m",
+          "runtime": [
+            "MultiMw",
+            "PathMw",
+            "M.get"
+          ],
+          "neorion": [
+            "MultiMw",
+            "M.get"
+          ]
+        }
+      ]
+    },
+    "12.6.3": {
+      "profile": "nest11",
+      "installed": {
+        "core": "12.6.3",
+        "common": "12.6.3",
+        "platformExpress": "12.6.3",
+        "express": "5.3.0"
+      },
+      "cases": {
+        "app-use:GET:/m/x": {
+          "runtime": [
+            "UseA",
+            "UseB",
+            "cors",
+            "UseC",
+            "Ctl.mx"
+          ],
+          "status": 200,
+          "neorion": [
+            "UseA",
+            "UseB",
+            "cors",
+            "UseC",
+            "Ctl.mx"
+          ],
+          "route": "GET /m/x",
+          "match": true
+        },
+        "app-use:GET:/x": {
+          "runtime": [
+            "UseA",
+            "cors",
+            "UseC",
+            "Ctl.x"
+          ],
+          "status": 200,
+          "neorion": [
+            "UseA",
+            "cors",
+            "UseC",
+            "Ctl.x"
+          ],
+          "route": "GET /x",
+          "match": true
+        },
+        "cors-order:GET:/c": {
+          "runtime": [
+            "UseA",
+            "cors",
+            "ModMw",
+            "Ctl.get"
+          ],
+          "status": 200,
+          "neorion": [
+            "UseA",
+            "cors",
+            "ModMw",
+            "Ctl.get"
+          ],
+          "route": "GET /c",
+          "match": true
+        },
+        "prefix-for:GET:/api/cats": {
+          "runtime": [
+            "StrMw",
+            "CtlMw",
+            "AllMw",
+            "GetMw",
+            "Cats.list"
+          ],
+          "status": 200,
+          "neorion": [
+            "StrMw",
+            "CtlMw",
+            "AllMw",
+            "GetMw",
+            "Cats.list"
+          ],
+          "route": "GET /api/cats",
+          "match": true
+        },
+        "prefix-for:GET:/api/cats/sub": {
+          "runtime": [
+            "StrMw",
+            "CtlMw",
+            "Cats.sub"
+          ],
+          "status": 200,
+          "neorion": [
+            "StrMw",
+            "CtlMw",
+            "Cats.sub"
+          ],
+          "route": "GET /api/cats/sub",
+          "match": true
+        },
+        "mw-exclude:GET:/cats/a": {
+          "runtime": [
+            "Cats.getA"
+          ],
+          "status": 200,
+          "neorion": [
+            "Cats.getA"
+          ],
+          "route": "GET /cats/a",
+          "match": true
+        },
+        "mw-exclude:GET:/cats/b": {
+          "runtime": [
+            "Cats.getOne"
+          ],
+          "status": 200,
+          "neorion": [
+            "Cats.getOne"
+          ],
+          "route": "GET /cats/:id",
+          "match": true
+        },
+        "mw-exclude:POST:/cats/a": {
+          "runtime": [
+            "Cats.postA"
+          ],
+          "status": 201,
+          "neorion": [
+            "Cats.postA"
+          ],
+          "route": "POST /cats/a",
+          "match": true
+        },
+        "mw-exclude:POST:/cats/b": {
+          "runtime": [
+            "ExMw",
+            "Cats.postOne"
+          ],
+          "status": 201,
+          "neorion": [
+            "ExMw",
+            "Cats.postOne"
+          ],
+          "route": "POST /cats/:id",
+          "match": true
+        },
+        "mw-exclude-prefix:GET:/api/cats/a": {
+          "runtime": [
+            "Cats.getA"
+          ],
+          "status": 200,
+          "neorion": [
+            "Cats.getA"
+          ],
+          "route": "GET /api/cats/a",
+          "match": true
+        },
+        "mw-exclude-prefix:GET:/api/cats/b": {
+          "runtime": [
+            "Cats.getOne"
+          ],
+          "status": 200,
+          "neorion": [
+            "Cats.getOne"
+          ],
+          "route": "GET /api/cats/:id",
+          "match": true
+        },
+        "mw-exclude-prefix:POST:/api/cats/a": {
+          "runtime": [
+            "Cats.postA"
+          ],
+          "status": 201,
+          "neorion": [
+            "Cats.postA"
+          ],
+          "route": "POST /api/cats/a",
+          "match": true
+        },
+        "mw-exclude-prefix:POST:/api/cats/b": {
+          "runtime": [
+            "ExMw",
+            "Cats.postOne"
+          ],
+          "status": 201,
+          "neorion": [
+            "ExMw",
+            "Cats.postOne"
+          ],
+          "route": "POST /api/cats/:id",
+          "match": true
+        },
+        "mw-exclude-ver:GET:/api/v1/cats/a": {
+          "runtime": [
+            "ExMw",
+            "Cats.getA"
+          ],
+          "status": 200,
+          "neorion": [
+            "ExMw",
+            "Cats.getA"
+          ],
+          "route": "GET /api/v1/cats/a",
+          "match": true
+        },
+        "mw-exclude-ver:GET:/api/v1/cats/b": {
+          "runtime": [
+            "ExMw",
+            "Cats.getOne"
+          ],
+          "status": 200,
+          "neorion": [
+            "ExMw",
+            "Cats.getOne"
+          ],
+          "route": "GET /api/v1/cats/:id",
+          "match": true
+        },
+        "mw-exclude-ver:POST:/api/v1/cats/a": {
+          "runtime": [
+            "ExMw",
+            "Cats.postA"
+          ],
+          "status": 201,
+          "neorion": [
+            "ExMw",
+            "Cats.postA"
+          ],
+          "route": "POST /api/v1/cats/a",
+          "match": true
+        },
+        "mw-exclude-ver:POST:/api/v1/cats/b": {
+          "runtime": [
+            "ExMw",
+            "Cats.postOne"
+          ],
+          "status": 201,
+          "neorion": [
+            "ExMw",
+            "Cats.postOne"
+          ],
+          "route": "POST /api/v1/cats/:id",
+          "match": true
+        },
+        "wildcard:GET:/api/w": {
+          "runtime": [
+            "StarMw",
+            "W.root"
+          ],
+          "status": 200,
+          "neorion": [
+            "StarMw",
+            "W.root"
+          ],
+          "route": "GET /api/w",
+          "match": true
+        },
+        "wildcard:GET:/api/w/x": {
+          "runtime": [
+            "WildMw",
+            "StarMw",
+            "W.x"
+          ],
+          "status": 200,
+          "neorion": [
+            "WildMw",
+            "StarMw",
+            "W.x"
+          ],
+          "route": "GET /api/w/x",
+          "match": true
+        },
+        "wildcard:GET:/api/w/x/y": {
+          "runtime": [
+            "WildMw",
+            "StarMw",
+            "W.deep"
+          ],
+          "status": 200,
+          "neorion": [
+            "WildMw",
+            "StarMw",
+            "W.deep"
+          ],
+          "route": "GET /api/w/x/y",
+          "match": true
+        },
+        "wildcard:GET:/api/top": {
+          "runtime": [
+            "StarMw",
+            "Top.top"
+          ],
+          "status": 200,
+          "neorion": [
+            "StarMw",
+            "Top.top"
+          ],
+          "route": "GET /api/top",
+          "match": true
+        },
+        "v11-wildcard:GET:/api/w": {
+          "runtime": [
+            "W.root"
+          ],
+          "status": 200,
+          "neorion": [
+            "W.root"
+          ],
+          "route": "GET /api/w",
+          "match": true
+        },
+        "v11-wildcard:GET:/api/w/x": {
+          "runtime": [
+            "SplatMw",
+            "BraceMw",
+            "W.x"
+          ],
+          "status": 200,
+          "neorion": [
+            "SplatMw",
+            "BraceMw",
+            "W.x"
+          ],
+          "route": "GET /api/w/x",
+          "match": true
+        },
+        "prefix-excluded:GET:/health": {
+          "runtime": [
+            "StarMw",
+            "HealthMw",
+            "StrMw",
+            "GetMw",
+            "Health.check"
+          ],
+          "status": 200,
+          "neorion": [
+            "StarMw",
+            "HealthMw",
+            "StrMw",
+            "GetMw",
+            "Health.check"
+          ],
+          "route": "GET /health",
+          "match": true
+        },
+        "prefix-excluded:GET:/api/cats": {
+          "runtime": [
+            "StarMw",
+            "Cats.list"
+          ],
+          "status": 200,
+          "neorion": [
+            "StarMw",
+            "Cats.list"
+          ],
+          "route": "GET /api/cats",
+          "match": true
+        },
+        "versioning:GET:/api/v1/d": {
+          "runtime": [
+            "DefaultMw",
+            "D.get"
+          ],
+          "status": 200,
+          "neorion": [
+            "DefaultMw",
+            "D.get"
+          ],
+          "route": "GET /api/v1/d",
+          "match": true
+        },
+        "versioning:GET:/api/v3/d/pinned": {
+          "runtime": [
+            "DefaultMw",
+            "D.pinned"
+          ],
+          "status": 200,
+          "neorion": [
+            "DefaultMw",
+            "D.pinned"
+          ],
+          "route": "GET /api/v3/d/pinned",
+          "match": true
+        },
+        "versioning:GET:/api/n": {
+          "runtime": [
+            "NeutralMw",
+            "N.get"
+          ],
+          "status": 200,
+          "neorion": [
+            "NeutralMw",
+            "N.get"
+          ],
+          "route": "GET /api/n",
+          "match": true
+        },
+        "versioning:GET:/api/v1/m": {
+          "runtime": [
+            "MultiMw",
+            "PathMw",
+            "M.get"
+          ],
+          "status": 200,
+          "neorion": [
+            "MultiMw",
+            "M.get"
+          ],
+          "route": "GET /api/v1/m",
+          "match": false
+        },
+        "versioning:GET:/api/v2/m": {
+          "runtime": [
+            "MultiMw",
+            "M.get"
+          ],
+          "status": 200,
+          "neorion": [
+            "MultiMw",
+            "M.get"
+          ],
+          "route": "GET /api/v2/m",
+          "match": true
+        },
+        "versioning-noprefix:GET:/3/q": {
+          "runtime": [
+            "Q.get"
+          ],
+          "status": 200,
+          "neorion": [
+            "Q.get"
+          ],
+          "route": "GET /3/q",
+          "match": true
+        },
+        "global-enh:POST:/e": {
+          "runtime": [
+            "GuardRoot",
+            "GuardA",
+            "GuardB",
+            "StartGuard1",
+            "StartGuard2",
+            "InterA",
+            "InterB",
+            "StartInter",
+            "PipeA",
+            "PipeB",
+            "StartPipe",
+            "Ctl.create"
+          ],
+          "status": 201,
+          "neorion": [
+            "GuardRoot",
+            "GuardA",
+            "GuardB",
+            "StartGuard1",
+            "StartGuard2",
+            "InterA",
+            "InterB",
+            "StartInter",
+            "PipeA",
+            "PipeB",
+            "StartPipe",
+            "Ctl.create"
+          ],
+          "route": "POST /e",
+          "match": true
+        },
+        "local-enh:POST:/l": {
+          "runtime": [
+            "ClassGuard1",
+            "ClassGuard2",
+            "MethodGuard",
+            "ClassInter",
+            "MethodInter1",
+            "MethodInter2",
+            "ClassPipe",
+            "MethodPipe1",
+            "MethodPipe2",
+            "Ctl.create"
+          ],
+          "status": 201,
+          "neorion": [
+            "ClassGuard1",
+            "ClassGuard2",
+            "MethodGuard",
+            "ClassInter",
+            "MethodInter1",
+            "MethodInter2",
+            "ClassPipe",
+            "MethodPipe1",
+            "MethodPipe2",
+            "Ctl.create"
+          ],
+          "route": "POST /l",
+          "match": true
+        },
+        "local-enh:POST:/l/stacked": {
+          "runtime": [
+            "ClassGuard1",
+            "ClassGuard2",
+            "InnerGuard",
+            "OuterGuard",
+            "ClassInter",
+            "ClassPipe",
+            "Ctl.stacked"
+          ],
+          "status": 201,
+          "neorion": [
+            "ClassGuard1",
+            "ClassGuard2",
+            "InnerGuard",
+            "OuterGuard",
+            "ClassInter",
+            "ClassPipe",
+            "Ctl.stacked"
+          ],
+          "route": "POST /l/stacked",
+          "match": true
+        },
+        "param-pipes:POST:/p/one": {
+          "runtime": [
+            "RoutePipe",
+            "BodyPipe",
+            "Ctl.one"
+          ],
+          "status": 201,
+          "neorion": [
+            "RoutePipe",
+            "BodyPipe",
+            "Ctl.one"
+          ],
+          "route": "POST /p/one",
+          "match": true
+        },
+        "param-pipes:POST:/p/two": {
+          "runtime": [
+            "QueryPipe",
+            "BodyPipe",
+            "Ctl.two"
+          ],
+          "status": 201,
+          "neorion": [
+            "QueryPipe",
+            "BodyPipe",
+            "Ctl.two"
+          ],
+          "route": "POST /p/two",
+          "match": true
+        },
+        "param-pipes:POST:/p/none": {
+          "runtime": [
+            "Ctl.none"
+          ],
+          "status": 201,
+          "neorion": [
+            "Ctl.none"
+          ],
+          "route": "POST /p/none",
+          "match": true
+        },
+        "rawbody:POST:/raw": {
+          "runtime": [
+            "RawPipe",
+            "Ctl.create"
+          ],
+          "status": 201,
+          "neorion": [
+            "RawPipe",
+            "Ctl.create"
+          ],
+          "route": "POST /raw",
+          "match": true
+        }
+      },
+      "match": false,
+      "diff": [
+        {
+          "case": "versioning:GET:/api/v1/m",
+          "runtime": [
+            "MultiMw",
+            "PathMw",
+            "M.get"
+          ],
+          "neorion": [
+            "MultiMw",
+            "M.get"
+          ]
+        }
+      ]
+    }
+  }
+}

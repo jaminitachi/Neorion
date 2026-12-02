@@ -17,7 +17,7 @@
 12 main.ts:123 pipe StartupPipe(new) [app; useGlobalPipes; def main.ts:17]
 13 main.ts:37 pipe ClassPipe [controller; @UsePipes; def main.ts:18]
 14 main.ts:73 pipe MethodPipe [method; @UsePipes; def main.ts:19]
-15 main.ts:74 pipe InputPipe [param; @Body input; def main.ts:20]
-16 main.ts:74 pipe QueryPipe [param; @Query key; def main.ts:32]
+15 main.ts:74 pipe QueryPipe [param; @Query key; def main.ts:32]
+16 main.ts:74 pipe InputPipe [param; @Body input; def main.ts:20]
 handler main.ts:74 Records.mixed
 # complete: indexed backend chains

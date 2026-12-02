@@ -25,7 +25,7 @@ export type BackendIssue = Site & { reason: string; endpoints?: number[] };
 export type BackendIndex = {
   framework: BackendFramework;
   revision: number;
-  version: { value?: string; basis: 'lockfile' | 'installed' | 'manifest-range' | 'unknown'; verified: boolean };
+  version: { value?: string; basis: 'lockfile' | 'installed' | 'manifest-range' | 'unknown'; verified: boolean; profile?: string };
   dependencies?: string;
   layers: BackendLayer[];
   endpoints: BackendEndpoint[];
