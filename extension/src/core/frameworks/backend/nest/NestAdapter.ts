@@ -43,6 +43,12 @@ export function analyzeNest(root: string, project: Project): BackendIndex {
   const routeMeta = new Map<number, RouteMeta>();
   if (nest7 && app.excludes.length) model.issue('global prefix exclusions require a newer Nest major', app.prefixSite!);
   if (nest7 && app.versioning) model.issue('versioning requires a newer Nest major', app.versioning);
+  // Before Nest 10 the prefix exclusion is matched against the versioned path,
+  // so `exclude: ['health']` misses `v1/health`. That is not modelled.
+  const major = Number(/^\D*(\d+)/.exec(version.value ?? '')?.[1] ?? NaN);
+  if (!nest7 && major < 10 && app.excludes.length && app.versioning) {
+    model.issue('prefix exclusion with versioning not verified for this version', app.prefixSite!);
+  }
   const prefixExcludes = app.excludes.flatMap(node => {
     const info = routeInfo(node);
     if (!info || complexPath(info.path)) {

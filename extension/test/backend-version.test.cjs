@@ -312,3 +312,50 @@ test('Nest 11 runs forRoutes("*splat") middleware below `/` but not on `/`, unli
   assert.deepEqual(run('GET /'), { layers: ['BraceMw'], complete: true });
   assert.deepEqual(run('GET /x'), { layers: ['SplatMw', 'BraceMw'], complete: true });
 });
+
+// Before Nest 10 a global-prefix exclusion is matched against the versioned
+// path, so `exclude: ['health']` misses `v1/health` and the route stays at
+// `/api/v1/health` (runtime-checked on 8.4.7 and 9.4.3). That is not modelled:
+// pre-10 versions report partial, as an unverified version would.
+test('Nest before 10 reports a global prefix exclusion combined with versioning as partial', t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'neorion-nest-exclude-ver-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const env = { ...process.env, XDG_CACHE_HOME: path.join(root, 'cache'), HOME: path.join(root, 'home') };
+  const main = `import { Controller, Get, Injectable, MiddlewareConsumer, Module, NestMiddleware, VersioningType } from '@nestjs/common';
+import { NestFactory } from '@nestjs/core';
+@Injectable() class LoggerMiddleware implements NestMiddleware { use(req: unknown, res: unknown, next: () => void) { next(); } }
+@Controller('health') class HealthController { @Get() check() {} }
+@Controller('cats') class CatsController { @Get() list() {} }
+@Module({ controllers: [HealthController, CatsController] })
+class AppModule { configure(c: MiddlewareConsumer) { c.apply(LoggerMiddleware).forRoutes(HealthController, CatsController); } }
+async function bootstrap() {
+  const app = await NestFactory.create(AppModule);
+  app.setGlobalPrefix('api', { exclude: ['health'] });
+  app.enableVersioning({ type: VersioningType.URI, defaultVersion: '1' });
+  await app.listen(3000);
+}
+bootstrap();
+`;
+  const run = (version, target) => {
+    const cwd = path.join(root, version);
+    fs.mkdirSync(cwd, { recursive: true });
+    fs.writeFileSync(path.join(cwd, 'main.ts'), main);
+    const deps = Object.fromEntries(['@nestjs/core', '@nestjs/common', '@nestjs/platform-express'].map(name => [name, version]));
+    fs.writeFileSync(path.join(cwd, 'package.json'), JSON.stringify({ name: 'app', private: true, dependencies: deps }));
+    fs.writeFileSync(path.join(cwd, 'package-lock.json'), JSON.stringify({ name: 'app', lockfileVersion: 3,
+      packages: Object.fromEntries(Object.keys(deps).map(name => [`node_modules/${name}`, { version }])) }));
+    fs.writeFileSync(path.join(cwd, 'tsconfig.json'), JSON.stringify({ compilerOptions: { experimentalDecorators: true } }));
+    return execFileSync(process.execPath, [cli, 'query', 'wrappers', target], { cwd, env, encoding: 'utf8' });
+  };
+  for (const version of ['8.4.7', '9.3.0', '9.4.3']) {
+    for (const target of ['GET /v1/health', 'GET /api/v1/health', 'GET /api/v1/cats']) {
+      const output = run(version, target);
+      assert.doesNotMatch(output, /^# complete:/m, `${version} ${target}`);
+      assert.match(output, /^# partial: .*prefix exclusion with versioning not verified for this version/m, `${version} ${target}`);
+    }
+  }
+  // Nest 10 matches the exclusion against the unversioned path.
+  const ten = run('10.4.22', 'GET /v1/health');
+  assert.match(ten, /HealthController\.check/);
+  assert.match(ten, /^# complete:/m);
+});
