@@ -1,0 +1,8 @@
+# wrappers GET /ping : 2 layers, 1 files (index <timestamp>, fresh)
+# route: main.py:13 GET /ping
+# framework: fastapi 0.79.1 (manifest-range)
+# not shown: ServerErrorMiddleware, ExceptionMiddleware, AsyncExitStackMiddleware (FastAPI), exception handlers
+1 main.py:6 middleware timing [app; middleware("http"); BaseHTTPMiddleware; def main.py:7]
+2 main.py:5 middleware CORSMiddleware(allow_origins=["*"]) [app; add_middleware]
+handler main.py:14 ping
+# complete: indexed backend chains

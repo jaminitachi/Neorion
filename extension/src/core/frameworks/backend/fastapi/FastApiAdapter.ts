@@ -75,6 +75,9 @@ class Registration {
   private readonly visited = new Set<Scope>();
   private readonly activeFactories = new Set<string>();
   private readonly activeHelpers = new Set<string>();
+  // Call sites whose function body has already run, as a helper or as an app factory. A call such as
+  // `return configure(app)` in a factory is reached both ways and must add its layers only once.
+  private readonly evaluatedCalls = new Set<string>();
 
   private readonly bindings = new Map<Scope, Map<string, Router | undefined>>();
   private readonly wrappers = new Map<Router, BackendIssue[]>();
@@ -197,10 +200,11 @@ class Registration {
     const middleware = keyword(binding.node, 'middleware');
     if (middleware) {
       const value = this.value(ref(binding.scope, middleware));
-      const entries = value?.node.type === 'call' ? this.returnedList(value) : value;
-      if (!entries || !['list', 'tuple', 'none'].includes(entries.node.type)) this.issue(router.issues, 'middleware list unresolved', binding);
-      else for (const node of children(entries.node)) {
-        const entry = ref(entries.scope, node);
+      const entries = value?.node.type === 'call' ? this.returnedList(value) :
+        value && ['list', 'tuple', 'none'].includes(value.node.type) ? children(value.node).map(node => ref(value.scope, node)) : undefined;
+      if (!entries) this.issue(router.issues, 'middleware list unresolved', binding);
+      else for (const entry of entries) {
+        const { node } = entry;
         if (!/^(?:starlette|fastapi)\.middleware\.Middleware$/.test(this.modules.constructorName(entry) ?? '')) {
           this.issue(router.issues, 'middleware entry unresolved', entry);
           continue;
@@ -231,37 +235,59 @@ class Registration {
     if (keyword(binding.node, 'route_class')) this.issue(router.issues, 'custom route class unresolved', binding);
   }
 
-  // A local function whose only exit returns a list literal, e.g. `def make_middleware(): return [Middleware(...)]`.
-  private returnedList(call: Ref): Ref | undefined {
+  // A function whose only exit returns a list literal built in its own body: `return [Middleware(...)]`, or a local
+  // assigned once from a literal at the top of the body and returned, optionally extended by top-level
+  // `name.append(Middleware(...))`. Any other use of that local (a call argument, alias, closure, other mutation)
+  // and any list bound outside the function, e.g. a module-level or imported list another helper may change, is
+  // unresolved.
+  private returnedList(call: Ref): Ref[] | undefined {
     const fn = callee(call.node);
     const target = this.value(fn && ref(call.scope, fn));
     if (target?.node.type !== 'function_definition' || this.activeFactories.has(identity(target))) return;
     const local = bindFunction(this.modules, target, call);
     const body = field(target.node, 'body');
-    const last = body && statements(body).at(-1);
+    const top = body ? statements(body) : [];
+    const last = top.at(-1);
     if (!local || !body || last?.type !== 'return_statement' || [...returns(body)].length !== 1) return;
     const value = unwrap(children(last)[0]);
-    const list = this.value(value && ref(local, value));
-    if (!value || !list || !['list', 'tuple'].includes(list.node.type)) return;
-    // A returned name must not be used apart from its bindings and the return: a helper call, alias, or closure
-    // could add layers, e.g. `middleware = [...]; add_cors(middleware); return middleware`.
-    const names = new Set<string>();
-    for (let name: PyNode | undefined = value; name?.type === 'identifier' && !names.has(name.text);) {
-      names.add(name.text);
-      const bound = local.locals.get(name.text);
-      name = bound?.scope === local ? unwrap(bound.node) : undefined;
+    if (!value) return;
+    if (['list', 'tuple'].includes(value.type)) return children(value).map(node => ref(local, node));
+    if (value.type !== 'identifier' || local.args?.has(value.text)) return;
+    const name = value.text;
+    let literal: PyNode | undefined;
+    const allowed = new Set([value.id]);
+    const appended: PyNode[] = [];
+    for (const statement of top.slice(0, -1)) {
+      const node = statement.type === 'expression_statement' ? children(statement)[0] : undefined;
+      const left = node?.type === 'assignment' ? field(node, 'left') : undefined;
+      if (left?.type === 'identifier' && left.text === name) {
+        const right = field(node!, 'right');
+        if (literal || right?.type !== 'list') return;
+        literal = right;
+        allowed.add(left.id);
+        continue;
+      }
+      const method = node?.type === 'call' ? callee(node) : undefined;
+      const object = field(method, 'object');
+      if (literal && object?.type === 'identifier' && object.text === name && field(method, 'attribute')?.text === 'append') {
+        const args = argumentsOf(node!);
+        const entry = args[0];
+        if (args.length !== 1 || entry.type !== 'call' ||
+            !/^(?:starlette|fastapi)\.middleware\.Middleware$/.test(this.modules.constructorName(ref(local, entry)) ?? '')) return;
+        appended.push(entry);
+        allowed.add(object.id);
+      }
     }
-    const uses = (node: PyNode): boolean => children(node).some(child => {
-      if (child.type === 'identifier' && names.has(child.text)) {
-        if (child.id === value.id) return false;
-        if (node.type === 'assignment' && field(node, 'left')?.id === child.id) return false;
-        if (node.type === 'assignment' && field(node, 'right')?.id === child.id && names.has(field(node, 'left')?.text ?? '')) return false;
+    if (!literal) return;
+    const used = (node: PyNode): boolean => children(node).some(child => {
+      if (child.type === 'identifier' && child.text === name && !allowed.has(child.id)) {
         if (['keyword_argument', 'attribute'].includes(node.type) && field(node, node.type === 'attribute' ? 'attribute' : 'name')?.id === child.id) return false;
         return true;
       }
-      return uses(child);
+      return used(child);
     });
-    return names.size && uses(body) ? undefined : list;
+    if (used(target.node)) return;
+    return [...children(literal), ...appended].map(node => ref(local, node));
   }
 
   // Runs a local helper such as `def init_routers(app_): app_.include_router(r)` or a parameterless helper that
@@ -294,6 +320,9 @@ class Registration {
       if (cut.hit) this.cutoff('FastAPI registration helper depth exceeded', binding);
       return false;
     }
+    const callSite = identity(binding);
+    if (this.evaluatedCalls.has(callSite)) return true;
+    this.evaluatedCalls.add(callSite);
     this.activeHelpers.add(key);
     try {
       for (const dependency of this.modules.importsOf(local)) this.module(dependency);
@@ -365,7 +394,8 @@ class Registration {
         if (!result && !branches.length && returned?.type === 'identifier' &&
             !body.some(statement => children(statement)[0]?.type === 'assignment')) return;
         if (result) this.routers.set(key, result);
-        if (target.node.type !== 'lambda') {
+        if (target.node.type !== 'lambda' && !this.evaluatedCalls.has(key)) {
+          this.evaluatedCalls.add(key);
           for (const dependency of this.modules.importsOf(local)) this.module(dependency);
           this.scan(local, bodyNode, false);
         }

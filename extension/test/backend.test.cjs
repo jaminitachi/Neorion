@@ -561,6 +561,43 @@ test('FastAPI runs registration helpers and middleware list factories', t => {
   assert.match(missing, /# partial: router passed to an unresolved call \(main.py:35\)/);
 });
 
+test('FastAPI runs a helper returned from an app factory once', t => {
+  const { query } = wasmProject(t, 'fastapi-review/helpers-return');
+  const output = query('GET /ping');
+  golden('fastapi-review-helpers-return', output);
+  assert.equal(output.split('\n').filter(line => /^\d+ main.py:\d+ middleware /.test(line)).length, 2, output);
+});
+
+test('FastAPI resolves a middleware list factory only for a list built in the factory', t => {
+  const { cwd, query } = wasmProject(t, 'fastapi-review/helpers-global');
+  const imports = 'from fastapi import FastAPI\nfrom starlette.middleware import Middleware\n' +
+    'from starlette.middleware.cors import CORSMiddleware\nfrom starlette.middleware.gzip import GZipMiddleware\n\n';
+  // The factory is defined in main.py, or in config.py and imported.
+  const write = (factory, imported = false) => {
+    if (imported) fs.writeFileSync(path.join(cwd, 'config.py'), imports + factory);
+    fs.writeFileSync(path.join(cwd, 'main.py'), imports + (imported ? 'from config import mk\n' : factory) +
+      '\napp = FastAPI(middleware=mk())\n\n@app.get("/x")\ndef x():\n    return {}\n');
+    return query('GET /x');
+  };
+  const unresolved = output => {
+    assert.match(output, /^# partial: middleware list unresolved \(main.py:\d+\)$/m, output);
+    assert.doesNotMatch(output, /^# complete:/m, output);
+  };
+  // A module-level list that a configuration helper elsewhere may change before the app is built.
+  unresolved(write('import os\n\nmiddleware = [Middleware(GZipMiddleware)]\n\ndef configure_cors():\n' +
+    '    middleware.insert(0, Middleware(CORSMiddleware, allow_origins=["*"]))\n\n' +
+    'if os.getenv("ENABLE_CORS") == "1":\n    configure_cors()\n\ndef mk():\n    return middleware\n', true));
+  unresolved(write('MW = [Middleware(GZipMiddleware)]\n\ndef mk():\n    return MW\n'));
+  // A local list that is aliased or used anywhere besides its literal, appends and return.
+  unresolved(write('def mk():\n    mw = [Middleware(GZipMiddleware)]\n    other = mw\n    other.append(Middleware(CORSMiddleware))\n    return mw\n'));
+  unresolved(write('import os\n\ndef mk():\n    mw = [Middleware(GZipMiddleware)]\n    if os.getenv("X"):\n' +
+    '        mw.append(Middleware(CORSMiddleware))\n    return mw\n'));
+  // A local literal with top-level appends of Middleware(...) keeps the appended order.
+  const appended = write('def mk():\n    mw = [Middleware(GZipMiddleware)]\n    mw.append(Middleware(CORSMiddleware))\n    return mw\n');
+  assert.match(appended, /^1 main.py:\d+ middleware GZipMiddleware \[app; middleware=\]\n2 main.py:\d+ middleware CORSMiddleware \[app; middleware=\]$/m, appended);
+  assert.match(appended, /^# complete:/m, appended);
+});
+
 test('FastAPI imports package submodules named in the package initializer', t => {
   const { cwd, edit, query } = wasmProject(t, 'fastapi-review/helpers-global');
   fs.mkdirSync(path.join(cwd, 'pkg'));
