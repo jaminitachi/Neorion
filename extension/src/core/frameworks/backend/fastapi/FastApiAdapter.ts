@@ -1,3 +1,4 @@
+import { classify } from '../VerifiedVersions';
 import { readFileSync, readdirSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { BACKEND_INDEX_REVISION } from '../../../../mcp/Index';
@@ -41,14 +42,14 @@ function version(root: string): BackendIndex['version'] {
       for (const record of content.split(/^\[\[package\]\]/m).slice(1)) {
         if (!/^name\s*=\s*["']fastapi["']/m.test(record)) continue;
         const value = /^version\s*=\s*["']([^"']+)/m.exec(record)?.[1];
-        if (value) return { value, basis: 'lockfile', verified: /^0\.79\.\d+$/.test(value) };
+        if (value) return { value, basis: 'lockfile', verified: classify('fastapi', value).verified };
       }
     }
     range ??= /\bfastapi(?:\[[\w,-]+\])?\s*==\s*(\d+\.\d+\.\d+)\b/i.exec(content)?.[1] ??
       /^\s*fastapi\s*=\s*["']([^"']+)/im.exec(content)?.[1] ??
       /["']fastapi\s*([<>=~!^][^"']+)/i.exec(content)?.[1];
   }
-  return range ? { value: range, basis: 'manifest-range', verified: /^0\.79\.\d+$/.test(range) } :
+  return range ? { value: range, basis: 'manifest-range', verified: classify('fastapi', range).verified } :
     { basis: 'unknown', verified: false };
 }
 

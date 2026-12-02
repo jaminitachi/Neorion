@@ -1,0 +1,1527 @@
+{
+  "framework": "gin",
+  "probe": "test/version-probes/gin",
+  "casesHash": "350af5557fd4ff8280efe3e5a172b3e58c2321f2573ee707aa87b146f9c44e75",
+  "versions": {
+    "v1.4.0": {
+      "go": "go1.27.3",
+      "cases": {
+        "engine-use": {
+          "runtime": [
+            "EngineA",
+            "HandlerUse"
+          ],
+          "neorion": [
+            "EngineA",
+            "HandlerUse"
+          ],
+          "route": "GET /use",
+          "match": true
+        },
+        "engine-early": {
+          "runtime": [
+            "EngineA",
+            "HandlerEarly"
+          ],
+          "neorion": [
+            "EngineA",
+            "HandlerEarly"
+          ],
+          "route": "GET /early",
+          "match": true
+        },
+        "group-copy": {
+          "runtime": [
+            "CopyA",
+            "HandlerCopy"
+          ],
+          "neorion": [
+            "CopyA",
+            "HandlerCopy"
+          ],
+          "route": "GET /g/x",
+          "match": true
+        },
+        "group-use": {
+          "runtime": [
+            "UseA",
+            "UseB",
+            "HandlerGroup"
+          ],
+          "neorion": [
+            "UseA",
+            "UseB",
+            "HandlerGroup"
+          ],
+          "route": "GET /u/x",
+          "match": true
+        },
+        "nested": {
+          "runtime": [
+            "Before",
+            "WrapFalse",
+            "Audit",
+            "NestedBefore",
+            "Local",
+            "Endpoint"
+          ],
+          "neorion": [
+            "Before",
+            "WrapFalse",
+            "Audit",
+            "NestedBefore",
+            "Local",
+            "Endpoint"
+          ],
+          "route": "GET /api/v1/nested/:id",
+          "match": true
+        },
+        "route-mw": {
+          "runtime": [
+            "M1",
+            "M2",
+            "HandlerRoute"
+          ],
+          "neorion": [
+            "M1",
+            "M2",
+            "HandlerRoute"
+          ],
+          "route": "GET /rw",
+          "match": true
+        },
+        "default": {
+          "runtime": {
+            "logger": true,
+            "recovery": true,
+            "status": "500"
+          },
+          "neorion": [
+            "gin.Logger",
+            "gin.Recovery"
+          ],
+          "match": true
+        },
+        "any": {
+          "runtime": [
+            "HandlerAny"
+          ],
+          "neorion": [
+            "HandlerAny"
+          ],
+          "route": "TRACE /any",
+          "match": true
+        },
+        "handle": {
+          "runtime": [
+            "HandlerProxy"
+          ],
+          "neorion": [
+            "HandlerProxy"
+          ],
+          "route": "CONNECT /proxy",
+          "match": true
+        },
+        "match": {
+          "runtime": "absent",
+          "neorion": "absent",
+          "match": "absent"
+        },
+        "slash-none": {
+          "runtime": [
+            "HandlerRoot"
+          ],
+          "neorion": [
+            "HandlerRoot"
+          ],
+          "route": "GET /v2",
+          "match": true
+        },
+        "slash-yes": {
+          "runtime": [
+            "HandlerSlash"
+          ],
+          "neorion": [
+            "HandlerSlash"
+          ],
+          "route": "GET /v2/",
+          "match": true
+        },
+        "static": {
+          "runtime": [
+            "HandlerFixed"
+          ],
+          "neorion": [
+            "HandlerFixed"
+          ],
+          "route": "GET /v2/fixed",
+          "match": true
+        },
+        "param": {
+          "runtime": "panic",
+          "error": "wildcard route ':param' conflicts with existing children in path '/v2/:param'",
+          "neorion": [
+            "HandlerParam"
+          ],
+          "route": "GET /v2/:param",
+          "match": false
+        },
+        "catch": {
+          "runtime": [
+            "HandlerCatch"
+          ],
+          "neorion": [
+            "HandlerCatch"
+          ],
+          "route": "GET /v2/files/*rest",
+          "match": true
+        },
+        "noroute": {
+          "runtime": [
+            "NoRoute"
+          ],
+          "neorion": [],
+          "match": true
+        }
+      },
+      "match": false,
+      "diff": [
+        {
+          "case": "param",
+          "runtime": "panic",
+          "error": "wildcard route ':param' conflicts with existing children in path '/v2/:param'",
+          "neorion": [
+            "HandlerParam"
+          ],
+          "route": "GET /v2/:param",
+          "match": false
+        }
+      ]
+    },
+    "v1.5.0": {
+      "go": "go1.27.3",
+      "cases": {
+        "engine-use": {
+          "runtime": [
+            "EngineA",
+            "HandlerUse"
+          ],
+          "neorion": [
+            "EngineA",
+            "HandlerUse"
+          ],
+          "route": "GET /use",
+          "match": true
+        },
+        "engine-early": {
+          "runtime": [
+            "EngineA",
+            "HandlerEarly"
+          ],
+          "neorion": [
+            "EngineA",
+            "HandlerEarly"
+          ],
+          "route": "GET /early",
+          "match": true
+        },
+        "group-copy": {
+          "runtime": [
+            "CopyA",
+            "HandlerCopy"
+          ],
+          "neorion": [
+            "CopyA",
+            "HandlerCopy"
+          ],
+          "route": "GET /g/x",
+          "match": true
+        },
+        "group-use": {
+          "runtime": [
+            "UseA",
+            "UseB",
+            "HandlerGroup"
+          ],
+          "neorion": [
+            "UseA",
+            "UseB",
+            "HandlerGroup"
+          ],
+          "route": "GET /u/x",
+          "match": true
+        },
+        "nested": {
+          "runtime": [
+            "Before",
+            "WrapFalse",
+            "Audit",
+            "NestedBefore",
+            "Local",
+            "Endpoint"
+          ],
+          "neorion": [
+            "Before",
+            "WrapFalse",
+            "Audit",
+            "NestedBefore",
+            "Local",
+            "Endpoint"
+          ],
+          "route": "GET /api/v1/nested/:id",
+          "match": true
+        },
+        "route-mw": {
+          "runtime": [
+            "M1",
+            "M2",
+            "HandlerRoute"
+          ],
+          "neorion": [
+            "M1",
+            "M2",
+            "HandlerRoute"
+          ],
+          "route": "GET /rw",
+          "match": true
+        },
+        "default": {
+          "runtime": {
+            "logger": true,
+            "recovery": true,
+            "status": "500"
+          },
+          "neorion": [
+            "gin.Logger",
+            "gin.Recovery"
+          ],
+          "match": true
+        },
+        "any": {
+          "runtime": [
+            "HandlerAny"
+          ],
+          "neorion": [
+            "HandlerAny"
+          ],
+          "route": "TRACE /any",
+          "match": true
+        },
+        "handle": {
+          "runtime": [
+            "HandlerProxy"
+          ],
+          "neorion": [
+            "HandlerProxy"
+          ],
+          "route": "CONNECT /proxy",
+          "match": true
+        },
+        "match": {
+          "runtime": "absent",
+          "neorion": "absent",
+          "match": "absent"
+        },
+        "slash-none": {
+          "runtime": [
+            "HandlerRoot"
+          ],
+          "neorion": [
+            "HandlerRoot"
+          ],
+          "route": "GET /v2",
+          "match": true
+        },
+        "slash-yes": {
+          "runtime": [
+            "HandlerSlash"
+          ],
+          "neorion": [
+            "HandlerSlash"
+          ],
+          "route": "GET /v2/",
+          "match": true
+        },
+        "static": {
+          "runtime": [
+            "HandlerFixed"
+          ],
+          "neorion": [
+            "HandlerFixed"
+          ],
+          "route": "GET /v2/fixed",
+          "match": true
+        },
+        "param": {
+          "runtime": "panic",
+          "error": "wildcard route ':param' conflicts with existing children in path '/v2/:param'",
+          "neorion": [
+            "HandlerParam"
+          ],
+          "route": "GET /v2/:param",
+          "match": false
+        },
+        "catch": {
+          "runtime": [
+            "HandlerCatch"
+          ],
+          "neorion": [
+            "HandlerCatch"
+          ],
+          "route": "GET /v2/files/*rest",
+          "match": true
+        },
+        "noroute": {
+          "runtime": [
+            "NoRoute"
+          ],
+          "neorion": [],
+          "match": true
+        }
+      },
+      "match": false,
+      "diff": [
+        {
+          "case": "param",
+          "runtime": "panic",
+          "error": "wildcard route ':param' conflicts with existing children in path '/v2/:param'",
+          "neorion": [
+            "HandlerParam"
+          ],
+          "route": "GET /v2/:param",
+          "match": false
+        }
+      ]
+    },
+    "v1.6.3": {
+      "go": "go1.27.3",
+      "cases": {
+        "engine-use": {
+          "runtime": [
+            "EngineA",
+            "HandlerUse"
+          ],
+          "neorion": [
+            "EngineA",
+            "HandlerUse"
+          ],
+          "route": "GET /use",
+          "match": true
+        },
+        "engine-early": {
+          "runtime": [
+            "EngineA",
+            "HandlerEarly"
+          ],
+          "neorion": [
+            "EngineA",
+            "HandlerEarly"
+          ],
+          "route": "GET /early",
+          "match": true
+        },
+        "group-copy": {
+          "runtime": [
+            "CopyA",
+            "HandlerCopy"
+          ],
+          "neorion": [
+            "CopyA",
+            "HandlerCopy"
+          ],
+          "route": "GET /g/x",
+          "match": true
+        },
+        "group-use": {
+          "runtime": [
+            "UseA",
+            "UseB",
+            "HandlerGroup"
+          ],
+          "neorion": [
+            "UseA",
+            "UseB",
+            "HandlerGroup"
+          ],
+          "route": "GET /u/x",
+          "match": true
+        },
+        "nested": {
+          "runtime": [
+            "Before",
+            "WrapFalse",
+            "Audit",
+            "NestedBefore",
+            "Local",
+            "Endpoint"
+          ],
+          "neorion": [
+            "Before",
+            "WrapFalse",
+            "Audit",
+            "NestedBefore",
+            "Local",
+            "Endpoint"
+          ],
+          "route": "GET /api/v1/nested/:id",
+          "match": true
+        },
+        "route-mw": {
+          "runtime": [
+            "M1",
+            "M2",
+            "HandlerRoute"
+          ],
+          "neorion": [
+            "M1",
+            "M2",
+            "HandlerRoute"
+          ],
+          "route": "GET /rw",
+          "match": true
+        },
+        "default": {
+          "runtime": {
+            "logger": true,
+            "recovery": true,
+            "status": "500"
+          },
+          "neorion": [
+            "gin.Logger",
+            "gin.Recovery"
+          ],
+          "match": true
+        },
+        "any": {
+          "runtime": [
+            "HandlerAny"
+          ],
+          "neorion": [
+            "HandlerAny"
+          ],
+          "route": "TRACE /any",
+          "match": true
+        },
+        "handle": {
+          "runtime": [
+            "HandlerProxy"
+          ],
+          "neorion": [
+            "HandlerProxy"
+          ],
+          "route": "CONNECT /proxy",
+          "match": true
+        },
+        "match": {
+          "runtime": "absent",
+          "neorion": "absent",
+          "match": "absent"
+        },
+        "slash-none": {
+          "runtime": [
+            "HandlerRoot"
+          ],
+          "neorion": [
+            "HandlerRoot"
+          ],
+          "route": "GET /v2",
+          "match": true
+        },
+        "slash-yes": {
+          "runtime": [
+            "HandlerSlash"
+          ],
+          "neorion": [
+            "HandlerSlash"
+          ],
+          "route": "GET /v2/",
+          "match": true
+        },
+        "static": {
+          "runtime": [
+            "HandlerFixed"
+          ],
+          "neorion": [
+            "HandlerFixed"
+          ],
+          "route": "GET /v2/fixed",
+          "match": true
+        },
+        "param": {
+          "runtime": "panic",
+          "error": "wildcard segment ':param' conflicts with existing children in path '/v2/:param'",
+          "neorion": [
+            "HandlerParam"
+          ],
+          "route": "GET /v2/:param",
+          "match": false
+        },
+        "catch": {
+          "runtime": [
+            "HandlerCatch"
+          ],
+          "neorion": [
+            "HandlerCatch"
+          ],
+          "route": "GET /v2/files/*rest",
+          "match": true
+        },
+        "noroute": {
+          "runtime": [
+            "NoRoute"
+          ],
+          "neorion": [],
+          "match": true
+        }
+      },
+      "match": false,
+      "diff": [
+        {
+          "case": "param",
+          "runtime": "panic",
+          "error": "wildcard segment ':param' conflicts with existing children in path '/v2/:param'",
+          "neorion": [
+            "HandlerParam"
+          ],
+          "route": "GET /v2/:param",
+          "match": false
+        }
+      ]
+    },
+    "v1.7.7": {
+      "go": "go1.27.3",
+      "cases": {
+        "engine-use": {
+          "runtime": [
+            "EngineA",
+            "HandlerUse"
+          ],
+          "neorion": [
+            "EngineA",
+            "HandlerUse"
+          ],
+          "route": "GET /use",
+          "match": true
+        },
+        "engine-early": {
+          "runtime": [
+            "EngineA",
+            "HandlerEarly"
+          ],
+          "neorion": [
+            "EngineA",
+            "HandlerEarly"
+          ],
+          "route": "GET /early",
+          "match": true
+        },
+        "group-copy": {
+          "runtime": [
+            "CopyA",
+            "HandlerCopy"
+          ],
+          "neorion": [
+            "CopyA",
+            "HandlerCopy"
+          ],
+          "route": "GET /g/x",
+          "match": true
+        },
+        "group-use": {
+          "runtime": [
+            "UseA",
+            "UseB",
+            "HandlerGroup"
+          ],
+          "neorion": [
+            "UseA",
+            "UseB",
+            "HandlerGroup"
+          ],
+          "route": "GET /u/x",
+          "match": true
+        },
+        "nested": {
+          "runtime": [
+            "Before",
+            "WrapFalse",
+            "Audit",
+            "NestedBefore",
+            "Local",
+            "Endpoint"
+          ],
+          "neorion": [
+            "Before",
+            "WrapFalse",
+            "Audit",
+            "NestedBefore",
+            "Local",
+            "Endpoint"
+          ],
+          "route": "GET /api/v1/nested/:id",
+          "match": true
+        },
+        "route-mw": {
+          "runtime": [
+            "M1",
+            "M2",
+            "HandlerRoute"
+          ],
+          "neorion": [
+            "M1",
+            "M2",
+            "HandlerRoute"
+          ],
+          "route": "GET /rw",
+          "match": true
+        },
+        "default": {
+          "runtime": {
+            "logger": true,
+            "recovery": true,
+            "status": "500"
+          },
+          "neorion": [
+            "gin.Logger",
+            "gin.Recovery"
+          ],
+          "match": true
+        },
+        "any": {
+          "runtime": [
+            "HandlerAny"
+          ],
+          "neorion": [
+            "HandlerAny"
+          ],
+          "route": "TRACE /any",
+          "match": true
+        },
+        "handle": {
+          "runtime": [
+            "HandlerProxy"
+          ],
+          "neorion": [
+            "HandlerProxy"
+          ],
+          "route": "CONNECT /proxy",
+          "match": true
+        },
+        "match": {
+          "runtime": "absent",
+          "neorion": "absent",
+          "match": "absent"
+        },
+        "slash-none": {
+          "runtime": [
+            "HandlerRoot"
+          ],
+          "neorion": [
+            "HandlerRoot"
+          ],
+          "route": "GET /v2",
+          "match": true
+        },
+        "slash-yes": {
+          "runtime": [
+            "HandlerSlash"
+          ],
+          "neorion": [
+            "HandlerSlash"
+          ],
+          "route": "GET /v2/",
+          "match": true
+        },
+        "static": {
+          "runtime": [
+            "HandlerFixed"
+          ],
+          "neorion": [
+            "HandlerFixed"
+          ],
+          "route": "GET /v2/fixed",
+          "match": true
+        },
+        "param": {
+          "runtime": [
+            "HandlerParam"
+          ],
+          "neorion": [
+            "HandlerParam"
+          ],
+          "route": "GET /v2/:param",
+          "match": true
+        },
+        "catch": {
+          "runtime": [
+            "HandlerCatch"
+          ],
+          "neorion": [
+            "HandlerCatch"
+          ],
+          "route": "GET /v2/files/*rest",
+          "match": true
+        },
+        "noroute": {
+          "runtime": [
+            "NoRoute"
+          ],
+          "neorion": [],
+          "match": true
+        }
+      },
+      "match": true
+    },
+    "v1.8.2": {
+      "go": "go1.27.3",
+      "cases": {
+        "engine-use": {
+          "runtime": [
+            "EngineA",
+            "HandlerUse"
+          ],
+          "neorion": [
+            "EngineA",
+            "HandlerUse"
+          ],
+          "route": "GET /use",
+          "match": true
+        },
+        "engine-early": {
+          "runtime": [
+            "EngineA",
+            "HandlerEarly"
+          ],
+          "neorion": [
+            "EngineA",
+            "HandlerEarly"
+          ],
+          "route": "GET /early",
+          "match": true
+        },
+        "group-copy": {
+          "runtime": [
+            "CopyA",
+            "HandlerCopy"
+          ],
+          "neorion": [
+            "CopyA",
+            "HandlerCopy"
+          ],
+          "route": "GET /g/x",
+          "match": true
+        },
+        "group-use": {
+          "runtime": [
+            "UseA",
+            "UseB",
+            "HandlerGroup"
+          ],
+          "neorion": [
+            "UseA",
+            "UseB",
+            "HandlerGroup"
+          ],
+          "route": "GET /u/x",
+          "match": true
+        },
+        "nested": {
+          "runtime": [
+            "Before",
+            "WrapFalse",
+            "Audit",
+            "NestedBefore",
+            "Local",
+            "Endpoint"
+          ],
+          "neorion": [
+            "Before",
+            "WrapFalse",
+            "Audit",
+            "NestedBefore",
+            "Local",
+            "Endpoint"
+          ],
+          "route": "GET /api/v1/nested/:id",
+          "match": true
+        },
+        "route-mw": {
+          "runtime": [
+            "M1",
+            "M2",
+            "HandlerRoute"
+          ],
+          "neorion": [
+            "M1",
+            "M2",
+            "HandlerRoute"
+          ],
+          "route": "GET /rw",
+          "match": true
+        },
+        "default": {
+          "runtime": {
+            "logger": true,
+            "recovery": true,
+            "status": "500"
+          },
+          "neorion": [
+            "gin.Logger",
+            "gin.Recovery"
+          ],
+          "match": true
+        },
+        "any": {
+          "runtime": [
+            "HandlerAny"
+          ],
+          "neorion": [
+            "HandlerAny"
+          ],
+          "route": "TRACE /any",
+          "match": true
+        },
+        "handle": {
+          "runtime": [
+            "HandlerProxy"
+          ],
+          "neorion": [
+            "HandlerProxy"
+          ],
+          "route": "CONNECT /proxy",
+          "match": true
+        },
+        "match": {
+          "runtime": "absent",
+          "neorion": "absent",
+          "match": "absent"
+        },
+        "slash-none": {
+          "runtime": [
+            "HandlerRoot"
+          ],
+          "neorion": [
+            "HandlerRoot"
+          ],
+          "route": "GET /v2",
+          "match": true
+        },
+        "slash-yes": {
+          "runtime": [
+            "HandlerSlash"
+          ],
+          "neorion": [
+            "HandlerSlash"
+          ],
+          "route": "GET /v2/",
+          "match": true
+        },
+        "static": {
+          "runtime": [
+            "HandlerFixed"
+          ],
+          "neorion": [
+            "HandlerFixed"
+          ],
+          "route": "GET /v2/fixed",
+          "match": true
+        },
+        "param": {
+          "runtime": [
+            "HandlerParam"
+          ],
+          "neorion": [
+            "HandlerParam"
+          ],
+          "route": "GET /v2/:param",
+          "match": true
+        },
+        "catch": {
+          "runtime": [
+            "HandlerCatch"
+          ],
+          "neorion": [
+            "HandlerCatch"
+          ],
+          "route": "GET /v2/files/*rest",
+          "match": true
+        },
+        "noroute": {
+          "runtime": [
+            "NoRoute"
+          ],
+          "neorion": [],
+          "match": true
+        }
+      },
+      "match": true
+    },
+    "v1.9.1": {
+      "go": "go1.27.3",
+      "cases": {
+        "engine-use": {
+          "runtime": [
+            "EngineA",
+            "HandlerUse"
+          ],
+          "neorion": [
+            "EngineA",
+            "HandlerUse"
+          ],
+          "route": "GET /use",
+          "match": true
+        },
+        "engine-early": {
+          "runtime": [
+            "EngineA",
+            "HandlerEarly"
+          ],
+          "neorion": [
+            "EngineA",
+            "HandlerEarly"
+          ],
+          "route": "GET /early",
+          "match": true
+        },
+        "group-copy": {
+          "runtime": [
+            "CopyA",
+            "HandlerCopy"
+          ],
+          "neorion": [
+            "CopyA",
+            "HandlerCopy"
+          ],
+          "route": "GET /g/x",
+          "match": true
+        },
+        "group-use": {
+          "runtime": [
+            "UseA",
+            "UseB",
+            "HandlerGroup"
+          ],
+          "neorion": [
+            "UseA",
+            "UseB",
+            "HandlerGroup"
+          ],
+          "route": "GET /u/x",
+          "match": true
+        },
+        "nested": {
+          "runtime": [
+            "Before",
+            "WrapFalse",
+            "Audit",
+            "NestedBefore",
+            "Local",
+            "Endpoint"
+          ],
+          "neorion": [
+            "Before",
+            "WrapFalse",
+            "Audit",
+            "NestedBefore",
+            "Local",
+            "Endpoint"
+          ],
+          "route": "GET /api/v1/nested/:id",
+          "match": true
+        },
+        "route-mw": {
+          "runtime": [
+            "M1",
+            "M2",
+            "HandlerRoute"
+          ],
+          "neorion": [
+            "M1",
+            "M2",
+            "HandlerRoute"
+          ],
+          "route": "GET /rw",
+          "match": true
+        },
+        "default": {
+          "runtime": {
+            "logger": true,
+            "recovery": true,
+            "status": "500"
+          },
+          "neorion": [
+            "gin.Logger",
+            "gin.Recovery"
+          ],
+          "match": true
+        },
+        "any": {
+          "runtime": [
+            "HandlerAny"
+          ],
+          "neorion": [
+            "HandlerAny"
+          ],
+          "route": "TRACE /any",
+          "match": true
+        },
+        "handle": {
+          "runtime": [
+            "HandlerProxy"
+          ],
+          "neorion": [
+            "HandlerProxy"
+          ],
+          "route": "CONNECT /proxy",
+          "match": true
+        },
+        "match": {
+          "runtime": [
+            "HandlerMatch"
+          ],
+          "neorion": [
+            "HandlerMatch"
+          ],
+          "route": "PATCH /match",
+          "match": true
+        },
+        "slash-none": {
+          "runtime": [
+            "HandlerRoot"
+          ],
+          "neorion": [
+            "HandlerRoot"
+          ],
+          "route": "GET /v2",
+          "match": true
+        },
+        "slash-yes": {
+          "runtime": [
+            "HandlerSlash"
+          ],
+          "neorion": [
+            "HandlerSlash"
+          ],
+          "route": "GET /v2/",
+          "match": true
+        },
+        "static": {
+          "runtime": [
+            "HandlerFixed"
+          ],
+          "neorion": [
+            "HandlerFixed"
+          ],
+          "route": "GET /v2/fixed",
+          "match": true
+        },
+        "param": {
+          "runtime": [
+            "HandlerParam"
+          ],
+          "neorion": [
+            "HandlerParam"
+          ],
+          "route": "GET /v2/:param",
+          "match": true
+        },
+        "catch": {
+          "runtime": [
+            "HandlerCatch"
+          ],
+          "neorion": [
+            "HandlerCatch"
+          ],
+          "route": "GET /v2/files/*rest",
+          "match": true
+        },
+        "noroute": {
+          "runtime": [
+            "NoRoute"
+          ],
+          "neorion": [],
+          "match": true
+        }
+      },
+      "match": true
+    },
+    "v1.10.0": {
+      "go": "go1.27.3",
+      "cases": {
+        "engine-use": {
+          "runtime": [
+            "EngineA",
+            "HandlerUse"
+          ],
+          "neorion": [
+            "EngineA",
+            "HandlerUse"
+          ],
+          "route": "GET /use",
+          "match": true
+        },
+        "engine-early": {
+          "runtime": [
+            "EngineA",
+            "HandlerEarly"
+          ],
+          "neorion": [
+            "EngineA",
+            "HandlerEarly"
+          ],
+          "route": "GET /early",
+          "match": true
+        },
+        "group-copy": {
+          "runtime": [
+            "CopyA",
+            "HandlerCopy"
+          ],
+          "neorion": [
+            "CopyA",
+            "HandlerCopy"
+          ],
+          "route": "GET /g/x",
+          "match": true
+        },
+        "group-use": {
+          "runtime": [
+            "UseA",
+            "UseB",
+            "HandlerGroup"
+          ],
+          "neorion": [
+            "UseA",
+            "UseB",
+            "HandlerGroup"
+          ],
+          "route": "GET /u/x",
+          "match": true
+        },
+        "nested": {
+          "runtime": [
+            "Before",
+            "WrapFalse",
+            "Audit",
+            "NestedBefore",
+            "Local",
+            "Endpoint"
+          ],
+          "neorion": [
+            "Before",
+            "WrapFalse",
+            "Audit",
+            "NestedBefore",
+            "Local",
+            "Endpoint"
+          ],
+          "route": "GET /api/v1/nested/:id",
+          "match": true
+        },
+        "route-mw": {
+          "runtime": [
+            "M1",
+            "M2",
+            "HandlerRoute"
+          ],
+          "neorion": [
+            "M1",
+            "M2",
+            "HandlerRoute"
+          ],
+          "route": "GET /rw",
+          "match": true
+        },
+        "default": {
+          "runtime": {
+            "logger": true,
+            "recovery": true,
+            "status": "500"
+          },
+          "neorion": [
+            "gin.Logger",
+            "gin.Recovery"
+          ],
+          "match": true
+        },
+        "any": {
+          "runtime": [
+            "HandlerAny"
+          ],
+          "neorion": [
+            "HandlerAny"
+          ],
+          "route": "TRACE /any",
+          "match": true
+        },
+        "handle": {
+          "runtime": [
+            "HandlerProxy"
+          ],
+          "neorion": [
+            "HandlerProxy"
+          ],
+          "route": "CONNECT /proxy",
+          "match": true
+        },
+        "match": {
+          "runtime": [
+            "HandlerMatch"
+          ],
+          "neorion": [
+            "HandlerMatch"
+          ],
+          "route": "PATCH /match",
+          "match": true
+        },
+        "slash-none": {
+          "runtime": [
+            "HandlerRoot"
+          ],
+          "neorion": [
+            "HandlerRoot"
+          ],
+          "route": "GET /v2",
+          "match": true
+        },
+        "slash-yes": {
+          "runtime": [
+            "HandlerSlash"
+          ],
+          "neorion": [
+            "HandlerSlash"
+          ],
+          "route": "GET /v2/",
+          "match": true
+        },
+        "static": {
+          "runtime": [
+            "HandlerFixed"
+          ],
+          "neorion": [
+            "HandlerFixed"
+          ],
+          "route": "GET /v2/fixed",
+          "match": true
+        },
+        "param": {
+          "runtime": [
+            "HandlerParam"
+          ],
+          "neorion": [
+            "HandlerParam"
+          ],
+          "route": "GET /v2/:param",
+          "match": true
+        },
+        "catch": {
+          "runtime": [
+            "HandlerCatch"
+          ],
+          "neorion": [
+            "HandlerCatch"
+          ],
+          "route": "GET /v2/files/*rest",
+          "match": true
+        },
+        "noroute": {
+          "runtime": [
+            "NoRoute"
+          ],
+          "neorion": [],
+          "match": true
+        }
+      },
+      "match": true
+    },
+    "v1.12.0": {
+      "go": "go1.27.3",
+      "cases": {
+        "engine-use": {
+          "runtime": [
+            "EngineA",
+            "HandlerUse"
+          ],
+          "neorion": [
+            "EngineA",
+            "HandlerUse"
+          ],
+          "route": "GET /use",
+          "match": true
+        },
+        "engine-early": {
+          "runtime": [
+            "EngineA",
+            "HandlerEarly"
+          ],
+          "neorion": [
+            "EngineA",
+            "HandlerEarly"
+          ],
+          "route": "GET /early",
+          "match": true
+        },
+        "group-copy": {
+          "runtime": [
+            "CopyA",
+            "HandlerCopy"
+          ],
+          "neorion": [
+            "CopyA",
+            "HandlerCopy"
+          ],
+          "route": "GET /g/x",
+          "match": true
+        },
+        "group-use": {
+          "runtime": [
+            "UseA",
+            "UseB",
+            "HandlerGroup"
+          ],
+          "neorion": [
+            "UseA",
+            "UseB",
+            "HandlerGroup"
+          ],
+          "route": "GET /u/x",
+          "match": true
+        },
+        "nested": {
+          "runtime": [
+            "Before",
+            "WrapFalse",
+            "Audit",
+            "NestedBefore",
+            "Local",
+            "Endpoint"
+          ],
+          "neorion": [
+            "Before",
+            "WrapFalse",
+            "Audit",
+            "NestedBefore",
+            "Local",
+            "Endpoint"
+          ],
+          "route": "GET /api/v1/nested/:id",
+          "match": true
+        },
+        "route-mw": {
+          "runtime": [
+            "M1",
+            "M2",
+            "HandlerRoute"
+          ],
+          "neorion": [
+            "M1",
+            "M2",
+            "HandlerRoute"
+          ],
+          "route": "GET /rw",
+          "match": true
+        },
+        "default": {
+          "runtime": {
+            "logger": true,
+            "recovery": true,
+            "status": "500"
+          },
+          "neorion": [
+            "gin.Logger",
+            "gin.Recovery"
+          ],
+          "match": true
+        },
+        "any": {
+          "runtime": [
+            "HandlerAny"
+          ],
+          "neorion": [
+            "HandlerAny"
+          ],
+          "route": "TRACE /any",
+          "match": true
+        },
+        "handle": {
+          "runtime": [
+            "HandlerProxy"
+          ],
+          "neorion": [
+            "HandlerProxy"
+          ],
+          "route": "CONNECT /proxy",
+          "match": true
+        },
+        "match": {
+          "runtime": [
+            "HandlerMatch"
+          ],
+          "neorion": [
+            "HandlerMatch"
+          ],
+          "route": "PATCH /match",
+          "match": true
+        },
+        "slash-none": {
+          "runtime": [
+            "HandlerRoot"
+          ],
+          "neorion": [
+            "HandlerRoot"
+          ],
+          "route": "GET /v2",
+          "match": true
+        },
+        "slash-yes": {
+          "runtime": [
+            "HandlerSlash"
+          ],
+          "neorion": [
+            "HandlerSlash"
+          ],
+          "route": "GET /v2/",
+          "match": true
+        },
+        "static": {
+          "runtime": [
+            "HandlerFixed"
+          ],
+          "neorion": [
+            "HandlerFixed"
+          ],
+          "route": "GET /v2/fixed",
+          "match": true
+        },
+        "param": {
+          "runtime": [
+            "HandlerParam"
+          ],
+          "neorion": [
+            "HandlerParam"
+          ],
+          "route": "GET /v2/:param",
+          "match": true
+        },
+        "catch": {
+          "runtime": [
+            "HandlerCatch"
+          ],
+          "neorion": [
+            "HandlerCatch"
+          ],
+          "route": "GET /v2/files/*rest",
+          "match": true
+        },
+        "noroute": {
+          "runtime": [
+            "NoRoute"
+          ],
+          "neorion": [],
+          "match": true
+        }
+      },
+      "match": true
+    }
+  }
+}

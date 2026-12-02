@@ -4,11 +4,12 @@ import type { BackendIndex } from '../BackendTypes';
 import { loadParser } from '../treesitter/Load';
 import { GoPackages } from './GoPackages';
 import { GroupFlow } from './GroupFlow';
+import { classify } from '../VerifiedVersions';
 
 export async function analyzeGin(root: string) {
   const manifest = readPythonManifest(root, 'go.mod') ?? '';
   const value = ginRequirement(manifest);
-  const verified = value === 'v1.10.0' &&
+  const verified = classify('gin', value).verified &&
     !new RegExp(`^\\s*(?:replace\\s+)?${ginModule.replace(/\./g, '\\.')}\\s+(?:v\\S+\\s+)?=>`, 'm').test(manifest);
   const backend: BackendIndex = {
     framework: 'gin', revision: BACKEND_INDEX_REVISION,
