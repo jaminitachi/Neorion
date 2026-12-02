@@ -83,9 +83,15 @@ export function array(node: Node | undefined, unknown: (node: Node) => void) {
   return [];
 }
 
+// A function body boundary. ts-morph's isFunctionLikeDeclaration leaves out function expressions
+// (`process.on('x', function () { ... })`), whose returns and branches stay inside the callback.
+export function functionScope(node: Node | undefined) {
+  return Node.isFunctionLikeDeclaration(node) || Node.isFunctionExpression(node);
+}
+
 export function conditional(node: Node, boundary: Node) {
   for (let parent = node.getParent(); parent && parent !== boundary; parent = parent.getParent()) {
-    if (Node.isFunctionLikeDeclaration(parent) || ts.isIterationStatement(parent.compilerNode, false) ||
+    if (functionScope(parent) || ts.isIterationStatement(parent.compilerNode, false) ||
         Node.isIfStatement(parent) || Node.isSwitchStatement(parent) || Node.isTryStatement(parent) ||
         Node.isConditionalExpression(parent) || Node.isBinaryExpression(parent) &&
         [SyntaxKind.AmpersandAmpersandToken, SyntaxKind.BarBarToken, SyntaxKind.QuestionQuestionToken].includes(parent.getOperatorToken().getKind())) return true;

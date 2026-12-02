@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { join, relative } from 'node:path';
 import { Node, SyntaxKind, type CallExpression, type SourceFile } from 'ts-morph';
-import { array, common, conditional, core, definition, imported, literal, localFunction, member, opaqueObject, prop,
+import { array, common, conditional, core, definition, functionScope, imported, literal, localFunction, member, opaqueObject, prop,
   value } from './NestSyntax';
 import { NestModel, type Enhancer } from './NestModel';
 
@@ -44,7 +44,11 @@ function applicationEntryPoints(root: string): string[][] {
 // Fastify request hooks around Nest middleware: `early` onRequest hooks added before
 // NestFactory.create, `post` onRequest hooks (and CORS) registered after it, `late` the
 // preParsing/preValidation/preHandler hooks.
-type Hooks = { early: number[]; post: number[]; late: number[]; lateStages: number[]; postSites: Node[] };
+type Hooks = { early: number[]; post: number[]; late: number[] };
+// A request hook layer. `stage` is -1 for onRequest, else the lateHooks index. `post` hooks are
+// registered after NestFactory.create; `direct` ones are statements of the bootstrap body itself,
+// so their call order is their source order.
+type HookEntry = { id: number; stage: number; call: Node; post: boolean; direct: boolean; cors?: boolean };
 
 // Fastify options that only tune the server and register no request hooks
 // (FastifyAdapter spreads them into fastify(), platform-fastify adapters/fastify-adapter.js:89-96).
@@ -62,6 +66,49 @@ const inertFastifyOptions = new Set(['trustProxy', 'logger', 'bodyLimit', 'maxPa
 const lateHooks = ['preParsing', 'preValidation', 'preHandler'];
 const responseHooks = new Set(['onSend', 'onResponse', 'onError', 'onTimeout', 'preSerialization', 'onRequestAbort']);
 const startupHooks = new Set(['onReady', 'onListen', 'onClose', 'onRoute', 'onRegister']);
+// Fastify instance methods that return the instance, so `getInstance().decorateReply(...).addHook(...)`
+// stays on it. Checked in fastify 5.11.0 (fastify.js:577-616 addHook, :720-725 setNotFoundHandler,
+// :767-783 setErrorHandler; lib/decorate.js:75-79 decorate, :130-135 decorateReply, :137-142
+// decorateRequest; lib/content-type-parser.js:346-366 addContentTypeParser) and fastify 4.28.1
+// (fastify.js:648-683 addHook, :801-805 setNotFoundHandler, :845-853 setErrorHandler;
+// lib/decorate.js:65-69, :113-118, :120-125; lib/contentTypeParser.js:328-348). Only addHook adds
+// a request layer; setErrorHandler and setNotFoundHandler act on the error and 404 paths.
+const instanceMethods = new Set(['addHook', 'decorate', 'decorateRequest', 'decorateReply', 'addContentTypeParser',
+  'setErrorHandler', 'setNotFoundHandler']);
+const wrapped = (node: Node | undefined) => Node.isParenthesizedExpression(node) || Node.isAsExpression(node) ||
+  Node.isSatisfiesExpression(node) || Node.isNonNullExpression(node);
+const unwrapUp = (node: Node) => {
+  while (wrapped(node.getParent())) node = node.getParent()!;
+  return node;
+};
+
+// The layer for `fastify.addHook(name, fn)`, or undefined when it adds none on the request path.
+// The hook name must be a literal and fn a function the analysis can name.
+function hookEntry(call: CallExpression, cond: boolean, model: NestModel): { id: number; stage: number } | undefined {
+  const [name, fn] = call.getArguments();
+  const hook = literal(name);
+  if (cond) model.issue('conditional Fastify hook', call);
+  if (hook && responseHooks.has(hook)) {
+    model.notes.add(`# not shown: Fastify ${hook} hooks (response path)`);
+    return;
+  }
+  if (hook && startupHooks.has(hook)) return;
+  const target = value(fn);
+  const decl = Node.isIdentifier(target) ? definition(target) : target;
+  const named = Node.isArrowFunction(target) || Node.isFunctionExpression(target) || Node.isIdentifier(target) &&
+    (Node.isFunctionDeclaration(decl) || Node.isImportSpecifier(decl) || Node.isImportClause(decl));
+  if (hook !== 'onRequest' && !(hook && lateHooks.includes(hook)) || !fn || !named || call.getArguments().length !== 2) {
+    model.issue('Fastify hook unresolved', call);
+    return;
+  }
+  const defSite = decl && !decl.getSourceFile().isDeclarationFile() ? model.site(decl) : undefined;
+  const id = model.add({
+    ...model.site(member(call.getExpression())?.getNameNode() ?? call), kind: 'middleware', scope: 'app', name: Node.isIdentifier(target) ? target.getText() : `${hook} hook`,
+    def: defSite && [defSite.file, defSite.line], via: [`fastify addHook ${JSON.stringify(hook)}`],
+    flags: cond ? ['cond'] : undefined
+  });
+  return { id, stage: hook === 'onRequest' ? -1 : lateHooks.indexOf(hook!) };
+}
 
 // FastifyAdapter itself, or a local subclass of it. Returns the class whose constructor adds hooks.
 function fastifyAdapter(node: Node): { subclass?: import('ts-morph').ClassDeclaration } | undefined {
@@ -85,7 +132,7 @@ function fastifyOptions(node: Node | undefined, model: NestModel) {
 // queues request hooks behind earlier registrations (fastify.js addHook: this.after(...)), so a
 // plugin registered on the adapter keeps the answer partial.
 function fastifyHooks(adapter: import('ts-morph').NewExpression, fastify: { subclass?: import('ts-morph').ClassDeclaration },
-                      argument: Node, model: NestModel, hooks: Hooks) {
+                      argument: Node, model: NestModel, entries: HookEntry[]) {
   const added: { call: CallExpression; cond: boolean }[] = [];
   const hookCall = (getInstance: Node) => {
     const access = getInstance.getParent();
@@ -156,37 +203,12 @@ function fastifyHooks(adapter: import('ts-morph').NewExpression, fastify: { subc
   } else if (argument !== adapter && !adapter.getAncestors().includes(argument)) {
     model.issue('pre-configured HTTP server unresolved', argument);
   }
-  const late: { stage: number; id: number }[] = [];
   for (const [index, { call, cond }] of added.entries()) {
-    const [name, fn] = call.getArguments();
-    const hook = literal(name);
-    if (cond) model.issue('conditional Fastify hook', call);
-    if (hook && responseHooks.has(hook)) {
-      model.notes.add(`# not shown: Fastify ${hook} hooks (response path)`);
-      continue;
-    }
-    if (hook && startupHooks.has(hook)) continue;
-    if (hook !== 'onRequest' && !(hook && lateHooks.includes(hook)) || !fn || call.getArguments().length !== 2) {
-      model.issue('Fastify hook unresolved', call);
-      continue;
-    }
-    const target = value(fn);
-    const decl = Node.isIdentifier(target) ? definition(target) : target;
-    const defSite = decl && !decl.getSourceFile().isDeclarationFile() ? model.site(decl) : undefined;
-    const id = model.add({
-      ...model.site(call), kind: 'middleware', scope: 'app', name: Node.isIdentifier(target) ? target.getText() : `${hook} hook`,
-      def: defSite && [defSite.file, defSite.line], via: [`fastify addHook ${JSON.stringify(hook)}`],
-      flags: cond ? ['cond'] : undefined
-    });
-    if (hook !== 'onRequest') late.push({ stage: lateHooks.indexOf(hook!), id });
-    else if (index >= constructed && argument.getSourceFile() === call.getSourceFile() && argument.getStart() < call.getStart()) {
-      hooks.post.push(id);
-      hooks.postSites.push(call);
-    } else hooks.early.push(id);
+    const entry = hookEntry(call, cond, model);
+    if (!entry) continue;
+    const post = index >= constructed && argument.getSourceFile() === call.getSourceFile() && argument.getStart() < call.getStart();
+    entries.push({ ...entry, call, post, direct: post });
   }
-  late.sort((a, b) => a.stage - b.stage);
-  hooks.late.push(...late.map(({ id }) => id));
-  hooks.lateStages.push(...late.map(({ stage }) => stage));
 }
 
 // The Fastify hook @fastify/cors registers on: onRequest unless the options name another
@@ -214,7 +236,7 @@ function corsHook(options: Node | undefined, model: NestModel, site: Node): numb
 function afterExit(body: Node, frame: Node | undefined, calls: CallExpression[]) {
   const last = Node.isBlock(body) || Node.isSourceFile(body) ? body.getStatements().at(-1) : undefined;
   const exits = [...body.getDescendantsOfKind(SyntaxKind.ReturnStatement), ...body.getDescendantsOfKind(SyntaxKind.ThrowStatement)]
-    .filter(statement => statement !== last && statement.getFirstAncestor(parent => Node.isFunctionLikeDeclaration(parent)) === frame);
+    .filter(statement => statement !== last && statement.getFirstAncestor(parent => functionScope(parent)) === frame);
   return calls.filter(call => exits.some(statement => statement.getEnd() <= call.getStart()));
 }
 
@@ -227,7 +249,8 @@ export function nestApplication(projectRoot: string, files: SourceFile[], model:
   const globals: Record<Enhancer, number[]> = { guard: [], interceptor: [], pipe: [] };
   const excludes: Node[] = [];
   const mounted: { path?: string; ids: number[] }[] = [];
-  const hooks: Hooks = { early: [], post: [], late: [], lateStages: [], postSites: [] };
+  const hooks: Hooks = { early: [], post: [], late: [] };
+  const hookEntries: HookEntry[] = [];
   // CORS on Fastify is an onRequest hook added after middie (see lateHooks above).
   const fastifyCors: { id: number; call: Node; direct: boolean; stage?: number }[] = [];
   let prefix = '';
@@ -262,7 +285,7 @@ export function nestApplication(projectRoot: string, files: SourceFile[], model:
   if (third || Node.isNewExpression(adapter)) {
     if (adapterName !== 'ExpressAdapter') model.issue('custom or Fastify HTTP adapter', second ?? factory);
     if (Node.isNewExpression(adapter) && fastify) {
-      fastifyHooks(adapter, fastify, second!, model, hooks);
+      fastifyHooks(adapter, fastify, second!, model, hookEntries);
     } else if (Node.isNewExpression(adapter)) {
       const instance = adapter.getArguments()[0];
       // A separately constructed adapter may already have middleware on its instance.
@@ -306,13 +329,16 @@ export function nestApplication(projectRoot: string, files: SourceFile[], model:
     // aliases only. Any other use (`{ app }`, `[app]`, assignment, return) may register layers
     // out of sight.
     for (const reference of boundary.getDescendantsOfKind(SyntaxKind.Identifier)) {
-      const parent = reference.getParent();
+      let parent = reference.getParent();
       if (Node.isPropertyAccessExpression(parent) && parent.getNameNode() === reference ||
           (Node.isVariableDeclaration(parent) || Node.isParameterDeclaration(parent)) && parent.getNameNode() === reference ||
           !isApp(reference) && !(Node.isShorthandPropertyAssignment(parent) &&
             parent.getValueSymbol()?.getDeclarations().some(decl => Node.isVariableDeclaration(decl) || Node.isParameterDeclaration(decl) ?
               isApp(decl.getNameNode()) || decl === variable && !!variable : false))) continue;
-      const called = Node.isPropertyAccessExpression(parent) && parent.getExpression() === reference &&
+      // `(app as NestFastifyApplication).getHttpAdapter()` calls a method on the application.
+      const use = unwrapUp(reference);
+      if (use !== reference) parent = use.getParent()!;
+      const called = Node.isPropertyAccessExpression(parent) && parent.getExpression() === use &&
         Node.isCallExpression(parent.getParent()) && (parent.getParent() as CallExpression).getExpression() === parent;
       const argument = Node.isCallExpression(parent) && parent.getArguments().includes(reference);
       const alias = Node.isVariableDeclaration(parent) && parent.getInitializer() === reference &&
@@ -330,6 +356,53 @@ export function nestApplication(projectRoot: string, files: SourceFile[], model:
       if (isApp(node)) return true;
       const call = appCall(node);
       return !!call && fluentCalls.has(member(call.getExpression())!.getName());
+    };
+    // The Fastify instance behind the application: `app.getHttpAdapter().getInstance()`, a const
+    // holding it, or the result of an instance method that returns it.
+    const fastifyInstance = (node: Node, seen = new Set<Node>()): boolean => {
+      const call = value(node);
+      const access = Node.isCallExpression(call) ? member(call.getExpression()) : undefined;
+      if (!access || seen.has(call!)) return false;
+      seen.add(call!);
+      if (access.getName() !== 'getInstance') return instanceMethods.has(access.getName()) && fastifyInstance(access.getExpression(), seen);
+      const inner = value(access.getExpression());
+      const adapterAccess = Node.isCallExpression(inner) ? member(inner.getExpression()) : undefined;
+      return !(call as CallExpression).getArguments().length && adapterAccess?.getName() === 'getHttpAdapter' &&
+        !(inner as CallExpression).getArguments().length && appLike(adapterAccess.getExpression());
+    };
+    // Every use of `app.getHttpAdapter().getInstance()` must be a const alias or a call of an
+    // instance method that returns the instance; anything else may change the server out of sight.
+    const instanceUses = (adapterCall: CallExpression) => {
+      const access = unwrapUp(adapterCall).getParent();
+      const getInstance = access?.getParent();
+      if (!Node.isPropertyAccessExpression(access) || access.getName() !== 'getInstance' || !Node.isCallExpression(getInstance) ||
+          getInstance.getExpression() !== access || getInstance.getArguments().length || adapterCall.getArguments().length) {
+        model.issue('unrecognized app call getHttpAdapter', adapterCall);
+        return;
+      }
+      const follow = (node: Node, seen: Set<Node>) => {
+        const use = unwrapUp(node);
+        const parent = use.getParent();
+        if (Node.isExpressionStatement(parent)) return;
+        const name = Node.isVariableDeclaration(parent) && parent.getInitializer() === use &&
+          parent.getVariableStatement()?.getDeclarationKind() === 'const' ? parent.getNameNode() : undefined;
+        if (Node.isIdentifier(name)) {
+          if (seen.has(name)) return;
+          seen.add(name);
+          for (const reference of name.findReferencesAsNodes()) if (reference !== name) follow(reference, seen);
+          return;
+        }
+        const call = parent?.getParent();
+        if (Node.isPropertyAccessExpression(parent) && parent.getExpression() === use && Node.isCallExpression(call) &&
+            call.getExpression() === parent) {
+          if (instanceMethods.has(parent.getName())) follow(call, seen);
+          else model.issue(parent.getName() === 'register' ? 'Fastify plugin registration unresolved' :
+            `Fastify instance call ${parent.getName()} unresolved`, call);
+          return;
+        }
+        model.issue('Fastify instance use unresolved', use);
+      };
+      follow(getInstance, new Set());
     };
     const involves = (call: CallExpression) => {
       const access = member(call.getExpression());
@@ -354,8 +427,23 @@ export function nestApplication(projectRoot: string, files: SourceFile[], model:
         model.issue('application call order unresolved', call);
       }
       const access = member(call.getExpression());
+      // Hooks on the Fastify instance after NestFactory.create. Other instance methods are
+      // checked where the instance is obtained (instanceUses).
+      if (fastify && access && fastifyInstance(access.getExpression())) {
+        const method = access.getName();
+        if (method === 'addHook' && initialized) model.issue('application registration after listen/init: addHook', call);
+        else if (method === 'addHook') {
+          const entry = hookEntry(call, outer || conditional(call, boundary), model);
+          if (entry) hookEntries.push({ ...entry, call, post: true, direct: boundary === body && !outer });
+        } else if (method === 'setErrorHandler' || method === 'setNotFoundHandler') {
+          model.notes.add('# not shown: Fastify error and not-found handlers (error path)');
+        }
+        continue;
+      }
       const receiver = access && appCall(access.getExpression());
-      if (receiver && !appLike(access.getExpression()) && !otherResults.has(member(receiver.getExpression())!.getName())) {
+      // On Fastify, getHttpAdapter() results are checked by instanceUses.
+      const receiverName = receiver && member(receiver.getExpression())!.getName();
+      if (receiver && !appLike(access.getExpression()) && !otherResults.has(receiverName!) && !(fastify && receiverName === 'getHttpAdapter')) {
         model.issue('application call chain unresolved', call);
         continue;
       }
@@ -446,7 +534,8 @@ export function nestApplication(projectRoot: string, files: SourceFile[], model:
       } else if (globalKinds[name]) {
         const kind = globalKinds[name];
         globals[kind].push(...model.bind(args, kind, 'app', call, [name], { conditional: cond }, false));
-      } else if (name === 'useGlobalFilters') model.notes.add('# not shown: exception filters (error path)');
+      } else if (name === 'getHttpAdapter' && fastify) instanceUses(call);
+      else if (name === 'useGlobalFilters') model.notes.add('# not shown: exception filters (error path)');
       else model.issue(`unrecognized app call ${name}`, call);
     }
   };
@@ -458,28 +547,36 @@ export function nestApplication(projectRoot: string, files: SourceFile[], model:
   const corsOption = optionCors && model.add({ ...model.site(optionCors.getParent() ?? optionCors), scope: 'app',
     kind: 'middleware', name: 'cors', via: [`app option cors: ${optionCors.getText()}`] });
   if (fastify) {
-    // enableCors and post-create hooks interleave in call order, which may span setup helpers.
-    // Call order is source order only when every call is a statement of the bootstrap body itself.
-    // CORS on a later hook joins that stage after the hooks registered before NestFactory.create.
-    // An unresolved hook name stays with onRequest, reported partial by corsHook.
-    const optionStage = corsOption !== undefined ? corsHook(value(optionCors), model, optionCors!) : -1;
-    for (const { id, stage } of [...fastifyCors, ...corsOption !== undefined ? [{ id: corsOption, stage: optionStage }] : []]) {
-      if (stage === undefined || stage < 0) continue;
-      const index = hooks.lateStages.findIndex(entry => entry > stage);
-      const at = index === -1 ? hooks.late.length : index;
-      hooks.late.splice(at, 0, id);
-      hooks.lateStages.splice(at, 0, stage);
-    }
-    const onRequest = fastifyCors.filter(({ stage }) => stage === undefined || stage < 0);
-    const post = [...hooks.post.map((id, index) => ({ id, call: hooks.postSites[index], direct: true })), ...onRequest];
-    if (onRequest.length && hooks.post.length) {
-      const frame = (node: Node) => node.getFirstAncestor(parent => Node.isFunctionLikeDeclaration(parent));
-      if (post.every(({ call, direct }) => direct && call.getSourceFile() === factory.getSourceFile() &&
-          frame(call) === frame(factory))) post.sort((a, b) => a.call.getStart() - b.call.getStart());
-      else model.issue('Fastify CORS order relative to hooks unresolved', factory);
-    }
-    hooks.post.splice(0, hooks.post.length, ...post.map(({ id }) => id),
-      ...corsOption !== undefined && !(optionStage !== undefined && optionStage >= 0) ? [corsOption] : []);
+    // Fastify runs onRequest, preParsing, preValidation and preHandler hooks in that order and,
+    // within a hook, in registration order: hooks added before NestFactory.create, then enableCors
+    // and hooks added after it in call order, then @fastify/cors from the cors option (registered
+    // at init). Call order is source order only when every call is a statement of the bootstrap
+    // body itself; otherwise a stage with several post-create entries stays partial.
+    // An unresolved CORS hook name stays with onRequest, reported partial by corsHook.
+    const optionStage = corsOption !== undefined ? corsHook(value(optionCors), model, optionCors!) ?? -1 : undefined;
+    for (const { id, call, direct, stage } of fastifyCors) hookEntries.push({ id, stage: stage ?? -1, call, post: true, direct, cors: true });
+    const frame = (node: Node) => node.getFirstAncestor(parent => functionScope(parent));
+    const stageIds = (stage: number) => {
+      const post = hookEntries.filter(entry => entry.post && entry.stage === stage);
+      if (post.length > 1) {
+        if (post.every(({ call, direct }) => direct && call.getSourceFile() === factory.getSourceFile() && frame(call) === frame(factory))) {
+          post.sort((a, b) => a.call.getEnd() - b.call.getEnd());
+        } else {
+          model.issue(post.some(entry => entry.cors) ? 'Fastify CORS order relative to hooks unresolved' :
+            'Fastify hook order after NestFactory.create unresolved', factory);
+          // The listed order of these rows is not known: mark each one.
+          for (const { id } of post) {
+            const layer = model.layers[id];
+            if (layer && !layer.flags?.includes('unordered')) layer.flags = [...layer.flags ?? [], 'unordered'];
+          }
+        }
+      }
+      return [...hookEntries.filter(entry => !entry.post && entry.stage === stage && stage >= 0), ...post].map(({ id }) => id)
+        .concat(optionStage === stage ? [corsOption!] : []);
+    };
+    hooks.early.push(...hookEntries.filter(entry => !entry.post && entry.stage < 0).map(({ id }) => id));
+    hooks.post.push(...stageIds(-1));
+    hooks.late.push(...lateHooks.flatMap((_, stage) => stageIds(stage)));
   } else if (corsOption !== undefined) mounted.push({ ids: [corsOption] });
   return { root, globals, mounted, hooks, excludes, prefix, prefixSite, versioning, defaultVersion, versionPrefix, uriVersioning };
 }

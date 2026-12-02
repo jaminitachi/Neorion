@@ -532,6 +532,83 @@ export class PlainAdapter extends FastifyAdapter {}
   assert.match(query('GET /items/uuid/:uuid'), /# partial: Fastify adapter options unresolved \(main.ts:\d+\)/);
 });
 
+const fastifyChain = path.join(__dirname, 'fixtures/nest-fastify-chain');
+
+// Partial reasons other than the Fastify adapter itself and the adapter package version.
+function fastifyPartials(output) {
+  return (output.match(/^# partial: .*$/gm) ?? []).filter(line => !/custom or Fastify HTTP adapter|platform-express version unknown/.test(line));
+}
+
+test('Nest follows Fastify instance chains reached through the application', t => {
+  const { edit, query } = project(t, fastifyChain);
+  const read = query('GET /items/:id');
+  // Runtime order (Nest 10.4.22/fastify 4.28.1 and Nest 11.1.29/fastify 5.11.0): onRequest hooks
+  // added before create, Nest middleware (middie), onRequest hooks and CORS added after create in
+  // call order, preHandler hooks, then guards, interceptors and pipes.
+  assert.match(read, /^1 main.ts:25 middleware stamp \[app; fastify addHook "onRequest"; def hooks.ts:1\]\n2 main.ts:19 middleware trace \[module; forRoutes Items at main.ts:19; def hooks.ts:3\]\n3 main.ts:37 middleware audit \[app; fastify addHook "onRequest"; def hooks.ts:2\]\n4 main.ts:38 middleware cors \[app; enableCors\]\n5 main.ts:32 middleware preHandler hook \[app; fastify addHook "preHandler"; def main.ts:32\]\n6 main.ts:45 guard AdminGuard\(new\) \[app; useGlobalGuards; def hooks.ts:5\] \[cond\]\n7 main.ts:9 guard AuthGuard \[method; @UseGuards; def hooks.ts:4\]\n8 main.ts:39 interceptor TimingInterceptor\(new\) \[app; useGlobalInterceptors; def hooks.ts:6\]\nhandler main.ts:10 Items.show$/m);
+  // Only the guarded registration is conditional: the return inside the process.on callback
+  // leaves that callback, not bootstrap.
+  assert.deepEqual(fastifyPartials(read), ['# partial: conditional registration (main.ts:45)']);
+  assert.doesNotMatch(read, /getHttpAdapter|call chain unresolved|conditional application initialization|# complete:/);
+  assert.match(query('POST /items'), /^7 main.ts:39 interceptor TimingInterceptor\(new\) .*\n8 main.ts:40 pipe TrimPipe\(new\) .*\nhandler main.ts:13 Items.create$/m);
+  // The same callback as an arrow function, and registrations inside a function expression.
+  edit('main.ts', content => content.replace('function (reason) {', 'reason => {')
+    .replace('  if (process.env.ADMIN_ONLY)', '  setImmediate(function () { app.useGlobalPipes(new TrimPipe()); });\n  if (process.env.ADMIN_ONLY)'));
+  assert.deepEqual(fastifyPartials(query('GET /items/:id')),
+    ['# partial: conditional registration (main.ts:45)', '# partial: conditional registration (main.ts:46)']);
+  edit('main.ts', content => content.replace('  setImmediate(function () { app.useGlobalPipes(new TrimPipe()); });\n', '')
+    .replace('  if (process.env.ADMIN_ONLY)', '  if (process.env.DRY) return;\n  if (process.env.ADMIN_ONLY)'));
+  assert.match(query('GET /items/:id'), /# partial: conditional application initialization \(main.ts:47\)/);
+  edit('main.ts', content => content.replace('  if (process.env.DRY) return;\n', ''));
+  // A conditional chain keeps its hook partial.
+  edit('main.ts', content => content.replace('  app\n    .getHttpAdapter()', '  if (process.env.PRE) app\n    .getHttpAdapter()'));
+  const cond = query('GET /items/:id');
+  assert.match(cond, /# partial: conditional Fastify hook \(main.ts:27\)/);
+  assert.match(cond, /^5 main.ts:32 middleware preHandler hook .*\[cond\]$/m);
+  edit('main.ts', content => content.replace('  if (process.env.PRE) app\n', '  app\n'));
+  // A cast receiver, instance methods that return the instance, and a hook after enableCors.
+  edit('main.ts', content => content.replace('  app.enableCors();\n', `  (app as NestFastifyApplication).getHttpAdapter().getInstance()
+    .addContentTypeParser('text/plain', (request, body, done) => done(null, body))
+    .setErrorHandler((error, request, reply) => reply.send(error));
+  app.enableCors();
+  fastify.addHook('onRequest', trace);
+`));
+  const cast = query('GET /items/:id');
+  assert.match(cast, /^3 main.ts:37 middleware audit .*\n4 main.ts:41 middleware cors \[app; enableCors\]\n5 main.ts:42 middleware trace \[app; fastify addHook "onRequest"; def hooks.ts:3\]\n6 main.ts:32 middleware preHandler hook /m);
+  assert.match(cast, /^# not shown: Fastify error and not-found handlers \(error path\)$/m);
+  assert.deepEqual(fastifyPartials(cast), ['# partial: conditional registration (main.ts:49)']);
+  // Anything else on the instance stays partial at its site.
+  const partial = (from, to, reason) => {
+    edit('main.ts', content => content.replace(from, to));
+    assert.match(query('GET /items/:id'), reason);
+    edit('main.ts', content => content.replace(to, from));
+  };
+  const hook = "fastify.addHook('onRequest', audit);";
+  partial(hook, `${hook}\n  fastify.register(() => undefined);`, /# partial: Fastify plugin registration unresolved \(main.ts:38\)/);
+  partial(hook, "fastify.addHook('onRequest', audit).get('/raw', () => 'x');", /# partial: Fastify instance call get unresolved \(main.ts:37\)/);
+  partial(hook, "fastify.addHook(process.env.HOOK as 'onRequest', audit);", /# partial: Fastify hook unresolved \(main.ts:37\)/);
+  partial(hook, "fastify.addHook('onRequest', [audit][0]);", /# partial: Fastify hook unresolved \(main.ts:37\)/);
+  partial(hook, `${hook}\n  Object.freeze(fastify);`, /# partial: Fastify instance use unresolved \(main.ts:38\)/);
+  partial('const fastify = app', 'let fastify = app', /# partial: Fastify instance use unresolved \(main.ts:36\)/);
+  partial("  await app.listen(3000, '0.0.0.0');", `  await app.listen(3000, '0.0.0.0');\n  fastify.addHook('onRequest', trace);`,
+    /# partial: application registration after listen\/init: addHook \(main.ts:51\)/);
+  // A hook added in a setup helper: its order relative to enableCors and to hooks in bootstrap is not modelled.
+  edit('main.ts', content => content.replace('async function bootstrap() {', `async function setupHooks(target: NestFastifyApplication) {
+  target.getHttpAdapter().getInstance().addHook('onRequest', trace);
+}
+
+async function bootstrap() {`));
+  partial('  app.enableCors();', '  await setupHooks(app);\n  app.enableCors();', /# partial: Fastify CORS order relative to hooks unresolved \(main.ts:30\)/);
+  partial('  app.enableCors();', '  await setupHooks(app);', /# partial: Fastify hook order after NestFactory.create unresolved \(main.ts:30\)/);
+  // Rows whose relative order is not known are marked, and the answer stays partial.
+  edit('main.ts', content => content.replace('  app.enableCors();', '  await setupHooks(app);\n  app.enableCors();'));
+  const unordered = query('GET /items/:id');
+  assert.match(unordered, /middleware cors \[app; enableCors\] \[unordered\]$/m, unordered);
+  assert.match(unordered, /middleware trace \[app; fastify addHook "onRequest"; def hooks.ts:3\] \[unordered\]$/m, unordered);
+  assert.doesNotMatch(unordered, /# complete:/);
+  edit('main.ts', content => content.replace('  await setupHooks(app);\n  app.enableCors();', '  app.enableCors();'));
+});
+
 function packagesProject(t) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'neorion-nest-packages-'));
   const cwd = path.join(root, 'app');
