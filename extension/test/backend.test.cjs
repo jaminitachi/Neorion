@@ -186,6 +186,17 @@ test('Nest expands composite decorators, factory parameter decorators, provider 
   assert.match(query('GET /prod/ping'), /0 results/);
 });
 
+test('Nest keeps a local decorator factory that returns a route decorator partial', t => {
+  const { edit, query } = project(t, unseen);
+  // The outer @Get from the factory overwrites the route path, which is not modelled.
+  edit('main.ts', content => content
+    .replace('export class TimeoutInterceptor {', "const ReplaceRoute = () => Get('replacement');\n\nexport class TimeoutInterceptor {")
+    .replace("  @Get('uuid/:uuid')\n", "  @ReplaceRoute()\n  @Get('uuid/:uuid')\n"));
+  const output = query('GET /items/uuid/:uuid');
+  assert.match(output, /# partial: custom decorator ReplaceRoute not resolved/, output);
+  assert.doesNotMatch(output, /# complete:/);
+});
+
 test('Nest keeps pipe order partial when a wrapped parameter decorator shares a handler with another pipeable argument', t => {
   const { edit, query } = project(t, unseen);
   edit('main.ts', content => content

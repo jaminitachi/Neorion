@@ -204,8 +204,10 @@ export class NestModel {
         return call ? metadataCall(call) : inert.has(name);
       }
       if (imported(callee, '@nestjs/swagger')) return true;
-      // Reflector.createDecorator or a factory that only sets unreserved metadata.
-      if (metadataDecorator(callee)) return true;
+      // Reflector.createDecorator only sets metadata. Local factories are expanded below so the
+      // composite route and Version checks still run on what they return.
+      const { initializer } = factoryOf(callee);
+      if (Node.isCallExpression(initializer) && createDecorator(initializer)) return true;
       if (depth > 8) return false;
       if (Node.isCallExpression(callee)) return false;
       const label = Node.isIdentifier(callee) || Node.isPropertyAccessExpression(callee) ? callee.getText() : '?';
