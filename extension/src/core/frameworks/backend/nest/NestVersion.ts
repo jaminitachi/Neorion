@@ -3,6 +3,7 @@ import { join } from 'node:path';
 import { valid } from 'semver';
 import { parse } from 'yaml';
 import type { BackendIndex } from '../BackendTypes';
+import { classify } from '../VerifiedVersions';
 
 export function nestVersion(root: string): BackendIndex['version'] {
   const read = (file: string) => {
@@ -30,7 +31,7 @@ export function nestVersion(root: string): BackendIndex['version'] {
       key.replace(/^"|"?:$/g, '') === '@nestjs/core@' + spec));
     locked = /^\s+version\s+"?([^"\s]+)/m.exec(entry ?? '')?.[1];
   }
-  if (typeof installed === 'string' && valid(installed)) return { value: installed, basis: 'installed', verified: installed.startsWith('7.') };
-  if (typeof locked === 'string' && valid(locked)) return { value: locked, basis: 'lockfile', verified: locked.startsWith('7.') };
+  if (typeof installed === 'string' && valid(installed)) return { value: installed, basis: 'installed', verified: classify('nestjs', installed).verified };
+  if (typeof locked === 'string' && valid(locked)) return { value: locked, basis: 'lockfile', verified: classify('nestjs', locked).verified };
   return typeof spec === 'string' ? { value: spec, basis: 'manifest-range', verified: false } : { basis: 'unknown', verified: false };
 }

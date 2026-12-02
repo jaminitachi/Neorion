@@ -1,0 +1,18 @@
+[
+  {"id":"engine-use","method":"GET","path":"/use","pattern":"GET /use"},
+  {"id":"engine-early","method":"GET","path":"/early","pattern":"GET /early"},
+  {"id":"group-copy","method":"GET","path":"/g/x","pattern":"GET /g/x"},
+  {"id":"group-use","method":"GET","path":"/u/x","pattern":"GET /u/x"},
+  {"id":"nested","method":"GET","path":"/api/v1/nested/7","pattern":"GET /api/v1/nested/:id"},
+  {"id":"route-mw","method":"GET","path":"/rw","pattern":"GET /rw"},
+  {"id":"default","method":"GET","path":"/panic","pattern":"GET /panic","kind":"default"},
+  {"id":"any","method":"TRACE","path":"/any","pattern":"TRACE /any"},
+  {"id":"handle","method":"CONNECT","path":"/proxy","pattern":"CONNECT /proxy"},
+  {"id":"match","method":"PATCH","path":"/match","pattern":"PATCH /match","optional":true},
+  {"id":"slash-none","method":"GET","path":"/v2","pattern":"GET /v2"},
+  {"id":"slash-yes","method":"GET","path":"/v2/","pattern":"GET /v2/"},
+  {"id":"static","method":"GET","path":"/v2/fixed","pattern":"GET /v2/fixed"},
+  {"id":"param","method":"GET","path":"/v2/something","pattern":"GET /v2/:param"},
+  {"id":"catch","method":"GET","path":"/v2/files/a/b","pattern":"GET /v2/files/*rest"},
+  {"id":"noroute","method":"GET","path":"/missing","kind":"noroute"}
+]
