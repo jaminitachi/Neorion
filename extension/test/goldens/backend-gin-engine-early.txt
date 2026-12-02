@@ -1,0 +1,9 @@
+# wrappers GET /engine-early : 3 layers, 1 files (index <timestamp>, fresh)
+# route: main.go:37 GET /engine-early
+# framework: gin v1.10.0 (lockfile)
+# not shown: Gin router internals, static files, and 404/405 handlers
+1 main.go:33 engine-middleware gin.Logger [app; gin.Default()]
+2 main.go:33 engine-middleware gin.Recovery [app; gin.Default()]
+3 main.go:35 engine-middleware Before [app; r.Use; def main.go:10]
+handler main.go:13 Endpoint
+# complete: indexed backend chains

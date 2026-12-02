@@ -1,5 +1,5 @@
 import type { BackendIndex } from '../core/frameworks/backend/BackendTypes';
-import { matchPath, matchStarlettePath } from '../core/frameworks/backend/PathMatch';
+import { compareGinPaths, matchGinPath, matchPath, matchStarlettePath } from '../core/frameworks/backend/PathMatch';
 import type { QueryResult, QueryRow } from './Graph';
 
 const row = (text: string, ...files: string[]): QueryRow => ({ text, files });
@@ -10,6 +10,8 @@ export function backendWrappers(index: BackendIndex, target: string, expired: ()
   const method = request?.[1].toUpperCase();
   const path = request?.[2] ?? target;
   const patternQuery = /(?:^|\/):\w+|[{}\[\]]/.test(path);
+  const gin = index.framework === 'gin';
+  const ginTarget = path.replace(/([\[{])(\w+)[\]}]/g, ':$2');
   const starlette = index.framework === 'fastapi' && !patternQuery;
   const alternate = path.length > 1 && (path.endsWith('/') ? path.slice(0, -1) : path + '/');
   const endpoints = [];
@@ -24,16 +26,20 @@ export function backendWrappers(index: BackendIndex, target: string, expired: ()
         if (eligible) endpoints.push(endpoint);
         else wrongMethod = true;
       } else if (eligible && alternate && matchStarlettePath(endpoint.rawPath, alternate)) redirects.push(endpoint);
+    } else if (gin) {
+      if (eligible && matchGinPath(endpoint.path, ginTarget)) endpoints.push(endpoint);
     } else if (eligible && matchPath(endpoint.path, path, false, index.framework === 'nestjs')) endpoints.push(endpoint);
   }
   if (!endpoints.length && !wrongMethod) endpoints.push(...redirects);
-  const exact = endpoints.filter(endpoint => endpoint.path === path ||
+  if (gin && method) endpoints.sort((a, b) => compareGinPaths(a.path, b.path));
+  const exact = endpoints.filter(endpoint => gin ? endpoint.path === ginTarget : endpoint.path === path ||
     /[:{}\[\]]/.test(path) && matchPath(path, endpoint.path));
   const matches = method && exact.length ? exact : endpoints;
   // A path-only lookup can refer to different requests. A concrete HTTP
   // request uses registration order. Unknown paths may change the winner.
   const ambiguous = matches.length > 1 && (!method || /[:{}\[\]]/.test(path) ||
-    endpoints.some(endpoint => endpoint.path.includes('<?>')));
+    endpoints.some(endpoint => endpoint.path.includes('<?>')) ||
+    gin && compareGinPaths(matches[0].path, matches[1].path) === 0);
   const endpoint = (ambiguous ? undefined : (method && !/[:{}\[\]]/.test(path) ? endpoints : matches)[0]);
   const issues = index.issues.filter(issue => !issue.endpoints || endpoint && issue.endpoints.includes(endpoint.id));
   const issueRows = [...new Map(issues.map(issue => [
@@ -88,7 +94,7 @@ export function backendImpact(index: BackendIndex, target: string, expired: () =
     if (expired()) break;
     endpoint.chain.forEach((id, position) => {
       const layer = index.layers[id];
-      if (layer.name === name && (!target.includes('#') || layer.def?.[0] === target.split('#')[0])) {
+      if ((layer.name === name || index.framework === 'gin' && layer.name.split('.').at(-1) === name) && (!target.includes('#') || layer.def?.[0] === target.split('#')[0])) {
         rows.push(row(`route ${label(endpoint.method, endpoint.path)} wrapper ${position + 1}/${endpoint.chain.length} at ${layer.file}:${layer.line}`,
           layer.file, endpoint.site.file));
       }

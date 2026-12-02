@@ -365,5 +365,5 @@ export function findProject(root: string): string | undefined {
 }
 
 export function missingProject(root: string) {
-  return `Neorion found no tsconfig.json, jsconfig.json, next.config file, or package.json with a next dependency, or Python manifest with FastAPI under ${root}.`;
+  return `Neorion found no tsconfig.json, jsconfig.json, next.config file, or package.json with a next dependency, Python manifest with FastAPI, or go.mod requiring Gin under ${root}.`;
 }

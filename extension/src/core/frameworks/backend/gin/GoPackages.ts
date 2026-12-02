@@ -1,0 +1,158 @@
+import { readFileSync, readdirSync, statSync } from 'node:fs';
+import { basename, join, posix } from 'node:path';
+import type { Node, Parser, Tree } from 'web-tree-sitter';
+import { children, field, fields, goString } from '../treesitter/GoSyntax';
+
+export type GoFile = { path: string; pkg: string; packageName: string; imports: Map<string, string>; tree: Tree };
+export type Declaration = { file: GoFile; node: Node };
+export type Binding = Declaration & { value?: Node };
+type GoType = { fields: Map<string, GoTypeField> };
+type GoTypeField = { type: string; embedded: boolean };
+
+export class GoPackages {
+  readonly files: GoFile[] = [];
+  readonly functions = new Map<string, Declaration>();
+  readonly initializers: Declaration[] = [];
+  readonly globals = new Map<string, Binding>();
+  readonly types = new Map<string, GoType>();
+  private readonly byPackage = new Map<string, GoFile[]>();
+  private readonly aliases = new Map<string, string>();
+  private readonly pointerAliases = new Set<string>();
+  readonly module: string;
+
+  constructor(readonly root: string, readonly manifest: string) {
+    this.module = /^\s*module\s+(\S+)/m.exec(manifest)?.[1]?.replace(/^"|"$/g, '') ?? '';
+  }
+
+  read(parser: Parser, incomplete: (file: string, reason: string) => void) {
+    const packageNames = new Map<string, string>();
+    let bytesLeft = 32 * 1024 * 1024;
+    let limited = false;
+    const visit = (directory: string) => {
+      if (directory && statSync(join(this.root, directory, 'go.mod'), { throwIfNoEntry: false })?.isFile()) return;
+      for (const entry of readdirSync(join(this.root, directory), { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+        if (limited) break;
+        if (/^[._]/.test(entry.name) || entry.name === 'vendor' || entry.name === 'node_modules' || entry.name === 'testdata') continue;
+        const path = posix.join(directory, entry.name);
+        if (entry.isDirectory()) visit(path);
+        if (!entry.isFile() || !path.endsWith('.go') || path.endsWith('_test.go')) continue;
+        const absolute = join(this.root, path);
+        bytesLeft -= statSync(absolute).size;
+        if (this.files.length >= 4096 || bytesLeft < 0) {
+          incomplete(path, 'Go source analysis limit reached');
+          limited = true;
+          break;
+        }
+        const tree = parser.parse(readFileSync(absolute, 'utf8'));
+        if (!tree) {
+          incomplete(path, 'Go source could not be parsed');
+          continue;
+        }
+        const packageName = children(children(tree.rootNode).find(node => node.type === 'package_clause'))[0]?.text ?? '';
+        const pkg = directory ? `${this.module}/${directory}` : this.module;
+        const file = { path, pkg, packageName, tree, imports: new Map() };
+        this.files.push(file);
+        const siblings = this.byPackage.get(pkg) ?? [];
+        siblings.push(file);
+        this.byPackage.set(pkg, siblings);
+        packageNames.set(pkg, packageName);
+      }
+    };
+    visit('');
+    for (const file of this.files) {
+      const declarations = children(file.tree.rootNode);
+      for (const declaration of declarations.filter(node => node.type === 'import_declaration')) {
+        const contents = children(declaration);
+        const specs = contents.flatMap(node => node.type === 'import_spec_list' ? children(node) : [node]);
+        for (const spec of specs) {
+          const path = goString(field(spec, 'path')?.text ?? '');
+          if (!path) continue;
+          const name = field(spec, 'name')?.text ?? packageNames.get(path) ?? basename(path);
+          file.imports.set(name, path);
+        }
+      }
+      for (const node of declarations) this.index(file, node);
+    }
+  }
+
+  typeKey(file: GoFile, node?: Node): string {
+    if (!node) return '';
+    if (node.type === 'pointer_type') return this.typeKey(file, children(node)[0]);
+    if (node.type === 'qualified_type') {
+      return `${file.imports.get(field(node, 'package')?.text ?? '') ?? ''}#${field(node, 'name')?.text ?? ''}`;
+    }
+    return node.type === 'type_identifier' ? `${file.pkg}#${node.text}` : '';
+  }
+
+  resolveType(key: string) {
+    const seen = new Set<string>();
+    while (this.aliases.has(key) && !seen.has(key)) {
+      seen.add(key);
+      key = this.aliases.get(key)!;
+    }
+    return key;
+  }
+
+  isPointer(file: GoFile, node?: Node) {
+    if (node?.type === 'pointer_type') return true;
+    let key = this.typeKey(file, node);
+    const seen = new Set<string>();
+    while (this.aliases.has(key) && !seen.has(key)) {
+      if (this.pointerAliases.has(key)) return true;
+      seen.add(key);
+      key = this.aliases.get(key)!;
+    }
+    return false;
+  }
+
+  private index(file: GoFile, node: Node) {
+    const name = field(node, 'name')?.text;
+    if (node.type === 'function_declaration' && name) {
+      if (name === 'init') this.initializers.push({ file, node });
+      else this.functions.set(`${file.pkg}#${name}`, { file, node });
+    } else if (node.type === 'method_declaration' && name) {
+      const receiver = children(field(node, 'receiver'))[0];
+      this.functions.set(`${this.typeKey(file, field(receiver, 'type'))}.${name}`, { file, node });
+    } else if (node.type === 'type_declaration') {
+      for (const spec of children(node)) {
+        const type = field(spec, 'type');
+        const key = `${file.pkg}#${field(spec, 'name')?.text}`;
+        if (spec.type === 'type_alias') {
+          this.aliases.set(key, this.typeKey(file, type));
+          if (type?.type === 'pointer_type') this.pointerAliases.add(key);
+        }
+        if (type?.type !== 'struct_type') continue;
+        const members = new Map<string, GoTypeField>();
+        for (const member of children(children(type)[0])) {
+          const names = fields(member, 'name');
+          const key = this.typeKey(file, field(member, 'type'));
+          for (const name of names.length ? names.map(node => node.text) : [key.split('#').at(-1)!]) {
+            members.set(name, { type: key, embedded: !names.length });
+          }
+        }
+        this.types.set(key, { fields: members });
+      }
+    } else if (['var_declaration', 'const_declaration'].includes(node.type)) {
+      for (const spec of children(node).flatMap(child => child.type.endsWith('_spec_list') ? children(child) : [child])) {
+        const values = children(field(spec, 'value'));
+        fields(spec, 'name').forEach((name, index) => {
+          this.globals.set(`${file.pkg}#${name.text}`, { file, node: spec, value: values[index] });
+        });
+      }
+    }
+  }
+
+  sourcePackages(pkg: string) {
+    return this.byPackage.get(pkg) ?? [];
+  }
+
+  close() {
+    for (const file of this.files) file.tree.delete();
+  }
+}
+
+export const declarationName = ({ file, node }: Declaration) => {
+  const receiver = field(children(field(node, 'receiver'))[0], 'type')?.text.replace(/^\*/, '');
+  const name = field(node, 'name')?.text;
+  return [receiver || (file.packageName !== 'main' ? file.packageName : ''), name].filter(Boolean).join('.');
+};
