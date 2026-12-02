@@ -88,7 +88,8 @@ function unshared(node: Identifier, env: Env): boolean {
 }
 
 function run(fn: FunctionNode, defaults: EnvDefault[], depth: number): Node[] | typeof failed {
-  if (fn.isAsync() || fn.getParameters().length) return failed;
+  // A generator's spread yields its `yield`ed values, not the array it returns.
+  if (fn.isAsync() || fn.getParameters().length || !Node.isArrowFunction(fn) && fn.isGenerator()) return failed;
   const body = fn.getBody();
   if (!body) return failed;
   if (!Node.isBlock(body)) return list(body, new Map(), defaults, depth);

@@ -9,6 +9,13 @@ const globalKinds: Record<string, Enhancer> = { useGlobalGuards: 'guard', useGlo
 const inertCalls = new Set(['get', 'select', 'getUrl', 'useLogger',
   'flushLogs', 'enableShutdownHooks', 'connectMicroservice', 'startAllMicroservices', 'startAllMicroservicesAsync', 'setViewEngine', 'setBaseViewsDir']);
 
+// Application methods that return the application, so a fluent call on their result
+// (`app.use(a).use(b)`) is another application call. `listen` and the remaining inert calls
+// return something else (a promise, a provider, a microservice).
+const fluentCalls = new Set(['use', 'setGlobalPrefix', 'enableVersioning', 'useGlobalGuards', 'useGlobalInterceptors',
+  'useGlobalPipes', 'useGlobalFilters', 'enableShutdownHooks', 'setViewEngine', 'setBaseViewsDir', 'init']);
+const otherResults = new Set([...inertCalls, 'listen', 'enableCors']);
+
 const normalizeEntry = (file: string) => file.replace(/\\/g, '/').replace(/^\.\//, '').replace(/\.[cm]?[jt]sx?$/, '');
 
 function applicationEntryPoints(root: string): string[][] {
@@ -289,11 +296,34 @@ export function nestApplication(projectRoot: string, files: SourceFile[], model:
         parent.getVariableStatement()?.getDeclarationKind() === 'const' && Node.isIdentifier(parent.getNameNode());
       if (!called && !argument && !alias) model.issue('application reference unresolved', reference);
     }
+    // The call whose result an expression is, when that call is made on the application.
+    const appCall = (node: Node): CallExpression | undefined => {
+      const call = value(node);
+      const access = Node.isCallExpression(call) ? member(call.getExpression()) : undefined;
+      return access && appLike(access.getExpression()) ? call as CallExpression : undefined;
+    };
+    // The application itself or the result of a fluent application call (`app.use(a)` in `app.use(a).use(b)`).
+    const appLike = (node: Node): boolean => {
+      if (isApp(node)) return true;
+      const call = appCall(node);
+      return !!call && fluentCalls.has(member(call.getExpression())!.getName());
+    };
     const involves = (call: CallExpression) => {
       const access = member(call.getExpression());
-      return access && isApp(access.getExpression()) ? !inertCalls.has(access.getName()) : call.getArguments().some(arg => isApp(arg));
+      return access && appLike(access.getExpression()) ? !inertCalls.has(access.getName()) : call.getArguments().some(arg => appLike(arg));
     };
-    for (const call of list) {
+    // A call's receiver is evaluated before it: place `app.use(a)` before `app.use(a).use(b)`.
+    const ordered: CallExpression[] = [];
+    const pending = new Set(list);
+    const place = (call: CallExpression) => {
+      if (!pending.delete(call)) return;
+      const receiver = member(call.getExpression())?.getExpression();
+      const inner = receiver && value(receiver);
+      if (Node.isCallExpression(inner) && pending.has(inner)) place(inner);
+      ordered.push(call);
+    };
+    list.forEach(place);
+    for (const call of ordered) {
       // `setupApp(app, register(app))` runs register first; the walk visits the outer call first.
       const ancestors = call.getAncestors();
       if (involves(call) && ancestors.slice(0, ancestors.indexOf(boundary as never)).some(ancestor => Node.isCallExpression(ancestor) &&
@@ -301,8 +331,13 @@ export function nestApplication(projectRoot: string, files: SourceFile[], model:
         model.issue('application call order unresolved', call);
       }
       const access = member(call.getExpression());
-      if (!access || !isApp(access.getExpression())) {
-        const positions = call.getArguments().flatMap((arg, index) => isApp(arg) ? [index] : []);
+      const receiver = access && appCall(access.getExpression());
+      if (receiver && !appLike(access.getExpression()) && !otherResults.has(member(receiver.getExpression())!.getName())) {
+        model.issue('application call chain unresolved', call);
+        continue;
+      }
+      if (!access || !appLike(access.getExpression())) {
+        const positions = call.getArguments().flatMap((arg, index) => appLike(arg) ? [index] : []);
         if (!positions.length) continue;
         const callee = member(call.getExpression());
         if (callee && ['createDocument', 'setup'].includes(callee.getName()) &&

@@ -288,6 +288,37 @@ export function register(app: INestApplication) {
   assert.doesNotMatch(helper, /# complete:/);
 });
 
+test('Nest follows fluent application calls in setup helpers and the bootstrap body', t => {
+  const { edit, query } = project(t, unseen);
+  // INestApplication.use returns the application, so both middleware run.
+  edit('setup.ts', content => content.replace('app.use(helmet());',
+    'app.use(helmet()).use(requestLog);')
+    .replace('export class StartupGuard {}', 'export class StartupGuard {}\nfunction requestLog(req, res, next) { next(); }'));
+  const helper = query('GET /items/:id');
+  assert.match(helper, /^1 setup.ts:\d+ middleware helmet\(\) .*\n2 setup.ts:\d+ middleware requestLog \[app; app.use; def setup.ts:\d+\]/m);
+  assert.match(helper, /# complete:/);
+  edit('setup.ts', content => content.replace('app.use(helmet()).use(requestLog);', ''));
+  edit('main.ts', content => content.replace('await setupApp(app);', 'app.use(helmet()).useGlobalGuards(new StartupGuard());\n  await setupApp(app);')
+    .replace("import { setupApp } from './setup';", "import helmet from 'helmet';\nimport { setupApp, StartupGuard } from './setup';"));
+  const inline = query('GET /items/:id');
+  assert.match(inline, /^1 main.ts:\d+ middleware helmet\(\) .*\n2 main.ts:\d+ guard StartupGuard\(new\) .*\n3 setup.ts:\d+ guard StartupGuard\(new\) /m);
+  assert.match(inline, /# complete:/);
+  // A link whose result is not known to be the application hides the rest of the chain.
+  edit('main.ts', content => content.replace('app.use(helmet()).useGlobalGuards', 'app.use(helmet()).getHttpAdapter().useGlobalGuards'));
+  const opaque = query('GET /items/:id');
+  assert.match(opaque, /# partial: application call chain unresolved \(main.ts:\d+\)/);
+  assert.doesNotMatch(opaque, /# complete:/);
+});
+
+test('Nest computed imports from a generator function stay partial', t => {
+  const { edit, query } = project(t, unseen);
+  // Spreading a generator yields its yielded values, not the array it returns.
+  edit('modules.ts', content => content.replace('export function featureModules()', 'export function* featureModules()'));
+  const generated = query('GET /shared/ping');
+  assert.match(generated, /# partial: module imports unresolved \(main.ts:\d+\)/);
+  assert.doesNotMatch(generated, /# complete:/);
+});
+
 test('Nest keeps unresolvable composite, factory and helper sites partial', t => {
   const { edit, query } = project(t, unseen);
   edit('decorators.ts', content => content
