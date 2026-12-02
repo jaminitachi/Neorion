@@ -1,5 +1,5 @@
 import type { BackendIndex } from '../core/frameworks/backend/BackendTypes';
-import { matchPath } from '../core/frameworks/backend/PathMatch';
+import { matchPath, matchStarlettePath } from '../core/frameworks/backend/PathMatch';
 import type { QueryResult, QueryRow } from './Graph';
 
 const row = (text: string, ...files: string[]): QueryRow => ({ text, files });
@@ -9,17 +9,28 @@ export function backendWrappers(index: BackendIndex, target: string, expired: ()
   const request = /^(\w+)\s+(\/.*)$/.exec(target);
   const method = request?.[1].toUpperCase();
   const path = request?.[2] ?? target;
+  const patternQuery = /(?:^|\/):\w+|[{}\[\]]/.test(path);
+  const starlette = index.framework === 'fastapi' && !patternQuery;
+  const alternate = path.length > 1 && (path.endsWith('/') ? path.slice(0, -1) : path + '/');
   const endpoints = [];
+  const redirects = [];
+  let wrongMethod = false;
   for (const endpoint of index.endpoints) {
     if (expired()) break;
-    if ((!method || endpoint.method === method || endpoint.method === '*' ||
-        method === 'HEAD' && endpoint.method === 'GET') &&
-        matchPath(endpoint.path, path, false, index.framework === 'nestjs')) endpoints.push(endpoint);
+    const eligible = !method || endpoint.method === method || endpoint.method === '*' ||
+      index.framework === 'nestjs' && method === 'HEAD' && endpoint.method === 'GET';
+    if (starlette) {
+      if (matchStarlettePath(endpoint.rawPath, path)) {
+        if (eligible) endpoints.push(endpoint);
+        else wrongMethod = true;
+      } else if (eligible && alternate && matchStarlettePath(endpoint.rawPath, alternate)) redirects.push(endpoint);
+    } else if (eligible && matchPath(endpoint.path, path, false, index.framework === 'nestjs')) endpoints.push(endpoint);
   }
+  if (!endpoints.length && !wrongMethod) endpoints.push(...redirects);
   const exact = endpoints.filter(endpoint => endpoint.path === path ||
     /[:{}\[\]]/.test(path) && matchPath(path, endpoint.path));
   const matches = method && exact.length ? exact : endpoints;
-  // A path-only lookup can refer to different requests. A concrete Nest
+  // A path-only lookup can refer to different requests. A concrete HTTP
   // request uses registration order. Unknown paths may change the winner.
   const ambiguous = matches.length > 1 && (!method || /[:{}\[\]]/.test(path) ||
     endpoints.some(endpoint => endpoint.path.includes('<?>')));
@@ -39,6 +50,7 @@ export function backendWrappers(index: BackendIndex, target: string, expired: ()
     rows: matches.map(match => row(`route ${match.site.file}:${match.site.line} ${label(match.method, match.path)}`, match.site.file)),
     notes, limit: 10
   } satisfies QueryResult };
+  if (redirects.includes(endpoint)) notes.push(row(`# route accepts a trailing-slash redirect to ${alternate}`));
   notes.unshift(row(`# route: ${endpoint.site.file}:${endpoint.site.line} ${label(endpoint.method, endpoint.path)}`, endpoint.site.file));
   const rows = endpoint.chain.map((id, position) => {
     const layer = index.layers[id];

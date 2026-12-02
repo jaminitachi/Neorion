@@ -164,3 +164,206 @@ test('Nest dependency at a workspace root without a bootstrap yields partial cov
   assert.match(result, /NestFactory.create unresolved \(package.json:1\)/);
   assert.doesNotMatch(result, /# complete:/);
 });
+
+function pythonProject(t, name = 'fastapi-chain') {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'neorion-python-fixture-'));
+  const cwd = path.join(root, 'app');
+  fs.cpSync(path.join(__dirname, 'fixtures', name), cwd, { recursive: true });
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const env = { ...process.env, XDG_CACHE_HOME: path.join(root, 'cache') };
+  const run = (...args) => execFileSync(process.execPath, [cli, ...args], { cwd, env, encoding: 'utf8' });
+  return {
+    run, cwd,
+    query(target) {
+      return run('query', 'wrappers', target).replace(/^Project: .*\n/m, '')
+        .replace(/\(index \d{4}-\d{2}-\d{2}T\d{2}:\d{2}Z, /, '(index <timestamp>, ');
+    },
+    edit(file, change) {
+      const target = path.join(cwd, file);
+      fs.writeFileSync(target, change(fs.readFileSync(target, 'utf8')));
+    }
+  };
+}
+
+test('FastAPI orders middleware, nested includes, dependencies, scopes and cache reuse', t => {
+  const { run, query } = pythonProject(t);
+  assert.match(run('graph'), /fastapi router/);
+  const read = query('GET /api/v1/inner/records/user');
+  golden('fastapi-read', read);
+  assert.equal(read.split('\n').filter(line => /^\d+ .* dependency leaf /.test(line)).length, 2);
+  assert.equal(read.split('\n').filter(line => /^\d+ .* dependency scoped /.test(line)).length, 1);
+  assert.match(read, /# complete: indexed backend chains/);
+  assert.doesNotMatch(read, /handler .* create/);
+  const create = query('POST /api/v1/inner/records/users');
+  golden('fastapi-write', create);
+  assert.doesNotMatch(create, /dependency (?:leaf|route_dep|choose)\b/);
+  assert.doesNotMatch(query('GET /api/v1/inner/records/users'), /^handler /m);
+  assert.doesNotMatch(query('HEAD /api/v1/inner/records/user'), /^handler /m);
+  assert.match(query('PUT /api/v1/inner/records/explicit/123/'), /^handler .* create$/m);
+  assert.doesNotMatch(query('PUT /api/v1/inner/records/explicit/text/'), /^handler /m);
+  assert.match(run('query', 'search', 'records/user', '--kind', 'route'), /POST \/api\/v1\/inner\/records\/users/);
+  assert.match(run('query', 'impact', 'route_dep'), /GET \/api\/v1\/inner\/records\/user wrapper 12\/18/);
+  assert.match(run('query', 'facts', 'GET /api/v1/inner/records/user'), /# partial: facts is not indexed for fastapi projects/);
+});
+
+test('FastAPI reports unresolved expressions and refreshes Python sources and manifests', t => {
+  const { query, edit } = pythonProject(t);
+  const target = 'GET /api/v1/inner/records/dynamic';
+  const dynamic = query(target);
+  golden('fastapi-dynamic', dynamic);
+  assert.doesNotMatch(dynamic, /-> optional|-> required|# complete/);
+  const annotated = query('GET /api/v1/inner/records/annotated');
+  assert.match(annotated, /dependency OAuth2PasswordBearer\(tokenUrl="\/token", auto_error=False\)/);
+  assert.match(annotated, /Annotated dependency semantics not supported by FastAPI 0.79/);
+  edit('pyproject.toml', content => content.replace('0.79.1', '0.141.1'));
+  const unverified = query('GET /api/v1/inner/records/user');
+  assert.match(unverified, /# partial: semantics not verified for fastapi 0\.141\.1/);
+  assert.equal(unverified.split('\n').filter(line => /^\d+ .* dependency scoped /.test(line)).length, 2);
+  assert.match(unverified, /dependency scoped .* scopes \["write"\]/);
+  edit('service/main.py', content => content
+    .replace('    app.include_router', '    app.mount("/static", assets)\n    app.foo()\n    if enabled:\n        app.include_router')
+    .replace('prefix=settings.prefix', 'prefix=runtime_prefix()'));
+  const conditional = query(target);
+  assert.match(conditional, /# partial: mounted sub-application not indexed/);
+  assert.match(conditional, /# partial: unrecognized app call app\.foo/);
+  assert.match(conditional, /# partial: conditional registration/);
+  assert.match(conditional, /# partial: prefix unresolved/);
+  assert.match(conditional, /^handler .* dynamic \[cond\]$/m);
+  assert.doesNotMatch(conditional, /# complete/);
+});
+
+test('Starlette constructor and added middleware wrap native routes without FastAPI injection', t => {
+  const { query } = pythonProject(t, 'fastapi-starlette');
+  const output = query('HEAD /health');
+  assert.match(output, /1 .* middleware Last .*\n2 .* middleware Constructor .*\nhandler .* health/m);
+  assert.doesNotMatch(output, /dependency ignored/);
+  assert.match(output, /# complete: indexed backend chains/);
+});
+
+test('FastAPI loads dotted module imports before copying routers at include sites', t => {
+  const { cwd, query } = pythonProject(t);
+  fs.renameSync(path.join(cwd, 'service/main.py'), path.join(cwd, 'main.py'));
+  const file = path.join(cwd, 'main.py');
+  fs.writeFileSync(file, fs.readFileSync(file, 'utf8')
+    .replace('from . import endpoints as handlers', 'import service.endpoints')
+    .replace('handlers.router', 'service.endpoints.router'));
+  assert.match(query('POST /api/v1/inner/records/users'), /^handler service\/endpoints.py:\d+ create$/m);
+});
+
+test('workspace discovery includes Python apps without a package.json', t => {
+  const { cwd, run } = pythonProject(t);
+  const apps = path.join(cwd, 'apps');
+  const api = path.join(apps, 'api');
+  fs.mkdirSync(api, { recursive: true });
+  for (const file of ['service', 'pyproject.toml']) fs.renameSync(path.join(cwd, file), path.join(api, file));
+  fs.cpSync(path.join(__dirname, 'fixtures/nest-chain'), path.join(apps, 'nest'), { recursive: true });
+  fs.writeFileSync(path.join(cwd, 'package.json'), JSON.stringify({ private: true, workspaces: ['apps/*'] }));
+  assert.match(run('graph'), /apps\/api/);
+  assert.match(run('graph', '--app', 'apps/api'), /fastapi router/);
+});
+
+test('frontend and Nest graph bundles keep the Python parser unloaded', t => {
+  const manifest = ['bundle-meta.json', 'cli-bundle-meta.json'].map(file => path.join(__dirname, '../out', file)).find(file => fs.existsSync(file));
+  const metadata = JSON.parse(fs.readFileSync(manifest, 'utf8'));
+  for (const entry of ['graph.cjs', 'neorion.cjs']) {
+    assert.equal(Object.keys(metadata.outputs[`../neorion/dist/${entry}`].inputs)
+      .some(file => file.includes('web-tree-sitter') || file.includes('/backend/fastapi/')), false);
+  }
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'neorion-wasm-guard-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const probe = path.join(root, 'probe.cjs');
+  fs.writeFileSync(probe, `process.on('exit', () => {
+    if (Object.keys(require.cache).some(file => file.endsWith('/backend.cjs'))) process.exitCode = 73;
+  });`);
+  for (const name of ['pages-router', 'nest-chain']) {
+    execFileSync(process.execPath, [cli, 'graph', path.join(__dirname, 'fixtures', name)], {
+      env: { ...process.env, XDG_CACHE_HOME: path.join(root, 'cache'), NODE_OPTIONS: `--require=${probe}` },
+      encoding: 'utf8'
+    });
+  }
+});
+
+test('FastAPI flags opaque endpoint decorators at their application sites', t => {
+  const { query } = pythonProject(t, 'fastapi-review/decorators');
+  for (const route of ['audited', 'plain', 'configured', 'above', 'explicit', 'registered']) {
+    golden(`fastapi-review-${route}`, query(`GET /${route}`));
+  }
+});
+
+test('FastAPI keeps the inner chain and reports outer ASGI wrapper assignments', t => {
+  const wrapped = pythonProject(t, 'fastapi-review/wrapped');
+  const rewrapped = pythonProject(t, 'fastapi-review/rewrapped');
+  golden('fastapi-review-wrapped', wrapped.query('GET /w'));
+  golden('fastapi-review-rewrapped', rewrapped.query('GET /w'));
+  wrapped.edit('main.py', content => content.replace('main:app', 'main:unserved'));
+  const other = wrapped.query('GET /w');
+  assert.match(other, /^handler main.py:\d+ other$/m);
+  assert.match(other, /^# complete:/m);
+  wrapped.edit('main.py', content => content
+    .replace('app = Outer(fastapi_app)', 'application = Outer(app=fastapi_app)\napp = Outer(application)')
+    .replace('main:unserved', 'main:app'));
+  const nested = wrapped.query('GET /w');
+  assert.equal(nested.match(/^# partial: ASGI wrapper Outer not resolved/gm)?.length, 2);
+
+  rewrapped.edit('main.py', content => content.replace(/app = FastAPI\(\)\n[\s\S]*?app = Outer\(app\)/, block =>
+    'def create_app():\n' + block.replace(/^(.+)$/gm, '    $1') + '\n    return app\n\napp = create_app()'));
+  const factory = rewrapped.query('GET /w');
+  assert.match(factory, /^# partial: ASGI wrapper Outer not resolved/m);
+  assert.match(factory, /^handler main.py:\d+ w$/m);
+});
+
+test('FastAPI keeps the inner chain for wrappers returned by app factories', async t => {
+  for (const [form, result] of [
+    ['positional', 'return Outer(fa)'],
+    ['keyword', 'return Outer(app=fa)'],
+    ['local', 'wrapped = Outer(fa)\n    return wrapped']
+  ]) {
+    await t.test(form, t => {
+      const { edit, query } = pythonProject(t, 'fastapi-review/factory');
+      edit('main.py', content => content.replace('return Outer(fa)', result));
+      golden(`fastapi-review-factory-${form}`, query('GET /w'));
+    });
+  }
+});
+
+test('FastAPI reports opaque or conditional served app expressions', t => {
+  const { edit, query } = pythonProject(t, 'fastapi-review/factory');
+  edit('main.py', content => content.replace('return Outer(fa)', 'return Outer(\n        Outer(fa)\n    )'));
+  assert.equal(query('GET /w').match(/^# partial: ASGI wrapper Outer not resolved/gm)?.length, 2);
+  edit('main.py', content => content.replace('return Outer(\n        Outer(fa)\n    )', 'return Outer(fa)'));
+  edit('main.py', content => content.replace('return Outer(fa)', 'return Outer(fa) if flag else fa'));
+  assert.match(query('GET /w'), /^# partial: .*conditional app expression unresolved/m);
+  edit('main.py', content => content.replace('return Outer(fa) if flag else fa', 'if flag:\n        return Outer(fa)\n    return fa'));
+  assert.match(query('GET /w'), /^# partial: .*conditional factory return unresolved/m);
+  edit('main.py', content => content
+    .replace('    if flag:\n        return Outer(fa)\n    return fa', '    return fa')
+    .replace('app = create_app()', 'serve = lambda: Outer(app=create_app())\napp = serve()'));
+  assert.match(query('GET /w'), /^# partial: .*ASGI wrapper Outer not resolved/m);
+});
+
+test('FastAPI names dotenv files that can override a settings-derived prefix', t => {
+  const { cwd, edit, query } = pythonProject(t, 'fastapi-review/settings');
+  golden('fastapi-review-settings', query('GET /api/ping'));
+  fs.renameSync(path.join(cwd, '.env'), path.join(cwd, 'prefix.env'));
+  edit('main.py', content => content.replace('env_file = ".env"', 'env_file = "prefix.env"'));
+  assert.match(query('GET /api/ping'), /settings prefix may be overridden by env file \(prefix\.env:1\)/);
+  edit('main.py', content => content.replace('    class Config:\n        env_file = "prefix.env"\n', ''));
+  assert.match(query('GET /api/ping'), /^# complete:/m);
+  fs.renameSync(path.join(cwd, 'prefix.env'), path.join(cwd, '.env'));
+  assert.match(query('GET /api/ping'), /settings prefix may be overridden by env file \(\.env:1\)/);
+});
+
+test('FastAPI reports uncertain registration order when modules share an app', t => {
+  const { cwd, edit, query } = pythonProject(t, 'fastapi-review/decorators');
+  fs.writeFileSync(path.join(cwd, 'extra.py'), `
+from main import app
+
+@app.get("/extra")
+def extra():
+    return {}
+`);
+  edit('main.py', content => content + '\nimport extra\n');
+  const output = query('GET /above');
+  assert.match(output, /registration order across modules unresolved \((main|extra)\.py:\d+\)/);
+  assert.doesNotMatch(output, /^# complete:/m);
+});

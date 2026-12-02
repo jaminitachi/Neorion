@@ -9,6 +9,7 @@ import { WorkspaceBindings, within } from './analyzers/WorkspaceBindings';
 import { RouteAnalyzer } from './analyzers/RouteAnalyzer';
 import { ComponentAnalyzer } from './analyzers/ComponentAnalyzer';
 import { writeGraph } from './serializers/GraphOutput';
+import { emptyQueryIndex, fingerprint } from './analyzers/EmptyQueryIndex';
 import { CodebaseGraph, DirectoryMetadata, LibraryInfo } from './types/GraphTypes';
 
 export { findProject } from './FindProject';
@@ -20,18 +21,19 @@ interface GenerateOptions {
     onProgress?: (message: string) => void;
 }
 
-export function generateGraph(projectPath: string, options: GenerateOptions) {
-    const graph = analyzeGraph(projectPath, options);
+export async function generateGraph(projectPath: string, options: GenerateOptions) {
+    const graph = await analyzeGraph(projectPath, options);
     if (!options.markdown) return { graph };
     options.onProgress?.("Generating Markdown...");
     return { graph, outputPath: writeGraph(projectPath, graph, options.migrateLegacy ?? false) };
 }
 
-function analyzeGraph(projectPath: string, options: GenerateOptions): CodebaseGraph {
+function analyzeGraph(projectPath: string, options: GenerateOptions): CodebaseGraph | Promise<CodebaseGraph> {
     const packageJsonPath = path.join(projectPath, 'package.json');
     const pkg = fs.existsSync(packageJsonPath) ? JSON.parse(fs.readFileSync(packageJsonPath, 'utf-8')) : undefined;
     const framework = projectRouterFramework(projectPath, pkg);
     const backend = framework ? undefined : projectBackendFramework(projectPath, pkg);
+    if (backend === 'fastapi') return analyzeBackendOnly(projectPath, backend, options);
     const routerDirectory = (name: string) => {
         const root = path.join(projectPath, name);
         return fs.existsSync(root) ? root : path.join(projectPath, 'src', name);
@@ -130,6 +132,24 @@ function analyzeGraph(projectPath: string, options: GenerateOptions): CodebaseGr
         ...analysis,
         libraries,
         devDependencies
+    };
+}
+
+async function analyzeBackendOnly(root: string, framework: 'fastapi', options: GenerateOptions): Promise<CodebaseGraph> {
+    const snapshot = options.markdown ? projectSnapshot(root, framework) : undefined;
+    const { backend, files } = await (require('./backend.cjs') as typeof import('../cli/backend')).analyze(root, framework);
+    const index = options.markdown || options.index ? emptyQueryIndex() : undefined;
+    if (index) {
+        index.detailFacts = { handlers: {}, symbols: {}, renders: {}, requests: [], untracedStateOwners: [], unresolvedJsxHandlers: [] };
+        index.backend = backend;
+        index.backend.dependencies = backendDependencySnapshot(root, framework);
+        index.projectSnapshot = snapshot;
+        for (const file of files) index.files[file] = fingerprint(path.join(root, file));
+    }
+    return {
+        metadata: { name: path.basename(root), router: framework, directories: [] },
+        sourceFileCount: files.length, index, routes: [], components: [], hooks: [], edges: [],
+        facts: new Map(), libraries: [], devDependencies: [], actions: [], fileHooks: new Map()
     };
 }
 

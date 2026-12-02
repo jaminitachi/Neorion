@@ -33,3 +33,4 @@ if (!fs.existsSync(path.join(fixtureRoot, 'create-next-app', 'package.json'))) {
 }
 
 fetchRepository('nest-rw', 'https://github.com/lujakob/nestjs-realworld-example-app.git', 'c1c2cc4e448b279ff083272df1ac50d20c3304fa');
+fetchRepository('fastapi-rw', 'https://github.com/nsidnev/fastapi-realworld-example-app.git', '029eb7781c60d5f563ee8990a0cbfb79b244538c');

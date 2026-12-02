@@ -5,13 +5,25 @@ const { spawnSync } = require('node:child_process');
 const cwd = path.resolve(process.argv[2]);
 const output = path.resolve(process.argv[3]);
 const cli = path.resolve(__dirname, '../../neorion/dist/neorion.cjs');
-const cases = [
+const nest = [
   ['GET /api/user', ['middleware cors', 'middleware AuthMiddleware', 'UserController.findMe']],
   ['POST /api/users', ['middleware cors', 'pipe ValidationPipe', 'UserController.create']],
   ['POST /api/profiles/:username/follow', ['middleware cors', 'middleware AuthMiddleware', 'ProfileController.follow']],
   ['GET /api/profiles/:username', ['middleware cors', 'ProfileController.getProfile']],
   ['PUT /api/articles/:slug', ['middleware cors', 'middleware AuthMiddleware', 'ArticleController.update']]
 ];
+
+const fastapi = [
+  ['POST /api/users', ['middleware CORSMiddleware', 'register']],
+  ['GET /api/articles/{slug}', ['middleware CORSMiddleware', '_get_current_user_optional', 'retrieve_article_by_slug']],
+  ['PUT /api/articles/{slug}', ['middleware CORSMiddleware', '_get_current_user_optional', '_get_current_user',
+    'check_article_modification_permissions', 'update_article_by_slug']],
+  ['GET /api/profiles/{username}', ['middleware CORSMiddleware', '_get_current_user_optional', 'retrieve_profile_by_username']],
+  ['GET /api/user', ['middleware CORSMiddleware', '_get_current_user', 'retrieve_current_user']]
+];
+const framework = process.argv[4] ?? 'nestjs';
+if (!['nestjs', 'fastapi'].includes(framework)) throw new Error(`Unsupported benchmark: ${framework}`);
+const cases = framework === 'fastapi' ? fastapi : nest;
 
 const results = cases.map(([target, expected], index) => {
   const run = spawnSync(process.execPath, [cli, 'query', 'wrappers', target], { cwd, encoding: 'utf8' });
@@ -21,7 +33,14 @@ const results = cases.map(([target, expected], index) => {
   const observed = lines.flatMap(line => {
     const layer = /^\d+ \S+:\d+ (\S+) ([^\s(]+)/.exec(line);
     const handler = /^handler \S+:\d+ (\S+)/.exec(line);
-    return layer ? [layer[1] + ' ' + layer[2]] : handler ? [handler[1]] : [];
+    if (handler) return [handler[1]];
+    if (!layer) return [];
+    if (framework === 'nestjs' || layer[1] === 'middleware') return [layer[1] + ' ' + layer[2]];
+    const returned = / -> (_get_current_user(?:_optional)?) \[/.exec(line)?.[1];
+    if (returned) return [returned];
+    if (['get_current_user_authorizer', '_get_current_user_optional', '_get_current_user',
+      'check_article_modification_permissions'].includes(layer[2])) return [layer[2]];
+    return [];
   });
   const equal = (a, b) => JSON.stringify(a) === JSON.stringify(b);
   const ordered = lines.filter(line => /^\d+ /.test(line)).every((line, i) => line.startsWith(i + 1 + ' '));

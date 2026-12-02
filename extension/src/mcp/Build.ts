@@ -64,7 +64,7 @@ async function fresh(root: string, indexPath: string) {
   if (index.router && (index.router.revision !== ROUTER_INDEX_REVISION ||
     index.router.dependencies !== routerDependencySnapshot(root))) return false;
   if (index.backend && (index.backend.revision !== BACKEND_INDEX_REVISION ||
-    index.backend.dependencies !== backendDependencySnapshot(root))) return false;
+    index.backend.dependencies !== backendDependencySnapshot(root, index.backend.framework))) return false;
   const inputs = index.pagesWorkspaceInputs;
   if (inputs && (!inputs.hash || inputs.hash !== workspaceInputsHash(root, inputs.offset, inputs.files))) return false;
   if (index.workspaceSources && index.workspaceSources.hash !== workspaceSourcesHash(root, index.workspaceSources)) return false;

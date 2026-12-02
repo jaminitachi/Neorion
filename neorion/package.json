@@ -16,5 +16,5 @@
   "bin": { "neorion": "dist/neorion.cjs" },
   "engines": { "node": ">=18" },
   "scripts": { "prepack": "npm --prefix ../extension ci --include=dev && npm --prefix ../extension run build:cli" },
-  "files": ["dist/neorion.cjs", "dist/graph.cjs", "dist/*.LEGAL.txt", "skills/neorion/SKILL.md", ".claude-plugin/plugin.json", ".mcp.json", "LICENSE", "THIRD_PARTY_NOTICES.txt"]
+  "files": ["dist/neorion.cjs", "dist/graph.cjs", "dist/backend.cjs", "dist/*.wasm", "dist/*.LEGAL.txt", "skills/neorion/SKILL.md", ".claude-plugin/plugin.json", ".mcp.json", "LICENSE", "THIRD_PARTY_NOTICES.txt"]
 }

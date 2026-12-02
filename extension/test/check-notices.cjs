@@ -40,6 +40,13 @@ for (const notice of [
   'vis-util 5.0.5'
 ]) bundled.add(notice);
 
+for (const name of ['tree-sitter-python', 'web-tree-sitter']) {
+  const { version } = require(path.join(root, 'node_modules', name, 'package.json'));
+  assert.deepEqual(fs.readFileSync(path.join(root, '../neorion/dist', name + '.wasm')),
+    fs.readFileSync(path.join(root, 'node_modules', name, name + '.wasm')));
+  bundled.add(`${name} ${version}`);
+}
+
 const notices = fs.readFileSync(path.join(root, 'THIRD_PARTY_NOTICES.txt'), 'utf8');
 const headings = [...notices.matchAll(/^((?:@[^\s/]+\/)?[^\s]+ \d+\.\d+\.\d+[^\s]*)\n\n/gm)];
 const documented = new Set(headings.flatMap(([heading, name], index) => {

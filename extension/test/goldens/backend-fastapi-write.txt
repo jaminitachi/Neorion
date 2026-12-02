@@ -1,0 +1,15 @@
+# wrappers POST /api/v1/inner/records/users : 8 layers, 2 files (index <timestamp>, fresh)
+# route: service/endpoints.py:20 POST /api/v1/inner/records/users
+# framework: fastapi 0.79.1 (manifest-range)
+# not shown: ServerErrorMiddleware, ExceptionMiddleware, AsyncExitStackMiddleware (FastAPI), exception handlers
+# assumes default settings.prefix="/api" (service/main.py:8; env may override)
+1 service/main.py:26 middleware LastMiddleware(enabled=True) [app; add_middleware; def service/main.py:12]
+2 service/main.py:25 middleware FirstMiddleware [app; add_middleware; def service/main.py:11]
+3 service/main.py:24 middleware ConstructorMiddleware [app; middleware=; def service/main.py:10]
+4 service/main.py:24 dependency app_dep [app; via app dependencies; def service/main.py:14]
+5 service/main.py:27 dependency outer_include [router; via router dependencies; def service/main.py:16]
+6 service/main.py:19 dependency parent_dep [router; via router dependencies; def service/main.py:15]
+7 service/main.py:20 dependency inner_include [router; via router dependencies; def service/main.py:17]
+8 service/endpoints.py:8 dependency router_dep [router; via router dependencies; def service/endpoints.py:5]
+handler service/endpoints.py:21 create
+# complete: indexed backend chains

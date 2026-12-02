@@ -84,8 +84,10 @@
     "minimatch": "9.0.9",
     "picomatch": "4.0.7",
     "semver": "^7.8.6",
+    "tree-sitter-python": "0.25.0",
     "ts-morph": "21.0.1",
     "typescript": "^5.9.3",
+    "web-tree-sitter": "0.27.2",
     "yaml": "2.9.1"
   },
   "overrides": {

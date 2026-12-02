@@ -8,7 +8,7 @@ import { parse } from 'yaml';
 export const ignoredProjectDirectories = ['node_modules', 'vendor', 'dist', 'build', 'out', 'coverage', 'public'] as const;
 const excluded = new Set<string>(ignoredProjectDirectories);
 const excludedConfigs = new Set([...excluded, 'example', 'examples', 'demo', 'demos', 'samples', 'docs',
-  'website', 'playground', 'playgrounds', 'storybook']);
+  'website', 'playground', 'playgrounds', 'storybook', '.venv', 'venv', '__pycache__', 'site-packages']);
 const tooling = new Set(['cypress', 'e2e', 'playwright', 'test', 'tests', '__tests__', 'scripts']);
 const configNames = ['tsconfig.json', 'jsconfig.json'];
 const nextConfigNames = ['js', 'mjs', 'ts', 'cjs'].map(ext => `next.config.${ext}`);
@@ -79,7 +79,7 @@ export function projectRouterFramework(directory: string, pkg: ReturnType<typeof
 }
 
 export function projectBackendFramework(directory: string, pkg: ReturnType<typeof projectManifest>) {
-  const backend = !nextDependency(pkg) && backendFramework(pkg);
+  const backend = !nextDependency(pkg) && backendFramework(directory, pkg);
   return backend && !nextConfig(directory) ? backend : undefined;
 }
 
@@ -102,7 +102,7 @@ function entries(directory: string) {
   }
 }
 
-export function workspaceDirectories(root: string) {
+export function workspaceDirectories(root: string, includeBackends = false) {
   const patterns = workspacePatterns(root).filter(pattern => typeof pattern === 'string' &&
     /^!?[\w./*?-]+$/.test(pattern) && !isAbsolute(pattern.replace(/^!/, '')) && !pattern.split('/').includes('..'));
   if (!patterns.length) return;
@@ -123,7 +123,7 @@ export function workspaceDirectories(root: string) {
         return;
       }
       if (index === parts.length) {
-        if (isFile(join(directory, 'package.json'))) matches.push(directory);
+        if (isFile(join(directory, 'package.json')) || includeBackends && projectBackendFramework(directory, undefined)) matches.push(directory);
         return;
       }
       const part = parts[index];
@@ -234,7 +234,7 @@ function discoverProject(start: string): ProjectSelection | undefined {
   const framework = projectRouterFramework(start, manifest) ?? projectBackendFramework(start, manifest);
   const dependency = !!manifestNext;
   const ownRoutes = !!framework || (ownConfig || dependency) && hasOwnRoutes(start);
-  const declared = workspaceDirectories(start);
+  const declared = workspaceDirectories(start, true);
   const ownApp = (id: string): ProjectApp => ({
     directory: start, id, name: typeof manifest?.name === 'string' ? manifest.name : basename(start), sandbox: false, framework
   });
@@ -365,5 +365,5 @@ export function findProject(root: string): string | undefined {
 }
 
 export function missingProject(root: string) {
-  return `Neorion found no tsconfig.json, jsconfig.json, next.config file, or package.json with a next dependency under ${root}.`;
+  return `Neorion found no tsconfig.json, jsconfig.json, next.config file, or package.json with a next dependency, or Python manifest with FastAPI under ${root}.`;
 }
