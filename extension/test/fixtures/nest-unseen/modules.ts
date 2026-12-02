@@ -29,10 +29,12 @@ export class SharedModule {}
 
 const common = [SharedModule];
 
-// Module imports chosen by an environment variable with a literal default.
+const MODE: string = 'development';
+
+// Module imports built by a local function from a switch on a constant.
 export function featureModules() {
   const modules = [...common];
-  switch (process.env.APP_MODE || 'development') {
+  switch (MODE) {
     case 'production':
       modules.push(ProdModule);
       break;

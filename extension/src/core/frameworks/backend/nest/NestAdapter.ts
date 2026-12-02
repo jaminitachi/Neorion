@@ -65,7 +65,8 @@ export function analyzeNest(root: string, project: Project): BackendIndex {
     : '@nestjs/core version unknown', packageSite);
   if (!verified && !version.value) model.issue('HTTP adapter semantics unresolved', packageSite);
   const app = nestApplication(root, files, model);
-  const modules = nestModules(app.root, model, root);
+  model.versioned = !!app.versioning;
+  const modules = nestModules(app.root, model);
   const endpoints: BackendEndpoint[] = [];
   const methods = new Map<number, { local: Record<Enhancer, number[]>; parameterPipes: number[]; pipeableArgs: number }>();
   const classes = new Map<number, Record<Enhancer, number[]>>();
@@ -125,8 +126,11 @@ export function analyzeNest(root: string, project: Project): BackendIndex {
           const verb = verbs[common(decorator.getCallExpression()?.getExpression())!];
           const methodPaths = paths(decorator.getArguments()[0], '', []);
           let versions = [''];
-          const versionNode = methodVersion ?? controllerVersion ?? app.defaultVersion;
-          if (!verified && app.uriVersioning && versionNode) {
+          // Nest takes `methodVersion || controllerVersion`, where the controller version falls back to
+          // defaultVersion with `??` (core router/route-path-factory.js getVersion, routes-resolver.js
+          // getVersionMetadata). A scalar '' therefore defers to the controller, or adds no segment there.
+          const versionNode = (literal(methodVersion) === '' ? undefined : methodVersion) ?? controllerVersion ?? app.defaultVersion;
+          if (!verified && app.uriVersioning && versionNode && literal(versionNode) !== '') {
             const resolved = value(versionNode);
             const entries = Node.isArrayLiteralExpression(resolved) ? resolved.getElements() : [versionNode];
             versions = entries.map(node => {
@@ -236,6 +240,7 @@ export function analyzeNest(root: string, project: Project): BackendIndex {
         return [];
       }),
       ...middlewareBindings.forEndpoint(endpoint),
+      ...app.hooks.post,
       ...app.hooks.late,
       ...kinds.flatMap(kind => [...modules.globals[kind], ...app.globals[kind], ...modules.scoped[kind],
         ...controller[kind], ...method.local[kind]]),

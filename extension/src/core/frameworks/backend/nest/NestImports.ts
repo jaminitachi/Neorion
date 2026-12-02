@@ -1,5 +1,3 @@
-import { readdirSync, readFileSync } from 'node:fs';
-import { join } from 'node:path';
 import { Node, SyntaxKind, type Statement } from 'ts-morph';
 import { bindArguments, definition, literal, localFunction, value, type FunctionNode } from './NestSyntax';
 
@@ -10,8 +8,9 @@ const failed = Symbol('unresolved');
 
 // Statically evaluates a module `imports:` list: array literals with spreads of const arrays and
 // of local functions that build an array from const/let arrays, `push` calls and a `switch` on a
-// literal or on `process.env.X || 'default'` (evaluated for the default). Anything else is
-// reported through `unknown` and contributes no entries.
+// literal or on `process.env.X || 'default'` (evaluated for the default and reported through
+// `defaults`, so callers mark the answer partial). Anything else is reported through `unknown`
+// and contributes no entries.
 export function staticModules(node: Node | undefined, unknown: (node: Node) => void, defaults: EnvDefault[]): Node[] {
   if (!node) return [];
   const result = list(node, new Map(), defaults, 0);
@@ -83,7 +82,8 @@ function step(statement: Statement, env: Env, defaults: EnvDefault[], depth: num
         const entries = list(init, env, defaults, depth + 1);
         if (entries === failed) return { kind: 'fail' };
         env.set(decl, entries);
-      } else if (statement.getDeclarationKind() !== 'const') return { kind: 'fail' };
+      // Any other initializer may mutate a list (`const last = modules.pop()`); only strings are known inert.
+      } else if (statement.getDeclarationKind() !== 'const' || staticString(init, []) === undefined) return { kind: 'fail' };
     }
     return { kind: 'next' };
   }
@@ -115,7 +115,7 @@ function step(statement: Statement, env: Env, defaults: EnvDefault[], depth: num
     let start = -1;
     for (const [index, clause] of clauses.entries()) {
       if (!Node.isCaseClause(clause)) continue;
-      const label = staticString(clause.getExpression(), []);
+      const label = literal(clause.getExpression());
       if (label === undefined) return { kind: 'fail' };
       if (label === subject && start === -1) start = index;
     }
@@ -150,15 +150,4 @@ function staticString(node: Node | undefined, defaults: EnvDefault[]): string | 
       env.getExpression().getText() !== 'process') return;
   defaults.push({ name, fallback, node: resolved });
   return fallback;
-}
-
-// Whether a dotenv-style file at the project root assigns the variable.
-export function envAssigned(root: string, name: string) {
-  let files: string[] = [];
-  try { files = readdirSync(root).filter(file => /^\.env(?:\..+)?$/.test(file) && !/\.(?:example|sample|template)$/.test(file)); } catch { /* none */ }
-  return files.some(file => {
-    try {
-      return new RegExp(`^\\s*(?:export\\s+)?${name.replace(/[^\w]/g, '')}\\s*=`, 'm').test(readFileSync(join(root, file), 'utf8'));
-    } catch { return false; }
-  });
 }

@@ -3,13 +3,13 @@ import { classValue, NestModel, type Enhancer } from './NestModel';
 import { array, common, core, definition, imported, literal, localFunction, opaqueObject, prop, returned, value,
   type FunctionNode } from './NestSyntax';
 import { joinPath } from '../PathMatch';
-import { envAssigned, staticModules, type EnvDefault } from './NestImports';
+import { staticModules, type EnvDefault } from './NestImports';
 
 const providerKinds: Record<string, Enhancer> = { APP_GUARD: 'guard', APP_INTERCEPTOR: 'interceptor', APP_PIPE: 'pipe' };
 const inertDynamicModules: Record<string, string[]> = { '@nestjs/typeorm': ['TypeOrmModule'], '@nestjs/mongoose': ['MongooseModule'],
   '@nestjs/config': ['ConfigModule'] };
 
-export function nestModules(root: Node | undefined, model: NestModel, projectRoot: string) {
+export function nestModules(root: Node | undefined, model: NestModel) {
   const modules: { type: ClassDeclaration; controllers: ClassDeclaration[] }[] = [];
   const paths = new Map<ClassDeclaration, string>();
   const globals: Record<Enhancer, number[]> = { guard: [], interceptor: [], pipe: [] };
@@ -50,13 +50,9 @@ export function nestModules(root: Node | undefined, model: NestModel, projectRoo
     const evaluated = (entry: Node) => {
       const defaults: EnvDefault[] = [];
       const result = staticModules(entry, unknown, defaults);
-      for (const { name, fallback, node: site } of defaults) {
-        if (envAssigned(projectRoot, name)) model.issue(`module imports depend on ${name} set in a .env file`, site);
-        else {
-          const { file, line } = model.site(site);
-          model.notes.add(`# assumed: process.env.${name} unset (default ${JSON.stringify(fallback)}) for module imports at ${file}:${line}`);
-        }
-      }
+      // Deploy-time environments are never visible here, so the default-taking answer stays partial.
+      for (const { name, fallback, node: site } of defaults)
+        model.issue(`module imports assume process.env.${name} unset (default ${JSON.stringify(fallback)})`, site);
       return result;
     };
     const resolved = value(node);

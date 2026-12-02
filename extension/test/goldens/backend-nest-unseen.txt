@@ -3,7 +3,6 @@
 # framework: nestjs 7.6.18 (lockfile)
 # not shown: Nest default body parsers
 # not shown: exception filters (error path)
-# assumed: process.env.APP_MODE unset (default "development") for module imports at modules.ts:35
 # pipes: route-level pipes are listed once and run for each pipeable argument. Argument pipelines can interleave.
 1 setup.ts:9 middleware helmet() [app; app.use; library helmet]
 2 setup.ts:10 guard StartupGuard(new) [app; useGlobalGuards; def setup.ts:5]

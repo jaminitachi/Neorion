@@ -14,6 +14,8 @@ export class NestModel {
   layers: BackendLayer[] = [];
   issues: BackendIssue[] = [];
   notes = new Set<string>(['# not shown: Nest default body parsers']);
+  // Whether the application enables versioning (set before decorators are read).
+  versioned = false;
   private layerKeys = new Map<string, number>();
   private issueKeys = new Set<string>();
 
@@ -114,6 +116,12 @@ export class NestModel {
             else resolved = false;
           }
           return resolved;
+        }
+        // Route paths read only a direct @Version, so a version applied through a composite
+        // would leave the indexed path wrong once versioning is enabled.
+        if (name === 'Version' && depth > 0 && this.versioned) {
+          this.issue('route version set through a composite decorator unresolved', decorator, ids);
+          return true;
         }
         return inert.has(name);
       }
