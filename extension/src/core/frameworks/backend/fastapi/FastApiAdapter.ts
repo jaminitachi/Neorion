@@ -247,10 +247,7 @@ class Registration {
     const local = bindFunction(this.modules, target, binding);
     const body = field(target.node, 'body');
     if (!local || !body) return false;
-    if (!targets.length && ![...executed(body)].some(node => {
-      const object = node.type === 'call' ? field(callee(node), 'object') : undefined;
-      return !!object && !!this.router(ref(local, object));
-    })) return false;
+    if (!targets.length && !this.registers(local, body, new Set([key]))) return false;
     this.activeHelpers.add(key);
     try {
       for (const dependency of this.modules.importsOf(local)) this.module(dependency);
@@ -259,6 +256,22 @@ class Registration {
       this.activeHelpers.delete(key);
     }
     return true;
+  }
+
+  // Whether a helper body calls a method on a known router, directly or through other local helpers it calls.
+  private registers(scope: Scope, body: PyNode, seen: Set<string>): boolean {
+    return [...executed(body)].some(node => {
+      if (node.type !== 'call') return false;
+      const fn = callee(node);
+      const object = field(fn, 'object');
+      if (object && this.router(ref(scope, object))) return true;
+      const target = this.value(fn && ref(scope, fn));
+      if (target?.node.type !== 'function_definition' || seen.has(identity(target)) || seen.size >= 8) return false;
+      seen.add(identity(target));
+      const local = bindFunction(this.modules, target, ref(scope, node));
+      const inner = field(target.node, 'body');
+      return !!local && !!inner && this.registers(local, inner, seen);
+    });
   }
 
   private router(value: Ref | undefined): Router | undefined {
@@ -426,7 +439,11 @@ class Registration {
   }
 
   private scan(scope: Scope, container: PyNode, conditional: boolean, main = false) {
+    let returned = false;
     for (const entry of statements(container)) {
+      // Statements after one that may return (an early return in a helper or factory) run only on some paths.
+      if (returned) conditional = true;
+      returned ||= !returns(entry).next().done;
       if (entry.type === 'decorated_definition') {
         const handler = definition(entry);
         const unknown: PyNode[] = [];

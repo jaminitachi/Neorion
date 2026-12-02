@@ -6,7 +6,8 @@ import { children, field, fields, goString } from '../treesitter/GoSyntax';
 import { declarationName, type Declaration, type GoFile, type GoPackages } from './GoPackages';
 
 // A guard marks code that may not run: a branch body, or the rest of an invocation after a possible early return.
-type Guard = { id: number; kind: 'branch' | 'return'; call: number };
+// A return guard records the engines its early return may hand back to callers (returned or stored where tracked).
+type Guard = { id: number; kind: 'branch' | 'return'; call: number; leaks?: Set<Origin> };
 // Guards active where an engine was created, and the invocations enclosing it. They cannot separate its routes.
 type Origin = { guards: Set<number>; calls: Set<number> };
 type RawLayer = { layer: BackendLayer; guards: Guard[] };
@@ -28,7 +29,10 @@ type Frame = {
   file: GoFile; locals: Map<string, Value>; declared: Set<string>; calls: Declaration[];
   via: string[]; conditional: boolean; mutations?: Map<Group, GroupState>;
   guards: Guard[]; invocations: number[];
+  // Values a caller can still observe when this invocation returns: receiver, arguments and captured variables.
+  roots: Value[]; captured: string[];
 };
+type Result = { value: Value; leaks?: Set<Origin> };
 type Argument = { value: Value; node: Node; spread?: boolean };
 
 const anyMethods = ['GET', 'POST', 'PUT', 'PATCH', 'HEAD', 'OPTIONS', 'DELETE', 'CONNECT', 'TRACE'];
@@ -114,16 +118,37 @@ export class GroupFlow {
   }
 
   private frame(file: GoFile): Frame {
-    return { file, locals: new Map(), declared: new Set(), calls: [], via: [], conditional: false, guards: [], invocations: [] };
+    return { file, locals: new Map(), declared: new Set(), calls: [], via: [], conditional: false, guards: [], invocations: [],
+      roots: [], captured: [] };
   }
 
   private guard(kind: Guard['kind'], frame: Frame): Guard {
     return { id: ++this.guardCount, kind, call: frame.invocations.at(-1) ?? 0 };
   }
 
+  // An early return in main ends the program. One in the engine's creating call chain separates nothing only when the
+  // engine stays unreachable to the caller on that path: otherwise the caller may serve it without the skipped layers.
   private relevant(guards: Guard[], group: Group) {
-    return guards.filter(guard => !group.origin.guards.has(guard.id) &&
-      !(guard.kind === 'return' && (group.origin.calls.has(guard.call) || this.entryCalls.has(guard.call))));
+    return guards.filter(guard => !group.origin.guards.has(guard.id) && !(guard.kind === 'return' &&
+      (this.entryCalls.has(guard.call) || group.origin.calls.has(guard.call) && !guard.leaks?.has(group.origin))));
+  }
+
+  // Origins of every engine reachable from tracked values.
+  private reachable(values: Value[]) {
+    const origins = new Set<Origin>();
+    const seen = new Set<object>();
+    const stack = [...values];
+    while (stack.length) {
+      const value = stack.pop();
+      if (typeof value !== 'object' || seen.has(value)) continue;
+      seen.add(value);
+      if (isGroup(value)) origins.add(value.origin);
+      else if (value.kind === 'object') stack.push(...value.members.values());
+      else if (value.kind === 'sequence') stack.push(...value.values);
+      else if (value.kind === 'address') stack.push(this.evaluate(value.target, value.frame));
+      else if (value.kind === 'reference') stack.push(value.receiver, ...value.closure?.values() ?? []);
+    }
+    return origins;
   }
 
   private mutable(group: Group, frame: Frame) {
@@ -240,9 +265,18 @@ export class GroupFlow {
         return;
       }
       case 'binary_expression': {
+        const operator = field(node, 'operator')?.text;
         const left = this.evaluate(field(node, 'left')!, frame);
+        if (operator === '&&' || operator === '||') {
+          // Go evaluates the right operand only when the left one does not decide the result.
+          const decided = this.truth(field(node, 'left')!, frame);
+          if (decided === (operator === '||')) return;
+          this.evaluate(field(node, 'right')!, decided === undefined ?
+            { ...frame, conditional: true, guards: [...frame.guards, this.guard('branch', frame)] } : frame);
+          return;
+        }
         const right = this.evaluate(field(node, 'right')!, frame);
-        if (field(node, 'operator')?.text !== '+') return;
+        if (operator !== '+') return;
         if (typeof left === 'string' && typeof right === 'string') return left + right;
         if (typeof left === 'string' && left.endsWith('/')) return left + '<?>';
         if (typeof right === 'string' && right.startsWith('/')) return '<?>' + right;
@@ -370,6 +404,20 @@ export class GroupFlow {
     for (const arg of args) escape(arg.value);
   }
 
+  private carries(values: Value[]) {
+    const seen = new Set<object>();
+    const stack = [...values];
+    while (stack.length) {
+      const value = stack.pop();
+      if (typeof value !== 'object' || seen.has(value)) continue;
+      seen.add(value);
+      if (isGroup(value) || value.kind === 'address' || value.kind === 'reference' && (value.closure || value.receiver)) return true;
+      if (value.kind === 'object') stack.push(...value.members.values());
+      else if (value.kind === 'sequence') stack.push(...value.values);
+    }
+    return false;
+  }
+
   private shouldInvoke(def: Declaration, groups: Group[]) {
     if (groups.length || def.node.type === 'func_literal') return true;
     const parameters = children(field(def.node, 'parameters'));
@@ -392,11 +440,14 @@ export class GroupFlow {
     if (caller.calls.length >= 8 || caller.calls.includes(def)) {
       const reason = caller.calls.includes(def) ? 'recursive Gin registration call' : 'Gin registration call depth exceeded';
       if (groups.length) for (const group of groups) this.issue(caller, args.find(arg => arg.value === group)!.node, reason, group);
-      else if (this.reachesGin(def)) this.issue(this.frame(def.file), def.node, reason);
+      // Closures and values carrying engines or closures reach Gin through captured state the name scan cannot see.
+      else if (closure || def.node.type === 'func_literal' || this.carries([receiver, ...args.map(arg => arg.value)]) ||
+        this.reachesGin(def)) this.issue(this.frame(def.file), def.node, reason);
       return;
     }
     const frame: Frame = { ...caller, file: def.file, locals: new Map(closure), declared: new Set(), calls: [...caller.calls, def],
-      invocations: [...caller.invocations, ++this.invocationCount] };
+      invocations: [...caller.invocations, ++this.invocationCount], roots: [receiver, ...args.map(arg => arg.value)],
+      captured: [...closure?.keys() ?? []] };
     this.visited.add(def);
     const recv = children(field(def.node, 'receiver'))[0];
     if (recv) for (const name of fields(recv, 'name')) {
@@ -430,7 +481,7 @@ export class GroupFlow {
     return result;
   }
 
-  private statements(node: Node, frame: Frame): { value: Value } | undefined {
+  private statements(node: Node, frame: Frame): Result | undefined {
     if (++this.steps > 100_000) {
       if (!this.exhausted) this.issue(frame, node, 'Gin registration analysis budget exceeded');
       this.exhausted = true;
@@ -468,8 +519,13 @@ export class GroupFlow {
         for (const expression of children(node)) this.evaluate(expression, frame);
         return;
       case 'return_statement': {
-        const value = children(children(node)[0])[0];
-        return { value: value && this.assignmentValue(value, frame) };
+        const values = children(children(node)[0]).map(value => this.assignmentValue(value, frame));
+        const call = frame.invocations.at(-1);
+        // Only a return inside a branch of this invocation is early. Record what its caller could receive.
+        if (!frame.guards.some(guard => guard.kind === 'branch' && guard.call === call)) return { value: values[0] };
+        const named = values.length ? [] : [...frame.locals.values()];
+        const captured = frame.captured.map(name => frame.locals.get(name));
+        return { value: values[0], leaks: this.reachable([...values, ...named, ...frame.roots, ...captured, ...this.global.values()]) };
       }
       case 'if_statement':
       case 'for_statement':
@@ -507,8 +563,10 @@ export class GroupFlow {
         return value === undefined ? undefined : !value;
       }
       case 'identifier': {
-        if (frame.locals.has(node.text)) return;
-        const binding = this.packages.globals.get(`${frame.file.pkg}#${node.text}`);
+        const key = `${frame.file.pkg}#${node.text}`;
+        // Constants declared under build constraints may differ per build.
+        if (frame.locals.has(node.text) || this.packages.variant.has(key)) return;
+        const binding = this.packages.globals.get(key);
         const value = binding?.node.type === 'const_spec' ? binding.value?.type : undefined;
         return value === 'true' ? true : value === 'false' ? false : undefined;
       }
@@ -534,7 +592,7 @@ export class GroupFlow {
     }
   }
 
-  private conditional(node: Node, frame: Frame): { value: Value } | undefined {
+  private conditional(node: Node, frame: Frame): Result | undefined {
     const outer: Frame = { ...frame, locals: new Map(frame.locals), declared: new Set() };
     const initializer = field(node, 'initializer');
     if (initializer) this.statements(initializer, outer);
@@ -554,13 +612,18 @@ export class GroupFlow {
     }
     const alternatives = new Map<Group, GroupState[]>();
     let mayReturn = false;
+    const leaks = new Set<Origin>();
     for (const child of children(node)) {
       if (initializer?.equals(child) || condition?.equals(child)) continue;
       const branch: Frame = {
         ...outer, locals: new Map(outer.locals), declared: new Set(), conditional: true, mutations: new Map(),
         guards: [...outer.guards, this.guard('branch', outer)]
       };
-      if (this.statements(child, branch)) mayReturn = true;
+      const result = this.statements(child, branch);
+      // A nested conditional that may return leaves its return guard on the branch.
+      const nested = branch.guards.filter(guard => guard.kind === 'return' && !outer.guards.includes(guard));
+      if (result || nested.length) mayReturn = true;
+      for (const origin of [result?.leaks ?? [], ...nested.map(guard => guard.leaks ?? [])].flatMap(set => [...set])) leaks.add(origin);
       for (const [group, previous] of branch.mutations!) {
         const changes = alternatives.get(group) ?? [];
         changes.push({ layers: group.layers.slice(previous.layers.length), issues: group.issues.slice(previous.issues.length) });
@@ -575,7 +638,7 @@ export class GroupFlow {
       }
     }
     frame.conditional ||= mayReturn;
-    if (mayReturn) frame.guards = [...frame.guards, this.guard('return', frame)];
+    if (mayReturn) frame.guards = [...frame.guards, { ...this.guard('return', frame), leaks }];
     for (const [group, changes] of alternatives) {
       this.mutable(group, frame);
       for (const change of changes) {

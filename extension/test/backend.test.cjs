@@ -567,3 +567,68 @@ test('Gin marks only branch registrations conditional and skips unreachable dept
     'func l8(s string) string { gin.New().GET("/deep", Endpoint); return strings.ToUpper(s) }'));
   assert.match(query('GET /health'), /# partial: Gin registration call depth exceeded \(main.go:71\)/);
 });
+
+test('FastAPI treats code after a helper early return as conditional and follows helper chains', t => {
+  const { cwd, query } = wasmProject(t, 'fastapi-review/helpers-global');
+  const write = source => fs.writeFileSync(path.join(cwd, 'main.py'), source);
+  const header = 'import os\nfrom fastapi import FastAPI, APIRouter\nfrom starlette.middleware.base import BaseHTTPMiddleware\n\n' +
+    'class Added(BaseHTTPMiddleware):\n    pass\n\napp = FastAPI()\nr = APIRouter()\n\n@r.get("/x")\ndef x():\n    return {}\n\n' +
+    '@app.get("/y")\ndef y():\n    return {}\n\n';
+  write(header + 'def setup(app_):\n    if not os.getenv("X"):\n        return\n    app_.add_middleware(Added)\n\nsetup(app)\n');
+  const middleware = query('GET /y');
+  assert.match(middleware, /^1 main.py:\d+ middleware Added .*\[cond\]$/m);
+  assert.doesNotMatch(middleware, /^# complete:/m);
+  write(header + 'def routes():\n    if os.getenv("X"):\n        return\n    app.include_router(r)\n\nroutes()\n');
+  const include = query('GET /x');
+  assert.match(include, /^handler main.py:\d+ x \[cond\]$/m);
+  assert.doesNotMatch(include, /^# complete:/m);
+  write(header + 'def inner():\n    app.add_middleware(Added)\n\ndef outer():\n    inner()\n\nouter()\n');
+  const chain = query('GET /y');
+  assert.match(chain, /^1 main.py:\d+ middleware Added \[app; add_middleware; def main.py:5\]$/m);
+  assert.match(chain, /^# complete:/m);
+});
+
+test('Gin keeps early returns, short-circuit operands, captured engines and build-tagged constants partial', t => {
+  const { cwd, query } = wasmProject(t, 'gin-cond');
+  const write = (body, files = {}) => {
+    for (const file of fs.readdirSync(cwd).filter(file => file.endsWith('.go'))) fs.rmSync(path.join(cwd, file));
+    fs.writeFileSync(path.join(cwd, 'main.go'), 'package main\nimport ("os"; "github.com/gin-gonic/gin")\nvar _ = os.Getenv\n' +
+      'func Auth(c *gin.Context) { c.Next() }\nfunc Other(c *gin.Context) { c.Next() }\nfunc Endpoint(c *gin.Context) {}\n' + body);
+    for (const [file, source] of Object.entries(files)) fs.writeFileSync(path.join(cwd, file), source);
+    return query('GET /x');
+  };
+  const conditional = (output, layer) => {
+    assert.match(output, new RegExp(`^1 main.go:\\d+ engine-middleware ${layer} .*\\[cond\\]$`, 'm'), output);
+    assert.doesNotMatch(output, /^# complete:/m, output);
+  };
+  // An early return that hands the engine back, by result or through the receiver, skips later layers for served routes.
+  conditional(write('func build() *gin.Engine { r := gin.New(); if os.Getenv("X") == "" { return r }; r.Use(Auth); return r }\n' +
+    'func main() { r := build(); r.GET("/x", Endpoint); r.Run() }\n'), 'Auth');
+  conditional(write('type S struct { r *gin.Engine }\n' +
+    'func (s *S) setup() error { s.r = gin.New(); if os.Getenv("X") == "" { return nil }; s.r.Use(Auth); return nil }\n' +
+    'func main() { s := &S{}; s.setup(); s.r.GET("/x", Endpoint); s.r.Run() }\n'), 'Auth');
+  // A return nested in conditionals is still an early return.
+  conditional(write('func reg(g *gin.Engine) { if os.Getenv("A") != "" { if os.Getenv("B") != "" { return } }; g.Use(Auth) }\n' +
+    'func main() { g := gin.New(); reg(g); g.GET("/x", Endpoint); g.Run() }\n'), 'Auth');
+  // The right operand of && and || runs only when the left one does not decide the result.
+  const short = write('func register(g *gin.Engine, h gin.HandlerFunc) bool { g.Use(h); return true }\n' +
+    'func main() { g := gin.New(); if false && register(g, Auth) {}; if os.Getenv("A") != "" || register(g, Other) {}\n' +
+    'g.GET("/x", Endpoint); g.Run() }\n');
+  conditional(short, 'Other');
+  assert.doesNotMatch(short, /Auth/);
+  // A closure capturing the engine reaches Gin even when no argument is a router.
+  const depth = write('func f1(cb func()) { f2(cb) }\nfunc f2(cb func()) { f3(cb) }\nfunc f3(cb func()) { f4(cb) }\n' +
+    'func f4(cb func()) { f5(cb) }\nfunc f5(cb func()) { f6(cb) }\nfunc f6(cb func()) { f7(cb) }\nfunc f7(cb func()) { f8(cb) }\n' +
+    'func f8(cb func()) { cb() }\nfunc main() { g := gin.New(); f1(func() { g.Use(Auth) }); g.GET("/x", Endpoint) }\n');
+  assert.match(depth, /# partial: Gin registration call depth exceeded/);
+  // A constant that differs between build-tagged files is not decided.
+  conditional(write('func main() { r := gin.New(); if debug { r.Use(Auth) }; r.GET("/x", Endpoint); r.Run() }\n', {
+    'dev.go': '//go:build !prod\n\npackage main\n\nconst debug = false\n',
+    'prod.go': '//go:build prod\n\npackage main\n\nconst debug = true\n'
+  }), 'Auth');
+  // An early return that returns nil and stores the engine nowhere a caller can see stays ambient.
+  const ambient = write('func build() (*gin.Engine, error) { r := gin.New(); if os.Getenv("X") == "" { return nil, nil }; ' +
+    'r.Use(Auth); return r, nil }\nfunc main() { r, _ := build(); r.GET("/x", Endpoint); r.Run() }\n');
+  assert.match(ambient, /^1 main.go:\d+ engine-middleware Auth \[app; r.Use; def main.go:4\]$/m, ambient);
+  assert.match(ambient, /^# complete:/m, ambient);
+});
