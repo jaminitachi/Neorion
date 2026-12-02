@@ -1,0 +1,1 @@
+{"name":"deep-mod","version":"1.0.0","peerDependencies":{"@nestjs/common":"*"},"dependencies":{"plain-lib":"1.0.0"}}

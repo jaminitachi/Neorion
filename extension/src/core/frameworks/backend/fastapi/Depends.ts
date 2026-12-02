@@ -233,6 +233,12 @@ export class Depends {
         const target = this.module.resolve(ref(resolved.scope, functionNode));
         name = functionNode.text;
         call = callText(resolved.node);
+        // FastAPI dedups dependencies by callable identity. A decorated factory (lru_cache, cache, or
+        // any wrapper) may return the same callable for separate calls, so identity is unknown.
+        if (target && 'node' in target && target.node.parent?.type === 'decorated_definition') {
+          this.issue('decorated dependency factory identity unresolved', at);
+          possible = true;
+        }
         if (target && 'node' in target && target.node.type === 'function_definition') {
           const local = bindFunction(this.module, target, resolved);
           const value = local && this.module.resolve(returned(target, local, this.module));

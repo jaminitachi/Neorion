@@ -1,0 +1,6 @@
+# wrappers GET /items/read : 0 layers, 1 files (index <timestamp>, fresh)
+# route: main.ts:36 GET /items/read
+# framework: nestjs 7.6.18 (lockfile)
+# not shown: Nest default body parsers
+handler main.ts:41 Items.read
+# complete: indexed backend chains

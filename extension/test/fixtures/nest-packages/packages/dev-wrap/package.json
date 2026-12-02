@@ -1,0 +1,1 @@
+{"name":"dev-wrap","version":"1.0.0","peerDependencies":{"@nestjs/common":"*"},"dependencies":{"dev-dep":"1.0.0"}}
