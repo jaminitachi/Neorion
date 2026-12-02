@@ -67,6 +67,13 @@ export class PyModules {
               { module: field(entry, 'alias') ? name : name.split('.')[0], load: name });
           }
         } else {
+          // A loop target is rebound by every iteration: its value after the loop is not a single expression.
+          if (node.type === 'for_statement') {
+            const left = field(node, 'left');
+            for (const target of left?.type === 'identifier' ? [left] : children(left)) {
+              if (target.type === 'identifier') bind(target.text, null);
+            }
+          }
           for (const group of children(node)) {
             if (group.type === 'block') collect(group, true);
             else for (const block of children(group).filter(child => child.type === 'block')) collect(block, true);
