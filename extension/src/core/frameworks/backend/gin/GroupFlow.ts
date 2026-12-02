@@ -5,9 +5,14 @@ import { ginModule } from '../../BackendProbe';
 import { children, field, fields, goString } from '../treesitter/GoSyntax';
 import { declarationName, type Declaration, type GoFile, type GoPackages } from './GoPackages';
 
+// A guard marks code that may not run: a branch body, or the rest of an invocation after a possible early return.
+type Guard = { id: number; kind: 'branch' | 'return'; call: number };
+// Guards active where an engine was created, and the invocations enclosing it. They cannot separate its routes.
+type Origin = { guards: Set<number>; calls: Set<number> };
+type RawLayer = { layer: BackendLayer; guards: Guard[] };
 type Group = {
   kind: 'group'; path: string; engine: boolean; layers: number[]; issues: BackendIssue[]; routes: BackendEndpoint[];
-  byValue?: boolean;
+  origin: Origin; byValue?: boolean;
 };
 type ObjectValue = { kind: 'object'; type: string; members: Map<string, Value>; pointer?: boolean };
 type Reference = {
@@ -22,6 +27,7 @@ type GroupState = Pick<Group, 'layers' | 'issues'>;
 type Frame = {
   file: GoFile; locals: Map<string, Value>; declared: Set<string>; calls: Declaration[];
   via: string[]; conditional: boolean; mutations?: Map<Group, GroupState>;
+  guards: Guard[]; invocations: number[];
 };
 type Argument = { value: Value; node: Node; spread?: boolean };
 
@@ -31,6 +37,8 @@ const inert = new Set(['Run', 'RunTLS', 'RunUnix', 'RunFd', 'RunListener', 'RunQ
   'BasePath', 'SetTrustedProxies', 'SetHTMLTemplate', 'LoadHTMLGlob', 'LoadHTMLFiles', 'SetFuncMap',
   'NoRoute', 'NoMethod', 'Static', 'StaticFS', 'StaticFile', 'StaticFileFS']);
 const ginType = new Set(['Engine', 'RouterGroup', 'IRouter', 'IRoutes'].map(name => `${ginModule}#${name}`));
+// Package members that create or name a router. Handler-only members such as Context cannot register routes.
+const ginRouterMembers = new Set(['Engine', 'RouterGroup', 'IRouter', 'IRoutes', 'New', 'Default', 'CreateTestContext', 'CreateTestContextOnly']);
 const site = (frame: Frame, node: Node): Site => ({ file: frame.file.path, line: node.startPosition.row + 1 });
 const isGroup = (value: Value): value is Group => typeof value === 'object' && value.kind === 'group';
 const goOperator = (node: Node) => field(node, 'operator')?.text ?? node.text[0];
@@ -54,6 +62,13 @@ export class GroupFlow {
   private readonly unmatched: BackendIssue[] = [];
   private steps = 0;
   private exhausted = false;
+  private readonly raw: RawLayer[] = [];
+  private guardCount = 0;
+  private invocationCount = 0;
+  private readonly ginReach = new Map<string, boolean>();
+  private methodsByName?: Map<string, Declaration[]>;
+  // Returning early from main ends the program, so it never separates a served route from its layers.
+  private readonly entryCalls = new Set<number>();
 
   constructor(private readonly packages: GoPackages, private readonly index: BackendIndex) {}
 
@@ -79,6 +94,7 @@ export class GroupFlow {
       def.file.packageName === 'main' && key === `${def.file.pkg}#main`);
     for (const [, entry] of entries) {
       initialize(entry.file.pkg);
+      this.entryCalls.add(this.invocationCount + 1);
       this.invoke(entry, [], undefined, this.frame(entry.file));
     }
     if (!entries.length) {
@@ -98,7 +114,16 @@ export class GroupFlow {
   }
 
   private frame(file: GoFile): Frame {
-    return { file, locals: new Map(), declared: new Set(), calls: [], via: [], conditional: false };
+    return { file, locals: new Map(), declared: new Set(), calls: [], via: [], conditional: false, guards: [], invocations: [] };
+  }
+
+  private guard(kind: Guard['kind'], frame: Frame): Guard {
+    return { id: ++this.guardCount, kind, call: frame.invocations.at(-1) ?? 0 };
+  }
+
+  private relevant(guards: Guard[], group: Group) {
+    return guards.filter(guard => !group.origin.guards.has(guard.id) &&
+      !(guard.kind === 'return' && (group.origin.calls.has(guard.call) || this.entryCalls.has(guard.call))));
   }
 
   private mutable(group: Group, frame: Frame) {
@@ -282,7 +307,8 @@ export class GroupFlow {
       if (isGroup(receiver)) return this.groupCall(receiver, method, args, node, frame);
       if (typeof receiver === 'object' && receiver.kind === 'package' && receiver.path === ginModule) {
         if (method === 'New' || method === 'Default') {
-          const group: Group = { kind: 'group', path: '/', engine: true, layers: [], issues: [], routes: [] };
+          const group: Group = { kind: 'group', path: '/', engine: true, layers: [], issues: [], routes: [],
+            origin: { guards: new Set(frame.guards.map(guard => guard.id)), calls: new Set(frame.invocations) } };
           this.registries.push(group.routes);
           if (method === 'Default') {
             group.layers = ['Logger', 'Recovery'].map(name => this.layer(
@@ -290,7 +316,6 @@ export class GroupFlow {
             )!);
           }
           if (args.length) this.issue(frame, node, 'Gin engine options unresolved', group);
-          if (frame.conditional) this.issue(frame, node, 'conditional registration', group);
           return group;
         }
         target = { kind: 'reference', name: `gin.${method}` };
@@ -367,10 +392,11 @@ export class GroupFlow {
     if (caller.calls.length >= 8 || caller.calls.includes(def)) {
       const reason = caller.calls.includes(def) ? 'recursive Gin registration call' : 'Gin registration call depth exceeded';
       if (groups.length) for (const group of groups) this.issue(caller, args.find(arg => arg.value === group)!.node, reason, group);
-      else this.issue(this.frame(def.file), def.node, reason);
+      else if (this.reachesGin(def)) this.issue(this.frame(def.file), def.node, reason);
       return;
     }
-    const frame: Frame = { ...caller, file: def.file, locals: new Map(closure), declared: new Set(), calls: [...caller.calls, def] };
+    const frame: Frame = { ...caller, file: def.file, locals: new Map(closure), declared: new Set(), calls: [...caller.calls, def],
+      invocations: [...caller.invocations, ++this.invocationCount] };
     this.visited.add(def);
     const recv = children(field(def.node, 'receiver'))[0];
     if (recv) for (const name of fields(recv, 'name')) {
@@ -416,6 +442,7 @@ export class GroupFlow {
         const body = children(node)[0];
         const result = body && this.statements(body, inner);
         frame.conditional ||= inner.conditional;
+        frame.guards = inner.guards;
         for (const key of frame.locals.keys()) {
           if (!inner.declared.has(key)) frame.locals.set(key, inner.locals.get(key));
         }
@@ -448,13 +475,13 @@ export class GroupFlow {
       case 'for_statement':
       case 'expression_switch_statement':
       case 'type_switch_statement':
-      case 'select_statement': {
-        this.conditional(node, frame);
-        return;
-      }
+      case 'select_statement':
+        return this.conditional(node, frame);
       case 'go_statement':
       case 'defer_statement':
-        for (const child of children(node)) this.evaluate(child, { ...frame, conditional: true });
+        for (const child of children(node)) {
+          this.evaluate(child, { ...frame, conditional: true, guards: [...frame.guards, this.guard('branch', frame)] });
+        }
         return;
       case 'call_expression': this.evaluate(node, frame); return;
       default:
@@ -465,18 +492,73 @@ export class GroupFlow {
     }
   }
 
-  private conditional(node: Node, frame: Frame) {
+  // Only literal booleans, constants and comparisons of resolved strings are decided. Everything else stays a branch.
+  private truth(node: Node, frame: Frame): boolean | undefined {
+    switch (node.type) {
+      case 'true': return true;
+      case 'false': return false;
+      case 'parenthesized_expression': {
+        const inner = children(node)[0];
+        return inner && this.truth(inner, frame);
+      }
+      case 'unary_expression': {
+        const operand = field(node, 'operand');
+        const value = goOperator(node) === '!' && operand ? this.truth(operand, frame) : undefined;
+        return value === undefined ? undefined : !value;
+      }
+      case 'identifier': {
+        if (frame.locals.has(node.text)) return;
+        const binding = this.packages.globals.get(`${frame.file.pkg}#${node.text}`);
+        const value = binding?.node.type === 'const_spec' ? binding.value?.type : undefined;
+        return value === 'true' ? true : value === 'false' ? false : undefined;
+      }
+      case 'binary_expression': {
+        const operator = field(node, 'operator')?.text;
+        const left = field(node, 'left');
+        const right = field(node, 'right');
+        if (!left || !right) return;
+        if (operator === '&&' || operator === '||') {
+          const a = this.truth(left, frame);
+          const b = this.truth(right, frame);
+          if (operator === '&&') return a === false || b === false ? false : a && b ? true : undefined;
+          return a === true || b === true ? true : a === false && b === false ? false : undefined;
+        }
+        if (operator !== '==' && operator !== '!=') return;
+        const plain = (side: Node) => ['interpreted_string_literal', 'raw_string_literal', 'identifier', 'selector_expression'].includes(side.type);
+        if (!plain(left) || !plain(right)) return;
+        const a = this.evaluate(left, frame);
+        const b = this.evaluate(right, frame);
+        if (typeof a !== 'string' || typeof b !== 'string' || a.includes('<?>') || b.includes('<?>')) return;
+        return operator === '==' ? a === b : a !== b;
+      }
+    }
+  }
+
+  private conditional(node: Node, frame: Frame): { value: Value } | undefined {
     const outer: Frame = { ...frame, locals: new Map(frame.locals), declared: new Set() };
     const initializer = field(node, 'initializer');
     if (initializer) this.statements(initializer, outer);
     const condition = field(node, 'condition') ?? field(node, 'value');
     if (condition) this.evaluate(condition, outer);
+    const decided = node.type === 'if_statement' && condition ? this.truth(condition, outer) : undefined;
+    if (decided !== undefined) {
+      // A decided condition runs one branch unconditionally and never the other.
+      const taken = field(node, decided ? 'consequence' : 'alternative');
+      const result = taken && this.statements(taken, outer);
+      for (const key of frame.locals.keys()) {
+        if (!outer.declared.has(key)) frame.locals.set(key, outer.locals.get(key));
+      }
+      frame.conditional ||= outer.conditional;
+      frame.guards = outer.guards;
+      return result;
+    }
     const alternatives = new Map<Group, GroupState[]>();
     let mayReturn = false;
     for (const child of children(node)) {
       if (initializer?.equals(child) || condition?.equals(child)) continue;
       const branch: Frame = {
-        ...outer, locals: new Map(outer.locals), declared: new Set(), conditional: true, mutations: new Map()
+        ...outer, locals: new Map(outer.locals), declared: new Set(), conditional: true, mutations: new Map(),
+        guards: [...outer.guards, this.guard('branch', outer)]
       };
       if (this.statements(child, branch)) mayReturn = true;
       for (const [group, previous] of branch.mutations!) {
@@ -493,6 +575,7 @@ export class GroupFlow {
       }
     }
     frame.conditional ||= mayReturn;
+    if (mayReturn) frame.guards = [...frame.guards, this.guard('return', frame)];
     for (const [group, changes] of alternatives) {
       this.mutable(group, frame);
       for (const change of changes) {
@@ -562,8 +645,8 @@ export class GroupFlow {
   private layer(value: Value, node: Node, frame: Frame, kind: BackendLayer['kind'], scope: BackendLayer['scope'], via: string) {
     if (typeof value !== 'object' || value.kind !== 'reference') return;
     const def: [string, number] | undefined = value.def && [value.def.file.path, value.def.node.startPosition.row + 1];
-    return this.intern({ ...site(frame, node), kind, scope, name: value.name, call: value.call, def,
-      via: [via], flags: frame.conditional ? ['cond'] : undefined });
+    return this.raw.push({ layer: { ...site(frame, node), kind, scope, name: value.name, call: value.call, def, via: [via] },
+      guards: frame.guards }) - 1;
   }
 
   private intern(layer: BackendLayer) {
@@ -589,7 +672,6 @@ export class GroupFlow {
     if (method === 'Use') {
       this.mutable(group, frame);
       this.addLayers(group, this.expanded(args, frame, group), node, frame, group.engine ? 'app' : 'group', callee);
-      if (frame.conditional) this.issue(frame, node, 'conditional registration', group);
       return group;
     }
     if (inert.has(method)) return method.startsWith('Static') ? group : undefined;
@@ -604,14 +686,13 @@ export class GroupFlow {
     if (typeof relative !== 'string' || relative.includes('<?>')) {
       this.issue(frame, node, method === 'Group' ? 'prefix unresolved' : 'route path unresolved', current);
     }
-    if (frame.conditional) this.issue(frame, node, 'conditional registration', current);
     if (method === 'Group') {
       const binding = site(frame, node);
       current.engine = false;
       current.layers = current.layers.map(id => {
-        const layer = this.index.layers[id];
+        const { layer, guards } = this.raw[id];
         if (layer.kind !== 'group-middleware') return id;
-        return this.intern({ ...layer, via: [...layer.via ?? [], `copied into ${current.path} at ${binding.file}:${binding.line}`] });
+        return this.raw.push({ guards, layer: { ...layer, via: [...layer.via ?? [], `copied into ${current.path} at ${binding.file}:${binding.line}`] } }) - 1;
       });
       this.addLayers(current, this.expanded(args.slice(1), frame, current), node, frame, 'group', callee);
       return current;
@@ -623,6 +704,15 @@ export class GroupFlow {
     const handler = handlers.pop();
     this.addLayers(current, handlers, node, frame, 'route', callee);
     const binding = site(frame, node);
+    // A layer is conditional for this route only when a guard can skip it while the route is still registered.
+    const routeGuards = new Set(this.relevant(frame.guards, current).map(guard => guard.id));
+    const conditions: BackendIssue[] = routeGuards.size ? [{ ...binding, reason: 'conditional registration' }] : [];
+    const chain = current.layers.map(id => {
+      const { layer, guards } = this.raw[id];
+      if (!this.relevant(guards, current).some(guard => !routeGuards.has(guard.id))) return this.intern(layer);
+      conditions.push({ file: layer.file, line: layer.line, reason: 'conditional registration' });
+      return this.intern({ ...layer, flags: ['cond'] });
+    });
     const value = handler?.value;
     const def = typeof value === 'object' && value.kind === 'reference' ? value.def : undefined;
     const name = callName(value);
@@ -633,17 +723,87 @@ export class GroupFlow {
       const path = current.path;
       const endpoint: BackendEndpoint = {
         id, method: typeof candidate === 'string' && /^[A-Z]+$/.test(candidate) ? candidate : '*',
-        path, rawPath: path, site: binding, chain: current.layers,
+        path, rawPath: path, site: binding, chain,
         handler: { name: name ? name + (typeof value === 'object' && value.kind === 'reference' ? value.call ?? '' : '') : '<?>',
           file: def?.file.path ?? binding.file, line: def ? def.node.startPosition.row + 1 : binding.line },
         notes: frame.via.length ? [`# registered via: ${frame.via.join(' > ')}`] : undefined,
-        flags: frame.conditional ? ['cond'] : undefined
+        flags: routeGuards.size ? ['cond'] : undefined
       };
       this.index.endpoints.push(endpoint);
       group.routes.push(endpoint);
-      for (const issue of current.issues) this.index.issues.push({ ...issue, endpoints: [id] });
+      for (const issue of [...current.issues, ...conditions]) this.index.issues.push({ ...issue, endpoints: [id] });
     }
     return group;
+  }
+
+  // Over-approximates whether a call can reach Gin registration: it, or anything it may call or read by name, names a
+  // router type, creates an engine, or takes a type that holds one. Unknown or very large reach counts as reachable.
+  private reachesGin(start: Declaration): boolean {
+    const key = (declaration: Declaration) => `${declaration.file.path}:${declaration.node.startIndex}`;
+    const known = this.ginReach.get(key(start));
+    if (known !== undefined) return known;
+    if (!this.methodsByName) {
+      this.methodsByName = new Map();
+      for (const [name, declaration] of this.packages.functions) {
+        const member = name.slice(name.indexOf('#') + 1);
+        if (!member.includes('.')) continue;
+        const method = member.slice(member.lastIndexOf('.') + 1);
+        this.methodsByName.set(method, [...this.methodsByName.get(method) ?? [], declaration]);
+      }
+    }
+    const seen = new Map<string, Declaration>([[key(start), start]]);
+    const queue = [start];
+    const visit = (declaration: Declaration | undefined) => {
+      if (declaration && !seen.has(key(declaration))) {
+        seen.set(key(declaration), declaration);
+        queue.push(declaration);
+      }
+    };
+    const types = new Set<string>();
+    const typeReaches = (type: string): boolean => {
+      type = this.packages.resolveType(type);
+      if (ginType.has(type)) return true;
+      if (types.has(type)) return false;
+      types.add(type);
+      return (this.packages.typeRefs.get(type) ?? []).some(typeReaches);
+    };
+    let reaches = false;
+    for (let index = 0; index < queue.length && !reaches; index++) {
+      if (index >= 2000) {
+        reaches = true;
+        break;
+      }
+      const { file, node } = queue[index];
+      const ginImport = (name: string) => file.imports.get(name)?.startsWith(ginModule) ?? false;
+      if (ginImport('.')) reaches = true;
+      const stack = [node];
+      while (stack.length && !reaches) {
+        const current = stack.pop()!;
+        stack.push(...children(current));
+        if (current.type === 'type_identifier' || current.type === 'qualified_type') {
+          const name = current.type === 'qualified_type' ? field(current, 'name')?.text : current.text;
+          const pkg = current.type === 'qualified_type' ? field(current, 'package')?.text : undefined;
+          reaches = pkg && ginImport(pkg) ? ginRouterMembers.has(name ?? '') : typeReaches(this.packages.typeKey(file, current));
+        } else if (current.type === 'selector_expression') {
+          const operand = field(current, 'operand');
+          const name = field(current, 'field')?.text ?? '';
+          const imported = operand?.type === 'identifier' ? file.imports.get(operand.text) : undefined;
+          if (imported?.startsWith(ginModule)) reaches = ginRouterMembers.has(name);
+          else if (imported) {
+            visit(this.packages.functions.get(`${imported}#${name}`));
+            visit(this.packages.globals.get(`${imported}#${name}`));
+          } else for (const method of this.methodsByName.get(name) ?? []) visit(method);
+        } else if (current.type === 'identifier') {
+          visit(this.packages.functions.get(`${file.pkg}#${current.text}`));
+          visit(this.packages.globals.get(`${file.pkg}#${current.text}`));
+          const dot = file.imports.get('.');
+          if (dot) visit(this.packages.functions.get(`${dot}#${current.text}`) ?? this.packages.globals.get(`${dot}#${current.text}`));
+        }
+      }
+    }
+    if (reaches) this.ginReach.set(key(start), true);
+    else for (const id of seen.keys()) this.ginReach.set(id, false);
+    return reaches;
   }
 
   private checkPaths(routes: BackendEndpoint[]) {

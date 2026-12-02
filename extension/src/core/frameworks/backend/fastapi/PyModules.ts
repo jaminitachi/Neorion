@@ -97,7 +97,8 @@ export class PyModules {
     for (const path of this.location(scope, module)) {
       const local = this.moduleAt(path);
       if (local && !member) return { module: local };
-      if (member && local && (local.locals.has(member) || local.imports.has(member))) return this.lookup(local, member, seen);
+      // `from . import name` inside a package __init__ imports the submodule; the package attribute is not bound yet.
+      if (member && local && local.module !== scope.module && (local.locals.has(member) || local.imports.has(member))) return this.lookup(local, member, seen);
       const submodule = member && this.moduleAt(posix.join(path, member));
       if (submodule) return { module: submodule };
     }

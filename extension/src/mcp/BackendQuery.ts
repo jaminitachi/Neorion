@@ -41,7 +41,9 @@ export function backendWrappers(index: BackendIndex, target: string, expired: ()
     endpoints.some(endpoint => endpoint.path.includes('<?>')) ||
     gin && compareGinPaths(matches[0].path, matches[1].path) === 0);
   const endpoint = (ambiguous ? undefined : (method && !/[:{}\[\]]/.test(path) ? endpoints : matches)[0]);
-  const issues = index.issues.filter(issue => !issue.endpoints || endpoint && issue.endpoints.includes(endpoint.id));
+  // An issue with an empty endpoint list explains why a target may be missing; it is shown only when nothing matched.
+  const issues = index.issues.filter(issue => !issue.endpoints ||
+    (endpoint ? issue.endpoints.includes(endpoint.id) : !issue.endpoints.length));
   const issueRows = [...new Map(issues.map(issue => [
     `${issue.reason} (${issue.file}:${issue.line})`, issue.file
   ])).entries()];

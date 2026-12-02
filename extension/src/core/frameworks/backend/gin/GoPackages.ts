@@ -15,6 +15,8 @@ export class GoPackages {
   readonly initializers: Declaration[] = [];
   readonly globals = new Map<string, Binding>();
   readonly types = new Map<string, GoType>();
+  // Named types mentioned by each declared type, including slice, map, function and interface members.
+  readonly typeRefs = new Map<string, string[]>();
   private readonly byPackage = new Map<string, GoFile[]>();
   private readonly aliases = new Map<string, string>();
   private readonly pointerAliases = new Set<string>();
@@ -117,6 +119,16 @@ export class GoPackages {
       for (const spec of children(node)) {
         const type = field(spec, 'type');
         const key = `${file.pkg}#${field(spec, 'name')?.text}`;
+        if (type) {
+          const refs: string[] = [];
+          const stack = [type];
+          while (stack.length) {
+            const current = stack.pop()!;
+            if (current.type === 'type_identifier' || current.type === 'qualified_type') refs.push(this.typeKey(file, current));
+            else stack.push(...children(current));
+          }
+          this.typeRefs.set(key, refs);
+        }
         if (spec.type === 'type_alias') {
           this.aliases.set(key, this.typeKey(file, type));
           if (type?.type === 'pointer_type') this.pointerAliases.add(key);

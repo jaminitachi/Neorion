@@ -528,3 +528,42 @@ def extra():
   assert.match(output, /registration order across modules unresolved \((main|extra)\.py:\d+\)/);
   assert.doesNotMatch(output, /^# complete:/m);
 });
+
+test('FastAPI runs registration helpers and middleware list factories', t => {
+  const factory = wasmProject(t, 'fastapi-review/helpers-factory');
+  const user = factory.query('GET /api/v1/user');
+  golden('fastapi-review-helpers-factory', user);
+  assert.doesNotMatch(user, /router passed to an unresolved call|middleware list unresolved/);
+  factory.edit('main.py', content => content.replace('init_routers(app_=app_)', 'init_routers(app_, *extra)'));
+  const call = factory.query('GET /api/v1/user').split('\n').map(line => line.trim());
+  assert.ok(call.includes('# partial: router passed to an unresolved call (main.py:57)'), call.join('\n'));
+
+  const global = wasmProject(t, 'fastapi-review/helpers-global');
+  golden('fastapi-review-helpers-global', global.query('GET /api/users/self'));
+  assert.match(global.query('POST /api/auth/token'), /^handler main.py:\d+ get_token$/m);
+  global.edit('main.py', content => content.replace('api_routers()\n', 'import registry\nregistry.extend(users)\napi_routers()\n'));
+  const missing = global.query('GET /api/users/other');
+  assert.match(missing, /: 0 results/);
+  assert.match(missing, /# partial: router passed to an unresolved call \(main.py:35\)/);
+});
+
+test('FastAPI imports package submodules named in the package initializer', t => {
+  const { cwd, edit, query } = wasmProject(t, 'fastapi-review/helpers-global');
+  fs.mkdirSync(path.join(cwd, 'pkg'));
+  fs.writeFileSync(path.join(cwd, 'pkg/__init__.py'),
+    'from fastapi import APIRouter\nfrom . import items\n\nrouter = APIRouter(prefix="/pkg")\nrouter.include_router(items.router)\n');
+  fs.writeFileSync(path.join(cwd, 'pkg/items.py'),
+    'from fastapi import APIRouter\n\nrouter = APIRouter()\n\n@router.get("/items")\ndef items():\n    return {}\n');
+  edit('main.py', content => content.replace('api_routers()\n', 'import pkg\napp.include_router(pkg.router)\napi_routers()\n'));
+  const output = query('GET /pkg/items');
+  assert.match(output, /^handler pkg\/items.py:\d+ items$/m);
+  assert.doesNotMatch(output, /included router unresolved/);
+});
+
+test('Gin marks only branch registrations conditional and skips unreachable depth reports', t => {
+  const { query, edit } = wasmProject(t, 'gin-cond');
+  for (const route of ['health', 'extra', 'after']) golden(`gin-cond-${route}`, query(`GET /${route}`));
+  edit('main.go', source => source.replace('func l8(s string) string { return strings.ToUpper(s) }',
+    'func l8(s string) string { gin.New().GET("/deep", Endpoint); return strings.ToUpper(s) }'));
+  assert.match(query('GET /health'), /# partial: Gin registration call depth exceeded \(main.go:71\)/);
+});

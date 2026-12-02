@@ -53,6 +53,16 @@ function version(root: string): BackendIndex['version'] {
     { basis: 'unknown', verified: false };
 }
 
+// Calls a helper body makes when it runs: nested definitions only contribute their decorators.
+function* executed(node: PyNode): Generator<PyNode> {
+  yield node;
+  for (const child of children(node)) {
+    if (child.type === 'decorated_definition') {
+      for (const decorator of children(child).filter(entry => entry.type === 'decorator')) yield* executed(decorator);
+    } else if (!['function_definition', 'class_definition', 'lambda'].includes(child.type)) yield* executed(child);
+  }
+}
+
 function* returns(node: PyNode): Generator<PyNode> {
   if (node.type === 'return_statement') yield node;
   else if (!['function_definition', 'class_definition', 'decorated_definition'].includes(node.type)) {
@@ -64,6 +74,7 @@ class Registration {
   readonly routers = new Map<string, Router>();
   private readonly visited = new Set<Scope>();
   private readonly activeFactories = new Set<string>();
+  private readonly activeHelpers = new Set<string>();
 
   private readonly bindings = new Map<Scope, Map<string, Router | undefined>>();
   private readonly wrappers = new Map<Router, BackendIssue[]>();
@@ -176,11 +187,12 @@ class Registration {
     const { binding } = router;
     const middleware = keyword(binding.node, 'middleware');
     if (middleware) {
-      const entries = this.value(ref(binding.scope, middleware));
+      const value = this.value(ref(binding.scope, middleware));
+      const entries = value?.node.type === 'call' ? this.returnedList(value) : value;
       if (!entries || !['list', 'tuple', 'none'].includes(entries.node.type)) this.issue(router.issues, 'middleware list unresolved', binding);
       else for (const node of children(entries.node)) {
         const entry = ref(entries.scope, node);
-        if (this.modules.constructorName(entry) !== 'starlette.middleware.Middleware') {
+        if (!/^(?:starlette|fastapi)\.middleware\.Middleware$/.test(this.modules.constructorName(entry) ?? '')) {
           this.issue(router.issues, 'middleware entry unresolved', entry);
           continue;
         }
@@ -208,6 +220,45 @@ class Registration {
     }
     if (keyword(binding.node, 'routes')) this.issue(router.issues, 'constructor routes unresolved', binding);
     if (keyword(binding.node, 'route_class')) this.issue(router.issues, 'custom route class unresolved', binding);
+  }
+
+  // A local function whose only exit returns a list literal, e.g. `def make_middleware(): return [Middleware(...)]`.
+  private returnedList(call: Ref): Ref | undefined {
+    const fn = callee(call.node);
+    const target = this.value(fn && ref(call.scope, fn));
+    if (target?.node.type !== 'function_definition' || this.activeFactories.has(identity(target))) return;
+    const local = bindFunction(this.modules, target, call);
+    const body = field(target.node, 'body');
+    const last = body && statements(body).at(-1);
+    if (!local || !body || last?.type !== 'return_statement' || [...returns(body)].length !== 1) return;
+    const value = children(last)[0];
+    const list = this.value(value && ref(local, value));
+    return list && ['list', 'tuple'].includes(list.node.type) ? list : undefined;
+  }
+
+  // Runs a local helper such as `def init_routers(app_): app_.include_router(r)` or a parameterless helper that
+  // registers on a module-level app. Returns false when the call is not such a helper or cannot be bound.
+  private helper(binding: Ref, targets: Router[], conditional: boolean, main: boolean) {
+    const fn = callee(binding.node);
+    const target = this.value(fn && ref(binding.scope, fn));
+    if (target?.node.type !== 'function_definition') return false;
+    const key = identity(target);
+    if (this.activeHelpers.has(key) || this.activeFactories.has(key) || this.activeHelpers.size >= 8) return false;
+    const local = bindFunction(this.modules, target, binding);
+    const body = field(target.node, 'body');
+    if (!local || !body) return false;
+    if (!targets.length && ![...executed(body)].some(node => {
+      const object = node.type === 'call' ? field(callee(node), 'object') : undefined;
+      return !!object && !!this.router(ref(local, object));
+    })) return false;
+    this.activeHelpers.add(key);
+    try {
+      for (const dependency of this.modules.importsOf(local)) this.module(dependency);
+      this.scan(local, body, conditional, main);
+    } finally {
+      this.activeHelpers.delete(key);
+    }
+    return true;
   }
 
   private router(value: Ref | undefined): Router | undefined {
@@ -396,7 +447,7 @@ class Registration {
         } else if (node?.type === 'call') {
           const binding = ref(scope, node);
           if (main && this.modules.constructorName(binding) === 'uvicorn.run') this.launches.push(binding);
-          else this.operation(binding, conditional);
+          else this.operation(binding, conditional, undefined, undefined, main);
         }
       } else if (!['function_definition', 'class_definition'].includes(entry.type)) {
         const mainGuard = entry.type === 'if_statement' &&
@@ -487,7 +538,7 @@ class Registration {
     else this.wrappedBindings.get(scope)?.delete(left.text);
   }
 
-  private operation(binding: Ref, conditional: boolean, handler?: Ref, decorators?: PyNode[]) {
+  private operation(binding: Ref, conditional: boolean, handler?: Ref, decorators?: PyNode[], main = false) {
     if (!handler && this.modules.constructorName(binding) === 'uvicorn.run') {
       if (!conditional) this.launches.push(binding);
       return false;
@@ -502,7 +553,10 @@ class Registration {
     }
     if (!handler) {
       this.mutation(binding, receiver);
-      for (const target of this.appArguments(binding)) this.issue(target.issues, 'router passed to an unresolved call', binding);
+      const targets = this.appArguments(binding);
+      if (!this.helper(binding, targets, conditional, main)) {
+        for (const target of targets) this.issue(target.issues, 'router passed to an unresolved call', binding);
+      }
     }
     return false;
   }
@@ -580,6 +634,11 @@ export async function analyzeFastApi(root: string) {
       reason: backend.version.value ? `semantics not verified for fastapi ${backend.version.value}` : 'fastapi version unknown'
     });
     if (apps.length === 1) backend.issues.push(...apps[0].issues);
+    // Registrations that may hide routes are reported on unmatched targets as well as on the routes that carry them.
+    const coverage = /^(?:included router unresolved|router passed to an unresolved call|mounted sub-application not indexed)$/;
+    const hidden = new Set(apps.flatMap(app => app.routes.flatMap(route => route.issues))
+      .filter(issue => coverage.test(issue.reason) && !apps.some(app => app.issues.includes(issue))));
+    for (const issue of hidden) backend.issues.push({ ...issue, endpoints: [] });
     for (const app of apps) {
       for (const route of app.routes) {
         const issues = [...apps.length > 1 ? app.issues : [], ...route.issues];
