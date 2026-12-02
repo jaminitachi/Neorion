@@ -890,6 +890,22 @@ class Registration {
         pending.add(target.text);
       }
     }
+    // A method call on a loop target or body name (`deps.append(...)`) can change what each iteration registers, and a
+    // call in an assert runs too: only read-only checks are accepted.
+    const local = new Set([...names, ...pending]);
+    const readOnly = /^(?:isinstance|issubclass|len|hasattr|callable|startswith|endswith|lower|upper|strip)$/;
+    for (const statement of statements(body)) {
+      for (const inner of executed(statement)) {
+        if (inner.type === 'identifier' && local.has(inner.text) && inner.parent?.type === 'attribute' &&
+            field(inner.parent, 'object')?.id === inner.id && inner.parent.parent?.type === 'call' &&
+            callee(inner.parent.parent)?.id === inner.parent.id) return false;
+        if (statement.type === 'assert_statement' && inner.type === 'call') {
+          const fn = callee(inner);
+          const label = fn?.type === 'attribute' ? field(fn, 'attribute')?.text : fn?.text;
+          if (!readOnly.test(label ?? '')) return false;
+        }
+      }
+    }
     const assigned = new Set<string>();
     const early = (node: PyNode): boolean => node.type === 'identifier' ? pending.has(node.text) && !assigned.has(node.text) :
       node.children.some(child => !!child && early(child));

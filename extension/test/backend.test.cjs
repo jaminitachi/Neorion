@@ -1211,6 +1211,30 @@ test('FastAPI keeps loops over mutated collections, branching bodies and unknown
   }
 });
 
+test('FastAPI does not unroll loops whose body mutates an element or calls a helper in an assert', t => {
+  const { cwd, query } = wasmProject(t, 'fastapi-loops/resolved');
+  const head = 'from fastapi import APIRouter, Depends, FastAPI\nfrom starlette.middleware.gzip import GZipMiddleware\n' +
+    'from starlette.middleware.trustedhost import TrustedHostMiddleware\n\n' +
+    'def require_admin():\n    pass\n\ndef audit():\n    pass\n\n' +
+    'public = APIRouter()\nadmin = APIRouter()\n\n@public.get("/health")\ndef health():\n    return {}\n\n' +
+    '@admin.get("/users")\ndef users():\n    return {}\n\napp = FastAPI()\n\n';
+  const write = body => fs.writeFileSync(path.join(cwd, 'app/main.py'), head + body);
+  // Each iteration appends to the element's dependency list before including the router.
+  write('for router, dependencies in [(public, []), (admin, [Depends(require_admin)])]:\n' +
+    '    dependencies.append(Depends(audit))\n    app.include_router(router, dependencies=dependencies)\n');
+  for (const target of ['GET /health', 'GET /users']) {
+    const output = query(target);
+    assert.match(output, /^# partial: FastAPI loop registration unresolved/m, output);
+    assert.doesNotMatch(output, /^# complete/m, output);
+  }
+  // An assert runs its call: a registering helper there is not skipped silently.
+  write('def register(app):\n    app.add_middleware(TrustedHostMiddleware, allowed_hosts=["*"])\n    return True\n\n' +
+    'for router in [public, admin]:\n    assert register(app)\n    app.include_router(router)\n');
+  const asserted = query('GET /health');
+  assert.match(asserted, /^# partial: FastAPI loop registration unresolved/m, asserted);
+  assert.doesNotMatch(asserted, /^# complete/m, asserted);
+});
+
 test('Starlette constructor and added middleware wrap native routes without FastAPI injection', t => {
   const { query } = wasmProject(t, 'fastapi-starlette');
   const output = query('HEAD /health');
