@@ -670,6 +670,38 @@ def by_slug(slug: str):
   assert.doesNotMatch(output, /^# complete:/m);
 });
 
+test('FastAPI non-canonical UUID segments are partial because Starlette versions match them differently', t => {
+  // Starlette 0.41.3 and earlier match only lowercase hyphenated UUIDs; 0.46.2 and later also
+  // match uppercase hex and missing hyphens. Either form can pick a different route by version.
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'neorion-uuid-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  fs.writeFileSync(path.join(dir, 'pyproject.toml'), '[project]\nname = "b"\nversion = "0"\ndependencies = ["fastapi>=0.79,<0.80"]\n');
+  fs.writeFileSync(path.join(dir, 'uv.lock'), 'version = 1\n\n[[package]]\nname = "fastapi"\nversion = "0.79.1"\n');
+  fs.writeFileSync(path.join(dir, 'main.py'), `from fastapi import Depends, FastAPI
+
+def check_id_access():
+    return "id"
+
+app = FastAPI()
+
+@app.get("/items/{item_id:uuid}", dependencies=[Depends(check_id_access)])
+def by_id(item_id):
+    return {"handler": "id"}
+
+@app.get("/items/{slug}")
+def by_slug(slug: str):
+    return {"handler": "slug"}
+`);
+  const run = target => execFileSync(process.execPath, [cli, 'query', 'wrappers', target, '--root', dir], { encoding: 'utf8', env: { ...process.env, XDG_CACHE_HOME: path.join(dir, '.cache-x') } });
+  for (const id of ['550E8400-E29B-41D4-A716-446655440000', '550e8400e29b41d4a716446655440000']) {
+    const output = run(`GET /items/${id}`);
+    assert.match(output, /^# partial: uuid path parameter matching depends on the Starlette version$/m);
+    assert.doesNotMatch(output, /^# complete:/m);
+  }
+  assert.match(run('GET /items/550e8400-e29b-41d4-a716-446655440000'), /^# complete:/m);
+  assert.match(run('GET /items/abc'), /^# complete:/m);
+});
+
 test('FastAPI ignores ancestor lockfiles that do not belong to the project', t => {
   const rangeOnly = output => {
     assert.match(output, /^# framework: fastapi >=0\.79,<1\.0 \(manifest-range\)$/m);
