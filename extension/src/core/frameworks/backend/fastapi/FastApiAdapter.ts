@@ -1209,8 +1209,9 @@ class Registration {
       return this.served([first]);
     }
     const all = [...new Set(this.routers.values())].filter(router => router.app);
-    const unmounted = all.filter(router => !this.mounted.has(router));
-    const apps = unmounted.length ? unmounted : all;
+    // Without a resolved launch target a mounted app may also be served on its own (e.g. `uvicorn service:app` next to a
+    // gateway that mounts it), so every app stays a candidate and the answers stay partial, as for any two apps.
+    const apps = all;
     for (const app of apps) {
       app.issues.push(...this.wrappers.get(app) ?? [], ...this.cutoffs);
       for (const launch of this.launches) this.issue(app.issues, 'uvicorn target unresolved or conflicting', launch);

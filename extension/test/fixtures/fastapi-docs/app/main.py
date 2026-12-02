@@ -15,3 +15,8 @@ def page(slug: str):
 
 
 app.mount("/portal", portal)
+
+import uvicorn  # noqa: E402
+
+if __name__ == "__main__":
+    uvicorn.run(app)

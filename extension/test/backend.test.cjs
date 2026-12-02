@@ -1428,6 +1428,18 @@ test('FastAPI built-in docs routes keep requests to their paths partial', t => {
   assert.equal(chainOf(query('GET /portal/about')), portalPage + docs + ' (app/main.py:5)');
 });
 
+test('FastAPI keeps answers partial when a mounted app may also be served on its own', t => {
+  // `uvicorn service:app` (e.g. from a Dockerfile) serves the mounted app directly; without a launch target in the
+  // code, neither app is known to be the served one, so the answers stay partial as for any two applications.
+  const { query, edit } = wasmProject(t, 'fastapi-mount-standalone');
+  assert.match(query('GET /health'), /^# partial: multiple application registrations/m);
+  assert.doesNotMatch(query('GET /health'), /^# complete/m);
+  assert.doesNotMatch(query('GET /internal/health'), /^# complete/m);
+  edit('gateway.py', text => text + '\nimport uvicorn\n\nif __name__ == "__main__":\n    uvicorn.run(gateway)\n');
+  assert.match(query('GET /internal/health'), /^# complete: indexed backend chains$/m);
+  assert.match(query('GET /internal/health'), /GZipMiddleware/);
+});
+
 test('FastAPI loads dotted module imports before copying routers at include sites', t => {
   const { cwd, query } = wasmProject(t);
   fs.renameSync(path.join(cwd, 'service/main.py'), path.join(cwd, 'main.py'));

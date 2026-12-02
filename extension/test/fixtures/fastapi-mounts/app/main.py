@@ -44,3 +44,8 @@ app.mount("/", auth_app)
 def late():
     TRACE.append("late")
     return {}
+
+import uvicorn  # noqa: E402
+
+if __name__ == "__main__":
+    uvicorn.run(app)
