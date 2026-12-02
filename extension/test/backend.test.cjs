@@ -520,6 +520,321 @@ export class PlainAdapter extends FastifyAdapter {}
   assert.match(query('GET /items/uuid/:uuid'), /# partial: Fastify adapter options unresolved \(main.ts:\d+\)/);
 });
 
+function packagesProject(t) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'neorion-nest-packages-'));
+  const cwd = path.join(root, 'app');
+  fs.cpSync(path.join(__dirname, 'fixtures/nest-packages'), cwd, { recursive: true });
+  // Fixture packages live outside node_modules so git keeps them.
+  fs.renameSync(path.join(cwd, 'packages'), path.join(cwd, 'node_modules'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const env = { ...process.env, XDG_CACHE_HOME: path.join(root, 'cache') };
+  const run = (...args) => execFileSync(process.execPath, [cli, ...args], { cwd, env, encoding: 'utf8' });
+  const edit = (file, transform) => {
+    const absolute = path.join(cwd, file);
+    fs.writeFileSync(absolute, transform(fs.readFileSync(absolute, 'utf8')));
+  };
+  const query = target => run('query', 'wrappers', target)
+    .replace(/^Project: .*\n/m, '').replace(/\(index \d{4}-\d{2}-\d{2}T\d{2}:\d{2}Z, /, '(index <timestamp>, ');
+  return { cwd, edit, query };
+}
+
+test('Nest metadata-only decorators add no layer and stay complete', t => {
+  const { query } = packagesProject(t);
+  golden('nest-metadata', query('GET /items/read'));
+  const guarded = query('GET /items/guarded');
+  assert.match(guarded, /^1 main\.ts:\d+ guard RoleGuard \[method; @UseGuards; via @Guarded; def main\.ts:\d+\]$/m);
+  assert.match(guarded, /^# complete:/m);
+  const opaque = query('POST /items/opaque');
+  assert.match(opaque, /^# partial: custom decorator Opaque not resolved \(main\.ts:\d+\)$/m);
+  // Keys Nest reads itself (__guards__, __interceptors__, __pipes__) and keys that are not
+  // literals are not metadata-only: the decorator stays unresolved.
+  for (const [target, decorator] of [['GET /items/sneaky', 'Sneaky'], ['GET /items/direct', 'SetMetadata'],
+    ['GET /items/intercepted', 'Intercepted'], ['GET /items/keyed', 'Keyed'],
+    // applyDecorators around a route-method decorator can rewrite the route: not modeled.
+    ['GET /items/reported', 'Alias'], ['GET /items/routed', 'Routed'], ['GET /zone/x', 'Area']]) {
+    const output = query(target);
+    assert.match(output, new RegExp(`^# partial: custom decorator ${decorator} not resolved \\(main\\.ts:\\d+\\)$`, 'm'), target);
+    assert.doesNotMatch(output, /^# complete:/m, target);
+  }
+});
+
+test('Nest modules from installed packages are inert only when their JavaScript binds no HTTP layer', t => {
+  const { cwd, edit, query } = packagesProject(t);
+  const target = 'GET /items/read';
+  // Feature is imported directly next to an inert InertModule.register({}).
+  assert.match(query(target), /^handler main\.ts:\d+ Items\.read$/m);
+  const imports = 'imports: [InertModule, InertModule.register({}), Feature, TypedModule]';
+  const withModule = module => edit('main.ts', content => content.replace(/imports: \[InertModule, [^\n]*\] \}\)\nclass Inert/,
+    `${imports.slice(0, -1)}${module ? `, ${module}` : ''}] })\nclass Inert`));
+  for (const [module, reason] of [
+    ['HookedModule', 'module import unresolved'],
+    ['WrapperModule', 'module import unresolved'],
+    ['MissingModule', 'module import unresolved'],
+    // package.json main is inert, but Node loads exports["."].require, which registers APP_GUARD.
+    ['ExportsModule', 'module import unresolved'],
+    // A relative require that leaves the package.
+    ['EscapeModule', 'module import unresolved'],
+    // ApplicationConfig.addGlobalGuard and HttpAdapterHost.getInstance().use(...).
+    ['GlobalModule', 'module import unresolved'],
+    ['AdapterModule', 'module import unresolved'],
+    // A package without Nest dependencies re-exporting a Nest-aware package's module.
+    ['ReexportModule', 'module import unresolved'],
+    // Nest-aware packages that require each other, in both orders.
+    ['BModule', 'module import unresolved'],
+    ['AModule, BModule', 'module import unresolved'],
+    ['BModule, AModule', 'module import unresolved'],
+    ['InertModule.register(options())', 'dynamic module options unresolved'],
+    ['InertModule.register({ providers: [{ provide: APP_GUARD, useClass: RoleGuard }] })', 'dynamic module options unresolved'],
+    ['InertModule.register({ useFactory: () => ({}) })', 'dynamic module options unresolved'],
+    // Review round 5: register() may forward options.imports only conditionally (a feature flag).
+    ['InertModule.register({ imports: [Feature] })', 'dynamic module options unresolved'],
+  ]) {
+    withModule(module);
+    const output = query(target);
+    assert.match(output, new RegExp(`^# partial: ${reason} \\(main\\.ts:\\d+\\)$`, 'm'), module);
+    assert.doesNotMatch(output, /^# complete:/m, module);
+  }
+  withModule("InertModule.register({ name: 'x', retries: 3, flags: [true], env: process.env.MODE })");
+  assert.match(query(target), /^# complete:/m);
+  withModule('');
+  assert.match(query(target), /^# complete:/m);
+  // A symlinked file inside the package is not followed.
+  const lib = path.join(cwd, 'node_modules/inert-mod/lib');
+  fs.symlinkSync(path.join(cwd, 'node_modules/plain-lib/index.js'), path.join(lib, 'linked.js'));
+  fs.appendFileSync(path.join(lib, 'index.js'), 'require("./linked");\n');
+  assert.match(query(target), /^# partial: module import unresolved \(main\.ts:\d+\)$/m);
+  fs.writeFileSync(path.join(lib, 'index.js'), fs.readFileSync(path.join(lib, 'index.js'), 'utf8').replace('require("./linked");\n', ''));
+  fs.unlinkSync(path.join(lib, 'linked.js'));
+  assert.match(query(target), /^# complete:/m);
+  // A JavaScript-only edit (no package.json or lockfile change) refreshes the cached index.
+  fs.appendFileSync(path.join(cwd, 'node_modules/typed-mod/index.js'),
+    '\nconst { APP_GUARD } = require("@nestjs/core");\nrequire("@nestjs/common").Module({ providers: [{ provide: APP_GUARD, useValue: {} }] })(exports.TypedModule);\n');
+  const edited = query(target);
+  assert.match(edited, /^# partial: module (?:import|metadata) unresolved \(main\.ts:\d+\)$/m);
+  assert.doesNotMatch(edited, /^# complete:/m);
+});
+
+test('Nest package scans follow every file Node can load, including dependencies', t => {
+  const { cwd, edit, query } = packagesProject(t);
+  const target = 'GET /items/read';
+  const original = fs.readFileSync(path.join(cwd, 'main.ts'), 'utf8');
+  const withPackage = (name, specifier) => edit('main.ts', () => `import { ${name} } from '${specifier}';\n` +
+    original.replace(/imports: \[InertModule, [^\n]*\] \}\)\nclass Inert/,
+      `imports: [InertModule, InertModule.register({}), Feature, TypedModule, ${name}] })\nclass Inert`));
+  const partial = label => {
+    const output = query(target);
+    assert.match(output, /^# partial: module import unresolved \(main\.ts:\d+\)$/m, label);
+    assert.doesNotMatch(output, /^# complete:/m, label);
+  };
+  for (const [name, specifier] of [
+    // A dependency registering APP_GUARD whose manifest declares Nest only as a devDependency,
+    // and a hoisted dependency the re-exporting package does not declare at all.
+    ['DevWrapModule', 'dev-wrap'], ['BareWrapModule', 'bare-wrap'],
+    // Loads the scan cannot follow: an aliased require and createRequire.
+    ['AliasModule', 'alias-mod'], ['CreateModule', 'create-mod'],
+    // require("./lib") loads lib/real.js through lib/package.json main, not lib/index.js.
+    ['DirModule', 'dir-mod'],
+    // Computed access to @nestjs/core, and a configure(consumer) with a computed forRoutes.
+    ['ComputedModule', 'computed-mod'], ['ConsumerModule', 'consumer-mod'],
+    // Review round 5: a package registering its own guarded controller (compiled decorators).
+    ['RouteModule', 'route-mod'],
+  ]) {
+    withPackage(name, specifier);
+    partial(name);
+  }
+  // A dependency and a directory main that are scanned and inert keep the answer complete.
+  withPackage('DeepModule', 'deep-mod');
+  assert.match(query(target), /^# complete:/m);
+  // Retargeting a package link from an inert copy to a hooked one refreshes the cached answer.
+  const modules = path.join(cwd, 'node_modules');
+  fs.cpSync(path.join(modules, 'deep-mod'), path.join(modules, '.store/inert'), { recursive: true });
+  fs.cpSync(path.join(modules, 'deep-mod'), path.join(modules, '.store/hooked'), { recursive: true });
+  fs.appendFileSync(path.join(modules, '.store/hooked/lib/main.js'),
+    'require("@nestjs/common").Module({ providers: [{ provide: require("@nestjs/core").APP_GUARD, useValue: {} }] })(exports);\n');
+  fs.rmSync(path.join(modules, 'deep-mod'), { recursive: true });
+  fs.symlinkSync(path.join(modules, '.store/inert'), path.join(modules, 'deep-mod'));
+  assert.match(query(target), /^# complete:/m);
+  fs.unlinkSync(path.join(modules, 'deep-mod'));
+  fs.symlinkSync(path.join(modules, '.store/hooked'), path.join(modules, 'deep-mod'));
+  partial('retargeted link');
+  fs.unlinkSync(path.join(modules, 'deep-mod'));
+  fs.symlinkSync(path.join(modules, '.store/inert'), path.join(modules, 'deep-mod'));
+  assert.match(query(target), /^# complete:/m);
+  // Review round 3: a nearer node_modules/plain-lib without package.json is what Node loads for
+  // inert-mod's require("plain-lib"), and it registers APP_GUARD.
+  const nearer = path.join(modules, 'inert-mod/node_modules/plain-lib');
+  fs.mkdirSync(nearer, { recursive: true });
+  fs.writeFileSync(path.join(nearer, 'index.js'), 'const { APP_GUARD } = require("@nestjs/core");\n' +
+    'require("@nestjs/common").Module({ providers: [{ provide: APP_GUARD, useValue: {} }] })(class Shadow {});\n');
+  partial('nearer copy without package.json');
+  fs.rmSync(path.join(modules, 'inert-mod/node_modules'), { recursive: true });
+  assert.match(query(target), /^# complete:/m);
+  // eval("require") loads through Node's require; the package is not inert.
+  fs.appendFileSync(path.join(modules, 'typed-mod/index.js'), '\nexports.lib = eval("require")("plain-lib");\n');
+  const evaluated = query(target);
+  assert.match(evaluated, /^# partial: module (?:import|metadata) unresolved \(main\.ts:\d+\)$/m, 'eval require');
+  assert.doesNotMatch(evaluated, /^# complete:/m, 'eval require');
+});
+
+test('Nest workspace packages shipping TypeScript source are not inert', t => {
+  // Review round 4: node_modules/@acme/auth links to a workspace package whose main is
+  // src/index.ts; forRoot() in src/auth.module.ts registers APP_GUARD.
+  const { cwd, edit, query } = packagesProject(t);
+  const target = 'GET /items/read';
+  const auth = path.join(cwd, 'workspace/auth');
+  fs.mkdirSync(path.join(auth, 'src'), { recursive: true });
+  fs.writeFileSync(path.join(auth, 'src/index.ts'), "export * from './auth.module';\n");
+  fs.writeFileSync(path.join(auth, 'src/auth.module.ts'), "import { DynamicModule, Module } from '@nestjs/common';\n" +
+    "import { APP_GUARD } from '@nestjs/core';\nclass AuthGuard { canActivate() { return true; } }\n" +
+    '@Module({})\nexport class AuthModule {\n  static forRoot(): DynamicModule {\n' +
+    '    return { module: AuthModule, providers: [{ provide: APP_GUARD, useClass: AuthGuard }] };\n  }\n}\n');
+  fs.mkdirSync(path.join(cwd, 'node_modules/@acme'), { recursive: true });
+  fs.symlinkSync(auth, path.join(cwd, 'node_modules/@acme/auth'));
+  const original = fs.readFileSync(path.join(cwd, 'main.ts'), 'utf8');
+  edit('main.ts', () => "import { AuthModule } from '@acme/auth';\n" +
+    original.replace(/imports: \[InertModule, [^\n]*\] \}\)\nclass Inert/,
+      'imports: [InertModule, InertModule.register({}), Feature, TypedModule, AuthModule.forRoot()] })\nclass Inert'));
+  for (const [label, manifest] of [
+    ['main src/index.ts', { name: '@acme/auth', version: '0.0.0', main: './src/index.ts', peerDependencies: { '@nestjs/common': '*' } }],
+    ['main ts, types d.ts', { name: '@acme/auth', version: '0.0.0', main: 'src/index.ts', types: 'dist/index.d.ts', peerDependencies: { '@nestjs/common': '*' } }],
+  ]) {
+    fs.writeFileSync(path.join(auth, 'package.json'), JSON.stringify(manifest));
+    if (manifest.types) {
+      fs.mkdirSync(path.join(auth, 'dist'), { recursive: true });
+      fs.writeFileSync(path.join(auth, 'dist/index.d.ts'), "export * from './auth.module';\n");
+      fs.writeFileSync(path.join(auth, 'dist/auth.module.d.ts'), "import { DynamicModule } from '@nestjs/common';\n" +
+        'export declare class AuthModule {\n  static forRoot(): DynamicModule;\n}\n');
+    }
+    const output = query(target);
+    assert.match(output, /^# partial: module (?:import|metadata) unresolved \(main\.ts:\d+\)$/m, label);
+    assert.doesNotMatch(output, /^# complete:/m, label);
+  }
+});
+
+test('Nest local modules behind a tsconfig baseUrl alias are not judged as the same-named package', t => {
+  // Review round 5: with baseUrl ".", 'config/app-config.module' is the local file whose forRoot()
+  // registers APP_GUARD, while an unrelated inert npm package `config` is installed.
+  const { cwd, edit, query } = packagesProject(t);
+  const target = 'GET /items/read';
+  fs.writeFileSync(path.join(cwd, 'tsconfig.json'),
+    JSON.stringify({ compilerOptions: { experimentalDecorators: true, baseUrl: '.' }, include: ['*.ts'] }));
+  fs.mkdirSync(path.join(cwd, 'config'));
+  fs.writeFileSync(path.join(cwd, 'config/app-config.module.ts'), "import { DynamicModule, Module } from '@nestjs/common';\n" +
+    "import { APP_GUARD } from '@nestjs/core';\nclass ConfigGuard { canActivate() { return true; } }\n" +
+    '@Module({})\nexport class AppConfigModule {\n  static forRoot(): DynamicModule {\n' +
+    '    return { module: AppConfigModule, providers: [{ provide: APP_GUARD, useClass: ConfigGuard }] };\n  }\n}\n');
+  fs.mkdirSync(path.join(cwd, 'node_modules/config'));
+  fs.writeFileSync(path.join(cwd, 'node_modules/config/package.json'), JSON.stringify({ name: 'config', version: '1.0.0', main: 'index.js' }));
+  fs.writeFileSync(path.join(cwd, 'node_modules/config/index.js'), 'exports.get = key => process.env[key];\n');
+  const original = fs.readFileSync(path.join(cwd, 'main.ts'), 'utf8');
+  edit('main.ts', () => "import { AppConfigModule } from 'config/app-config.module';\n" +
+    original.replace(/imports: \[InertModule, [^\n]*\] \}\)\nclass Inert/,
+      'imports: [InertModule, InertModule.register({}), Feature, TypedModule, AppConfigModule.forRoot()] })\nclass Inert'));
+  const output = query(target);
+  assert.match(output, /^# partial: module import unresolved \(main\.ts:\d+\)$/m);
+  assert.doesNotMatch(output, /^# complete:/m);
+});
+
+test('Nest package verdicts are cached per scanned file and independent of order', t => {
+  const { outputFiles } = require('esbuild').buildSync({
+    entryPoints: [path.join(__dirname, '../src/core/frameworks/backend/nest/NestPackages.ts')],
+    bundle: true, packages: 'external', platform: 'node', write: false
+  });
+  const load = () => {
+    const module = { exports: {} };
+    new Function('module', 'require', outputFiles[0].text)(module, require);
+    return module.exports;
+  };
+  const { cwd } = packagesProject(t);
+  const modules = path.join(cwd, 'node_modules');
+  for (const order of [['cyc-a', 'cyc-b'], ['cyc-b', 'cyc-a']]) {
+    const { inertPackage } = load();
+    for (const name of order) assert.equal(inertPackage(cwd, name), false, `${order} ${name}`);
+  }
+  const { inertPackage } = load();
+  const inputs = new Set();
+  assert.equal(inertPackage(cwd, 'typed-mod', inputs), true);
+  assert.ok(inputs.has(path.join(modules, 'typed-mod/index.js')));
+  // Same process, same package.json: the cached verdict is re-validated against the scanned files.
+  fs.appendFileSync(path.join(modules, 'typed-mod/index.js'), '\nexports.hook = "APP_INTERCEPTOR";\n');
+  assert.equal(inertPackage(cwd, 'typed-mod'), false);
+  assert.equal(inertPackage(cwd, 'inert-mod'), true);
+  assert.equal(inertPackage(cwd, 'exports-mod'), false);
+  const guardText = 'import { APP_GUARD } from "@nestjs/core";\nexport const providers = [{ provide: APP_GUARD, useValue: {} }];\n';
+  // Loads that cannot be followed are unknown; literal-only code strings, prose and a `types`
+  // export condition (never loaded by Node) are not.
+  const verdict = (name, files, extra = {}) => {
+    const directory = path.join(modules, name);
+    fs.mkdirSync(directory, { recursive: true });
+    fs.writeFileSync(path.join(directory, 'package.json'), JSON.stringify({ name, version: '1.0.0', ...extra }));
+    for (const [file, text] of Object.entries(files)) {
+      fs.mkdirSync(path.dirname(path.join(directory, file)), { recursive: true });
+      fs.writeFileSync(path.join(directory, file), text);
+    }
+    return load().inertPackage(cwd, name);
+  };
+  for (const [name, text] of [
+    ['eval-expr', 'const code = "requ" + "ire"; module.exports = eval(code)("./x.js");'],
+    ['function-expr', 'module.exports = new Function("r", "return r(" + JSON.stringify("./x.js") + ")")(require);'],
+    ['function-alias', 'const F = Function; module.exports = F("return 1")();'],
+    ['module-computed', 'module.exports = module["req" + "uire"]("./x.js");'],
+    ['import-expr', 'module.exports = import("./x" + ".js");'],
+  ]) assert.equal(verdict(name, { 'index.js': text, 'x.js': 'exports.x = 1;' }), false, name);
+  assert.equal(verdict('literal-code', { 'index.js':
+    '// Routes that require authentication, or `require`-ing this file.\nconst root = Function("return this")();\nexports.root = root;' }), true);
+  assert.equal(verdict('typed-exports', { 'index.js': 'exports.x = 1;', 'index.d.ts': 'export declare const x: number;' },
+    { exports: { '.': { types: './index.d.ts', require: './index.js' } } }), true);
+  // Review round 4: a TypeScript entry (even without a hook) and a relative file nothing answers.
+  assert.equal(verdict('r4-ts-main', { 'src/index.ts': 'export const x = 1;\n' }, { main: './src/index.ts' }), false);
+  assert.equal(verdict('r4-ts-hook', { 'index.js': 'exports.x = 1;', 'src/guard.ts': guardText }), false);
+  assert.equal(verdict('r4-unresolved', { 'index.js': 'exports.x = require("./auth.module");' }), false);
+
+  // Review round 3: each of these loaded an APP_GUARD provider in Node while the CLI said complete.
+  const guard = 'const { APP_GUARD } = require("@nestjs/core");\n' +
+    'require("@nestjs/common").Module({ providers: [{ provide: APP_GUARD, useValue: {} }] })(class Hooked {});\nexports.x = 1;\n';
+  const files = (name, entries) => {
+    for (const [file, text] of Object.entries(entries)) {
+      fs.mkdirSync(path.dirname(path.join(modules, name, file)), { recursive: true });
+      fs.writeFileSync(path.join(modules, name, file), text);
+    }
+  };
+  // A hooked package outside the one imported, reached only through the loads below.
+  files('round3-hooked', { 'package.json': '{"name":"round3-hooked","version":"1.0.0"}', 'index.js': guard });
+  for (const [name, text, extra] of [
+    // eval("require") is the bundler-proof require idiom; plain or aliased.
+    ['r3-eval', 'module.exports = eval("require")("round3-hooked");'],
+    ['r3-eval-alias', 'const nodeRequire = eval(\'require\');\nmodule.exports = nodeRequire("round3-hooked");'],
+    // arguments[1] at the top level of a CommonJS module is require.
+    ['r3-arguments', 'module.exports = arguments[1](process.env.TARGET || "./x.js");'],
+    ['r3-arguments-arrow', 'const load = () => arguments[1];\nmodule.exports = load()(process.env.TARGET);'],
+  ]) assert.equal(verdict(name, { 'index.js': text, 'x.js': 'exports.x = 1;' }, extra), false, name);
+  // A comment between import and the specifier.
+  assert.equal(verdict('r3-import-comment', { 'index.mjs': 'import /* side effect */ "round3-hooked";\nexport const x = 1;\n' },
+    { exports: './index.mjs' }), false);
+  assert.equal(verdict('r3-import-comment-local', { 'index.mjs': 'import /* side effect */ "./hook.mjs";\nexport const x = 1;\n',
+    'hook.mjs': guard.replace(/require\("@nestjs\/core"\)/, 'globalThis.core') }, { exports: './index.mjs' }), false);
+  // Overlapping export wildcards: Node picks the longer prefix ./feature/*.
+  files('r3-wildcard', { 'inert/feature/guard.js': 'exports.x = 1;', 'special/guard.js': guard });
+  assert.equal(verdict('r3-wildcard', { 'index.js': 'exports.x = 1;' },
+    { exports: { '.': './index.js', './*': './inert/*.js', './feature/*': './special/*.js' } }), false);
+  // A nearer node_modules copy without package.json shadows the hoisted, inert plain-lib.
+  files('r3-nearer', { 'node_modules/plain-lib/index.js': guard });
+  assert.equal(verdict('r3-nearer', { 'index.js': 'module.exports = require("plain-lib");' }), false);
+  // A hooked file under any name, even one nothing reachable loads, makes the package not inert.
+  assert.equal(verdict('r3-unreached', { 'index.js': 'exports.x = 1;', 'lib/unused.js': guard }), false);
+  // A loader builtin, the loader's extension table and module.paths.
+  for (const [name, text] of [
+    ['r3-vm', 'const vm = require("vm");\nexports.x = 1;'],
+    ['r3-extensions', 'require.extensions[".txt"] = require.extensions[".js"];\nexports.x = 1;'],
+    ['r3-paths', 'module.paths.unshift("/elsewhere");\nexports.x = require("plain-lib");'],
+  ]) assert.equal(verdict(name, { 'index.js': text }), false, name);
+  // Controls: these stay inert. arguments inside a function is that function's own; the word
+  // "module" as data; a declared dependency and a literal require of an inert package.
+  assert.equal(verdict('r3-inert', {
+    'index.js': 'function first() { return arguments[0]; }\nconst config = { sourceType: "module" };\n' +
+      'exports.plain = require("plain-lib");\nexports.first = first;\nexports.config = config;\n',
+  }, { dependencies: { 'plain-lib': '1.0.0', 'not-installed': '1.0.0' } }), true);
+});
 function wasmProject(t, name = 'fastapi-chain') {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'neorion-wasm-fixture-'));
   const cwd = path.join(root, 'app');
@@ -585,6 +900,242 @@ test('FastAPI reports unresolved expressions and refreshes Python sources and ma
   assert.match(conditional, /# partial: prefix unresolved/);
   assert.match(conditional, /^handler .* dynamic \[cond\]$/m);
   assert.doesNotMatch(conditional, /# complete/);
+});
+
+function monorepoProject(t) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'neorion-fastapi-monorepo-'));
+  const repo = path.join(root, 'repo');
+  fs.cpSync(path.join(__dirname, 'fixtures/fastapi-monorepo'), repo, { recursive: true });
+  fs.mkdirSync(path.join(repo, '.git'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const cwd = path.join(repo, 'backend');
+  const env = { ...process.env, XDG_CACHE_HOME: path.join(root, 'cache') };
+  const query = target => execFileSync(process.execPath, [cli, 'query', 'wrappers', target], { cwd, env, encoding: 'utf8' })
+    .replace(/^Project: .*\n/m, '').replace(/\(index \d{4}-\d{2}-\d{2}T\d{2}:\d{2}Z, /, '(index <timestamp>, ');
+  return { root, repo, query };
+}
+
+test('FastAPI reads the version from an ancestor lockfile up to the git root', t => {
+  const { root, repo, query } = monorepoProject(t);
+  // Above the git root: never read.
+  fs.writeFileSync(path.join(root, 'uv.lock'), '[[package]]\nname = "fastapi"\nversion = "0.141.1"\n');
+  golden('fastapi-monorepo', query('GET /api/me'));
+  const lock = path.join(repo, 'uv.lock');
+  const original = fs.readFileSync(lock, 'utf8');
+  fs.writeFileSync(lock, original.replace('version = "0.79.1"', 'version = "0.100.0"'));
+  assert.match(query('GET /api/me'), /^# partial: semantics not verified for fastapi 0\.100\.0 \(app\/main\.py:\d+\)$/m);
+  fs.unlinkSync(lock);
+  const range = query('GET /api/me');
+  assert.match(range, /^# framework: fastapi >=0\.79,<1\.0 \(manifest-range\)$/m);
+  assert.doesNotMatch(range, /0\.141\.1/);
+  fs.writeFileSync(path.join(repo, 'backend/uv.lock'), '[[package]]\nname = "fastapi"\nversion = "0.79.1"\n');
+  assert.match(query('GET /api/me'), /^# framework: fastapi 0\.79\.1 \(lockfile\)$/m);
+});
+
+test('FastAPI ignores an ancestor lock pin outside the project manifest constraint', t => {
+  const { repo, query } = monorepoProject(t);
+  const manifest = path.join(repo, 'backend/pyproject.toml');
+  const original = fs.readFileSync(manifest, 'utf8');
+  // Manifest upgraded without refreshing the workspace lock (still 0.79.1): the lock is stale.
+  fs.writeFileSync(manifest, original.replace('fastapi>=0.79,<1.0', 'fastapi[standard] >= 0.115, < 0.116'));
+  const stale = query('GET /api/me');
+  assert.doesNotMatch(stale, /fastapi 0\.79\.1/);
+  assert.doesNotMatch(stale, /^# complete:/m);
+  // Poetry syntax the pin satisfies keeps the lock version; one it does not, drops it.
+  fs.writeFileSync(manifest, original.replace('dependencies = ["fastapi>=0.79,<1.0"]',
+    'dependencies = []\n\n[tool.poetry.dependencies]\nfastapi = { version = "^0.79", extras = ["all"] }'));
+  assert.match(query('GET /api/me'), /^# framework: fastapi 0\.79\.1 \(ancestor lockfile\)$/m);
+  fs.writeFileSync(manifest, original.replace('dependencies = ["fastapi>=0.79,<1.0"]',
+    'dependencies = []\n\n[tool.poetry.dependencies]\nfastapi = "~0.80"'));
+  assert.doesNotMatch(query('GET /api/me'), /fastapi 0\.79\.1|^# complete:/m);
+  // Only fastapi itself constrains: a fastapi-* package's range is not read as fastapi's.
+  fs.writeFileSync(path.join(repo, 'backend/requirements.txt'), 'fastapi-users>=13\nfastapi\n');
+  fs.writeFileSync(manifest, original);
+  assert.match(query('GET /api/me'), /^# framework: fastapi 0\.79\.1 \(ancestor lockfile\)$/m);
+});
+
+test('FastAPI marks a decorated dependency factory partial', t => {
+  const { repo, query } = monorepoProject(t);
+  // lru_cache returns the same callable for both calls: FastAPI runs it once, not twice.
+  fs.writeFileSync(path.join(repo, 'backend/app/main.py'), `from functools import lru_cache
+from fastapi import APIRouter, Depends, FastAPI
+
+@lru_cache(maxsize=None)
+def require_role(role):
+    def check_role():
+        return role
+    return check_role
+
+def plain_role(role):
+    def check_plain():
+        return role
+    return check_plain
+
+router = APIRouter(prefix="/api", dependencies=[Depends(require_role("reader"))])
+
+@router.get("/me")
+def me(role: str = Depends(require_role("reader"))):
+    return {"role": role}
+
+app = FastAPI()
+app.include_router(router)
+
+@app.get("/plain")
+def plain(role: str = Depends(plain_role("reader"))):
+    return {"role": role}
+`);
+  // A project-root lock keeps the verified profile, so /plain can be complete.
+  fs.copyFileSync(path.join(repo, 'uv.lock'), path.join(repo, 'backend/uv.lock'));
+  const cached = query('GET /api/me');
+  assert.match(cached, /^# partial: .*decorated dependency factory identity unresolved/m);
+  assert.doesNotMatch(cached, /^# complete:/m);
+  assert.match(query('GET /plain'), /^# complete:/m);
+});
+
+test('FastAPI version from an ancestor workspace lock is shown but not verified', t => {
+  // Final review repro: uv workspace member with fastapi>=0.79,<0.80 locked at 0.79.1 in the
+  // workspace uv.lock. Starlette 0.19.1 matches lowercase UUIDs only, so an uppercase UUID runs
+  // the slug route at runtime; the ancestor-lock version must not claim a verified profile.
+  const { repo, query } = monorepoProject(t);
+  const manifest = path.join(repo, 'backend/pyproject.toml');
+  fs.writeFileSync(manifest, fs.readFileSync(manifest, 'utf8').replace('fastapi>=0.79,<1.0', 'fastapi>=0.79,<0.80'));
+  const lock = path.join(repo, 'uv.lock');
+  fs.writeFileSync(lock, fs.readFileSync(lock, 'utf8').replace('>=0.79,<1.0', '>=0.79,<0.80'));
+  fs.writeFileSync(path.join(repo, 'backend/app/main.py'), `from fastapi import Depends, FastAPI
+
+def check_id_access():
+    return "id"
+
+def check_slug_access():
+    return "slug"
+
+app = FastAPI()
+
+@app.get("/items/{item_id:uuid}", dependencies=[Depends(check_id_access)])
+def by_id(item_id):
+    return {"handler": "id"}
+
+@app.get("/items/{slug}", dependencies=[Depends(check_slug_access)])
+def by_slug(slug: str):
+    return {"handler": "slug"}
+`);
+  const output = query('GET /items/550E8400-E29B-41D4-A716-446655440000');
+  assert.match(output, /^# framework: fastapi 0\.79\.1 \(ancestor lockfile\)$/m);
+  assert.match(output, /^# partial: semantics not verified for fastapi 0\.79\.1 \(app\/main\.py:\d+\)$/m);
+  assert.doesNotMatch(output, /^# complete:/m);
+});
+
+test('FastAPI non-canonical UUID segments are partial because Starlette versions match them differently', t => {
+  // Starlette 0.41.3 and earlier match only lowercase hyphenated UUIDs; 0.46.2 and later also
+  // match uppercase hex and missing hyphens. Either form can pick a different route by version.
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'neorion-uuid-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  fs.writeFileSync(path.join(dir, 'pyproject.toml'), '[project]\nname = "b"\nversion = "0"\ndependencies = ["fastapi>=0.79,<0.80"]\n');
+  fs.writeFileSync(path.join(dir, 'uv.lock'), 'version = 1\n\n[[package]]\nname = "fastapi"\nversion = "0.79.1"\n');
+  fs.writeFileSync(path.join(dir, 'main.py'), `from fastapi import Depends, FastAPI
+
+def check_id_access():
+    return "id"
+
+app = FastAPI()
+
+@app.get("/items/{item_id:uuid}", dependencies=[Depends(check_id_access)])
+def by_id(item_id):
+    return {"handler": "id"}
+
+@app.get("/items/{slug}")
+def by_slug(slug: str):
+    return {"handler": "slug"}
+`);
+  const run = target => execFileSync(process.execPath, [cli, 'query', 'wrappers', target, '--root', dir], { encoding: 'utf8', env: { ...process.env, XDG_CACHE_HOME: path.join(dir, '.cache-x') } });
+  for (const id of ['550E8400-E29B-41D4-A716-446655440000', '550e8400e29b41d4a716446655440000']) {
+    const output = run(`GET /items/${id}`);
+    assert.match(output, /^# partial: uuid path parameter matching depends on the Starlette version$/m);
+    assert.doesNotMatch(output, /^# complete:/m);
+  }
+  assert.match(run('GET /items/550e8400-e29b-41d4-a716-446655440000'), /^# complete:/m);
+  assert.match(run('GET /items/abc'), /^# complete:/m);
+});
+
+test('FastAPI ignores ancestor lockfiles that do not belong to the project', t => {
+  const rangeOnly = output => {
+    assert.match(output, /^# framework: fastapi >=0\.79,<1\.0 \(manifest-range\)$/m);
+    assert.doesNotMatch(output, /^# complete:/m);
+  };
+  {
+    // No .git marker: no ancestor lookup at all, even with a decoy lock one level up.
+    const { root, repo, query } = monorepoProject(t);
+    fs.rmSync(path.join(repo, '.git'), { recursive: true });
+    fs.writeFileSync(path.join(root, 'uv.lock'), fs.readFileSync(path.join(repo, 'uv.lock'), 'utf8')
+      .replace('editable = "backend"', 'editable = "repo/backend"'));
+    rangeOnly(query('GET /api/me'));
+  }
+  {
+    // An exact pin at the root wins over the ancestor lock.
+    const { repo, query } = monorepoProject(t);
+    fs.writeFileSync(path.join(repo, 'backend/requirements.txt'), 'fastapi==0.115.14\n');
+    rangeOnly(query('GET /api/me'));
+    fs.rmSync(path.join(repo, 'backend/pyproject.toml'));
+    const output = query('GET /api/me');
+    assert.match(output, /^# framework: fastapi 0\.115\.14 \(manifest-range\)$/m);
+    assert.doesNotMatch(output, /^# complete:/m);
+  }
+  {
+    // The ancestor lock does not list this directory as a workspace member or path source.
+    const { repo, query } = monorepoProject(t);
+    const lock = path.join(repo, 'uv.lock');
+    fs.writeFileSync(lock, fs.readFileSync(lock, 'utf8').replace('editable = "backend"', 'editable = "other"'));
+    rangeOnly(query('GET /api/me'));
+  }
+  {
+    // A symlinked ancestor lockfile pointing outside the checkout is not read.
+    const { root, repo, query } = monorepoProject(t);
+    const lock = path.join(repo, 'uv.lock');
+    fs.renameSync(lock, path.join(root, 'outside.lock'));
+    fs.symlinkSync(path.join(root, 'outside.lock'), lock);
+    rangeOnly(query('GET /api/me'));
+  }
+  {
+    // A covering lock with two fastapi records (forked resolutions): which one this project
+    // runs is not known, so the version is unknown, never the first record.
+    const { repo, query } = monorepoProject(t);
+    const lock = path.join(repo, 'uv.lock');
+    fs.appendFileSync(lock, '\n[[package]]\nname = "fastapi"\nversion = "0.115.14"\nsource = { registry = "https://pypi.org/simple" }\n');
+    const output = query('GET /api/me');
+    assert.doesNotMatch(output, /fastapi 0\.79\.1|fastapi 0\.115\.14/);
+    assert.doesNotMatch(output, /^# complete:/m);
+    // The same holds for a lock at the project root.
+    fs.renameSync(lock, path.join(repo, 'backend/uv.lock'));
+    const local = query('GET /api/me');
+    assert.doesNotMatch(local, /fastapi 0\.79\.1|fastapi 0\.115\.14/);
+    assert.doesNotMatch(local, /^# complete:/m);
+  }
+});
+
+test('FastAPI frontend static fallbacks are notes only for versions that have frontend()', t => {
+  const { repo, query } = monorepoProject(t);
+  const main = path.join(repo, 'backend/app/main.py');
+  const lock = path.join(repo, 'uv.lock');
+  const pin = version => fs.writeFileSync(lock, fs.readFileSync(lock, 'utf8').replace(/version = "0\.\d+\.\d+"\nsource = \{ registry/,
+    `version = "${version}"\nsource = { registry`));
+  fs.writeFileSync(main, fs.readFileSync(main, 'utf8').replace('app = FastAPI()', 'router.frontend("/docs-site", directory="site")\n\napp = FastAPI()') +
+    'app.frontend("/", directory="dist")\n');
+  // fastapi 0.138.0 is the first release with FastAPI.frontend / APIRouter.frontend.
+  pin('0.141.1');
+  const output = query('GET /api/me');
+  assert.match(output, /^# not shown: frontend static fallback \(app\/main\.py:16\)$/m);
+  assert.match(output, /^# not shown: frontend static fallback \(app\/main\.py:20\)$/m);
+  assert.doesNotMatch(output, /unrecognized app call/);
+  assert.match(output, /^# partial: semantics not verified for fastapi 0\.141\.1 \(app\/main\.py:\d+\)$/m);
+  pin('0.137.0');
+  assert.match(query('GET /api/me'), /^# partial: unrecognized app call app\.frontend \(app\/main\.py:20\)$/m);
+  pin('0.79.1');
+  const legacy = query('GET /api/me');
+  assert.match(legacy, /^# partial: unrecognized app call app\.frontend \(app\/main\.py:20\)$/m);
+  assert.doesNotMatch(legacy, /^# complete:/m);
+  pin('0.141.1');
+  fs.writeFileSync(main, fs.readFileSync(main, 'utf8').replace('app.frontend("/", directory="dist")', 'app.frontier("/", directory="dist")'));
+  assert.match(query('GET /api/me'), /^# partial: unrecognized app call app\.frontier \(app\/main\.py:20\)$/m);
 });
 
 test('Starlette constructor and added middleware wrap native routes without FastAPI injection', t => {
@@ -882,4 +1433,317 @@ def extra():
   const output = query('GET /above');
   assert.match(output, /registration order across modules unresolved \((main|extra)\.py:\d+\)/);
   assert.doesNotMatch(output, /^# complete:/m);
+});
+
+test('FastAPI runs registration helpers and middleware list factories', t => {
+  const factory = wasmProject(t, 'fastapi-review/helpers-factory');
+  const user = factory.query('GET /api/v1/user');
+  golden('fastapi-review-helpers-factory', user);
+  assert.doesNotMatch(user, /router passed to an unresolved call|middleware list unresolved/);
+  factory.edit('main.py', content => content.replace('init_routers(app_=app_)', 'init_routers(app_, *extra)'));
+  const call = factory.query('GET /api/v1/user').split('\n').map(line => line.trim());
+  assert.ok(call.includes('# partial: router passed to an unresolved call (main.py:57)'), call.join('\n'));
+  const fixture = path.join(__dirname, 'fixtures/fastapi-review/helpers-factory/main.py');
+  factory.edit('main.py', () => fs.readFileSync(fixture, 'utf8').replace(
+    '    return [Middleware(Outer, label="Outer"), Middleware(Inner)]',
+    '    middleware = [Middleware(Outer, label="Outer")]\n    add_inner(middleware)\n    return middleware\n\n' +
+    'def add_inner(middleware):\n    middleware.append(Middleware(Inner))'));
+  const appended = factory.query('GET /api/v1/user');
+  assert.match(appended, /^# partial: middleware list unresolved \(main.py:\d+\)$/m);
+  assert.doesNotMatch(appended, /^# complete:/m);
+  factory.edit('main.py', () => fs.readFileSync(fixture, 'utf8').replace(
+    '    init_layers(app_)\n', '    return_layers(app_)\n').replace(
+    'def create_app():', 'def return_layers(app_):\n    return init_layers(app_)\n\ndef create_app():'));
+  // A helper called in a return expression is not run as a helper: its call site stays partial.
+  const returned = factory.query('GET /api/v1/user');
+  assert.match(returned, /^# partial: router passed to an unresolved call \(main.py:\d+\)$/m, returned);
+  assert.doesNotMatch(returned, /^# complete:/m);
+
+  const global = wasmProject(t, 'fastapi-review/helpers-global');
+  golden('fastapi-review-helpers-global', global.query('GET /api/users/self'));
+  assert.match(global.query('POST /api/auth/token'), /^handler main.py:\d+ get_token$/m);
+  global.edit('main.py', content => content.replace('api_routers()\n', 'import registry\nregistry.extend(users)\napi_routers()\n'));
+  const missing = global.query('GET /api/users/other');
+  assert.match(missing, /: 0 results/);
+  assert.match(missing, /# partial: router passed to an unresolved call \(main.py:35\)/);
+});
+
+test('FastAPI keeps a helper called in a return expression or a call argument partial', t => {
+  const { query, edit } = wasmProject(t, 'fastapi-review/helpers-return');
+  const output = query('GET /ping');
+  golden('fastapi-review-helpers-return', output);
+  assert.match(output, /^# partial: router passed to an unresolved call \(main.py:15\)$/m, output);
+  const partial = (result, line) => {
+    assert.match(result, new RegExp(`^# partial: router passed to an unresolved call \\(main.py:${line}\\)$`, 'm'), result);
+    assert.doesNotMatch(result, /^# complete:/m, result);
+  };
+  const imports = 'from fastapi import FastAPI\nfrom starlette.middleware.cors import CORSMiddleware\n' +
+    'from starlette.middleware.gzip import GZipMiddleware\n\n';
+  const route = '\napp = create_app()\n\n@app.get("/health")\ndef health():\n    return {"ok": True}\n';
+  // A setup helper followed by a helper returned from the factory: the returned helper runs last at runtime.
+  edit('main.py', () => imports + 'def init_cors(app):\n    app.add_middleware(CORSMiddleware, allow_origins=["*"])\n\n' +
+    'def init_compression(app):\n    app.add_middleware(GZipMiddleware)\n    return app\n\n' +
+    'def create_app():\n    app = FastAPI()\n    init_cors(app)\n    return init_compression(app)\n' + route);
+  partial(query('GET /health'), 15);
+  // A registration nested in another call's argument inside a helper.
+  edit('main.py', () => imports + 'def setup(app):\n    print(app.add_middleware(GZipMiddleware))\n\n' +
+    'def create_app():\n    app = FastAPI()\n    setup(app)\n    return app\n' + route);
+  partial(query('GET /health'), 6);
+  // A returned call that passes the app on to an unindexed import stays partial; a resolved no-op does not.
+  const proxied = body => imports + 'from plugins import configure\n\n' + `def proxy(app):\n    ${body}\n    return app\n\n` +
+    'def setup(app):\n    app.add_middleware(GZipMiddleware)\n    return proxy(app)\n\n' +
+    'def create_app():\n    app = FastAPI()\n    setup(app)\n    return app\n' + route;
+  edit('main.py', () => proxied('configure(app)'));
+  partial(query('GET /health'), 13);
+  edit('main.py', () => proxied('pass'));
+  const inert = query('GET /health');
+  assert.match(inert, /^# complete:/m, inert);
+  assert.match(inert, /middleware GZipMiddleware/, inert);
+  // A helper run as a factory that returns a registration on a module-level app.
+  edit('main.py', () => imports + 'app = FastAPI()\n\ndef setup():\n    return app.add_middleware(GZipMiddleware)\n\n' +
+    'result = setup()\n\n@app.get("/health")\ndef health():\n    return {"ok": True}\n');
+  partial(query('GET /health'), 8);
+});
+
+test('FastAPI resolves a middleware list factory only for a list built in the factory', t => {
+  const { cwd, query } = wasmProject(t, 'fastapi-review/helpers-global');
+  const imports = 'from fastapi import FastAPI\nfrom starlette.middleware import Middleware\n' +
+    'from starlette.middleware.cors import CORSMiddleware\nfrom starlette.middleware.gzip import GZipMiddleware\n\n';
+  // The factory is defined in main.py, or in config.py and imported.
+  const write = (factory, imported = false) => {
+    if (imported) fs.writeFileSync(path.join(cwd, 'config.py'), imports + factory);
+    fs.writeFileSync(path.join(cwd, 'main.py'), imports + (imported ? 'from config import mk\n' : factory) +
+      '\napp = FastAPI(middleware=mk())\n\n@app.get("/x")\ndef x():\n    return {}\n');
+    return query('GET /x');
+  };
+  const unresolved = output => {
+    assert.match(output, /^# partial: middleware list unresolved \(main.py:\d+\)$/m, output);
+    assert.doesNotMatch(output, /^# complete:/m, output);
+  };
+  // A module-level list that a configuration helper elsewhere may change before the app is built.
+  unresolved(write('import os\n\nmiddleware = [Middleware(GZipMiddleware)]\n\ndef configure_cors():\n' +
+    '    middleware.insert(0, Middleware(CORSMiddleware, allow_origins=["*"]))\n\n' +
+    'if os.getenv("ENABLE_CORS") == "1":\n    configure_cors()\n\ndef mk():\n    return middleware\n', true));
+  unresolved(write('MW = [Middleware(GZipMiddleware)]\n\ndef mk():\n    return MW\n'));
+  // A local list that is aliased or used anywhere besides its literal, appends and return.
+  unresolved(write('def mk():\n    mw = [Middleware(GZipMiddleware)]\n    other = mw\n    other.append(Middleware(CORSMiddleware))\n    return mw\n'));
+  unresolved(write('import os\n\ndef mk():\n    mw = [Middleware(GZipMiddleware)]\n    if os.getenv("X"):\n' +
+    '        mw.append(Middleware(CORSMiddleware))\n    return mw\n'));
+  // A local literal with top-level appends of Middleware(...) keeps the appended order.
+  const appended = write('def mk():\n    mw = [Middleware(GZipMiddleware)]\n    mw.append(Middleware(CORSMiddleware))\n    return mw\n');
+  assert.match(appended, /^1 main.py:\d+ middleware GZipMiddleware \[app; middleware=\]\n2 main.py:\d+ middleware CORSMiddleware \[app; middleware=\]$/m, appended);
+  assert.match(appended, /^# complete:/m, appended);
+});
+
+test('FastAPI imports package submodules named in the package initializer', t => {
+  const { cwd, edit, query } = wasmProject(t, 'fastapi-review/helpers-global');
+  fs.mkdirSync(path.join(cwd, 'pkg'));
+  fs.writeFileSync(path.join(cwd, 'pkg/__init__.py'),
+    'from fastapi import APIRouter\nfrom . import items\n\nrouter = APIRouter(prefix="/pkg")\nrouter.include_router(items.router)\n');
+  fs.writeFileSync(path.join(cwd, 'pkg/items.py'),
+    'from fastapi import APIRouter\n\nrouter = APIRouter()\n\n@router.get("/items")\ndef items():\n    return {}\n');
+  edit('main.py', content => content.replace('api_routers()\n', 'import pkg\napp.include_router(pkg.router)\napi_routers()\n'));
+  const output = query('GET /pkg/items');
+  assert.match(output, /^handler pkg\/items.py:\d+ items$/m);
+  assert.doesNotMatch(output, /included router unresolved/);
+});
+
+test('Gin marks only branch registrations conditional and skips unreachable depth reports', t => {
+  const { query, edit } = wasmProject(t, 'gin-cond');
+  for (const route of ['health', 'extra', 'after']) golden(`gin-cond-${route}`, query(`GET /${route}`));
+  edit('main.go', source => source.replace('func l8(s string) string { return strings.ToUpper(s) }',
+    'func l8(s string) string { gin.New().GET("/deep", Endpoint); return strings.ToUpper(s) }'));
+  assert.match(query('GET /health'), /# partial: Gin registration call depth exceeded \(main.go:71\)/);
+});
+
+test('FastAPI treats code after a helper early return as conditional and follows helper chains', t => {
+  const { cwd, query } = wasmProject(t, 'fastapi-review/helpers-global');
+  const write = source => fs.writeFileSync(path.join(cwd, 'main.py'), source);
+  const header = 'import os\nfrom fastapi import FastAPI, APIRouter\nfrom starlette.middleware.base import BaseHTTPMiddleware\n\n' +
+    'class Added(BaseHTTPMiddleware):\n    pass\n\napp = FastAPI()\nr = APIRouter()\n\n@r.get("/x")\ndef x():\n    return {}\n\n' +
+    '@app.get("/y")\ndef y():\n    return {}\n\n';
+  write(header + 'def setup(app_):\n    if not os.getenv("X"):\n        return\n    app_.add_middleware(Added)\n\nsetup(app)\n');
+  const middleware = query('GET /y');
+  assert.match(middleware, /^1 main.py:\d+ middleware Added .*\[cond\]$/m);
+  assert.doesNotMatch(middleware, /^# complete:/m);
+  write(header + 'def routes():\n    if os.getenv("X"):\n        return\n    app.include_router(r)\n\nroutes()\n');
+  const include = query('GET /x');
+  assert.match(include, /^handler main.py:\d+ x \[cond\]$/m);
+  assert.doesNotMatch(include, /^# complete:/m);
+  write(header + 'def inner():\n    app.add_middleware(Added)\n\ndef outer():\n    inner()\n\nouter()\n');
+  const chain = query('GET /y');
+  assert.match(chain, /^1 main.py:\d+ middleware Added \[app; add_middleware; def main.py:5\]$/m);
+  assert.match(chain, /^# complete:/m);
+});
+
+test('Gin keeps early returns, short-circuit operands, captured engines and build-tagged constants partial', t => {
+  const { cwd, query } = wasmProject(t, 'gin-cond');
+  const write = (body, files = {}) => {
+    for (const file of fs.readdirSync(cwd).filter(file => file.endsWith('.go'))) fs.rmSync(path.join(cwd, file));
+    fs.writeFileSync(path.join(cwd, 'main.go'), 'package main\nimport ("os"; "github.com/gin-gonic/gin")\nvar _ = os.Getenv\n' +
+      'func Auth(c *gin.Context) { c.Next() }\nfunc Other(c *gin.Context) { c.Next() }\nfunc Endpoint(c *gin.Context) {}\n' + body);
+    for (const [file, source] of Object.entries(files)) fs.writeFileSync(path.join(cwd, file), source);
+    return query('GET /x');
+  };
+  const conditional = (output, layer) => {
+    assert.match(output, new RegExp(`^1 main.go:\\d+ engine-middleware ${layer} .*\\[cond\\]$`, 'm'), output);
+    assert.doesNotMatch(output, /^# complete:/m, output);
+  };
+  // An early return that hands the engine back, by result or through the receiver, skips later layers for served routes.
+  conditional(write('func build() *gin.Engine { r := gin.New(); if os.Getenv("X") == "" { return r }; r.Use(Auth); return r }\n' +
+    'func main() { r := build(); r.GET("/x", Endpoint); r.Run() }\n'), 'Auth');
+  conditional(write('type S struct { r *gin.Engine }\n' +
+    'func (s *S) setup() error { s.r = gin.New(); if os.Getenv("X") == "" { return nil }; s.r.Use(Auth); return nil }\n' +
+    'func main() { s := &S{}; s.setup(); s.r.GET("/x", Endpoint); s.r.Run() }\n'), 'Auth');
+  // A return nested in conditionals is still an early return.
+  conditional(write('func reg(g *gin.Engine) { if os.Getenv("A") != "" { if os.Getenv("B") != "" { return } }; g.Use(Auth) }\n' +
+    'func main() { g := gin.New(); reg(g); g.GET("/x", Endpoint); g.Run() }\n'), 'Auth');
+  // The right operand of && and || runs only when the left one does not decide the result.
+  const short = write('func register(g *gin.Engine, h gin.HandlerFunc) bool { g.Use(h); return true }\n' +
+    'func main() { g := gin.New(); if false && register(g, Auth) {}; if os.Getenv("A") != "" || register(g, Other) {}\n' +
+    'g.GET("/x", Endpoint); g.Run() }\n');
+  conditional(short, 'Other');
+  assert.doesNotMatch(short, /Auth/);
+  // A closure capturing the engine reaches Gin even when no argument is a router.
+  const depth = write('func f1(cb func()) { f2(cb) }\nfunc f2(cb func()) { f3(cb) }\nfunc f3(cb func()) { f4(cb) }\n' +
+    'func f4(cb func()) { f5(cb) }\nfunc f5(cb func()) { f6(cb) }\nfunc f6(cb func()) { f7(cb) }\nfunc f7(cb func()) { f8(cb) }\n' +
+    'func f8(cb func()) { cb() }\nfunc main() { g := gin.New(); f1(func() { g.Use(Auth) }); g.GET("/x", Endpoint) }\n');
+  assert.match(depth, /# partial: Gin registration call depth exceeded/);
+  // A constant that differs between build-tagged files is not decided.
+  conditional(write('func main() { r := gin.New(); if debug { r.Use(Auth) }; r.GET("/x", Endpoint); r.Run() }\n', {
+    'dev.go': '//go:build !prod\n\npackage main\n\nconst debug = false\n',
+    'prod.go': '//go:build prod\n\npackage main\n\nconst debug = true\n'
+  }), 'Auth');
+  // An early return that returns nil and stores the engine nowhere a caller can see stays ambient.
+  const ambient = write('func build() (*gin.Engine, error) { r := gin.New(); if os.Getenv("X") == "" { return nil, nil }; ' +
+    'r.Use(Auth); return r, nil }\nfunc main() { r, _ := build(); r.GET("/x", Endpoint); r.Run() }\n');
+  assert.match(ambient, /^1 main.go:\d+ engine-middleware Auth \[app; r.Use; def main.go:4\]$/m, ambient);
+  assert.match(ambient, /^# complete:/m, ambient);
+});
+
+test('Gin decides only unshadowed literal booleans and single unconstrained constants, and keeps function callbacks past depth', t => {
+  const { cwd, query } = wasmProject(t, 'gin-cond');
+  const write = (body, files = {}) => {
+    for (const file of fs.readdirSync(cwd).filter(file => file.endsWith('.go'))) fs.rmSync(path.join(cwd, file));
+    fs.writeFileSync(path.join(cwd, 'main.go'), 'package main\nimport "github.com/gin-gonic/gin"\n' +
+      'func Auth(c *gin.Context) { c.Next() }\nfunc Other(c *gin.Context) { c.Next() }\nfunc Endpoint(c *gin.Context) {}\n' + body);
+    for (const [file, source] of Object.entries(files)) fs.writeFileSync(path.join(cwd, file), source);
+    return query('GET /x');
+  };
+  const conditional = output => {
+    assert.match(output, /^1 main.go:\d+ engine-middleware Auth .*\[cond\]$/m, output);
+    assert.doesNotMatch(output, /^# complete:/m, output);
+  };
+  const guarded = 'func main() { r := gin.New(); if mode == "on" { r.Use(Auth) }; r.GET("/x", Endpoint); r.Run() }\n';
+  // A string constant that differs between build-tagged files, or is declared only under a constraint, is not decided.
+  conditional(write(guarded, {
+    'dev.go': '//go:build !prod\n\npackage main\n\nconst mode = "off"\n',
+    'prod.go': '//go:build prod\n\npackage main\n\nconst mode = "on"\n'
+  }));
+  conditional(write(guarded, { 'prod.go': '// +build prod\n\npackage main\n\nconst mode = "on"\n' }));
+  conditional(write('func main() { r := gin.New(); if debug { r.Use(Auth) }; r.GET("/x", Endpoint); r.Run() }\n',
+    { 'flags_linux.go': 'package main\n\nconst debug = false\n' }));
+  // Redeclared true, false or constants are not decided.
+  conditional(write('func main() { r := gin.New(); false := true; if false { r.Use(Auth) }; r.GET("/x", Endpoint); r.Run() }\n'));
+  conditional(write('const false = true\nfunc main() { r := gin.New(); if false { r.Use(Auth) }; r.GET("/x", Endpoint); r.Run() }\n'));
+  conditional(write('const mode = "off"\n' +
+    'func main() { r := gin.New(); mode := "on"; if mode == "on" { r.Use(Auth) }; r.GET("/x", Endpoint); r.Run() }\n'));
+  // Unshadowed literals and a single unconstrained constant are still decided.
+  const decided = write('const mode = "off"\nfunc main() { r := gin.New(); if mode == "on" { r.Use(Other) }; if false { r.Use(Other) }\n' +
+    'if true { r.Use(Auth) }; r.GET("/x", Endpoint); r.Run() }\n');
+  assert.match(decided, /^1 main.go:\d+ engine-middleware Auth \[app; r.Use; def main.go:3\]$/m, decided);
+  assert.doesNotMatch(decided, /Other/);
+  assert.match(decided, /^# complete:/m, decided);
+  // A plain function passed as a callback past the depth limit may reach Gin.
+  const depth = write('var g *gin.Engine\nfunc reg() { g.Use(Auth) }\n' +
+    Array.from({ length: 8 }, (_, i) => `func f${i + 1}(cb func()) { f${i + 2}(cb) }\n`).join('') +
+    'func f9(cb func()) { cb() }\nfunc main() { g = gin.New(); f1(reg); g.GET("/x", Endpoint); g.Run() }\n');
+  assert.match(depth, /# partial: Gin registration call depth exceeded/, depth);
+  assert.doesNotMatch(depth, /^# complete:/m, depth);
+  // An opaque call result is not a function value: a deep non-Gin chain carrying one stays complete.
+  const opaque = write('import "fmt"\ntype T struct { s string }\n' +
+    Array.from({ length: 8 }, (_, i) => `func f${i + 1}(t *T) { f${i + 2}(t) }\n`).join('') +
+    'func f9(t *T) { _ = t.s }\nfunc main() { g := gin.New(); f1(&T{s: fmt.Sprintf("%d", 1)}); g.GET("/x", Endpoint); g.Run() }\n');
+  assert.doesNotMatch(opaque, /depth exceeded/, opaque);
+  assert.match(opaque, /^# complete:/m, opaque);
+});
+
+test('FastAPI keeps a partial where registration helper traversal stops', t => {
+  const { cwd, query } = wasmProject(t, 'fastapi-review/helpers-global');
+  const header = 'from fastapi import FastAPI\n\nclass Auth:\n    def __init__(self, app): self.app = app\n' +
+    '    async def __call__(self, s, r, w): await self.app(s, r, w)\n\napp = FastAPI()\n\n' +
+    '@app.get("/x")\ndef x():\n    return {}\n\n';
+  const chain = (count, registersEach) => {
+    let source = header;
+    for (let i = 1; i <= count; i++) {
+      source += `def h${i}():\n` + (registersEach || i === count ? '    app.add_middleware(Auth)\n' : '') +
+        (i < count ? `    h${i + 1}()\n` : '') + '\n';
+    }
+    fs.writeFileSync(path.join(cwd, 'main.py'), source + 'h1()\n');
+    return query('GET /x');
+  };
+  const eight = chain(8, false);
+  assert.match(eight, /^1 main.py:\d+ middleware Auth /m, eight);
+  assert.match(eight, /^# complete:/m, eight);
+  const nine = chain(9, false);
+  assert.match(nine, /# partial: FastAPI registration helper depth exceeded \(main.py:\d+\)/, nine);
+  assert.doesNotMatch(nine, /^# complete:/m, nine);
+  const deep = chain(10, true);
+  assert.equal(deep.split('\n').filter(line => /^\d+ main.py:\d+ middleware Auth /.test(line)).length, 8, deep);
+  assert.match(deep, /# partial: FastAPI registration helper depth exceeded/, deep);
+  // The search for a module-level registration stops after 64 functions and keeps a partial.
+  let wide = header;
+  for (let i = 1; i <= 70; i++) wide += `def a${i}():\n    ` + (i === 70 ? 'app.add_middleware(Auth)' : 'pass') + '\n\n';
+  wide += 'def setup():\n' + Array.from({ length: 70 }, (_, i) => `    a${i + 1}()\n`).join('') + '\nsetup()\n';
+  fs.writeFileSync(path.join(cwd, 'main.py'), wide);
+  const cut = query('GET /x');
+  assert.match(cut, /# partial: FastAPI registration helper depth exceeded/, cut);
+  assert.doesNotMatch(cut, /^# complete:/m, cut);
+});
+
+test('Gin keeps routes after a serve-and-return conditional, and leaves escaped strings undecided', t => {
+  const { cwd, query } = wasmProject(t, 'gin-cond');
+  const write = body => {
+    for (const file of fs.readdirSync(cwd).filter(file => file.endsWith('.go'))) fs.rmSync(path.join(cwd, file));
+    fs.writeFileSync(path.join(cwd, 'main.go'), 'package main\nimport ("os"; "github.com/gin-gonic/gin")\nvar _ = os.Getenv\n' +
+      'func Auth(c *gin.Context) { c.Next() }\nfunc Endpoint(c *gin.Context) {}\n' + body);
+    return query('GET /x');
+  };
+  // main serves the engine and returns before adding later layers and routes.
+  const served = write('func main() { r := gin.New(); if os.Getenv("HEALTH_ONLY") != "" { r.Run(); return }\n' +
+    'r.Use(Auth); r.GET("/x", Endpoint); r.Run() }\n');
+  assert.match(served, /^1 main.go:\d+ engine-middleware Auth /m, served);
+  assert.match(served, /^handler main.go:\d+ Endpoint .*\[cond\]$/m, served);
+  assert.doesNotMatch(served, /^# complete:/m, served);
+  // The same in a helper that creates and serves the engine.
+  const helper = write('func start() { r := gin.New(); if os.Getenv("HEALTH_ONLY") != "" { r.Run(); return }\n' +
+    'r.Use(Auth); r.GET("/x", Endpoint); r.Run() }\nfunc main() { start() }\n');
+  assert.match(helper, /^handler main.go:\d+ Endpoint .*\[cond\]$/m, helper);
+  assert.doesNotMatch(helper, /^# complete:/m, helper);
+  // A return in main before anything is served still ends the program.
+  const exits = write('func main() { r := gin.New(); if os.Getenv("X") != "" { return }\n' +
+    'r.Use(Auth); r.GET("/x", Endpoint); r.Run() }\n');
+  assert.match(exits, /^1 main.go:\d+ engine-middleware Auth \[app; r.Use; def main.go:\d+\]$/m, exits);
+  assert.match(exits, /^# complete:/m, exits);
+  // Byte escapes are not folded: "caf\xc3\xa9" equals "café" in Go.
+  const escaped = write('func main() { r := gin.New(); if "café" == "caf\\xc3\\xa9" { r.Use(Auth) }; r.GET("/x", Endpoint); r.Run() }\n');
+  assert.match(escaped, /^1 main.go:\d+ engine-middleware Auth .*\[cond\]$/m, escaped);
+  assert.doesNotMatch(escaped, /^# complete:/m, escaped);
+});
+
+test('FastAPI searches a helper once per call binding and keeps splat-called global helpers partial', t => {
+  const { cwd, query } = wasmProject(t, 'fastapi-review/helpers-global');
+  const header = 'from fastapi import FastAPI\nfrom starlette.middleware.gzip import GZipMiddleware\n\napp = FastAPI()\n\n' +
+    '@app.get("/x")\ndef x():\n    return {}\n\n';
+  const write = source => fs.writeFileSync(path.join(cwd, 'main.py'), header + source);
+  // The first call binds a non-router; the second binds the app.
+  write('registry = {}\n\ndef install(target):\n    target.add_middleware(GZipMiddleware)\n\n' +
+    'def configure():\n    install(registry)\n    install(app)\n\nconfigure()\n');
+  const twice = query('GET /x');
+  assert.match(twice, /^1 main.py:\d+ middleware GZipMiddleware /m, twice);
+  // A helper called with **options can still register on the module-level app.
+  write('options = {}\n\ndef configure(**kwargs):\n    app.add_middleware(GZipMiddleware)\n\nconfigure(**options)\n');
+  const splat = query('GET /x');
+  assert.match(splat, /# partial: FastAPI registration helper arguments unresolved \(main.py:\d+\)/, splat);
+  assert.doesNotMatch(splat, /^# complete:/m, splat);
 });

@@ -254,6 +254,8 @@ export function analyzeNest(root: string, project: Project): BackendIndex {
     ];
   }
   return { framework: 'nestjs', revision: BACKEND_INDEX_REVISION, version,
-    layers: model.layers, endpoints, issues: model.issues, notes: [...model.notes] };
+    layers: model.layers, endpoints, issues: model.issues, notes: [...model.notes],
+    packageInputs: model.packageInputs.size ?
+      [...model.packageInputs].map(file => relative(root, file).split('\\').join('/')).sort() : undefined };
 
 }

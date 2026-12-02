@@ -1,0 +1,1 @@
+{"name":"inert-mod","version":"1.0.0","main":"lib/index.js","peerDependencies":{"@nestjs/common":"*"},"dependencies":{"plain-lib":"1.0.0"}}

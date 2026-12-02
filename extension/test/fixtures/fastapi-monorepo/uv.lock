@@ -1,0 +1,21 @@
+version = 1
+requires-python = ">=3.10"
+
+[manifest]
+members = ["backend"]
+
+[[package]]
+name = "backend"
+version = "0.1.0"
+source = { editable = "backend" }
+dependencies = [
+    { name = "fastapi" },
+]
+
+[package.metadata]
+requires-dist = [{ name = "fastapi", specifier = ">=0.79,<1.0" }]
+
+[[package]]
+name = "fastapi"
+version = "0.79.1"
+source = { registry = "https://pypi.org/simple" }

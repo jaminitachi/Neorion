@@ -1,5 +1,5 @@
 import type { BackendIndex } from '../core/frameworks/backend/BackendTypes';
-import { compareGinPaths, matchGinPath, matchPath, matchStarlettePath } from '../core/frameworks/backend/PathMatch';
+import { compareGinPaths, matchGinPath, matchPath, matchStarlettePath, starletteUuidDependent } from '../core/frameworks/backend/PathMatch';
 import type { QueryResult, QueryRow } from './Graph';
 
 const row = (text: string, ...files: string[]): QueryRow => ({ text, files });
@@ -41,16 +41,23 @@ export function backendWrappers(index: BackendIndex, target: string, expired: ()
     endpoints.some(endpoint => endpoint.path.includes('<?>')) ||
     gin && compareGinPaths(matches[0].path, matches[1].path) === 0);
   const endpoint = (ambiguous ? undefined : (method && !/[:{}\[\]]/.test(path) ? endpoints : matches)[0]);
-  const issues = index.issues.filter(issue => !issue.endpoints || endpoint && issue.endpoints.includes(endpoint.id));
+  // An issue with an empty endpoint list explains why a target may be missing; it is shown only when nothing matched.
+  const issues = index.issues.filter(issue => !issue.endpoints ||
+    (endpoint ? issue.endpoints.includes(endpoint.id) : !issue.endpoints.length));
   const issueRows = [...new Map(issues.map(issue => [
     `${issue.reason} (${issue.file}:${issue.line})`, issue.file
   ])).entries()];
+  // A non-canonical UUID segment matches only on some Starlette versions.
+  if (starlette && index.endpoints.some(entry => [path, alternate].some(candidate =>
+    candidate && starletteUuidDependent(entry.rawPath, candidate)))) {
+    issueRows.unshift(['uuid path parameter matching depends on the Starlette version', '']);
+  }
   const partial = endpoint ? issueRows.shift()?.[0] : undefined;
   const notes = [
     row(`# framework: ${index.framework}${index.version.value ? ' ' + index.version.value : ''} (${index.version.basis})`),
     ...index.notes?.map(note => row(note)) ?? [],
     ...endpoint?.notes?.map(note => row(note)) ?? [],
-    ...issueRows.map(([reason, file]) => row(`# partial: ${reason}`, file))
+    ...issueRows.map(([reason, file]) => row(`# partial: ${reason}`, ...file ? [file] : []))
   ];
   if (!endpoint) return { ambiguous, result: {
     rows: matches.map(match => row(`route ${match.site.file}:${match.site.line} ${label(match.method, match.path)}`, match.site.file)),

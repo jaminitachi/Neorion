@@ -14,7 +14,11 @@ export class GoPackages {
   readonly functions = new Map<string, Declaration>();
   readonly initializers: Declaration[] = [];
   readonly globals = new Map<string, Binding>();
+  // Globals declared more than once or in a file with build constraints: their value depends on the build.
+  readonly variant = new Set<string>();
   readonly types = new Map<string, GoType>();
+  // Named types mentioned by each declared type, including slice, map, function and interface members.
+  readonly typeRefs = new Map<string, string[]>();
   private readonly byPackage = new Map<string, GoFile[]>();
   private readonly aliases = new Map<string, string>();
   private readonly pointerAliases = new Set<string>();
@@ -117,6 +121,16 @@ export class GoPackages {
       for (const spec of children(node)) {
         const type = field(spec, 'type');
         const key = `${file.pkg}#${field(spec, 'name')?.text}`;
+        if (type) {
+          const refs: string[] = [];
+          const stack = [type];
+          while (stack.length) {
+            const current = stack.pop()!;
+            if (current.type === 'type_identifier' || current.type === 'qualified_type') refs.push(this.typeKey(file, current));
+            else stack.push(...children(current));
+          }
+          this.typeRefs.set(key, refs);
+        }
         if (spec.type === 'type_alias') {
           this.aliases.set(key, this.typeKey(file, type));
           if (type?.type === 'pointer_type') this.pointerAliases.add(key);
@@ -136,7 +150,9 @@ export class GoPackages {
       for (const spec of children(node).flatMap(child => child.type.endsWith('_spec_list') ? children(child) : [child])) {
         const values = children(field(spec, 'value'));
         fields(spec, 'name').forEach((name, index) => {
-          this.globals.set(`${file.pkg}#${name.text}`, { file, node: spec, value: values[index] });
+          const key = `${file.pkg}#${name.text}`;
+          if (this.globals.has(key) || constrained(file)) this.variant.add(key);
+          this.globals.set(key, { file, node: spec, value: values[index] });
         });
       }
     }
@@ -149,6 +165,19 @@ export class GoPackages {
   close() {
     for (const file of this.files) file.tree.delete();
   }
+}
+
+const goos = 'aix android darwin dragonfly freebsd hurd illumos ios js linux nacl netbsd openbsd plan9 solaris wasip1 windows zos';
+const goarch = '386 amd64 amd64p32 arm armbe arm64 arm64be loong64 mips mipsle mips64 mips64le mips64p32 mips64p32le ppc ' +
+  'ppc64 ppc64le riscv riscv64 s390 s390x sparc sparc64 wasm';
+const platform = new Set([...goos.split(' '), ...goarch.split(' ')]);
+
+// A //go:build or // +build line before the package clause, or a GOOS/GOARCH file name suffix.
+function constrained(file: GoFile) {
+  const root = file.tree.rootNode;
+  const header = root.text.slice(0, children(root).find(node => node.type === 'package_clause')?.startIndex ?? 0);
+  return /^\s*\/\/\s*(?:go:build|\+build)\s/m.test(header) ||
+    basename(file.path, '.go').split('_').slice(1).some(part => platform.has(part));
 }
 
 export const declarationName = ({ file, node }: Declaration) => {
