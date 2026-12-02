@@ -55,9 +55,9 @@ export function nestModules(root: Node | undefined, model: NestModel) {
         model.issue(`module imports assume process.env.${name} unset (default ${JSON.stringify(fallback)})`, site);
       return result;
     };
-    const resolved = value(node);
-    if (!Node.isArrayLiteralExpression(resolved)) return evaluated(node);
-    return resolved.getElements().flatMap(element => Node.isSpreadElement(element) ? evaluated(element) : [element]);
+    // A named list goes through staticModules, which rejects lists mutated or aliased anywhere.
+    if (!Node.isArrayLiteralExpression(node)) return evaluated(node);
+    return node.getElements().flatMap(element => Node.isSpreadElement(element) ? evaluated(element) : [element]);
   };
 
   const visit = (entry: Node) => {

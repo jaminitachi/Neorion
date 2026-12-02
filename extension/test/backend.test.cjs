@@ -231,6 +231,63 @@ test('Nest computed imports stay partial for environment defaults and unrecogniz
   assert.match(query('GET /shared/ping'), /# partial: module imports unresolved/);
 });
 
+test('Nest computed imports stay partial when a list they read is changed or aliased anywhere', t => {
+  const { edit, query } = project(t, unseen);
+  // A conditional push to a module-level list the helper spreads.
+  edit('modules.ts', content => content.replace('const common = [SharedModule];',
+    "const common = [SharedModule];\nif (process.env.NODE_ENV === 'production') common.push(ProdModule);"));
+  const shared = query('GET /shared/ping');
+  assert.match(shared, /# partial: module imports unresolved \(main.ts:\d+\)/);
+  assert.doesNotMatch(shared, /# complete:/);
+  // A push through an alias of the evaluated list.
+  edit('modules.ts', content => content
+    .replace("\nif (process.env.NODE_ENV === 'production') common.push(ProdModule);", '')
+    .replace('  return modules;', '  const extra = modules;\n  extra.push(ProdModule);\n  return modules;'));
+  const aliased = query('GET /shared/ping');
+  assert.match(aliased, /# partial: module imports unresolved \(main.ts:\d+\)/);
+  assert.doesNotMatch(aliased, /# complete:/);
+  // A named list used directly as `imports:` is checked the same way.
+  edit('modules.ts', content => content.replace('  const extra = modules;\n  extra.push(ProdModule);\n', '')
+    .replace('const common = [SharedModule];', 'export const common = [SharedModule];\ncommon.push(ProdModule);'));
+  edit('main.ts', content => content.replace("import { featureModules } from './modules';", "import { common } from './modules';")
+    .replace('imports: [...featureModules()],', 'imports: common,'));
+  const direct = query('GET /shared/ping');
+  assert.match(direct, /# partial: module imports unresolved \(main.ts:\d+\)/);
+  assert.doesNotMatch(direct, /# complete:/);
+  edit('modules.ts', content => content.replace('\ncommon.push(ProdModule);', ''));
+  assert.match(query('GET /shared/ping'), /# complete:/);
+});
+
+test('Nest keeps nested setup calls and registrations after an early exit partial', t => {
+  const { edit, query } = project(t, unseen);
+  // JavaScript evaluates register(app) before setupApp runs.
+  edit('setup.ts', content => content + `
+export class RegisterGuard {}
+export function register(app: INestApplication) {
+  app.useGlobalGuards(new RegisterGuard());
+  return 1;
+}
+`);
+  edit('main.ts', content => content.replace("import { setupApp } from './setup';", "import { setupApp, register } from './setup';")
+    .replace('await setupApp(app);', 'await setupApp(app, register(app));'));
+  const nested = query('GET /items/:id');
+  assert.match(nested, /# partial: application call order unresolved \(main.ts:\d+\)/);
+  assert.doesNotMatch(nested, /# complete:/);
+  // A registration after a throw in the bootstrap body runs only when the throw does not.
+  edit('main.ts', content => content.replace('await setupApp(app, register(app));',
+    "if (!process.env.PORT) throw new Error('PORT');\n  await setupApp(app);"));
+  const thrown = query('GET /items/:id');
+  assert.match(thrown, /guard StartupGuard\(new\) .*\[cond\]/);
+  assert.doesNotMatch(thrown, /# complete:/);
+  // The same inside a helper.
+  edit('main.ts', content => content.replace("if (!process.env.PORT) throw new Error('PORT');\n  ", ''));
+  edit('setup.ts', content => content.replace('  app.useGlobalGuards(new StartupGuard());',
+    "  if (!process.env.PORT) throw new Error('PORT');\n  app.useGlobalGuards(new StartupGuard());"));
+  const helper = query('GET /items/:id');
+  assert.match(helper, /guard StartupGuard\(new\) .*\[cond\]/);
+  assert.doesNotMatch(helper, /# complete:/);
+});
+
 test('Nest keeps unresolvable composite, factory and helper sites partial', t => {
   const { edit, query } = project(t, unseen);
   edit('decorators.ts', content => content
@@ -361,7 +418,20 @@ export const httpAdapter = new HookedAdapter();
   assert.match(ordered, /^1 main.ts:\d+ middleware stamp \[app; fastify addHook "onRequest"; def adapter.ts:2\]\n2 setup.ts:9 middleware helmet\(\) .*\n3 main.ts:\d+ middleware stamp \[module; .*\n4 main.ts:\d+ middleware stamp \[app; fastify addHook "onRequest"; def adapter.ts:2\] \[cond\]\n5 main.ts:\d+ middleware cors \[app; app option cors: true\]\n6 main.ts:\d+ middleware stamp \[app; fastify addHook "preHandler"; def adapter.ts:2\] \[cond\]\n7 setup.ts:10 guard StartupGuard/m);
   edit('main.ts', content => content.replace('{ cors: true }', '{}')
     .replace('await setupApp(app);', 'app.enableCors();\n  await setupApp(app);'));
+  // enableCors and post-create hooks in the bootstrap body run in source order.
+  const after = query('GET /items/uuid/:uuid');
+  assert.match(after, /^4 main.ts:\d+ middleware stamp \[app; fastify addHook "onRequest"; def adapter.ts:2\] \[cond\]\n5 main.ts:\d+ middleware cors \[app; enableCors\]\n/m);
+  assert.doesNotMatch(after, /Fastify CORS order/);
+  edit('main.ts', content => content.replace('app.enableCors();\n', '')
+    .replace("  adapter.getInstance().addHook('onRequest', stamp);\n  adapter.getInstance().addHook('preHandler'",
+      "  app.enableCors();\n  adapter.getInstance().addHook('onRequest', stamp);\n  adapter.getInstance().addHook('preHandler'"));
+  const before = query('GET /items/uuid/:uuid');
+  assert.match(before, /^4 main.ts:\d+ middleware cors \[app; enableCors\]\n5 main.ts:\d+ middleware stamp \[app; fastify addHook "onRequest"; def adapter.ts:2\] \[cond\]\n/m);
+  // enableCors inside a setup helper: call order across frames is not modelled.
+  edit('main.ts', content => content.replace('  app.enableCors();\n', ''));
+  edit('setup.ts', content => content.replace('app.use(helmet());', 'app.use(helmet());\n  app.enableCors();'));
   assert.match(query('GET /items/uuid/:uuid'), /# partial: Fastify CORS order relative to hooks unresolved \(main.ts:\d+\)/);
+  edit('setup.ts', content => content.replace('\n  app.enableCors();', ''));
   // A subclass without a constructor passes its arguments to FastifyAdapter unchanged.
   fs.writeFileSync(path.join(cwd, 'adapter.ts'), `import { FastifyAdapter } from '@nestjs/platform-fastify';
 export function stamp(request: unknown, reply: unknown, done: () => void) { done(); }

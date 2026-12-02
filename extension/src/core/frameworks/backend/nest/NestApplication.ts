@@ -37,7 +37,7 @@ function applicationEntryPoints(root: string): string[][] {
 // Fastify request hooks around Nest middleware: `early` onRequest hooks added before
 // NestFactory.create, `post` onRequest hooks (and CORS) registered after it, `late` the
 // preParsing/preValidation/preHandler hooks.
-type Hooks = { early: number[]; post: number[]; late: number[] };
+type Hooks = { early: number[]; post: number[]; late: number[]; postSites: Node[] };
 
 // Fastify options that only tune the server and register no request hooks
 // (FastifyAdapter spreads them into fastify(), platform-fastify adapters/fastify-adapter.js:89-96).
@@ -174,9 +174,18 @@ function fastifyHooks(adapter: import('ts-morph').NewExpression, fastify: { subc
     if (hook !== 'onRequest') late.push({ stage: lateHooks.indexOf(hook!), id });
     else if (index >= constructed && argument.getSourceFile() === call.getSourceFile() && argument.getStart() < call.getStart()) {
       hooks.post.push(id);
+      hooks.postSites.push(call);
     } else hooks.early.push(id);
   }
   hooks.late.push(...late.sort((a, b) => a.stage - b.stage).map(({ id }) => id));
+}
+
+// Calls placed after a return or throw of `frame` (other than its final statement) run only on some paths.
+function afterExit(body: Node, frame: Node | undefined, calls: CallExpression[]) {
+  const last = Node.isBlock(body) || Node.isSourceFile(body) ? body.getStatements().at(-1) : undefined;
+  const exits = [...body.getDescendantsOfKind(SyntaxKind.ReturnStatement), ...body.getDescendantsOfKind(SyntaxKind.ThrowStatement)]
+    .filter(statement => statement !== last && statement.getFirstAncestor(parent => Node.isFunctionLikeDeclaration(parent)) === frame);
+  return calls.filter(call => exits.some(statement => statement.getEnd() <= call.getStart()));
 }
 
 export function nestApplication(projectRoot: string, files: SourceFile[], model: NestModel) {
@@ -188,9 +197,9 @@ export function nestApplication(projectRoot: string, files: SourceFile[], model:
   const globals: Record<Enhancer, number[]> = { guard: [], interceptor: [], pipe: [] };
   const excludes: Node[] = [];
   const mounted: { path?: string; ids: number[] }[] = [];
-  const hooks: Hooks = { early: [], post: [], late: [] };
+  const hooks: Hooks = { early: [], post: [], late: [], postSites: [] };
   // CORS on Fastify is an onRequest hook added after middie (see lateHooks above).
-  const fastifyCors: number[] = [];
+  const fastifyCors: { id: number; call: Node; direct: boolean }[] = [];
   let prefix = '';
   let prefixSite: Node | undefined;
   let versioning: Node | undefined;
@@ -280,7 +289,17 @@ export function nestApplication(projectRoot: string, files: SourceFile[], model:
         parent.getVariableStatement()?.getDeclarationKind() === 'const' && Node.isIdentifier(parent.getNameNode());
       if (!called && !argument && !alias) model.issue('application reference unresolved', reference);
     }
+    const involves = (call: CallExpression) => {
+      const access = member(call.getExpression());
+      return access && isApp(access.getExpression()) ? !inertCalls.has(access.getName()) : call.getArguments().some(arg => isApp(arg));
+    };
     for (const call of list) {
+      // `setupApp(app, register(app))` runs register first; the walk visits the outer call first.
+      const ancestors = call.getAncestors();
+      if (involves(call) && ancestors.slice(0, ancestors.indexOf(boundary as never)).some(ancestor => Node.isCallExpression(ancestor) &&
+          ancestor.getArguments().some(arg => arg === call || ancestors.includes(arg)) && involves(ancestor))) {
+        model.issue('application call order unresolved', call);
+      }
       const access = member(call.getExpression());
       if (!access || !isApp(access.getExpression())) {
         const positions = call.getArguments().flatMap((arg, index) => isApp(arg) ? [index] : []);
@@ -301,12 +320,9 @@ export function nestApplication(projectRoot: string, files: SourceFile[], model:
         }
         // Registrations inside a conditionally invoked helper are reported as conditional at their sites.
         const cond = outer || conditional(call, boundary);
-        // Registrations after an early return in the helper run only on some paths.
-        const returns = helperBody.getDescendantsOfKind(SyntaxKind.ReturnStatement)
-          .filter(statement => statement.getFirstAncestor(parent => Node.isFunctionLikeDeclaration(parent)) === helper);
+        // Registrations after an early return or throw in the helper run only on some paths.
         const inner = helperBody.getDescendantsOfKind(SyntaxKind.CallExpression);
-        const early = inner.filter(entry => returns.some(statement => statement.getEnd() <= entry.getStart() &&
-          statement !== helperBody.getStatements().at(-1)));
+        const early = afterExit(helperBody, helper, inner);
         const isParameter = (node: Node) => definition(value(node)) === parameter;
         walk(inner.filter(entry => !early.includes(entry)), isParameter, helperBody, cond, new Set(helpers).add(helper));
         walk(early, isParameter, helperBody, true, new Set(helpers).add(helper));
@@ -354,7 +370,7 @@ export function nestApplication(projectRoot: string, files: SourceFile[], model:
         const cors = model.add({ ...model.site(call), scope: 'app', kind: 'middleware', name: 'cors',
           call: args.length ? `(${args.map(arg => arg.getText()).join(', ')})` : undefined, via: ['enableCors'],
           flags: cond ? ['cond'] : undefined });
-        if (fastify) fastifyCors.push(cors);
+        if (fastify) fastifyCors.push({ id: cors, call, direct: boundary === body && !outer });
         else mounted.push({ ids: [cors] });
       } else if (name === 'use') {
         const mount = literal(args[0]);
@@ -373,15 +389,24 @@ export function nestApplication(projectRoot: string, files: SourceFile[], model:
       else model.issue(`unrecognized app call ${name}`, call);
     }
   };
-  walk(calls.filter(call => call.getSourceFile() === factory.getSourceFile() && call.getStart() > factory.getStart()),
-    onApp, body, false, new Set());
+  const after = calls.filter(call => call.getSourceFile() === factory.getSourceFile() && call.getStart() > factory.getStart());
+  const exited = afterExit(body, Node.isSourceFile(body) ? undefined : body.getParent(), after);
+  walk(after.filter(call => !exited.includes(call)), onApp, body, false, new Set());
+  if (exited.length) walk(exited, onApp, body, true, new Set());
   // Nest applies the CORS option during init, before parser and module middleware registration.
   const corsOption = optionCors && model.add({ ...model.site(optionCors.getParent() ?? optionCors), scope: 'app',
     kind: 'middleware', name: 'cors', via: [`app option cors: ${optionCors.getText()}`] });
   if (fastify) {
     // enableCors and post-create hooks interleave in call order, which may span setup helpers.
-    if (fastifyCors.length && hooks.post.length) model.issue('Fastify CORS order relative to hooks unresolved', factory);
-    hooks.post.push(...fastifyCors, ...corsOption !== undefined ? [corsOption] : []);
+    // Call order is source order only when every call is a statement of the bootstrap body itself.
+    const post = [...hooks.post.map((id, index) => ({ id, call: hooks.postSites[index], direct: true })), ...fastifyCors];
+    if (fastifyCors.length && hooks.post.length) {
+      const frame = (node: Node) => node.getFirstAncestor(parent => Node.isFunctionLikeDeclaration(parent));
+      if (post.every(({ call, direct }) => direct && call.getSourceFile() === factory.getSourceFile() &&
+          frame(call) === frame(factory))) post.sort((a, b) => a.call.getStart() - b.call.getStart());
+      else model.issue('Fastify CORS order relative to hooks unresolved', factory);
+    }
+    hooks.post.splice(0, hooks.post.length, ...post.map(({ id }) => id), ...corsOption !== undefined ? [corsOption] : []);
   } else if (corsOption !== undefined) mounted.push({ ids: [corsOption] });
   return { root, globals, mounted, hooks, excludes, prefix, prefixSite, versioning, defaultVersion, versionPrefix, uriVersioning };
 }

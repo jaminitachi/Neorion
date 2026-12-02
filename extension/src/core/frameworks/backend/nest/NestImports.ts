@@ -1,4 +1,4 @@
-import { Node, SyntaxKind, type Statement } from 'ts-morph';
+import { Node, SyntaxKind, type Identifier, type Statement } from 'ts-morph';
 import { bindArguments, definition, literal, localFunction, value, type FunctionNode } from './NestSyntax';
 
 // An environment variable whose literal fallback decided a static value.
@@ -26,6 +26,7 @@ type Env = Map<Node, Node[]>;
 function list(node: Node, env: Env, defaults: EnvDefault[], depth: number): Node[] | typeof failed {
   if (depth > 8) return failed;
   const spread = Node.isSpreadElement(node) ? node.getExpression() : node;
+  if (Node.isIdentifier(spread) && !unshared(spread, env)) return failed;
   const decl = Node.isIdentifier(spread) ? definition(spread) : undefined;
   if (decl && env.has(decl)) return [...env.get(decl)!];
   const resolved = value(spread);
@@ -46,6 +47,44 @@ function list(node: Node, env: Env, defaults: EnvDefault[], depth: number): Node
     return run(fn, defaults, depth + 1);
   }
   return failed;
+}
+
+// True when every variable a list name resolves through (`const extra = modules`) is only read:
+// spread into an array literal, used as an `imports:` value, returned, imported/exported under the
+// same name, or pushed to in the function being evaluated (env). Any other use (`modules.push`
+// elsewhere, `modules[0] = X`, an alias, a call argument) may change the list out of sight.
+function unshared(node: Identifier, env: Env): boolean {
+  const seen = new Set<Node>();
+  for (let current: Node | undefined = node; Node.isIdentifier(current);) {
+    const decl = definition(current);
+    if (!Node.isVariableDeclaration(decl) || seen.has(decl)) return true;
+    seen.add(decl);
+    const name = decl.getNameNode();
+    if (!Node.isIdentifier(name)) return false;
+    const scope = decl.getFirstAncestor(parent => Node.isFunctionLikeDeclaration(parent));
+    for (const reference of name.findReferencesAsNodes()) {
+      if (reference === name) continue;
+      const parent = reference.getParent();
+      if (Node.isImportSpecifier(parent) || Node.isExportSpecifier(parent)) {
+        if (parent.getAliasNode()) return false;
+        continue;
+      }
+      if (Node.isSpreadElement(parent) && Node.isArrayLiteralExpression(parent.getParent())) continue;
+      if (Node.isReturnStatement(parent)) continue;
+      if ((Node.isPropertyAssignment(parent) && parent.getInitializer() === reference || Node.isShorthandPropertyAssignment(parent)) &&
+          parent.getName() === 'imports') continue;
+      const call = parent?.getParent();
+      if (env.has(decl) && Node.isPropertyAccessExpression(parent) && parent.getName() === 'push' && parent.getExpression() === reference &&
+          Node.isCallExpression(call) && call.getExpression() === parent && Node.isExpressionStatement(call.getParent()) &&
+          call.getFirstAncestor(entry => Node.isFunctionLikeDeclaration(entry)) === scope) continue;
+      return false;
+    }
+    let init: Node | undefined = decl.getInitializer();
+    while (Node.isParenthesizedExpression(init) || Node.isAsExpression(init) || Node.isSatisfiesExpression(init) ||
+           Node.isNonNullExpression(init)) init = init.getExpression();
+    current = init;
+  }
+  return true;
 }
 
 function run(fn: FunctionNode, defaults: EnvDefault[], depth: number): Node[] | typeof failed {
