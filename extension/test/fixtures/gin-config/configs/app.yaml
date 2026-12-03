@@ -1,0 +1,17 @@
+# Default configuration. Override with --config.
+app:
+  name: shop
+  mode: debug
+  https:
+    # enabled: true   # turn on behind a TLS terminator
+    port: 8443
+  cors:
+    enabled: true
+    origins:
+      - "https://shop.example.com"
+      - "http://localhost:3000"
+  pprof:
+    enabled: false
+database:
+  dsn: "postgres://shop:shop@localhost:5432/shop?sslmode=disable"
+  max_open: 20

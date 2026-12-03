@@ -3,13 +3,17 @@ import type { Node } from 'web-tree-sitter';
 import type { BackendEndpoint, BackendIndex, BackendIssue, BackendLayer, Site } from '../BackendTypes';
 import { ginModule } from '../../BackendProbe';
 import { children, field, fields, goString } from '../treesitter/GoSyntax';
+import { ConfigGates } from './ConfigGates';
 import { constrained, constraintOf, declarationName, type Binding, type Declaration, type GoFile, type GoPackages } from './GoPackages';
 
 // A guard marks code that may not run: a branch body, or the rest of an invocation after a possible early return.
 // A return guard records the engines its early return may hand back to callers (returned or stored where tracked).
 // A return guard created after any call that may serve an engine never exempts later registrations: the served engine
 // already lacks them on that path.
-type Guard = { id: number; kind: 'branch' | 'return'; call: number; leaks?: Set<Origin>; served?: boolean };
+// A gate guard comes from a configuration value read at the app's default configuration (see ConfigGates): `runs` says
+// whether the guarded code runs there. It still marks code that flags or environment variables may skip or enable.
+type Guard = { id: number; kind: 'branch' | 'return'; call: number; leaks?: Set<Origin>; served?: boolean; gate?: Gate };
+type Gate = { runs: boolean; issue: BackendIssue };
 // Guards active where an engine was created, and the invocations enclosing it. They cannot separate its routes.
 type Origin = { guards: Set<number>; calls: Set<number> };
 type RawLayer = { layer: BackendLayer; guards: Guard[] };
@@ -96,6 +100,21 @@ function viaNote(via: string[]) {
   return note(hops);
 }
 
+// Whether two Gin paths can match one request: segment by segment equal, or a parameter on either side, with a
+// catch-all taking the rest. Unresolved segments (`<?>`) match anything.
+function ginOverlap(a: string, b: string) {
+  const left = a.split('/');
+  const right = b.split('/');
+  for (let index = 0; index < Math.max(left.length, right.length); index++) {
+    const x = left[index];
+    const y = right[index];
+    if (x?.startsWith('*') || y?.startsWith('*') || x?.includes('<?>') || y?.includes('<?>')) return true;
+    if (x === undefined || y === undefined) return false;
+    if (x !== y && !x.startsWith(':') && !y.startsWith(':')) return false;
+  }
+  return true;
+}
+
 function joinGin(base: string, relative: string) {
   if (!relative) return base;
   // Go path.Join cleans repeated separators and dot segments. Gin restores the trailing slash.
@@ -136,8 +155,13 @@ export class GroupFlow {
   private readonly maybeNil = new Set<Group>();
   // Router issues that reached at least one endpoint.
   private readonly reported = new Set<BackendIssue>();
+  private readonly gates: ConfigGates;
+  // Routes registered only when a configuration gate is on, and it is off at the default configuration.
+  private readonly gatedOff: { path: string; issue: BackendIssue }[] = [];
 
-  constructor(private readonly packages: GoPackages, private readonly index: BackendIndex) {}
+  constructor(private readonly packages: GoPackages, private readonly index: BackendIndex) {
+    this.gates = new ConfigGates(packages);
+  }
 
   run() {
     const completed = new Set<string>();
@@ -198,6 +222,13 @@ export class GroupFlow {
       return true;
     }));
     for (const routes of this.registries) this.checkPaths(routes);
+    // A route left out at the default configuration may still take requests when the gate is turned on: every route
+    // whose path can match the same requests keeps the gate as a partial.
+    for (const { path, issue } of this.gatedOff) {
+      for (const endpoint of this.index.endpoints) {
+        if (ginOverlap(endpoint.path, path)) this.index.issues.push({ ...issue, endpoints: [endpoint.id] });
+      }
+    }
   }
 
   private frame(file: GoFile): Frame {
@@ -1267,21 +1298,35 @@ export class GroupFlow {
     }
     const alternatives = new Map<Group, GroupState[]>();
     let mayReturn = false;
+    // Whether only a branch that does not run at the default configuration may return.
+    let returnsOff = true;
     const leaks = new Set<Origin>();
+    // A boolean configuration field this if statement reads, at the app's default configuration file.
+    const gate = node.type === 'if_statement' && condition ? this.gates.evaluate(condition, frame.file) : undefined;
+    const gateIssue: BackendIssue | undefined = gate && { ...site(frame, condition!), reason: gate.reason };
+    const consequence = field(node, 'consequence');
     for (const child of children(node)) {
       if (initializer?.equals(child) || condition?.equals(child)) continue;
+      const runs = gate && (consequence?.equals(child) ? gate.taken : !gate.taken);
       const branch: Frame = {
         ...outer, locals: new Map(outer.locals), declared: new Set(), conditional: true, mutations: new Map(),
-        guards: [...outer.guards, this.guard('branch', outer)]
+        guards: [...outer.guards, { ...this.guard('branch', outer), gate: gate && { runs: runs!, issue: gateIssue! } }]
       };
       const result = this.statements(child, branch);
       // A nested conditional that may return leaves its return guard on the branch.
       const nested = branch.guards.filter(guard => guard.kind === 'return' && !outer.guards.includes(guard));
-      if (result || nested.length) mayReturn = true;
+      if (result || nested.length) {
+        mayReturn = true;
+        if (!gate || runs) returnsOff = false;
+      }
       for (const origin of [result?.leaks ?? [], ...nested.map(guard => guard.leaks ?? [])].flatMap(set => [...set])) leaks.add(origin);
       for (const [group, previous] of branch.mutations!) {
         const changes = alternatives.get(group) ?? [];
-        changes.push({ layers: group.layers.slice(previous.layers.length), issues: group.issues.slice(previous.issues.length) });
+        const issues = group.issues.slice(previous.issues.length);
+        // Router issues raised by code that does not run at the default configuration (a library call handed the
+        // router, an unresolved handler) are replaced by the gate that skips that code.
+        changes.push({ layers: group.layers.slice(previous.layers.length),
+          issues: gate && !runs && issues.length ? [gateIssue!] : issues });
         alternatives.set(group, changes);
         Object.assign(group, previous);
       }
@@ -1293,7 +1338,9 @@ export class GroupFlow {
       }
     }
     frame.conditional ||= mayReturn;
-    if (mayReturn) frame.guards = [...frame.guards, { ...this.guard('return', frame), leaks, served: this.served }];
+    // Code after a return that only a branch skipped at the default configuration can take runs at that configuration.
+    if (mayReturn) frame.guards = [...frame.guards, { ...this.guard('return', frame), leaks, served: this.served,
+      gate: gate && returnsOff ? { runs: true, issue: gateIssue! } : undefined }];
     for (const [group, changes] of alternatives) {
       this.mutable(group, frame);
       for (const change of changes) {
@@ -1450,13 +1497,31 @@ export class GroupFlow {
     this.addLayers(current, handlers, node, frame, 'route', callee);
     const binding = site(frame, node);
     // A layer is conditional for this route only when a guard can skip it while the route is still registered.
-    const routeGuards = new Set(this.relevant(frame.guards, current).map(guard => guard.id));
-    const conditions: BackendIssue[] = routeGuards.size ? [{ ...binding, reason: 'conditional registration' }] : [];
-    const chain = current.layers.map(id => {
+    // Configuration gates are decided at the default configuration: what they skip there is left out, what they run
+    // is kept unflagged, and either way the gate stays a partial (flags and environment variables can change it).
+    const relevantRoute = this.relevant(frame.guards, current);
+    const routeGuards = new Set(relevantRoute.map(guard => guard.id));
+    const routeOff = relevantRoute.find(guard => guard.gate && !guard.gate.runs);
+    if (routeOff) {
+      this.gatedOff.push({ path: current.path, issue: routeOff.gate!.issue });
+      this.unmatched.push({ ...routeOff.gate!.issue, endpoints: [] });
+      return group;
+    }
+    const routeCond = relevantRoute.some(guard => !guard.gate);
+    const conditions: BackendIssue[] = routeCond ? [{ ...binding, reason: 'conditional registration' }] : [];
+    conditions.push(...relevantRoute.flatMap(guard => guard.gate ? [guard.gate.issue] : []));
+    const chain = current.layers.flatMap(id => {
       const { layer, guards } = this.raw[id];
-      if (!this.relevant(guards, current).some(guard => !routeGuards.has(guard.id))) return this.intern(layer);
+      const own = this.relevant(guards, current).filter(guard => !routeGuards.has(guard.id));
+      const off = own.find(guard => guard.gate && !guard.gate.runs);
+      if (off) {
+        conditions.push(off.gate!.issue);
+        return [];
+      }
+      conditions.push(...own.flatMap(guard => guard.gate ? [guard.gate.issue] : []));
+      if (!own.some(guard => !guard.gate)) return [this.intern(layer)];
       conditions.push({ file: layer.file, line: layer.line, reason: 'conditional registration' });
-      return this.intern({ ...layer, flags: ['cond'] });
+      return [this.intern({ ...layer, flags: ['cond'] })];
     });
     const value = handler?.value;
     const def = typeof value === 'object' && value.kind === 'reference' ? value.def : undefined;
@@ -1472,7 +1537,7 @@ export class GroupFlow {
         handler: { name: name ? name + (typeof value === 'object' && value.kind === 'reference' ? value.call ?? '' : '') : '<?>',
           file: def?.file.path ?? binding.file, line: def ? def.node.startPosition.row + 1 : binding.line },
         notes: frame.via.length ? [viaNote(frame.via)] : undefined,
-        flags: routeGuards.size ? ['cond'] : undefined
+        flags: routeCond ? ['cond'] : undefined
       };
       this.index.endpoints.push(endpoint);
       group.routes.push(endpoint);
