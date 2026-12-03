@@ -3821,6 +3821,17 @@ test('Gin keeps the routes of a cobra app whose command selection the call graph
   }
 });
 
+test('Gin keeps every route the forward search finds when the engine-anchored search loses the registry engine', t => {
+  // The server subcommand builds the engine and stores it in a module registry whose getter reads it through a helper;
+  // router packages fetch it with a type switch or a type assertion, and route groups come from functions init() appends
+  // to package-level slices, applied in a loop to v1 := r.Group("/api/v1"). The anchored search does not follow the
+  // getter's helper and leaves every receiver unresolved; the forward search from main resolves them. The answer is the
+  // forward search's (the output before the engine-anchored search existed), with no unresolved receiver left.
+  const { query } = wasmProject(t, 'gin-admin-registry');
+  const routes = ['GET /health', 'GET /info', 'POST /api/v1/login', 'GET /api/v1/sys-user/1', 'PUT /api/v1/sys-api/2', 'GET /api/v1/sys-user/1/x'];
+  golden('gin-admin-registry', routes.map(query).join('----\n'));
+});
+
 test('Gin builds the call graph of several mains sharing an engine constructor with deep recursive chains', t => {
   const { query, cwd } = wasmProject(t, 'gin-multi-main');
   // A 6000-deep chain of helpers ending in a cycle back to its start and into a recursive tree walk, reached from every

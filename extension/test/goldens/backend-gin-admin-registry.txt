@@ -1,0 +1,58 @@
+# wrappers GET /health : 2 layers, 2 files (index <timestamp>, fresh)
+# route: app/admin/router/router.go:38 GET /health
+# framework: gin v1.10.0 (lockfile)
+# not shown: Gin router internals, static files, and 404/405 handlers
+# registered via: cmd.Execute() at main.go:6 > rootCmd.Execute() at cmd/cobra.go:23 > cobra "server" RunE > run() at cmd/api/server.go:24 > f() at cmd/api/server.go:42 > Health() at app/admin/router/init_router.go:29
+1 common/middleware/middleware.go:6 engine-middleware gin.Recovery() [app; r.Use]
+2 common/middleware/middleware.go:7 engine-middleware middleware.RequestID() [app; r.Use; def common/middleware/middleware.go:10]
+handler app/admin/apis/apis.go:5 apis.Ping
+# complete: indexed backend chains
+----
+# wrappers GET /info : 2 layers, 2 files (index <timestamp>, fresh)
+# route: app/admin/router/router.go:22 GET /info
+# framework: gin v1.10.0 (lockfile)
+# not shown: Gin router internals, static files, and 404/405 handlers
+# registered via: cmd.Execute() at main.go:6 > rootCmd.Execute() at cmd/cobra.go:23 > cobra "server" RunE > run() at cmd/api/server.go:24 > f() at cmd/api/server.go:42 > InitSysRouter(r, authMiddleware) at app/admin/router/init_router.go:28 > sysBaseRouter(g) at app/admin/router/router.go:16
+1 common/middleware/middleware.go:6 engine-middleware gin.Recovery() [app; r.Use]
+2 common/middleware/middleware.go:7 engine-middleware middleware.RequestID() [app; r.Use; def common/middleware/middleware.go:10]
+handler app/admin/apis/apis.go:5 apis.Ping
+# complete: indexed backend chains
+----
+# wrappers POST /api/v1/login : 2 layers, 2 files (index <timestamp>, fresh)
+# route: app/admin/router/sys_login.go:13 POST /api/v1/login
+# framework: gin v1.10.0 (lockfile)
+# not shown: Gin router internals, static files, and 404/405 handlers
+# registered via: cmd.Execute() at main.go:6 > rootCmd.Execute() at cmd/cobra.go:23 > cobra "server" RunE > run() at cmd/api/server.go:24 > f() at cmd/api/server.go:42 > InitSysRouter(r, authMiddleware) at app/admin/router/init_router.go:28 > sysCheckRoleRouterInit(g, authMiddleware) at app/admin/router/router.go:17 > f(v1) at app/admin/router/router.go:28
+1 common/middleware/middleware.go:6 engine-middleware gin.Recovery() [app; r.Use]
+2 common/middleware/middleware.go:7 engine-middleware middleware.RequestID() [app; r.Use; def common/middleware/middleware.go:10]
+handler app/admin/apis/apis.go:6 apis.Login
+# complete: indexed backend chains
+----
+# wrappers GET /api/v1/sys-user/:id : 4 layers, 3 files (index <timestamp>, fresh)
+# route: app/admin/router/sys_user.go:18 GET /api/v1/sys-user/:id
+# framework: gin v1.10.0 (lockfile)
+# not shown: Gin router internals, static files, and 404/405 handlers
+# registered via: cmd.Execute() at main.go:6 > rootCmd.Execute() at cmd/cobra.go:23 > cobra "server" RunE > run() at cmd/api/server.go:24 > f() at cmd/api/server.go:42 > InitSysRouter(r, authMiddleware) at app/admin/router/init_router.go:28 > sysCheckRoleRouterInit(g, authMiddleware) at app/admin/router/router.go:17 > f(v1, authMiddleware) at app/admin/router/router.go:31
+1 common/middleware/middleware.go:6 engine-middleware gin.Recovery() [app; r.Use]
+2 common/middleware/middleware.go:7 engine-middleware middleware.RequestID() [app; r.Use; def common/middleware/middleware.go:10]
+3 app/admin/router/sys_user.go:15 group-middleware middleware.AuthInit() [group; v1.Group("/sys-user").Use; def common/middleware/middleware.go:15]
+4 app/admin/router/sys_user.go:15 group-middleware middleware.AuthCheckRole() [group; v1.Group("/sys-user").Use(authMiddleware).Use; def common/middleware/middleware.go:19]
+handler app/admin/apis/apis.go:11 SysUser.Get
+# complete: indexed backend chains
+----
+# wrappers PUT /api/v1/sys-api/:id : 4 layers, 3 files (index <timestamp>, fresh)
+# route: app/admin/router/sys_api.go:18 PUT /api/v1/sys-api/:id
+# framework: gin v1.10.0 (lockfile)
+# not shown: Gin router internals, static files, and 404/405 handlers
+# registered via: cmd.Execute() at main.go:6 > rootCmd.Execute() at cmd/cobra.go:23 > cobra "server" RunE > run() at cmd/api/server.go:24 > f() at cmd/api/server.go:42 > InitSysRouter(r, authMiddleware) at app/admin/router/init_router.go:28 > sysCheckRoleRouterInit(g, authMiddleware) at app/admin/router/router.go:17 > f(v1, authMiddleware) at app/admin/router/router.go:31
+1 common/middleware/middleware.go:6 engine-middleware gin.Recovery() [app; r.Use]
+2 common/middleware/middleware.go:7 engine-middleware middleware.RequestID() [app; r.Use; def common/middleware/middleware.go:10]
+3 app/admin/router/sys_api.go:15 group-middleware middleware.AuthInit() [group; v1.Group("/sys-api").Use; def common/middleware/middleware.go:15]
+4 app/admin/router/sys_api.go:15 group-middleware middleware.AuthCheckRole() [group; v1.Group("/sys-api").Use(authMiddleware).Use; def common/middleware/middleware.go:19]
+handler app/admin/apis/apis.go:18 SysApi.Update
+# complete: indexed backend chains
+----
+# wrappers GET /api/v1/sys-user/1/x : 0 results (index <timestamp>, fresh)
+# framework: gin v1.10.0 (lockfile)
+# not shown: Gin router internals, static files, and 404/405 handlers
+# partial: target unresolved
