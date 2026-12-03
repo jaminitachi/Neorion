@@ -1,0 +1,4 @@
+[project]
+name = "launch-gateway"
+version = "0.1.0"
+dependencies = ["fastapi==0.79.1", "uvicorn"]
