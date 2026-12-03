@@ -2,7 +2,7 @@ import { classify } from '../VerifiedVersions';
 import { readFileSync, readdirSync, statSync } from 'node:fs';
 import { dirname, join, posix, resolve } from 'node:path';
 import { BACKEND_INDEX_REVISION } from '../../../../mcp/Index';
-import { pythonManifestPaths, readPythonManifest } from '../../BackendProbe';
+import { ancestorLockfile, pythonManifestPaths, readPythonManifest, requirementLineManifest } from '../../BackendProbe';
 import type { BackendEndpoint, BackendIndex, BackendIssue, BackendLayer, Site } from '../BackendTypes';
 import { loadParser } from '../treesitter/Load';
 import { argumentsOf, callee, callText, children, definition, descendants, field, keyword, nameOf, positional, statements, stringLiteral, unwrap, type PyModule, type PyNode } from '../treesitter/PySyntax';
@@ -147,6 +147,12 @@ function constraints(content: string): [string, boolean][] | undefined {
   return found;
 }
 
+// The specifier of a `fastapi` line in a requirement list or setup.cfg (`fastapi[all]>=0.100,<1.0`).
+function requirementSpecifier(content: string) {
+  const clause = String.raw`(?:===|==|!=|~=|>=|<=|>|<)\s*[\w.*+!-]+`;
+  return new RegExp(String.raw`^\s*fastapi(?:\s*\[[^\]\n]*\])?\s*(${clause}(?:\s*,\s*${clause})*)`, 'im').exec(content)?.[1];
+}
+
 function version(root: string): BackendIndex['version'] {
   let range: string | undefined;
   let exact: string | undefined;
@@ -154,7 +160,7 @@ function version(root: string): BackendIndex['version'] {
   let declared: [string, boolean][] | undefined = [];
   for (const file of pythonManifestPaths(root)) {
     const content = readPythonManifest(root, file) ?? '';
-    if (file.includes('/')) {
+    if (ancestorLockfile(file)) {
       ancestors.push([file, content]);
       continue;
     }
@@ -165,7 +171,9 @@ function version(root: string): BackendIndex['version'] {
     declared = own && declared && [...declared, ...own];
     const found = /\bfastapi(?:\[[\w,-]+\])?\s*==\s*(\d+\.\d+\.\d+)\b/i.exec(content)?.[1] ??
       /^\s*fastapi\s*=\s*["']([^"']+)/im.exec(content)?.[1] ??
-      /["']fastapi\s*([<>=~!^][^"']+)/i.exec(content)?.[1];
+      /["']fastapi\s*([<>=~!^][^"']+)/i.exec(content)?.[1] ??
+      (file === 'setup.py' ? /["']fastapi\s*\[[^\]"'\n]*\]\s*([<>=~!][^"'\n;]+)/i.exec(content)?.[1] : undefined) ??
+      (requirementLineManifest(file) ? requirementSpecifier(content) : undefined);
     if (found && /^(?:==\s*)?\d+(?:\.\d+)+$/.test(found.trim())) exact ??= found;
     range ??= found;
   }

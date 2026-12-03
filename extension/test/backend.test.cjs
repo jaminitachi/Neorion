@@ -1116,6 +1116,101 @@ test('FastAPI reads the version from an ancestor lockfile up to the git root', t
   assert.match(query('GET /api/me'), /^# framework: fastapi 0\.79\.1 \(lockfile\)$/m);
 });
 
+function setupMonorepo(t) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'neorion-fastapi-setup-'));
+  const repo = path.join(root, 'repo');
+  fs.cpSync(path.join(__dirname, 'fixtures/fastapi-setup-monorepo'), repo, { recursive: true });
+  fs.mkdirSync(path.join(repo, '.git'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const env = { ...process.env, XDG_CACHE_HOME: path.join(root, 'cache') };
+  const run = (dir, ...args) => execFileSync(process.execPath, [cli, ...args], { cwd: path.join(repo, dir), env, encoding: 'utf8' });
+  const attempt = (dir, ...args) => {
+    try {
+      return { status: 0, output: run(dir, ...args) };
+    } catch (error) {
+      return { status: error.status, output: String(error.stdout) + String(error.stderr) };
+    }
+  };
+  const query = (target, dir = '.') => run(dir, 'query', 'wrappers', target)
+    .replace(/\(index \d{4}-\d{2}-\d{2}T\d{2}:\d{2}Z, /, '(index <timestamp>, ');
+  const write = (file, content) => {
+    fs.mkdirSync(path.dirname(path.join(repo, file)), { recursive: true });
+    fs.writeFileSync(path.join(repo, file), content);
+  };
+  const edit = (file, change) => write(file, change(fs.readFileSync(path.join(repo, file), 'utf8')));
+  return { repo, run, attempt, query, write, edit };
+}
+
+test('FastAPI discovers a package whose setup.py reads a shared requirement file', t => {
+  // Root requirements.txt only installs the packages (-e); packages/app-server/setup.py reads ../requires.txt,
+  // which packages/app-common (a library without an app) reads too.
+  const { repo, run, query, edit } = setupMonorepo(t);
+  const project = output => output.match(/^Project: (.*)$/m)?.[1];
+  const items = query('GET /api/items/');
+  assert.equal(project(items), path.join(repo, 'packages/app-server'));
+  golden('fastapi-setup-monorepo', items.replace(/^Project: .*\n/m, ''));
+  assert.match(query('POST /api/items/'), /^1 app_server\/server\.py:\d+ middleware GZipMiddleware.*\n2 app_server\/routers\/items\.py:\d+ dependency api_key /m);
+  assert.doesNotMatch(run('.', 'graph'), /app-common/);
+  // The package directory itself, or the directory holding the shared file, select the same app.
+  for (const dir of ['packages', 'packages/app-server']) assert.equal(project(query('GET /health', dir)), path.join(repo, 'packages/app-server'));
+  // An exact pin in the shared file is the version, and editing it refreshes the index.
+  edit('packages/requires.txt', text => text.replace('fastapi>=0.95,<0.116', 'fastapi==0.79.1'));
+  const pinned = query('GET /health');
+  assert.match(pinned, /^# framework: fastapi 0\.79\.1 \(manifest-range\)$/m);
+  assert.match(pinned, /^# complete: indexed backend chains$/m);
+  edit('packages/requires.txt', text => text.replace('fastapi==0.79.1', 'fastapi'));
+  const unpinned = query('GET /health');
+  assert.match(unpinned, /^# framework: fastapi \(unknown\)$/m);
+  assert.match(unpinned, /^# partial: fastapi version unknown /m);
+  // Served only through `uvicorn.run(..., factory=True)` inside a function: the app stays unresolved, never complete.
+  edit('packages/requires.txt', text => text.replace(/^fastapi$/m, 'fastapi==0.79.1'));
+  edit('packages/app-server/app_server/server.py', text => text.replace('\n\napp = create_app()\n', '\n'));
+  edit('packages/app-server/app_server/cli.py', text => text.replace('"app_server.server:app", ', '"app_server.server:create_app", factory=True, '));
+  assert.doesNotMatch(query('GET /health'), /^# complete/m);
+});
+
+test('FastAPI reads requirements from setup.py literals, setup.cfg and -r includes', t => {
+  const { repo, query, write, edit } = setupMonorepo(t);
+  const framework = () => query('GET /health').match(/^# framework: .*$/m)?.[0];
+  edit('packages/requires.txt', text => text.replace(/^fastapi.*\n/m, ''));
+  write('packages/app-server/setup.py', 'from setuptools import setup\n\nsetup(\n    name="app-server",\n' +
+    '    install_requires=[\n        "fastapi[standard]>=0.100,<0.111",\n        "httpx",\n    ],\n)\n');
+  assert.equal(framework(), '# framework: fastapi >=0.100,<0.111 (manifest-range)');
+  write('packages/app-server/setup.py', 'from setuptools import setup\n\nsetup()\n');
+  write('packages/app-server/setup.cfg', '[metadata]\nname = app-server\n\n[options]\npackages = find:\n' +
+    'install_requires =\n    fastapi >= 0.110, < 0.112\n    httpx\n');
+  assert.equal(framework(), '# framework: fastapi >= 0.110, < 0.112 (manifest-range)');
+  write('packages/app-server/setup.cfg', '[options]\ninstall_requires = file: requirements/runtime.txt\n');
+  write('packages/app-server/requirements/runtime.txt', '-r base.txt\nuvicorn\n');
+  write('packages/app-server/requirements/base.txt', 'fastapi==0.110.2  # pinned for the server\n');
+  assert.equal(framework(), '# framework: fastapi 0.110.2 (manifest-range)');
+  // requirements.txt including another list with -r.
+  fs.rmSync(path.join(repo, 'packages/app-server/setup.cfg'));
+  write('packages/app-server/requirements.txt', '-r requirements/base.txt\n');
+  assert.equal(framework(), '# framework: fastapi 0.110.2 (manifest-range)');
+});
+
+test('FastAPI follows editable installs to deep packages and names undeclared FastAPI code', t => {
+  const { repo, attempt, query, write, edit } = setupMonorepo(t);
+  const deep = 'services/python/platform/core/api';
+  fs.mkdirSync(path.dirname(path.join(repo, deep)), { recursive: true });
+  fs.renameSync(path.join(repo, 'packages/app-server'), path.join(repo, deep));
+  write(`${deep}/setup.py`, 'from setuptools import setup\n\nsetup(name="api", install_requires=["fastapi>=0.100"])\n');
+  edit('requirements.txt', text => text.replace('./packages/app-server', `./${deep}`));
+  assert.equal(query('GET /health').match(/^Project: (.*)$/m)?.[1], path.join(repo, deep));
+  // Without the editable line the package is deeper than discovery searches: the message names it.
+  edit('requirements.txt', text => text.replace(`-e ./${deep}[uvicorn]\n`, ''));
+  const hidden = attempt('.', 'query', 'wrappers', 'GET /health');
+  assert.notEqual(hidden.status, 0);
+  assert.match(hidden.output, new RegExp(`the FastAPI package ${path.join(repo, deep).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')} is deeper`));
+  // FastAPI code that no manifest declares is reported as such, not as an empty tree.
+  write(`${deep}/setup.py`, 'from setuptools import setup\n\nsetup(name="api", install_requires=["uvicorn"])\n');
+  const undeclared = attempt('.', 'query', 'wrappers', 'GET /health');
+  assert.notEqual(undeclared.status, 0);
+  assert.match(undeclared.output, /FastAPI imports found under .*\/core\/api\/app_server but no manifest declares fastapi/);
+  assert.doesNotMatch(undeclared.output, /found no tsconfig\.json/);
+});
+
 test('FastAPI ignores an ancestor lock pin outside the project manifest constraint', t => {
   const { repo, query } = monorepoProject(t);
   const manifest = path.join(repo, 'backend/pyproject.toml');

@@ -1,4 +1,4 @@
-import { backendFramework, type BackendFramework } from './frameworks/BackendProbe';
+import { backendFramework, fastapiImportDirectory, pythonEditableTargets, type BackendFramework } from './frameworks/BackendProbe';
 import { routerFramework, type RouterFramework } from './frameworks/RouterProbe';
 import { existsSync, lstatSync, readFileSync, readdirSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
@@ -256,8 +256,18 @@ function discoverProject(start: string): ProjectSelection | undefined {
   const verified = ownRoutes ? [ownApp('.')] : [];
   const discovered = new Set(declared?.directories);
   // Fall back to the project-root scan for checkouts without workspace metadata.
-  const directories = declared?.directories.length ? declared.directories :
+  const scanned = declared?.directories.length ? declared.directories :
     nestedDirectories(start, name => !excludedNextDirectory(name), projectDepth);
+  // Local packages a root requirement list installs (`-e ./packages/server`) are candidates wherever they sit.
+  const editable = pythonEditableTargets(start);
+  const directories = editable.length ? (function* () {
+    const seen = new Set<string>();
+    for (const directory of [...editable, ...scanned]) {
+      if (seen.has(directory)) continue;
+      seen.add(directory);
+      yield directory;
+    }
+  })() : scanned;
   let visited = 0;
   for (const directory of directories) {
     if (directory === start) continue;
@@ -364,6 +374,23 @@ export function findProject(root: string): string | undefined {
   return selectProject(root)?.directory;
 }
 
+function within(path: string, top: string) {
+  return path.startsWith(top + sep);
+}
+
 export function missingProject(root: string) {
+  const imports = fastapiImportDirectory(root, false);
+  if (imports) {
+    // A declared package deeper than discovery searches: name it so it can be opened directly.
+    const top = resolve(root);
+    for (let directory = imports; directory !== top && within(directory, top); directory = dirname(directory)) {
+      if (backendFramework(directory) === 'fastapi') {
+        return `Neorion found no project to index under ${root}: the FastAPI package ${directory} is deeper than project discovery ` +
+          `searches. Open that directory as the project root (--root ${JSON.stringify(directory)}).`;
+      }
+    }
+    return `Neorion found no project to index under ${root}: FastAPI imports found under ${imports} but no manifest declares fastapi ` +
+      '(pyproject.toml, setup.py, setup.cfg, requirements*.txt, Pipfile, poetry.lock or uv.lock). Declare fastapi in the package manifest.';
+  }
   return `Neorion found no tsconfig.json, jsconfig.json, next.config file, or package.json with a next dependency, Python manifest with FastAPI, or go.mod requiring Gin under ${root}.`;
 }

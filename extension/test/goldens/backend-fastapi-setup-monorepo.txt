@@ -1,0 +1,8 @@
+# wrappers GET /api/items/ : 2 layers, 2 files (index <timestamp>, fresh)
+# route: app_server/routers/items.py:13 GET /api/items/
+# framework: fastapi >=0.95,<0.116 (manifest-range)
+# not shown: ServerErrorMiddleware, ExceptionMiddleware, AsyncExitStackMiddleware (FastAPI), exception handlers
+1 app_server/server.py:9 middleware GZipMiddleware(minimum_size=1000) [app; add_middleware]
+2 app_server/routers/items.py:14 dependency pagination [param; via list_items.page; def app_server/routers/items.py:9]
+handler app_server/routers/items.py:14 list_items
+# partial: semantics not verified for fastapi >=0.95,<0.116 (app_server/server.py:8)
