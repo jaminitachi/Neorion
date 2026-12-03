@@ -5,7 +5,7 @@ import { BACKEND_INDEX_REVISION } from '../../../../mcp/Index';
 import { pythonManifestPaths, readPythonManifest } from '../../BackendProbe';
 import type { BackendEndpoint, BackendIndex, BackendIssue, BackendLayer, Site } from '../BackendTypes';
 import { loadParser } from '../treesitter/Load';
-import { argumentsOf, callee, callText, children, definition, field, keyword, nameOf, positional, statements, stringLiteral, unwrap, type PyModule, type PyNode } from '../treesitter/PySyntax';
+import { argumentsOf, callee, callText, children, definition, descendants, field, keyword, nameOf, positional, statements, stringLiteral, unwrap, type PyModule, type PyNode } from '../treesitter/PySyntax';
 import { bindFunction, classMember, dependencyList, Depends, type Dependency } from './Depends';
 import { identity, PyModules, ref, site, type Ref, type Scope } from './PyModules';
 
@@ -288,12 +288,24 @@ class Registration {
     const fn = callee(receiver.node);
     const target = this.value(fn && ref(receiver.scope, fn));
     if (target?.node.type === 'class_definition' && this.settingsClass(target)) {
+      if (overridesSettings(receiver.node)) return;
       return this.settingsMember(target, receiver, name, issues);
     }
     if (target?.node.type === 'function_definition') {
       const annotation = field(target.node, 'return_type');
       const cls = this.value(annotation && ref(target.scope, annotation));
-      if (cls?.node.type === 'class_definition' && this.settingsClass(cls)) return this.settingsMember(cls, receiver, name, issues);
+      if (cls?.node.type !== 'class_definition' || !this.settingsClass(cls)) return;
+      // The class default holds only when every return builds the class without field values (e.g. an lru_cache'd
+      // `return Settings()`); `Settings(prefix="/x")` or any other return may override it.
+      const body = field(target.node, 'body');
+      const returns = body ? [...descendants(body)].filter(node => node.type === 'return_statement') : [];
+      const plain = returns.length > 0 && returns.every(node => {
+        const value = unwrap(children(node)[0]);
+        if (value?.type !== 'call' || overridesSettings(value)) return false;
+        const fn = callee(value);
+        return this.value(fn && ref(target.scope, fn))?.node === cls.node;
+      });
+      if (plain) return this.settingsMember(cls, receiver, name, issues);
     }
   }
 
@@ -1409,4 +1421,10 @@ export async function analyzeFastApi(root: string) {
     for (const module of parsed) module.tree.delete();
     parser.delete();
   }
+}
+
+// Field values passed to a settings constructor (`Settings(api_prefix="/x")`, positional or ** arguments) override the
+// class defaults; underscore options such as `_env_file` do not.
+function overridesSettings(call: PyNode) {
+  return argumentsOf(call).some(arg => arg.type !== 'keyword_argument' || !(field(arg, 'name')?.text ?? '').startsWith('_'));
 }

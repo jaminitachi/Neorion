@@ -1427,6 +1427,25 @@ test('FastAPI resolves f-string paths so mounts keep their literal suffix', t =>
     '# partial: mount path unresolved (app/main.py:17)');
 });
 
+test('FastAPI does not assume a settings default that the settings constructor overrides', t => {
+  // Settings(api_prefix="/v2") (or a factory returning it) replaces the class default, so f"{config.api_prefix}/static"
+  // and prefix=config.api_prefix are unknown, not "/static" and "".
+  const { query, edit } = wasmProject(t, 'fastapi-fstring-paths');
+  const complete = /^# complete/m;
+  edit('app/main.py', text => text.replace('config = Settings()', 'config = Settings(api_prefix="/v2")'));
+  for (const target of ['GET /users/me', 'GET /static/x.css', 'GET /v2/static/x.css', 'GET /v2/users/me']) {
+    const out = query(target);
+    assert.doesNotMatch(out, complete, target);
+    assert.doesNotMatch(out, /assumes default config\.api_prefix/, target);
+  }
+  edit('app/main.py', text => text.replace('config = Settings(api_prefix="/v2")',
+    'def get_settings() -> Settings:\n    return Settings(api_prefix="/v2")\n\n\nconfig = get_settings()'));
+  for (const target of ['GET /users/me', 'GET /static/x.css']) assert.doesNotMatch(query(target), complete, target);
+  edit('app/main.py', text => text.replace('return Settings(api_prefix="/v2")', 'return Settings()'));
+  assert.match(query('GET /users/me'), /^# complete: indexed backend chains$/m);
+  assert.match(query('GET /users/me'), /^# assumes default config\.api_prefix=""/m);
+});
+
 test('FastAPI built-in docs routes keep requests to their paths partial', t => {
   // Checked against fastapi 0.79.1 / starlette 0.19.1 by calling the ASGI app: FastAPI.__init__ adds the docs routes
   // (setup()) before any decorated route, so GET /portal/docs, /api-docs and /redoc are answered by the docs pages
