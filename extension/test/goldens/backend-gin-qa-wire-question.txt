@@ -1,0 +1,12 @@
+# wrappers GET /<?>/api/v1/question/info : 4 layers, 3 files (index <timestamp>, fresh)
+# route: internal/router/api_router.go:37 GET /<?>/api/v1/question/info
+# framework: gin v1.10.0 (lockfile)
+# not shown: Gin router internals, static files, and 404/405 handlers
+# registered via: cmd.Main() at cmd/qa/main.go:6 > Execute() at cmd/main.go:13 > rootCmd.Execute() at cmd/command.go:49 > cobra "run" Run > runApp() at cmd/command.go:23 > initApplication(...) at cmd/main.go:21 > server.NewHTTPServer(...) at cmd/wire_gen.go:38 > apiRouter.RegisterUnAuthAPIRouter(unAuthV1) at internal/base/server/http.go:45
+# partial: cobra command selection unresolved: 2 commands may register routes (cmd/command.go:49)
+1 internal/base/server/http.go:28 engine-middleware gin.Recovery() [app; r.Use]
+2 internal/base/server/http.go:28 engine-middleware middleware.ExtractAndSetAcceptLanguage [app; r.Use; def internal/base/middleware/auth.go:45]
+3 internal/base/server/http.go:44 group-middleware AuthUserMiddleware.Auth() [group; unAuthV1.Use; def internal/base/middleware/auth.go:21]
+4 internal/base/server/http.go:44 group-middleware AuthUserMiddleware.EjectUserBySiteInfo() [group; unAuthV1.Use; def internal/base/middleware/auth.go:25]
+handler internal/controller/controller.go:20 QuestionController.GetQuestion
+# partial: prefix unresolved: uiConf.BaseURL; matched as an optional prefix (internal/base/server/http.go:33)

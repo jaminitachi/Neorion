@@ -22,6 +22,9 @@ export type BackendEndpoint = {
   flags?: ('cond')[];
   // FastAPI: the application serving this endpoint, when several are candidates (no launch target selects one).
   app?: Site;
+  // Gin: the CLI command whose hooks registered this endpoint, when several commands may register routes. `preferred`
+  // marks the default command (a runnable root) or the only one named like a server command.
+  command?: { name: string; site: Site; preferred?: boolean };
   // Nest: the chain for a HEAD request to a GET handler, when it differs.
   // Issues for that request list `head.id` in their endpoints.
   head?: { id: number; chain: number[] };
