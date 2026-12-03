@@ -2512,3 +2512,64 @@ test('Gin keeps unmodeled cobra selections, router slices and engine registries 
   edit('router/router.go', source => source.replace('case *gin.Engine:', 'case nil:\n\t\tos.Exit(-1)\n\tcase *gin.Engine:'));
   partial(/# partial: conditional assignment of Gin router/);
 });
+
+function goProject(t, main) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'neorion-go-inline-'));
+  const cwd = path.join(root, 'app');
+  fs.mkdirSync(cwd);
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  fs.writeFileSync(path.join(cwd, 'go.mod'), 'module example.com/app\n\ngo 1.22\n\nrequire (\n\tgithub.com/gin-gonic/gin v1.10.0\n' +
+    '\tgithub.com/spf13/cobra v1.8.1\n)\n');
+  fs.writeFileSync(path.join(cwd, 'main.go'), main);
+  const env = { ...process.env, XDG_CACHE_HOME: path.join(root, 'cache') };
+  return target => execFileSync(process.execPath, [cli, 'query', 'wrappers', target], { cwd, env, encoding: 'utf8' });
+}
+
+test('Gin keeps a matched route partial when a callback that may add middleware is handed to unanalyzed code', t => {
+  const header = 'package main\n\nimport (\n\t"sync"\n\n\t"github.com/gin-gonic/gin"\n\t"github.com/spf13/cobra"\n)\n\n' +
+    'var once sync.Once\nvar router = gin.New()\n\n' +
+    'func setupRouter() *gin.Engine { once.Do(func() { router.Use(gin.Recovery()) }); return router }\n' +
+    'func health(c *gin.Context) { c.Status(204) }\n';
+  // Reviewer repro: gin.Recovery() is added inside sync.Once.Do, which the analysis does not run. The route matches, so the
+  // answer must not claim a complete chain without Recovery.
+  const cobra = goProject(t, header + 'func main() {\n\troot := &cobra.Command{Use: "app"}\n' +
+    '\troot.AddCommand(&cobra.Command{Use: "serve", RunE: func(_ *cobra.Command, _ []string) error { r := setupRouter(); ' +
+    'r.GET("/health", health); return r.Run() }})\n\t_ = root.Execute()\n}\n')('GET /health');
+  assert.match(cobra, /cobra "serve" RunE/, cobra);
+  assert.match(cobra, /^# partial: Gin registration function func literal at main.go:13 passed to once.Do unresolved \(main.go:13\)$/m, cobra);
+  assert.doesNotMatch(cobra, /^# complete/m, cobra);
+  // The same shape without cobra.
+  const plain = goProject(t, header.replace('\t"github.com/spf13/cobra"\n', '') +
+    'func main() {\n\tr := setupRouter()\n\tr.GET("/health", health)\n\t_ = r.Run()\n}\n')('GET /health');
+  assert.match(plain, /^# partial: Gin registration function func literal at main.go:12 passed to once.Do unresolved/m, plain);
+  assert.doesNotMatch(plain, /^# complete/m, plain);
+  // A captured local engine and a declared function value are covered too.
+  const local = goProject(t, 'package main\n\nimport (\n\t"sync"\n\n\t"github.com/gin-gonic/gin"\n)\n\n' +
+    'func health(c *gin.Context) { c.Status(204) }\nfunc main() {\n\tvar once sync.Once\n\tr := gin.New()\n' +
+    '\tonce.Do(func() { r.Use(gin.Recovery()) })\n\tsetup := func() { r.Use(gin.Logger()) }\n\tonce.Do(setup)\n' +
+    '\tr.GET("/health", health)\n\t_ = r.Run()\n}\n')('GET /health');
+  assert.equal(local.match(/^# partial: Gin registration function .* passed to once.Do unresolved/gm)?.length, 2, local);
+  // Callbacks that only serve the engine, or never touch one, add nothing.
+  const serving = goProject(t, 'package main\n\nimport (\n\t"log"\n\t"net/http"\n\t"sync"\n\n\t"github.com/gin-gonic/gin"\n' +
+    '\t"golang.org/x/sync/errgroup"\n)\n\nfunc health(c *gin.Context) { c.Status(204) }\nfunc main() {\n\tvar g errgroup.Group\n' +
+    '\tvar once sync.Once\n\tr := gin.New()\n\tonce.Do(func() { log.Println("start") })\n\tr.GET("/health", health)\n' +
+    '\tsrv := &http.Server{Addr: ":8080", Handler: r}\n\tg.Go(func() error { return srv.ListenAndServe() })\n' +
+    '\tg.Go(func() error { return r.Run(":9090") })\n\t_ = g.Wait()\n}\n')('GET /health');
+  assert.match(serving, /^# complete: indexed backend chains$/m, serving);
+});
+
+test('Gin reports an unresolved router function slice only when its elements can register routes', t => {
+  const slice = (declared, element) => goProject(t, 'package main\n\nimport (\n\t"os"\n\n\t"github.com/gin-gonic/gin"\n)\n\n' +
+    'type check struct {\n\tname string\n\tfn   func() error\n}\n\nvar r = gin.New()\nvar items ' + declared + '\n\n' +
+    'func ping() error { return nil }\nfunc grp(g *gin.RouterGroup) { g.Use(gin.Recovery()) }\n' +
+    'func health(c *gin.Context) { c.Status(204) }\n\nfunc init() { items = append(items, ' + element + ') }\n\n' +
+    // The early return keeps the loop from being unrolled, and Extend appends outside init().
+    'func main() {\n\tfor _, it := range items {\n\t\tif len(os.Args) > 5 {\n\t\t\treturn\n\t\t}\n\t\t_ = it\n\t}\n' +
+    '\tr.GET("/health", health)\n\t_ = r.Run()\n}\n\nfunc Extend() { items = append(items, ' + element + ') }\n')('GET /health');
+  for (const [declared, element] of [['[]string', '"a"'], ['[]check', 'check{"db", ping}'], ['[]func() error', 'ping']]) {
+    const output = slice(declared, element);
+    assert.match(output, /^# complete: indexed backend chains$/m, `${declared}\n${output}`);
+  }
+  const router = slice('[]func(*gin.RouterGroup)', 'grp');
+  assert.match(router, /^# partial: router function slice items unresolved \(main.go:\d+\)$/m, router);
+});

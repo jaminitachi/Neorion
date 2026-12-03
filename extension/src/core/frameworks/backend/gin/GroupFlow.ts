@@ -3,7 +3,7 @@ import type { Node } from 'web-tree-sitter';
 import type { BackendEndpoint, BackendIndex, BackendIssue, BackendLayer, Site } from '../BackendTypes';
 import { ginModule } from '../../BackendProbe';
 import { children, field, fields, goString } from '../treesitter/GoSyntax';
-import { constrained, declarationName, type Declaration, type GoFile, type GoPackages } from './GoPackages';
+import { constrained, declarationName, type Binding, type Declaration, type GoFile, type GoPackages } from './GoPackages';
 
 // A guard marks code that may not run: a branch body, or the rest of an invocation after a possible early return.
 // A return guard records the engines its early return may hand back to callers (returned or stored where tracked).
@@ -53,6 +53,8 @@ const inert = new Set(['Run', 'RunTLS', 'RunUnix', 'RunFd', 'RunListener', 'RunQ
   'NoRoute', 'NoMethod', 'Static', 'StaticFS', 'StaticFile', 'StaticFileFS']);
 const ginType = new Set(['Engine', 'RouterGroup', 'IRouter', 'IRoutes'].map(name => `${ginModule}#${name}`));
 // Package members that create or name a router. Handler-only members such as Context cannot register routes.
+// Methods that serve or stop a router (or an http.Server holding one). They add no routes or middleware.
+const serving = /^(?:Run|Serve|ListenAndServe|Shutdown|Close)/;
 const ginRouterMembers = new Set(['Engine', 'RouterGroup', 'IRouter', 'IRoutes', 'New', 'Default', 'CreateTestContext', 'CreateTestContextOnly']);
 const site = (frame: Frame, node: Node): Site => ({ file: frame.file.path, line: node.startPosition.row + 1 });
 const isGroup = (value: Value): value is Group => typeof value === 'object' && value.kind === 'group';
@@ -422,7 +424,8 @@ export class GroupFlow {
         if (isGroup(value) && value.engine && !value.byValue && engine) return value;
         if (engine) {
           const registry = typeof value === 'object' && (value.kind === 'unset' || value.kind === 'reference' && value.external);
-          this.hint(frame, node, registry ? `Gin engine registry unresolved: ${text(node)} before an engine was set` :
+          // The unresolved engine may get middleware or routes that matched answers would miss.
+          this.issue(frame, node, registry ? `Gin engine registry unresolved: ${text(node)} before an engine was set` :
             `Gin engine unresolved for ${text(node)}`);
         }
         return undefined;
@@ -470,7 +473,8 @@ export class GroupFlow {
       }
       if (/^Execute(?:Context)?C?$/.test(method) && !isCommand(receiver) &&
         [...frame.file.imports.values()].includes(cobraModule)) {
-        this.hint(frame, node, `cobra command selection unresolved: ${text(callee)} is not a resolved cobra.Command`);
+        // Its commands may add middleware to an engine that other matched routes share.
+        this.issue(frame, node, `cobra command selection unresolved: ${text(callee)} is not a resolved cobra.Command`);
       }
       const accessor = /^(Get|Set)([A-Z]\w*)$/.exec(method);
       if (accessor && typeof receiver === 'object' && receiver.kind === 'reference' && receiver.external &&
@@ -716,6 +720,44 @@ export class GroupFlow {
     return safe;
   }
 
+  // What the elements of a package-level slice can be, from its declared type, its composite literal or make([]T) type:
+  // 'router' when a type involved names a Gin router or is unknown (an interface, a library type), 'function' for
+  // function types that take no router (they may still reach a package-level engine), and 'inert' otherwise.
+  private sliceElement(binding: Binding): 'router' | 'function' | 'inert' {
+    const value = binding.value;
+    const literal = value?.type === 'composite_literal' ? field(value, 'type') :
+      value?.type === 'call_expression' && field(value, 'function')?.text === 'make' ? children(field(value, 'arguments'))[0] : undefined;
+    const slice = field(binding.node, 'type') ?? literal;
+    if (slice?.type !== 'slice_type' && slice?.type !== 'array_type') return 'router';
+    const builtin = /^(?:bool|byte|rune|string|error|u?int(?:8|16|32|64)?|uintptr|float(?:32|64)|complex(?:64|128))$/;
+    const seen = new Set<string>();
+    let kind: 'router' | 'function' | 'inert' = 'inert';
+    const element = field(slice, 'element');
+    if (!element) return 'router';
+    const stack: Declaration[] = [{ file: binding.file, node: element }];
+    while (stack.length) {
+      const { file, node } = stack.pop()!;
+      if (node.type === 'interface_type' || node.type === 'type_identifier' && node.text === 'any') return 'router';
+      if (node.type === 'function_type') kind = 'function';
+      if (node.type !== 'type_identifier' && node.type !== 'qualified_type') {
+        stack.push(...children(node).map(child => ({ file, node: child })));
+        continue;
+      }
+      if (node.type === 'type_identifier' && builtin.test(node.text)) continue;
+      const type = this.packages.resolveType(this.packages.typeKey(file, node));
+      if (seen.has(type)) continue;
+      seen.add(type);
+      const pkg = type.slice(0, type.indexOf('#'));
+      if (ginType.has(type)) return 'router';
+      if (pkg.startsWith(ginModule)) continue;
+      const declared = this.packages.typeNodes.get(type);
+      if (declared) stack.push(declared);
+      // A library type (outside the analyzed source) is unknown. Standard library types hold no router.
+      else if (pkg.split('/')[0].includes('.') || !pkg) return 'router';
+    }
+    return kind;
+  }
+
   // Whether a package-level slice may hold a function that reaches Gin. Every value it is declared with or appended
   // anywhere must be a declared function or closure that cannot reach Gin; any other use of the slice may store one.
   private sliceReaches(key: string): boolean {
@@ -724,6 +766,14 @@ export class GroupFlow {
     if (!binding) return true;
     const reaches = (file: GoFile, node: Node): boolean => {
       if (node.type === 'func_literal') return this.reachesGin({ file, node });
+      // A struct or slice literal such as `check{"db", ping}` stores what its elements store. Constants store nothing.
+      if (node.type === 'composite_literal') return children(field(node, 'body')).some(element => {
+        const inner = element.type === 'keyed_element' ? field(element, 'value') : element;
+        return !inner || reaches(file, children(inner)[0] ?? inner);
+      });
+      if (/^(?:interpreted_string_literal|raw_string_literal|int_literal|float_literal|rune_literal|nil|true|false)$/.test(node.type)) {
+        return false;
+      }
       let def: Declaration | undefined;
       if (node.type === 'identifier') def = this.packages.functions.get(`${file.pkg}#${node.text}`);
       else if (node.type === 'selector_expression' && field(node, 'operand')?.type === 'identifier') {
@@ -792,10 +842,11 @@ export class GroupFlow {
         this.issue(frame, node, `unresolved registration call ${callee}`, value);
       } else if (isCommand(value)) {
         (value as ObjectValue).opaque = true;
-      } else if (value.kind === 'reference' && value.def && value.call === undefined && !value.external &&
-        this.reachesGin(value.def)) {
-        // A function that may register routes, handed to code outside the analysis (`lib.Serve(run)`).
-        this.hint(frame, node, `Gin registration function ${value.name} passed to ${callee} unresolved`);
+      } else if (value.kind === 'reference' && value.def && value.call === undefined && !value.external && callee !== 'append' &&
+        this.mayRegister(value)) {
+        // A function that may register routes or middleware, handed to code outside the analysis (`lib.Serve(run)`,
+        // `once.Do(func() { r.Use(m) })`). It may run at any time, so every answer is partial, matched or not.
+        this.issue(frame, node, `Gin registration function ${value.name} passed to ${callee} unresolved`);
       } else if (value.kind === 'address') {
         escape(this.evaluate(value.target, value.frame));
         this.assign(value.target, undefined, { ...value.frame, conditional: frame.conditional }, false);
@@ -808,6 +859,36 @@ export class GroupFlow {
       }
     };
     for (const arg of args) escape(arg.value);
+  }
+
+  // Whether a function value handed to unanalyzed code may add routes or middleware. Its declaration reaches Gin, or it
+  // captures or is bound to an engine. A captured engine only served or stopped (`r.Run()`, `srv.ListenAndServe()`) adds none.
+  private mayRegister(value: Reference) {
+    const def = value.def!;
+    const engines = (held: Value) => this.reachable([held]).size > 0 ||
+      typeof held === 'object' && held.kind === 'reference' && !!held.def && held.call === undefined && this.reachesGin(held.def);
+    const name = (def.node.type === 'func_literal' ? '' : field(def.node, 'name')?.text) ?? '';
+    if (def.node.type !== 'func_literal') return this.reachesGin(def) || !serving.test(name) && engines(value.receiver);
+    const stack = [...children(def.node)];
+    while (stack.length) {
+      const node = stack.pop()!;
+      const call = node.parent;
+      if (node.type === 'selector_expression' && serving.test(field(node, 'field')?.text ?? '') &&
+        field(node, 'operand')?.type === 'identifier' && call?.type === 'call_expression' && field(call, 'function')?.equals(node)) {
+        continue;
+      }
+      if (node.type === 'identifier' && value.closure?.has(node.text)) {
+        if (engines(value.closure.get(node.text))) return true;
+        continue;
+      }
+      if (node.type === 'identifier' || node.type === 'selector_expression' || node.type === 'type_identifier' ||
+        node.type === 'qualified_type') {
+        if (this.reachesGin({ file: def.file, node })) return true;
+        if (node.type !== 'selector_expression') continue;
+      }
+      stack.push(...children(node));
+    }
+    return false;
   }
 
   private carries(values: Value[]) {
@@ -999,8 +1080,10 @@ export class GroupFlow {
     if (!elements || !resolved || !this.sliceSafe(key) || exiting || !body || left.length > 2 ||
       !declared) {
       // The slice holds functions that may register routes, but its contents or the loop are not modeled.
-      const reach = (!elements || !resolved ? this.sliceReaches(key) : elements.some(element => typeof element === 'object' &&
-        element.kind === 'reference' && element.def && this.reachesGin(element.def))) ||
+      // Elements that can neither take a router nor be a function (strings, structs of plain values) register nothing.
+      const element = this.sliceElement(binding);
+      const reach = element !== 'inert' && (!elements || !resolved ? this.sliceReaches(key) : elements.some(element =>
+        typeof element === 'object' && element.kind === 'reference' && element.def && this.reachesGin(element.def))) ||
         (body && this.reachesGin({ file: frame.file, node: body }));
       if (reach) this.issue(frame, node, `router function slice ${right.text} unresolved`);
       return;

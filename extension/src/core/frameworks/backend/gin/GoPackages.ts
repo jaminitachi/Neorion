@@ -19,6 +19,8 @@ export class GoPackages {
   readonly types = new Map<string, GoType>();
   // Named types mentioned by each declared type, including slice, map, function and interface members.
   readonly typeRefs = new Map<string, string[]>();
+  // The type expression of each declared type, such as `func(*gin.RouterGroup)` for `type Route func(*gin.RouterGroup)`.
+  readonly typeNodes = new Map<string, Declaration>();
   private readonly byPackage = new Map<string, GoFile[]>();
   private readonly aliases = new Map<string, string>();
   private readonly pointerAliases = new Set<string>();
@@ -136,6 +138,7 @@ export class GoPackages {
             else stack.push(...children(current));
           }
           this.typeRefs.set(key, refs);
+          this.typeNodes.set(key, { file, node: type });
         }
         if (spec.type === 'type_alias') {
           this.aliases.set(key, this.typeKey(file, type));
