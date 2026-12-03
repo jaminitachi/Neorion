@@ -5,7 +5,7 @@ import { BACKEND_INDEX_REVISION } from '../../../../mcp/Index';
 import { pythonManifestPaths, readPythonManifest } from '../../BackendProbe';
 import type { BackendEndpoint, BackendIndex, BackendIssue, BackendLayer, Site } from '../BackendTypes';
 import { loadParser } from '../treesitter/Load';
-import { argumentsOf, callee, callText, children, definition, field, keyword, nameOf, positional, statements, stringLiteral, unwrap, type PyModule, type PyNode } from '../treesitter/PySyntax';
+import { argumentsOf, callee, callText, children, definition, descendants, field, keyword, nameOf, positional, statements, stringLiteral, unwrap, type PyModule, type PyNode } from '../treesitter/PySyntax';
 import { bindFunction, classMember, dependencyList, Depends, type Dependency } from './Depends';
 import { identity, PyModules, ref, site, type Ref, type Scope } from './PyModules';
 
@@ -288,12 +288,24 @@ class Registration {
     const fn = callee(receiver.node);
     const target = this.value(fn && ref(receiver.scope, fn));
     if (target?.node.type === 'class_definition' && this.settingsClass(target)) {
+      if (overridesSettings(receiver.node)) return;
       return this.settingsMember(target, receiver, name, issues);
     }
     if (target?.node.type === 'function_definition') {
       const annotation = field(target.node, 'return_type');
       const cls = this.value(annotation && ref(target.scope, annotation));
-      if (cls?.node.type === 'class_definition' && this.settingsClass(cls)) return this.settingsMember(cls, receiver, name, issues);
+      if (cls?.node.type !== 'class_definition' || !this.settingsClass(cls)) return;
+      // The class default holds only when every return builds the class without field values (e.g. an lru_cache'd
+      // `return Settings()`); `Settings(prefix="/x")` or any other return may override it.
+      const body = field(target.node, 'body');
+      const returns = body ? [...descendants(body)].filter(node => node.type === 'return_statement') : [];
+      const plain = returns.length > 0 && returns.every(node => {
+        const value = unwrap(children(node)[0]);
+        if (value?.type !== 'call' || overridesSettings(value)) return false;
+        const fn = callee(value);
+        return this.value(fn && ref(target.scope, fn))?.node === cls.node;
+      });
+      if (plain) return this.settingsMember(cls, receiver, name, issues);
     }
   }
 
@@ -325,10 +337,20 @@ class Registration {
 
   private path(value: Ref | undefined, issues: BackendIssue[], notes: string[], kind: string) {
     if (!value) return '';
+    const text = this.pathText(value, issues, notes, kind);
+    if (text !== undefined) return text;
+    this.issue(issues, kind + ' unresolved', value);
+    return '/<?>';
+  }
+
+  // A path string: a literal, a name bound to one, a settings attribute default, or an f-string of literals and names.
+  private pathText(value: Ref, issues: BackendIssue[], notes: string[], kind: string, nested = false): string | undefined {
     const resolved = this.value(value);
     const literal = stringLiteral(resolved?.node);
-    if (literal !== undefined && !literal.includes('\\')) return literal;
-    if (resolved?.node.type === 'attribute') {
+    if (literal !== undefined) return literal.includes('\\') ? undefined : literal;
+    // Inside an f-string a settings default is not assumed: an env override would move the whole path while the
+    // override partial stays on the answers indexed under the default.
+    if (resolved?.node.type === 'attribute' && !nested) {
       const member = this.settingsProperty(resolved, field(resolved.node, 'attribute')?.text ?? '', issues);
       const fallback = stringLiteral(member?.node);
       if (member && fallback !== undefined && !fallback.includes('\\')) {
@@ -337,8 +359,39 @@ class Registration {
         return fallback;
       }
     }
-    this.issue(issues, kind + ' unresolved', value);
-    return '/<?>';
+    if (resolved?.node.type === 'string' && !nested) return this.formattedPath(resolved, issues, notes, kind);
+  }
+
+  // f"/api/{VERSION}", f"{settings.api_prefix}/static": literal parts and interpolations in order. An interpolation that cannot be
+  // resolved stands for unknown whole segments ('<?>') only between slashes; anywhere else the whole path is unknown.
+  private formattedPath(string: Ref, issues: BackendIssue[], notes: string[], kind: string) {
+    const parts = children(string.node);
+    if (!/^[fF]['"]{1,3}$/.test(parts[0]?.text ?? '') || parts.at(-1)?.type !== 'string_end') return;
+    const found: string[] = [];
+    const unresolved: BackendIssue[] = [];
+    let text = '';
+    for (let i = 1; i < parts.length - 1; i++) {
+      const part = parts[i];
+      if (part.type === 'string_content' && !part.namedChildCount) {
+        text += part.text;
+        continue;
+      }
+      if (part.type !== 'interpolation' || part.childCount !== 3 || part.namedChildCount !== 1) return;
+      const expression = children(part)[0];
+      const resolved = this.pathText(ref(string.scope, expression), issues, found, kind, true);
+      if (resolved !== undefined) {
+        text += resolved;
+        continue;
+      }
+      const next = parts[i + 1];
+      const after = next.type === 'string_end' || next.type === 'string_content' && next.text.startsWith('/');
+      if (!after || text && !text.endsWith('/')) return;
+      text += text ? '<?>' : '/<?>';
+      this.issue(unresolved, kind + ' unresolved', ref(string.scope, expression));
+    }
+    notes.push(...found);
+    issues.push(...unresolved);
+    return text;
   }
 
   private dependencies(call: Ref, scope: Dependency['scope'], issues: BackendIssue[]) {
@@ -1328,16 +1381,22 @@ export async function analyzeFastApi(root: string) {
     // elsewhere; an APIRouter mount carried by included routes still does.
     const coverage = /^(?:included router unresolved|router passed to an unresolved call|mounted sub-application not indexed)$/;
     const served = new Map(apps.map(app => [app, [...entries(app)]]));
+    // A path built from a settings default moves when the env file sets that value: the route may then answer a
+    // request that matched a later route, or one that matched nothing.
+    const moved = (issue: BackendIssue) => issue.reason === 'settings prefix may be overridden by env file';
     const hidden = new Set(apps.flatMap(app => served.get(app)!.flatMap(entry => entry.route ? entry.issues : []))
-      .filter(issue => coverage.test(issue.reason) && !apps.some(app => app.issues.includes(issue))));
+      .filter(issue => (coverage.test(issue.reason) || moved(issue)) && !apps.some(app => app.issues.includes(issue))));
     for (const issue of hidden) backend.issues.push({ ...issue, endpoints: [] });
     for (const app of apps) {
       for (const [rawPath, owner] of docsRoutes(app)) {
         (backend.builtins ??= []).push({ ...site(owner.binding), rawPath, methods: ['GET', 'HEAD'], reason: 'FastAPI built-in docs route may answer this path' });
       }
+      const earlier: BackendIssue[] = [];
       for (const entry of served.get(app)!) {
         const { route, mount } = entry;
         const issues = [...apps.length > 1 ? app.issues : [], ...entry.issues];
+        for (const issue of earlier) if (!issues.some(other => other.file === issue.file && other.line === issue.line && other.reason === issue.reason)) issues.push(issue);
+        for (const issue of entry.issues) if (moved(issue) && !earlier.some(other => other.file === issue.file && other.line === issue.line)) earlier.push(issue);
         const notes = new Set([...app.notes, ...entry.notes]);
         if (apps.length > 1) issues.push({ ...site(app.binding), reason: 'multiple application registrations' });
         const layers: BackendLayer[] = [];
@@ -1370,4 +1429,10 @@ export async function analyzeFastApi(root: string) {
     for (const module of parsed) module.tree.delete();
     parser.delete();
   }
+}
+
+// Field values passed to a settings constructor (`Settings(api_prefix="/x")`, positional or ** arguments) override the
+// class defaults; underscore options such as `_env_file` do not.
+function overridesSettings(call: PyNode) {
+  return argumentsOf(call).some(arg => arg.type !== 'keyword_argument' || !(field(arg, 'name')?.text ?? '').startsWith('_'));
 }

@@ -1473,6 +1473,54 @@ test('FastAPI keeps conditional, wrapped and unresolved mounts partial under the
   assert.match(me, /^# partial: mount path unresolved \(app\/main.py:\d+\)$/m, me);
 });
 
+test('FastAPI resolves f-string paths so mounts keep their literal suffix', t => {
+  const { query, edit } = wasmProject(t, 'fastapi-fstring-paths');
+  const note = '# assumes default config.api_prefix="" (app/main.py:12; env may override)';
+  const complete = '# complete: indexed backend chains';
+  // f"{config.api_prefix}/static" keeps its literal suffix, so the StaticFiles mount registered first only answers
+  // under some .../static and the routes stay unambiguous. Inside an f-string the settings default is not assumed
+  // (an env override would move the whole path): those answers are partial.
+  const me = query('GET /users/me');
+  assert.equal(chainOf(me), '# route: app/main.py:22 GET /users/me\nhandler app/main.py:23 me\n' + complete);
+  assert.match(me, new RegExp('^' + note.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '$', 'm'));
+  const css = query('GET /static/x.css');
+  assert.equal(chainOf(css), '# route: app/main.py:17 * /<?>/static/:path\nhandler app/main.py:17 mount StaticFiles\n' +
+    '# partial: mount path unresolved (app/main.py:17)');
+  // f"/api/{VERSION}" with a module constant.
+  assert.equal(chainOf(query('GET /api/v1/items')), '# route: app/main.py:27 GET /api/v1/items\nhandler app/main.py:28 list_items\n' + complete);
+  // An unresolved interpolation that forms whole segments keeps the literal suffix: only requests under some
+  // .../static are the mount's, and those answers stay partial.
+  edit('app/main.py', text => text.replace('f"{config.api_prefix}/static"', 'f"{os.environ[\'P\']}/static"'));
+  for (const target of ['GET /static/x.css', 'GET /assets/static/x.css']) {
+    assert.equal(chainOf(query(target)), '# route: app/main.py:17 * /<?>/static/:path\nhandler app/main.py:17 mount StaticFiles\n' +
+      '# partial: mount path unresolved (app/main.py:17)', target);
+  }
+  assert.equal(chainOf(query('GET /users/me')), '# route: app/main.py:22 GET /users/me\nhandler app/main.py:23 me\n' + complete);
+  // Inside a segment the unknown value may change any path: the whole mount path stays unknown, as before.
+  edit('app/main.py', text => text.replace('f"{os.environ[\'P\']}/static"', 'f"/api{os.environ[\'P\']}"'));
+  assert.equal(chainOf(query('GET /users/me')), '# route: app/main.py:17 * /<?>/:path\nhandler app/main.py:17 mount StaticFiles\n' +
+    '# partial: mount path unresolved (app/main.py:17)');
+});
+
+test('FastAPI does not assume a settings default that the settings constructor overrides', t => {
+  // Settings(api_prefix="/v2") (or a factory returning it) replaces the class default, so f"{config.api_prefix}/static"
+  // and prefix=config.api_prefix are unknown, not "/static" and "".
+  const { query, edit } = wasmProject(t, 'fastapi-fstring-paths');
+  const complete = /^# complete/m;
+  edit('app/main.py', text => text.replace('config = Settings()', 'config = Settings(api_prefix="/v2")'));
+  for (const target of ['GET /users/me', 'GET /static/x.css', 'GET /v2/static/x.css', 'GET /v2/users/me']) {
+    const out = query(target);
+    assert.doesNotMatch(out, complete, target);
+    assert.doesNotMatch(out, /assumes default config\.api_prefix/, target);
+  }
+  edit('app/main.py', text => text.replace('config = Settings(api_prefix="/v2")',
+    'def get_settings() -> Settings:\n    return Settings(api_prefix="/v2")\n\n\nconfig = get_settings()'));
+  for (const target of ['GET /users/me', 'GET /static/x.css']) assert.doesNotMatch(query(target), complete, target);
+  edit('app/main.py', text => text.replace('return Settings(api_prefix="/v2")', 'return Settings()'));
+  assert.match(query('GET /users/me'), /^# complete: indexed backend chains$/m);
+  assert.match(query('GET /users/me'), /^# assumes default config\.api_prefix=""/m);
+});
+
 test('FastAPI built-in docs routes keep requests to their paths partial', t => {
   // Checked against fastapi 0.79.1 / starlette 0.19.1 by calling the ASGI app: FastAPI.__init__ adds the docs routes
   // (setup()) before any decorated route, so GET /portal/docs, /api-docs and /redoc are answered by the docs pages
@@ -1786,6 +1834,22 @@ test('FastAPI names dotenv files that can override a settings-derived prefix', t
   assert.match(query('GET /api/ping'), /^# complete:/m);
   fs.renameSync(path.join(cwd, 'prefix.env'), path.join(cwd, '.env'));
   assert.match(query('GET /api/ping'), /settings prefix may be overridden by env file \(\.env:1\)/);
+});
+
+test('FastAPI keeps later answers partial when an env file can move a settings-derived prefix', t => {
+  // Runtime (fastapi 0.79.1, .env API_PREFIX=/api): GET /api/v1/health runs require_admin and admin_health, because
+  // the router included first now sits at /api. Routes registered before it, and other apps, are unaffected.
+  const { cwd, query, edit } = wasmProject(t, 'fastapi-env-prefix');
+  const env = /^# partial: settings prefix may be overridden by env file \(\.env:1\)$/m;
+  const later = query('GET /api/v1/health');
+  assert.match(later, /^handler main\.py:\d+ public_health$/m);
+  assert.match(later, env);
+  assert.doesNotMatch(later, /^# complete/m);
+  assert.match(query('GET /nothing/here'), env);
+  assert.match(query('GET /status'), /^# complete: indexed backend chains$/m);
+  fs.rmSync(path.join(cwd, '.env'));
+  edit('main.py', text => text.replace('    class Config:\n        env_file = ".env"\n', ''));
+  assert.match(query('GET /api/v1/health'), /^# complete: indexed backend chains$/m);
 });
 
 test('FastAPI reports uncertain registration order when modules share an app', t => {
