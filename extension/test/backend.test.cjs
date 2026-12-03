@@ -2918,10 +2918,10 @@ test('Gin keeps a prefix read from a variable unresolved inside a followed hook 
   assert.match(literal, /adminAudit/, literal);
 });
 
-test('Gin does not follow urfave/cli command trees and never calls such an app complete', t => {
+test('Gin follows urfave/cli command trees and never calls such an app complete', t => {
   const gomod = version => ({ 'go.mod': 'module example.com/app\n\ngo 1.22\n\nrequire (\n\tgithub.com/gin-gonic/gin v1.10.0\n' +
     `\tgithub.com/urfave/cli/${version}\n)\n` });
-  const notFollowed = /^# partial: urfave\/cli command tree not followed \(main.go:\d+\)$/m;
+  const notFollowed = /^# partial: urfave\/cli command hooks and flag callbacks not verified \(main.go:\d+\)$/m;
   // Reviewer repro, verbatim: a v2 Subcommands action calls Run on a local dev value whose middleware installs
   // gin.Logger() before gin.Recovery().
   const serve = 'func health(c *gin.Context) { c.Status(200) }\n\n' +
@@ -3712,4 +3712,265 @@ ${body}
   emitter(`    await app.init();
     fs.writeFileSync('openapi.json', JSON.stringify(app.getHttpAdapter().getInstance()));`);
   partial();
+});
+
+test('Gin finds the engine of the one cobra subcommand that serves it, without unrelated command noise', t => {
+  const { query, edit, cwd } = wasmProject(t, 'gin-cobra-cli');
+  const original = file => fs.readFileSync(path.join(__dirname, 'fixtures/gin-cobra-cli', file), 'utf8');
+  const restore = file => fs.writeFileSync(path.join(cwd, file), original(file));
+  const names = output => [...output.matchAll(/^\d+ \S+ [a-z-]+ (.+?) \[/gm)].map(match => match[1]);
+  const items = query('GET /v2/items');
+  golden('gin-cobra-cli-v2-items', items);
+  assert.deepEqual(names(items), ['gin.Logger', 'gin.Recovery', 'cors.New(cors.Config{AllowOrigins: s.cfg.CORSOrigins})',
+    'middleware.RequestID()', 'middleware.RateLimit(100)', 'middleware.Audit']);
+  const remove = query('DELETE /api/v1/items/7');
+  golden('gin-cobra-cli-delete', remove);
+  assert.deepEqual(names(remove), ['gin.Logger', 'gin.Recovery', 'cors.New(cors.Config{AllowOrigins: s.cfg.CORSOrigins})',
+    'middleware.RequestID()', 'middleware.Auth(s.store)', 'middleware.RequireRole("admin")', 'middleware.Audit']);
+  for (const output of [items, remove, query('GET /healthz')]) {
+    // The anchored search finds only the web command; the forward search (the reference) cannot rule out the others
+    // and ties its command selection partial to the route. The anchored answer is not more confident: same layers,
+    // partial.
+    assert.match(output, /^# partial: cobra command selection unresolved: 4 commands may register routes/m, output);
+    assert.doesNotMatch(output, /^# complete/m, output);
+    assert.match(output, /cobra "web" RunE > srv\.Start\(\) at cmd\/web\.go:14 > s\.router\(\) at internal\/httpapi\/server\.go:28/, output);
+  }
+
+  // A flag the root pre-run hook binds gates a middleware: the gate keeps the chain partial.
+  edit('internal/config/config.go', source => source + '\nvar Metrics bool\n');
+  edit('cmd/root.go', source => source.replace('\trootCmd.AddCommand(', '\trootCmd.PersistentFlags().BoolVar(&config.Metrics, "metrics", false, "export metrics")\n\trootCmd.AddCommand('));
+  edit('internal/httpapi/router.go', source => source.replace('\tr.Use(middleware.RequestID())\n',
+    '\tr.Use(middleware.RequestID())\n\tif config.Metrics {\n\t\tr.Use(middleware.Audit)\n\t}\n')
+    .replace('import (', 'import (\n\t"example.com/fleetctl/internal/config"'));
+  const gated = query('GET /healthz');
+  assert.doesNotMatch(gated, /^# complete/m, gated);
+  assert.match(gated, /^# partial: .*(?:conditional registration|config).*internal\/httpapi\/router\.go/m, gated);
+  for (const file of ['internal/config/config.go', 'cmd/root.go', 'internal/httpapi/router.go']) restore(file);
+
+  // A second command building its own engine for the same path: which one runs depends on os.Args.
+  fs.writeFileSync(path.join(cwd, 'cmd/admin.go'), 'package cmd\n\nimport (\n\t"github.com/gin-gonic/gin"\n\t"github.com/spf13/cobra"\n)\n\n' +
+    'var adminCmd = &cobra.Command{\n\tUse: "admin",\n\tRunE: func(cmd *cobra.Command, args []string) error {\n\t\tr := gin.New()\n' +
+    '\t\tr.Use(gin.Recovery())\n\t\tr.GET("/healthz", func(c *gin.Context) { c.Status(204) })\n\t\treturn r.Run(":9090")\n\t},\n}\n');
+  edit('cmd/root.go', source => source.replace('versionCmd)', 'versionCmd, adminCmd)'));
+  const health = query('GET /healthz');
+  assert.match(health, /^# partial: routes of 2 CLI commands match; shown for the server command "web" \("admin" not shown\)/m, health);
+  assert.match(health, /^# partial: cobra command selection unresolved: \d commands may register routes/m, health);
+  assert.doesNotMatch(health, /^# complete/m, health);
+  fs.rmSync(path.join(cwd, 'cmd/admin.go'));
+  restore('cmd/root.go');
+
+  // A callback handed to sync.Once that registers on the engine is not followed: the answer stays partial.
+  edit('internal/httpapi/router.go', source => source.replace('\treturn r\n}', '\tdebugOnce.Do(func() { r.Use(middleware.Audit) })\n\treturn r\n}\n\nvar debugOnce sync.Once')
+    .replace('import (', 'import (\n\t"sync"'));
+  const once = query('GET /v2/items');
+  assert.match(once, /^# partial: Gin registration function func literal at internal\/httpapi\/router\.go:\d+ passed to debugOnce\.Do unresolved/m, once);
+  assert.doesNotMatch(once, /^# complete/m, once);
+  restore('internal/httpapi/router.go');
+
+  // A worker callback that does reach the engine (a goroutine restarting the server) is followed or named.
+  edit('cmd/worker.go', source => source.replace('\tgo func() {\n\t\t<-stop\n', '\tgo func() {\n\t\t<-stop\n\t\t_ = httpapi.NewServer(config.Current()).Start()\n')
+    .replace('import (', 'import (\n\t"example.com/fleetctl/internal/httpapi"'));
+  const restart = query('GET /v2/items');
+  assert.doesNotMatch(restart, /^# complete/m, restart);
+  assert.match(restart, /commands may register routes/, restart);
+});
+
+test('Gin follows the urfave/cli Action that serves the engine and keeps such an app partial', t => {
+  const { query } = wasmProject(t, 'gin-urfave-cli');
+  const hooks = query('POST /hooks/github');
+  golden('gin-urfave-cli-hooks', hooks);
+  assert.deepEqual([...hooks.matchAll(/^\d+ \S+ [a-z-]+ (.+?) \[/gm)].map(match => match[1]),
+    ['gin.Recovery()', 'api.requestLog()', 'api.verify(a.cfg.Secret)']);
+  assert.match(hooks, /^handler internal\/api\/api\.go:\d+ API\.receive$/m, hooks);
+  assert.match(hooks, /cli "serve" Action > api\.New\(settings\.Get\(\)\)\.Run\(\)/, hooks);
+  // The forward search (the reference) cannot rule out the other commands: the answer keeps its selection partial.
+  assert.match(hooks, /^# partial: urfave\/cli command hooks and flag callbacks not verified \(cmd\/relay\/main\.go:10\)$/m, hooks);
+  assert.match(hooks, /^# partial: CLI command selection unresolved/m, hooks);
+  assert.doesNotMatch(hooks, /^# complete/m, hooks);
+});
+
+test('Gin follows a flag-dispatched subcommand to its engine and ignores the others', t => {
+  const output = goProject(t, 'package main\n\nimport (\n\t"os"\n\t"sync"\n\t"time"\n\n\t"github.com/gin-gonic/gin"\n)\n\n' +
+    'type Worker struct{ n int }\n\nfunc (w *Worker) Run() { w.step(0) }\nfunc (w *Worker) step(i int) { if i < w.n { w.step(i + 1) } }\n\n' +
+    'type Server struct{ addr string }\n\nfunc (s *Server) Run() error {\n\tr := gin.New()\n\tr.Use(gin.Recovery())\n' +
+    '\tr.GET("/ping", func(c *gin.Context) { c.Status(204) })\n\treturn r.Run(s.addr)\n}\n\n' +
+    'func work() {\n\tw := &Worker{n: 3}\n\tvar once sync.Once\n\tonce.Do(func() { w.Run() })\n\tgo w.Run()\n' +
+    '\ttime.AfterFunc(time.Second, func() { w.Run() })\n}\n\n' +
+    'func main() {\n\tswitch os.Args[1] {\n\tcase "serve":\n\t\t_ = (&Server{addr: ":8080"}).Run()\n\tcase "work":\n\t\twork()\n\t}\n}\n')('GET /ping');
+  assert.match(output, /^1 main\.go:\d+ engine-middleware gin\.Recovery\(\)/m, output);
+  assert.match(output, /^# complete: indexed backend chains$/m, output);
+});
+
+test('Gin keeps the routes of a cobra app whose command selection the call graph cannot decide', t => {
+  // A cobra root adds package-level StartCmd values of three packages. The migrate command runs an Execute the call
+  // graph cannot type (a Runner from a map), so it may run a command tree, and reads the engine registry before the
+  // server command sets it; text/template Execute calls are not commands. The engine-anchored search loses every
+  // receiver there; the forward search from main is used instead and the selection stays partial.
+  const { query } = wasmProject(t, 'gin-cobra-pkgcmds');
+  const user = query('GET /api/v1/sys-user/1');
+  assert.match(user, /^# route: app\/router\/router\.go:\d+ GET \/api\/v1\/sys-user\/:id$/m, user);
+  assert.match(user, /cobra "server" RunE > run\(\) at cmd\/api\/server\.go:\d+ > f\(\) at cmd\/api\/server\.go:\d+ > registerUserRouter\(v1\)/, user);
+  assert.match(user, /^1 cmd\/api\/server\.go:\d+ engine-middleware gin\.Recovery\(\)/m, user);
+  assert.match(user, /^handler app\/apis\/apis\.go:\d+ User\.Get$/m, user);
+  assert.match(user, /^# partial: cobra command selection unresolved: /m, user);
+  assert.doesNotMatch(user, /^# complete/m, user);
+  // text/template Execute calls are not commands (version's helper does build one).
+  assert.doesNotMatch(user, /receiver unresolved|t1\.Execute|t2\.Execute is not/, user);
+  for (const route of ['GET /health', 'GET /api/v1/post', 'DELETE /api/v1/role/3']) {
+    const output = query(route);
+    assert.match(output, /^handler app\/apis\/apis\.go:\d+ /m, output);
+    assert.doesNotMatch(output, /0 results|receiver unresolved/, output);
+  }
+});
+
+test('Gin keeps every route the forward search finds when the engine-anchored search loses the registry engine', t => {
+  // The server subcommand builds the engine and stores it in a module registry whose getter reads it through a helper;
+  // router packages fetch it with a type switch or a type assertion, and route groups come from functions init() appends
+  // to package-level slices, applied in a loop to v1 := r.Group("/api/v1"). The anchored search does not follow the
+  // getter's helper and leaves every receiver unresolved; the forward search from main resolves them. The answer is the
+  // forward search's (the output before the engine-anchored search existed), with no unresolved receiver left.
+  const { query } = wasmProject(t, 'gin-admin-registry');
+  const routes = ['GET /health', 'GET /info', 'POST /api/v1/login', 'GET /api/v1/sys-user/1', 'PUT /api/v1/sys-api/2', 'GET /api/v1/sys-user/1/x'];
+  golden('gin-admin-registry', routes.map(query).join('----\n'));
+});
+
+test('Gin leaves a struct value prefix unknown when a skipped pointer-receiver method or closure may write it', t => {
+  // options.Default() and config.Default() return structs by value; opts.AddFlags(fs) and cfg.LoadEnv() have pointer
+  // receivers and may overwrite PathPrefix / BasePath. Neither can reach Gin, so the engine-anchored search skips them.
+  // Their writes make the prefixes unknown: the admin group's path is not "/api", so GET /api/stats stays ambiguous with
+  // /:section/stats instead of a complete answer through adminAuth().
+  const { query } = wasmProject(t, 'gin-value-config');
+  const stats = query('GET /api/stats');
+  assert.match(stats, /^# ambiguous wrappers GET \/api\/stats : 2 results/m, stats);
+  assert.match(stats, /^route main\.go:27 GET \/:section\/stats$/m, stats);
+  assert.match(stats, /^route main\.go:26 GET \/<\?>\/stats$/m, stats);
+  assert.doesNotMatch(stats, /GET \/api\/stats$|adminAuth|^# complete/m, stats);
+  // The struct is handed on by value to setupRouter, which groups on cfg.BasePath.
+  const items = query('GET /svc/items');
+  assert.match(items, /^# route: main\.go:36 GET \/<\?>\/items$/m, items);
+  assert.match(items, /^# partial: prefix unresolved: cfg\.BasePath/m, items);
+  assert.doesNotMatch(items, /^# complete/m, items);
+  // A skipped closure called as a statement assigns the captured prefix: the two searches disagree on the path.
+  const ping = query('GET /v2/ping');
+  assert.match(ping, /^# partial: Gin engine-anchored and forward searches disagree on this route's path \(main\.go:29\)$/m, ping);
+  assert.doesNotMatch(ping, /^# complete/m, ping);
+  assert.match(query('GET /v1/ping'), /0 results/);
+  // A pointer-receiver method that only reads its receiver (stable.Log()) leaves the value resolved.
+  const health = query('GET /v1/health');
+  assert.match(health, /^# route: main\.go:30 GET \/v1\/health$/m, health);
+  assert.match(health, /^# complete: indexed backend chains$/m, health);
+});
+
+test('Gin merge treats different paths at one registration site as a disagreement, not two routes', () => {
+  const { outputFiles } = require('esbuild').buildSync({
+    entryPoints: [path.join(__dirname, '../src/core/frameworks/backend/gin/GinMerge.ts')],
+    bundle: true, packages: 'external', platform: 'node', write: false
+  });
+  const module = { exports: {} };
+  new Function('module', 'require', outputFiles[0].text)(module, require);
+  const { merge } = module.exports;
+  const layer = { file: 'main.go', line: 5, kind: 'engine-middleware', name: 'gin.Recovery()', scope: 'app' };
+  const auth = { file: 'main.go', line: 9, kind: 'group-middleware', name: 'adminAuth()', scope: 'group' };
+  const endpoint = (id, rawPath, line, chain, handler = 'stats') => ({ id, method: 'GET', path: rawPath, rawPath,
+    handler: { file: 'main.go', line: 30, name: handler }, site: { file: 'main.go', line }, chain });
+  const index = (endpoints, layers) => ({ framework: 'gin', revision: 0, version: {}, layers, endpoints, issues: [], notes: [] });
+  // Same site main.go:10: the anchored search resolved "/api", the forward search left the prefix unknown.
+  const anchored = index([endpoint(0, '/api/stats', 10, [0, 1]), endpoint(1, '/health', 11, [0])], [layer, auth]);
+  const forward = index([endpoint(0, '/<?>/stats', 10, [0, 1]), endpoint(1, '/health', 11, [0])], [layer, auth]);
+  forward.issues.push({ file: 'main.go', line: 9, reason: 'prefix unresolved: opts.PathPrefix', endpoints: [0] });
+  const merged = merge(anchored, forward, []);
+  assert.deepEqual(merged.endpoints.map(e => `${e.rawPath} ${e.site.line}`), ['/<?>/stats 10', '/health 11']);
+  const partials = merged.issues.filter(issue => issue.endpoints?.includes(0)).map(issue => issue.reason);
+  assert.ok(partials.includes('Gin engine-anchored and forward searches disagree on this route\'s path'), partials.join('\n'));
+  assert.ok(partials.includes('prefix unresolved: opts.PathPrefix'), partials.join('\n'));
+  assert.ok(!merged.issues.some(issue => issue.endpoints?.includes(1)), JSON.stringify(merged.issues));
+  // A path only the anchored search has at a site the forward search reached is dropped too.
+  const extra = merge(index([endpoint(0, '/a/x', 10, [0]), endpoint(1, '/b/x', 10, [0])], [layer]),
+    index([endpoint(0, '/a/x', 10, [0])], [layer]), []);
+  assert.deepEqual(extra.endpoints.map(e => e.rawPath), ['/a/x']);
+  assert.ok(extra.issues.some(issue => /disagree on this route's path/.test(issue.reason)));
+  // The same paths at every site, with the same chains: the anchored answer stands alone.
+  assert.equal(merge(anchored, index(anchored.endpoints.map(e => ({ ...e })), [layer, auth]), []), anchored);
+  // One anchored chain matching one of two forward chains at a site: the forward routes stand, with their partials.
+  const both = index([endpoint(0, '/h', 12, [0, 1]), endpoint(1, '/h', 12, [0])], [layer, auth]);
+  both.issues.push({ file: 'main.go', line: 3, reason: 'cobra command selection unresolved: 2 commands may register routes' });
+  const one = merge(index([endpoint(0, '/h', 12, [0])], [layer]), both, []);
+  assert.equal(one.endpoints.length, 2);
+  assert.ok(one.issues.some(issue => /command selection/.test(issue.reason) && !issue.endpoints), JSON.stringify(one.issues));
+  assert.equal(one.issues.filter(issue => /disagree on this route's chain/.test(issue.reason)).length, 2);
+  // An extra anchored chain next to the matching one is a disagreement too.
+  const more = merge(both, index([endpoint(0, '/h', 12, [0])], [layer]), []);
+  assert.deepEqual(more.endpoints.map(e => e.chain.length), [1]);
+  assert.ok(more.issues.some(issue => /disagree on this route's chain/.test(issue.reason)));
+  // Same layer name, different definition: not the same chain.
+  const moved = merge(index([endpoint(0, '/h', 12, [0])], [{ ...layer, def: ['mw.go', 3] }]),
+    index([endpoint(0, '/h', 12, [0])], [{ ...layer, def: ['mw.go', 9] }]), []);
+  assert.deepEqual(moved.layers.map(l => l.def), [['mw.go', 9]]);
+  // A forward partial tied to the route that the anchored search drops: the forward route stands.
+  const tied = index([endpoint(0, '/h', 12, [0])], [layer]);
+  tied.issues.push({ file: 'main.go', line: 12, reason: 'handler value unresolved', endpoints: [0] });
+  assert.ok(merge(index([endpoint(0, '/h', 12, [0])], [layer]), tied, []).issues.some(issue => /handler value/.test(issue.reason)));
+  // Past its budget the anchored answer is not used at all.
+  const spent = index([], []);
+  spent.issues.push({ file: 'a.go', line: 1, reason: 'Gin registration analysis budget exceeded' });
+  assert.equal(merge(spent, both, []), both);
+  // A site only the anchored search reached: dropped, unless the forward search left it unresolved, then partial.
+  const fwd = index([endpoint(0, '/h', 12, [0])], [layer]);
+  const anc = index([endpoint(0, '/h', 12, [0]), endpoint(1, '/x', 20, [0])], [layer]);
+  assert.deepEqual(merge(anc, fwd, []).endpoints.map(e => e.rawPath), ['/h']);
+  fwd.issues.push({ file: 'main.go', line: 20, reason: 'Gin receiver unresolved: r' });
+  const saved = merge(anc, fwd, []);
+  assert.deepEqual(saved.endpoints.map(e => e.rawPath), ['/h', '/x']);
+  assert.ok(saved.issues.some(issue => /found only by the engine-anchored search/.test(issue.reason) && issue.endpoints?.includes(1)));
+});
+
+test('Gin keeps the forward answer when the anchored search finds only one of the commands registering a route', t => {
+  // The default cobra command's RunE is a method delegating through a function field; the "dev" command is a literal.
+  // Both call serve(), which registers GET /health with or without BasicAuth. The anchored search follows only the dev
+  // command; its chain matches one of the two forward chains at main.go:18. The site's chains differ as a set, so the
+  // forward answer (default command, with BasicAuth, and the command ambiguity) stands, partial.
+  const { query } = wasmProject(t, 'gin-cobra-delegate');
+  const health = query('GET /health');
+  assert.match(health, /^1 main\.go:16 engine-middleware gin\.Recovery\(\)/m, health);
+  assert.match(health, /^2 main\.go:17 engine-middleware gin\.BasicAuth/m, health);
+  assert.match(health, /^# partial: cobra command selection unresolved: 2 commands may register routes/m, health);
+  assert.match(health, /^# partial: Gin engine-anchored and forward searches disagree on this route's chain \(main\.go:18\)$/m, health);
+  assert.doesNotMatch(health, /^# complete/m, health);
+});
+
+test('Gin builds the call graph of several mains sharing an engine constructor with deep recursive chains', t => {
+  const { query, cwd } = wasmProject(t, 'gin-multi-main');
+  // A 6000-deep chain of helpers ending in a cycle back to its start and into a recursive tree walk, reached from every
+  // main; mutually recursive router methods, a recursive closure and an interface method set are in the fixture.
+  const chain = 6000;
+  const lines = ['package walk\n\ntype Node struct{ Kids []Node }\n\nfunc Tree(n Node, d int) int {\n\ts := d\n' +
+    '\tfor _, k := range n.Kids {\n\t\ts += Tree(k, d+1)\n\t}\n\treturn s + f0(d)\n}\n'];
+  for (let i = 0; i < chain; i++) {
+    const next = i + 1 < chain ? `f${i + 1}(n + 1)` : 'f0(n + 1) + Tree(Node{}, n)';
+    lines.push(`func f${i}(n int) int {\n\tif n > ${i} {\n\t\treturn g${i % 50}(n)\n\t}\n\treturn ${next}\n}\n`);
+  }
+  for (let i = 0; i < 50; i++) lines.push(`func g${i}(n int) int {\n\tif n%2 == 0 {\n\t\treturn g${(i + 1) % 50}(n / 2)\n\t}\n\treturn n\n}\n`);
+  fs.writeFileSync(path.join(cwd, 'internal/walk/walk.go'), lines.join('\n'));
+  const users = query('GET /api/v1/users/1');
+  assert.doesNotMatch(users, /failed|Maximum call stack/, users);
+  assert.match(users, /^# ambiguous wrappers GET \/api\/v1\/users\/1 : 3 results/m, users);
+  assert.equal([...users.matchAll(/^route internal\/router\/router\.go:\d+ GET \/api\/v1\/users\/:id$/gm)].length, 3, users);
+  // Recursion in route registration is named; the helper chain cannot reach Gin and adds nothing.
+  assert.match(users, /^# partial: recursive Gin registration call/m, users);
+  assert.doesNotMatch(users, /walk\.go/, users);
+
+  // Struct types embedding each other 300 deep, the innermost holding the engine: the type lookups stop at their depth
+  // limit, every call is followed and the answer is partial instead of failing.
+  const types = ['package router\n\nimport "github.com/gin-gonic/gin"\n\ntype E0 struct{ R *gin.Engine }\n'];
+  for (let i = 1; i < 300; i++) types.push(`type E${i} struct{ E${i - 1} }\n`);
+  types.push('func Deep(e *gin.Engine) {\n\tv := E299{}\n\tv.R = e\n\tv.R.GET("/deep", ping)\n}\n');
+  fs.writeFileSync(path.join(cwd, 'internal/router/deep.go'), types.join('\n'));
+  fs.writeFileSync(path.join(cwd, 'common/engine.go'), fs.readFileSync(path.join(cwd, 'common/engine.go'), 'utf8')
+    .replace('\trt.Register(e)\n', '\trt.Register(e)\n\trouter.Deep(e)\n'));
+  const deep = query('GET /deep');
+  assert.doesNotMatch(deep, /failed|Maximum call stack/, deep);
+  assert.equal([...deep.matchAll(/^route internal\/router\/deep\.go:\d+ GET \/deep$/gm)].length, 3, deep);
+  // Past its budget the anchored search is not used: the forward answer stands, partial.
+  assert.match(deep, /^# partial: /m, deep);
+  assert.doesNotMatch(deep, /^# complete/m, deep);
 });
