@@ -1,0 +1,10 @@
+# wrappers GET /api/v1/sys-api/list : 3 layers, 4 files (index <timestamp>, fresh)
+# route: router/sys_api.go:15 GET /api/v1/sys-api/list
+# framework: gin v1.10.0 (lockfile)
+# not shown: Gin router internals, static files, and 404/405 handlers
+# registered via: cmd.Execute() at main.go:6 > rootCmd.Execute() at cmd/cobra.go:26 > cobra "server" RunE > run() at cmd/api/server.go:22 > f() at cmd/api/server.go:57 > f(v1) at router/router.go:35
+1 cmd/api/server.go:50 engine-middleware common.RequestId() [app; r.Use; def common/middleware.go:8]
+2 common/middleware.go:14 engine-middleware common.Cors() [app; r.Use; def common/middleware.go:9]
+3 router/sysAudit.go:13 group-middleware common.Audit() [group; v1.Use; def common/middleware.go:10]
+handler router/sys_api.go:12 router.ListApi
+# complete: indexed backend chains

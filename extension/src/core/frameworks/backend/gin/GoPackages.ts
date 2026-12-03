@@ -173,7 +173,7 @@ const goarch = '386 amd64 amd64p32 arm armbe arm64 arm64be loong64 mips mipsle m
 const platform = new Set([...goos.split(' '), ...goarch.split(' ')]);
 
 // A //go:build or // +build line before the package clause, or a GOOS/GOARCH file name suffix.
-function constrained(file: GoFile) {
+export function constrained(file: GoFile) {
   const root = file.tree.rootNode;
   const header = root.text.slice(0, children(root).find(node => node.type === 'package_clause')?.startIndex ?? 0);
   return /^\s*\/\/\s*(?:go:build|\+build)\s/m.test(header) ||

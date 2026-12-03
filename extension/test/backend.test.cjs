@@ -2198,3 +2198,68 @@ test('FastAPI searches a helper once per call binding and keeps splat-called glo
   assert.match(splat, /# partial: FastAPI registration helper arguments unresolved \(main.py:\d+\)/, splat);
   assert.doesNotMatch(splat, /^# complete:/m, splat);
 });
+
+test('Gin follows cobra command hooks, init-filled router slices and a library engine registry', t => {
+  const { query } = wasmProject(t, 'gin-indirect');
+  // Verified against gin v1.10.0 and cobra v1.8.1 with httptest (main_test.go):
+  // GET /api/v1/sys-api/list: RequestId > Cors > Audit > handler ListApi
+  // GET /api/v1/sys-user/7: RequestId > Cors > Audit > JWT > AuthCheckRole > handler GetUser
+  const api = query('GET /api/v1/sys-api/list');
+  golden('gin-indirect-api', api);
+  // sysAudit.go precedes sys_api.go in byte order ('A' < '_'), so its init registers Audit on v1 first.
+  assert.match(api, /^3 router\/sysAudit.go:\d+ group-middleware common.Audit\(\)/m);
+  const user = query('GET /api/v1/sys-user/7');
+  golden('gin-indirect-user', user);
+  for (const output of [api, user]) {
+    assert.match(output, /cobra "server" RunE/);
+    assert.doesNotMatch(output, /Late/);
+  }
+});
+
+test('Gin keeps unmodeled cobra selections, router slices and engine registries partial', t => {
+  const { query, edit, cwd } = wasmProject(t, 'gin-indirect');
+  const partial = (reason, target = 'GET /api/v1/sys-api/list') => {
+    const output = query(target);
+    assert.match(output, reason, output);
+    assert.doesNotMatch(output, /^# complete:/m, output);
+  };
+  const original = file => fs.readFileSync(path.join(__dirname, 'fixtures/gin-indirect', file), 'utf8');
+  const restore = file => fs.writeFileSync(path.join(cwd, file), original(file));
+
+  // A slice appended outside init() (here at request time) may hold more registrations than init order shows.
+  edit('router/sys_api.go', source => source + '\nfunc Extend(c *gin.Context) { routerNoCheckRole = append(routerNoCheckRole, registerSysApiRouter) }\n');
+  partial(/# partial: router function slice routerNoCheckRole unresolved \(router\/router.go:\d+\)/);
+  restore('router/sys_api.go');
+  // A conditional append inside init() is not unrolled either.
+  edit('router/sysAudit.go', source => source.replace(
+    'routerNoCheckRole = append(routerNoCheckRole, registerAuditRouter)',
+    'if len(os.Args) > 1 { routerNoCheckRole = append(routerNoCheckRole, registerAuditRouter) }').replace('import (', 'import (\n\t"os"'));
+  partial(/# partial: router function slice routerNoCheckRole unresolved/);
+  restore('router/sysAudit.go');
+
+  // Two subcommands that may register routes: the one that runs depends on os.Args.
+  edit('cmd/version/version.go', source => source.replace('"fmt"', '"fmt"\n\t"github.com/gin-gonic/gin"')
+    .replace('fmt.Println("v1.0.0")', 'fmt.Println("v1.0.0")\n\t\tgin.New().GET("/version", nil)'));
+  partial(/# partial: cobra command selection unresolved: 2 commands may register routes \(cmd\/cobra.go:\d+\)/);
+  restore('cmd/version/version.go');
+  // A command escaping to an unknown call may get other hooks or children.
+  edit('cmd/cobra.go', source => source.replace('rootCmd.AddCommand(version.StartCmd)',
+    'rootCmd.AddCommand(version.StartCmd)\n\tplugins.Configure(rootCmd)').replace('import (', 'import (\n\t"example.org/plugins"'));
+  partial(/# partial: cobra command selection unresolved: command tree or hooks unresolved/);
+  restore('cmd/cobra.go');
+
+  // A setter that may not run, or runs twice, leaves the registry unresolved.
+  edit('cmd/api/server.go', source => source.replace('if h == nil {', 'if h == nil || len(log.Prefix()) > 0 {'));
+  partial(/# partial: Gin engine registry unresolved \(cmd\/api\/server.go:\d+\)/);
+  restore('cmd/api/server.go');
+  edit('cmd/api/server.go', source => source.replace('r.Use(common.RequestId())', 'r.Use(common.RequestId())\n\tsdk.Runtime.SetEngine(gin.New())'));
+  partial(/# partial: Gin engine registry unresolved/);
+  restore('cmd/api/server.go');
+  // A getter read before the setter without the nil check that guards it.
+  edit('cmd/api/server.go', source => source.replace('func setup() {', 'func setup() {\n\tcommon.InitMiddleware(sdk.Runtime.GetEngine().(*gin.Engine))'));
+  partial(/# partial: Gin engine registry unresolved/);
+  restore('cmd/api/server.go');
+  // A type switch whose first case is not *gin.Engine is not decided.
+  edit('router/router.go', source => source.replace('case *gin.Engine:', 'case nil:\n\t\tos.Exit(-1)\n\tcase *gin.Engine:'));
+  partial(/# partial: conditional assignment of Gin router/);
+});

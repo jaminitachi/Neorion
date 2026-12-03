@@ -3,7 +3,7 @@ import type { Node } from 'web-tree-sitter';
 import type { BackendEndpoint, BackendIndex, BackendIssue, BackendLayer, Site } from '../BackendTypes';
 import { ginModule } from '../../BackendProbe';
 import { children, field, fields, goString } from '../treesitter/GoSyntax';
-import { declarationName, type Declaration, type GoFile, type GoPackages } from './GoPackages';
+import { constrained, declarationName, type Declaration, type GoFile, type GoPackages } from './GoPackages';
 
 // A guard marks code that may not run: a branch body, or the rest of an invocation after a possible early return.
 // A return guard records the engines its early return may hand back to callers (returned or stored where tracked).
@@ -17,15 +17,24 @@ type Group = {
   kind: 'group'; path: string; engine: boolean; layers: number[]; issues: BackendIssue[]; routes: BackendEndpoint[];
   origin: Origin; byValue?: boolean;
 };
-type ObjectValue = { kind: 'object'; type: string; members: Map<string, Value>; pointer?: boolean };
+// A cobra.Command literal keeps its hook fields as members, the commands added to it, and whether anything outside the
+// analysis could change them (an unresolved AddCommand argument, or the command escaping to an unknown call).
+type ObjectValue = {
+  kind: 'object'; type: string; members: Map<string, Value>; pointer?: boolean;
+  commands?: ObjectValue[]; opaque?: boolean;
+};
+// `external` names a package member of a module outside the analyzed source, such as a library registry variable.
 type Reference = {
   kind: 'reference'; name: string; def?: Declaration; receiver?: Value; call?: string;
-  closure?: Map<string, Value>;
+  closure?: Map<string, Value>; external?: string;
 };
+// The result of a library getter read before its setter ran. Only a nil check that guards the setter may consume it.
+type Unset = { kind: 'unset'; cell: string; receiver: string; suffix: string; checked: boolean };
+type Cell = { value?: Group; poisoned?: boolean; reads: Unset[] };
 type Package = { kind: 'package'; path: string; name: string };
 type Sequence = { kind: 'sequence'; values: Value[] };
 type Address = { kind: 'address'; target: Node; frame: Frame };
-type Value = string | Group | ObjectValue | Reference | Package | Sequence | Address | undefined;
+type Value = string | Group | ObjectValue | Reference | Package | Sequence | Address | Unset | undefined;
 type GroupState = Pick<Group, 'layers' | 'issues'>;
 type Frame = {
   file: GoFile; locals: Map<string, Value>; declared: Set<string>; calls: Declaration[];
@@ -52,6 +61,11 @@ const copyGroup = (group: Group): Group => ({ ...group, layers: [...group.layers
 const text = (node: Node) => node.text.replace(/\s*\r?\n[ \t]*/g, ' ');
 const literal = (node: Node) => node.type === 'interpreted_string_literal' && node.text.includes('\\') ? undefined : goString(node.text);
 const callName = (value: Value) => typeof value === 'object' && value.kind === 'reference' ? value.name : undefined;
+const cobraModule = 'github.com/spf13/cobra';
+const cobraCommand = `${cobraModule}#Command`;
+const isCommand = (value: Value) => typeof value === 'object' && value.kind === 'object' && value.type === cobraCommand;
+// Statements that leave a loop body or a switch case early.
+const exits = new Set(['break_statement', 'continue_statement', 'goto_statement', 'return_statement', 'labeled_statement']);
 
 function joinGin(base: string, relative: string) {
   if (!relative) return base;
@@ -78,6 +92,14 @@ export class GroupFlow {
   private readonly entryCalls = new Set<number>();
   // Set once any call named like a server start (Run*, Serve*, ListenAndServe*) has been evaluated.
   private served = false;
+  // Library getter/setter pairs that hold an engine, keyed by receiver and property (`pkg#Runtime.Engine`).
+  private readonly cells = new Map<string, Cell>();
+  // Functions registered with cobra.OnInitialize and cobra.OnFinalize, in registration order.
+  private readonly cobraHooks: { initializers: Value[]; finalizers: Value[]; opaque: boolean } =
+    { initializers: [], finalizers: [], opaque: false };
+  private readonly cobraParents = new Map<ObjectValue, ObjectValue>();
+  // Whether every use of a package-level slice is an append in an init() of its package or a range over it.
+  private readonly sliceSafety = new Map<string, boolean>();
 
   constructor(private readonly packages: GoPackages, private readonly index: BackendIndex) {}
 
@@ -93,9 +115,11 @@ export class GroupFlow {
       for (const [key] of this.packages.globals) {
         if (key.startsWith(pkg + '#')) this.globalValue(key);
       }
-      for (const initializer of this.packages.initializers) {
-        if (initializer.file.pkg === pkg) this.invoke(initializer, [], undefined, this.frame(initializer.file));
-      }
+      // Go runs init functions in source order of the files as presented to the compiler; cmd/go presents them in
+      // file name (byte) order (go spec "Package initialization"; os.ReadDir sorts by file name).
+      const initializers = this.packages.initializers.filter(initializer => initializer.file.pkg === pkg)
+        .sort((a, b) => a.file.path < b.file.path ? -1 : a.file.path > b.file.path ? 1 : 0);
+      for (const initializer of initializers) this.invoke(initializer, [], undefined, this.frame(initializer.file));
       active.delete(pkg);
       completed.add(pkg);
     };
@@ -174,8 +198,11 @@ export class GroupFlow {
     const binding = this.packages.globals.get(key);
     if (!binding || this.evaluating.has(key)) return;
     this.evaluating.add(key);
-    const value = binding.value ? this.assignmentValue(binding.value, this.frame(binding.file)) :
-      this.object(this.packages.typeKey(binding.file, field(binding.node, 'type')));
+    const type = field(binding.node, 'type');
+    // A nil slice declared without a value is tracked like make([]T, 0) when only init() appends fill it.
+    const value: Value = binding.value ? this.assignmentValue(binding.value, this.frame(binding.file)) :
+      type?.type === 'slice_type' && binding.node.type === 'var_spec' && this.sliceSafe(key) ? { kind: 'sequence', values: [] } as Sequence :
+      this.object(this.packages.typeKey(binding.file, type));
     this.global.set(key, value);
     this.evaluating.delete(key);
     return value;
@@ -189,7 +216,8 @@ export class GroupFlow {
     if (pkg === 'net/http' && name.startsWith('Method') && anyMethods.includes(name.slice(6).toUpperCase())) {
       return name.slice(6).toUpperCase();
     }
-    if (pkg === ginModule || !this.packages.sourcePackages(pkg).length) return { kind: 'reference', name: display };
+    if (pkg === ginModule) return { kind: 'reference', name: display };
+    if (!this.packages.sourcePackages(pkg).length) return { kind: 'reference', name: display, external: key };
   }
 
   private object(type: string): ObjectValue | undefined {
@@ -317,6 +345,7 @@ export class GroupFlow {
             return { kind: 'sequence', values: members.map(member => this.evaluate(member, frame)) };
           }
         }
+        if (this.packages.typeKey(frame.file, type) === cobraCommand) return this.command(members, frame);
         const object = this.object(this.packages.typeKey(frame.file, type));
         if (!object) return;
         const keys = [...this.packages.types.get(object.type)!.fields.keys()];
@@ -328,7 +357,29 @@ export class GroupFlow {
         return object;
       }
       case 'call_expression': return this.call(node, frame);
+      case 'type_assertion_expression': {
+        const value = this.evaluate(field(node, 'operand')!, frame);
+        // Only an engine held as itself passes an assertion to *gin.Engine. Any other assertion stays opaque.
+        return isGroup(value) && value.engine && !value.byValue && this.enginePointer(frame.file, field(node, 'type')) ?
+          value : undefined;
+      }
     }
+  }
+
+  private enginePointer(file: GoFile, type?: Node | null) {
+    return type?.type === 'pointer_type' &&
+      this.packages.resolveType(this.packages.typeKey(file, children(type)[0])) === `${ginModule}#Engine`;
+  }
+
+  // A cobra.Command literal. Hooks are kept as members; positional fields are not modeled.
+  private command(members: Node[], frame: Frame): ObjectValue {
+    const command: ObjectValue = { kind: 'object', type: cobraCommand, members: new Map(), commands: [] };
+    for (const member of members) {
+      const key = children(field(member, 'key'))[0]?.text;
+      if (member.type !== 'keyed_element' || !key) command.opaque = true;
+      else command.members.set(key, this.assignmentValue(field(member, 'value')!, frame));
+    }
+    return command;
   }
 
   private call(node: Node, frame: Frame): Value {
@@ -346,6 +397,21 @@ export class GroupFlow {
     if (callee.type === 'selector_expression') {
       method = field(callee, 'field')!.text;
       if (isGroup(receiver)) return this.groupCall(receiver, method, args, node, frame);
+      if (isCommand(receiver)) return this.commandCall(receiver as ObjectValue, method, args, node, frame);
+      if (typeof receiver === 'object' && receiver.kind === 'package' && receiver.path === cobraModule &&
+        (method === 'OnInitialize' || method === 'OnFinalize')) {
+        if (args.some(arg => arg.spread) || frame.guards.some(guard => guard.kind === 'branch')) this.cobraHooks.opaque = true;
+        this.cobraHooks[method === 'OnInitialize' ? 'initializers' : 'finalizers'].push(...args.map(arg => arg.value));
+        return;
+      }
+      const accessor = /^(Get|Set)([A-Z]\w*)$/.exec(method);
+      if (accessor && typeof receiver === 'object' && receiver.kind === 'reference' && receiver.external &&
+        !receiver.def && receiver.call === undefined && !args.some(arg => arg.spread)) {
+        const key = `${receiver.external}.${accessor[2]}`;
+        const operand = text(field(callee, 'operand')!);
+        if (accessor[1] === 'Get' && !args.length) return this.readCell(key, operand, accessor[2]);
+        if (accessor[1] === 'Set' && args.length === 1 && this.writeCell(key, args[0].value, node, frame)) return;
+      }
       if (typeof receiver === 'object' && receiver.kind === 'package' && receiver.path === ginModule) {
         if (method === 'New' || method === 'Default') {
           const group: Group = { kind: 'group', path: '/', engine: true, layers: [], issues: [], routes: [],
@@ -367,6 +433,12 @@ export class GroupFlow {
       }
     } else {
       target = this.evaluate(callee, frame);
+      const builtin = callee.type === 'identifier' && target === undefined && !frame.locals.has(callee.text) &&
+        !this.declaredIn(frame.file.pkg, callee.text);
+      if (builtin && (callee.text === 'make' || callee.text === 'append')) {
+        const slice = this.sliceBuiltin(callee.text, args, node, frame);
+        if (slice) return slice;
+      }
       if (callee.type === 'identifier' && callee.text === 'new' && args.length === 1) {
         const object = this.object(this.packages.typeKey(frame.file, args[0].node));
         if (object) object.pointer = true;
@@ -390,6 +462,201 @@ export class GroupFlow {
     }
   }
 
+  // cobra.Command methods. AddCommand builds the command tree and Execute* runs the hooks of the selected command.
+  private commandCall(command: ObjectValue, method: string, args: Argument[], node: Node, frame: Frame): Value {
+    if (method === 'AddCommand') {
+      if (frame.guards.some(guard => guard.kind === 'branch')) command.opaque = true;
+      for (const arg of args) {
+        const values = !arg.spread ? [arg.value] :
+          typeof arg.value === 'object' && arg.value.kind === 'sequence' ? arg.value.values : [undefined];
+        for (const child of values) {
+          if (!isCommand(child) || this.cobraParents.has(child as ObjectValue)) command.opaque = true;
+          else {
+            command.commands!.push(child as ObjectValue);
+            this.cobraParents.set(child as ObjectValue, command);
+          }
+        }
+      }
+      return;
+    }
+    if (/^Execute(?:Context)?C?$/.test(method)) return this.executeCommand(command, node, frame);
+    this.escapeArguments(args, frame, node, field(node, 'function')!.text);
+    return undefined;
+  }
+
+  // Cobra runs one command per process, chosen from os.Args. The hooks of the only runnable command whose hooks can
+  // reach Gin run as entries, in the order of Command.execute (cobra v1.8.1 command.go:925-1014): initializers, the
+  // nearest PersistentPreRun(E), PreRun(E), RunE or Run, PostRun(E), the nearest PersistentPostRun(E), then
+  // finalizers (deferred). Each E variant takes precedence over the plain hook of the same stage.
+  private executeCommand(start: ObjectValue, node: Node, frame: Frame): Value {
+    let root = start;
+    while (this.cobraParents.has(root)) root = this.cobraParents.get(root)!;
+    const tree: ObjectValue[] = [];
+    const visit = (command: ObjectValue) => {
+      if (tree.includes(command)) return;
+      tree.push(command);
+      command.commands!.forEach(visit);
+    };
+    visit(root);
+    const unresolved = (reason: string): Value => {
+      this.issue(frame, node, `cobra command selection unresolved: ${reason}`);
+      return undefined;
+    };
+    if (this.cobraHooks.opaque || tree.some(command => command.opaque)) return unresolved('command tree or hooks unresolved');
+    if (this.packages.files.some(file => file.tree.rootNode.text.includes('EnableTraverseRunHooks'))) {
+      return unresolved('EnableTraverseRunHooks');
+    }
+    const hook = (command: ObjectValue, name: string) =>
+      command.members.has(name + 'E') ? name + 'E' : command.members.has(name) ? name : undefined;
+    const nearest = (command: ObjectValue, name: string) => {
+      for (let current: ObjectValue | undefined = command; current; current = this.cobraParents.get(current)) {
+        const found = hook(current, name);
+        if (found) return { command: current, name: found };
+      }
+    };
+    const chain = (command: ObjectValue) => [
+      ...this.cobraHooks.initializers.map(value => ({ label: 'cobra.OnInitialize', value })),
+      ...[nearest(command, 'PersistentPreRun'), ...['PreRun', 'Run', 'PostRun'].map(stage => {
+        const name = hook(command, stage);
+        return name ? { command, name } : undefined;
+      }), nearest(command, 'PersistentPostRun')].filter(entry => entry !== undefined)
+        .map(entry => ({ label: entry.name, value: entry.command.members.get(entry.name) })),
+      ...this.cobraHooks.finalizers.map(value => ({ label: 'cobra.OnFinalize', value }))
+    ];
+    const reaches = (value: Value) => typeof value !== 'object' || value.kind !== 'reference' || !value.def ||
+      value.receiver !== undefined || this.carries([...value.closure?.values() ?? []]) || this.reachesGin(value.def);
+    const runnable = tree.filter(command => command.members.has('Run') || command.members.has('RunE'));
+    const selected = runnable.filter(command => chain(command).some(entry => reaches(entry.value)));
+    if (selected.length > 1) return unresolved(`${selected.length} commands may register routes`);
+    if (!selected.length) return undefined;
+    const command = selected[0];
+    const use = command.members.get('Use');
+    for (const { label, value } of chain(command)) {
+      if (typeof value !== 'object' || value.kind !== 'reference' || !value.def || !field(value.def.node, 'body')) {
+        this.issue(frame, node, `cobra ${label} hook unresolved`);
+        continue;
+      }
+      const via = [...frame.via, `${text(node)} at ${frame.file.path}:${site(frame, node).line}`,
+        `cobra ${typeof use === 'string' ? `"${use.split(' ')[0]}" ` : ''}${label}`];
+      const hookArgs = label.startsWith('cobra.') ? [] : [{ value: command, node }, { value: undefined, node }];
+      this.invoke(value.def, hookArgs, value.receiver, { ...frame, via }, value.closure);
+    }
+    return undefined;
+  }
+
+  // A library getter read before any setter call: a nil check guarding the setter may consume it.
+  private readCell(key: string, receiver: string, suffix: string): Value {
+    const cell = this.cells.get(key) ?? { reads: [] };
+    this.cells.set(key, cell);
+    if (cell.poisoned) return;
+    if (cell.value) return cell.value;
+    const read: Unset = { kind: 'unset', cell: key, receiver, suffix, checked: false };
+    cell.reads.push(read);
+    return read;
+  }
+
+  // A library setter called with an engine. The pair holds that engine only when the setter runs exactly once, outside
+  // any undecided branch, with an engine from gin.New() or gin.Default(), and no earlier read used the empty value
+  // except a nil check that guards this setter. Returns false for setters unrelated to engines.
+  private writeCell(key: string, value: Value, node: Node, frame: Frame) {
+    const cell = this.cells.get(key) ?? { reads: [] };
+    if (!isGroup(value) && !cell.value && !cell.reads.length) return false;
+    this.cells.set(key, cell);
+    if (cell.poisoned) {
+      if (isGroup(value)) this.issue(frame, node, 'Gin engine registry unresolved', value);
+      return true;
+    }
+    if (isGroup(value) && value.engine && !value.byValue && !cell.value &&
+      !frame.guards.some(guard => guard.kind === 'branch') && cell.reads.every(read => read.checked)) {
+      cell.value = value;
+      return true;
+    }
+    cell.poisoned = true;
+    this.issue(frame, node, 'Gin engine registry unresolved');
+    return true;
+  }
+
+  // make([]T, 0) for a package-level slice and `X = append(X, ...)` in an init() of X's package, when every use of X
+  // is such an append or a range over it. Other slices stay opaque.
+  private sliceBuiltin(name: string, args: Argument[], node: Node, frame: Frame): Value {
+    if (name === 'make') {
+      const spec = node.parent?.parent;
+      const names = spec?.type === 'var_spec' ? fields(spec, 'name') : [];
+      const index = children(field(spec!, 'value')).findIndex(value => value.equals(node));
+      const key = names[index] && `${frame.file.pkg}#${names[index].text}`;
+      if (key && args[0]?.node.type === 'slice_type' && args[1]?.node.text === '0' && args.length <= 3 &&
+        this.packages.globals.get(key)?.node.equals(spec!) && this.sliceSafe(key)) return { kind: 'sequence', values: [] };
+      return;
+    }
+    const first = args[0];
+    const def = frame.calls.at(-1);
+    if (!first || first.spread || first.node.type !== 'identifier' || frame.locals.has(first.node.text)) return;
+    const key = `${frame.file.pkg}#${first.node.text}`;
+    if (def?.node.type !== 'function_declaration' || field(def.node, 'name')?.text !== 'init' || def.file.pkg !== frame.file.pkg ||
+      frame.guards.some(guard => guard.kind === 'branch') || !this.sliceSafe(key)) return;
+    const current = this.globalValue(key);
+    if (typeof current !== 'object' || current.kind !== 'sequence') return;
+    const values = [...current.values];
+    for (const arg of args.slice(1)) {
+      if (!arg.spread) values.push(arg.value);
+      else if (typeof arg.value === 'object' && arg.value.kind === 'sequence') values.push(...arg.value.values);
+      else return;
+    }
+    return { kind: 'sequence', values };
+  }
+
+  // Every mention of a package-level slice variable is `X = append(X, ...)` as a top-level statement of an init()
+  // in its own package (in a file without build constraints), or the operand of a range clause.
+  private sliceSafe(key: string): boolean {
+    const known = this.sliceSafety.get(key);
+    if (known !== undefined) return known;
+    const [pkg, name] = [key.slice(0, key.indexOf('#')), key.slice(key.indexOf('#') + 1)];
+    const binding = this.packages.globals.get(key);
+    let safe = !!binding && binding.node.type === 'var_spec' && !this.packages.variant.has(key) &&
+      fields(binding.node, 'name').length === 1;
+    const ranged = (node: Node) => node.parent?.type === 'range_clause' && field(node.parent, 'right')?.equals(node);
+    for (const file of this.packages.files) {
+      if (!safe) break;
+      if (file.pkg !== pkg && [...file.imports].some(([alias, path]) => alias === '.' && path === pkg)) safe = false;
+      const stack = [file.tree.rootNode];
+      while (stack.length && safe) {
+        const node = stack.pop()!;
+        stack.push(...children(node));
+        if (file.pkg !== pkg) {
+          const operand = node.type === 'selector_expression' ? field(node, 'operand') : undefined;
+          if (operand?.type === 'identifier' && file.imports.get(operand.text) === pkg && field(node, 'field')?.text === name &&
+            !ranged(node)) safe = false;
+          continue;
+        }
+        if (node.type !== 'identifier' || node.text !== name || binding!.node.equals(node.parent!)) continue;
+        let outermost: Node | undefined;
+        for (let current: Node | null = node; current; current = current.parent) {
+          if (['function_declaration', 'method_declaration', 'func_literal'].includes(current.type)) outermost = current;
+        }
+        if (!outermost || declares(outermost, name)) safe = false;
+        else if (!ranged(node) && !this.initAppend(node, outermost, file)) safe = false;
+      }
+    }
+    this.sliceSafety.set(key, safe);
+    return safe;
+  }
+
+  private initAppend(node: Node, init: Node, file: GoFile) {
+    if (init.type !== 'function_declaration' || field(init, 'name')?.text !== 'init' || constrained(file)) return false;
+    // The mention is either the assignment target or the first append argument of the same statement.
+    const statement = node.parent?.type === 'argument_list' ? node.parent.parent?.parent?.parent : node.parent?.parent;
+    const body = statement?.parent?.parent;
+    if (statement?.type !== 'assignment_statement' || field(statement, 'operator')?.text !== '=' ||
+      body?.type !== 'block' || !body.parent?.equals(init)) return false;
+    const left = children(field(statement, 'left'));
+    const right = children(field(statement, 'right'));
+    const call = right[0];
+    const args = call?.type === 'call_expression' ? children(field(call, 'arguments')) : [];
+    return left.length === 1 && right.length === 1 && left[0].text === node.text &&
+      field(call, 'function')?.text === 'append' && args[0]?.type === 'identifier' && args[0].text === node.text &&
+      (left[0].equals(node) || args[0].equals(node));
+  }
+
   private escapeArguments(args: Argument[], frame: Frame, node: Node, callee: string) {
     const seen = new Set<object>();
     const escape = (value: Value) => {
@@ -397,6 +664,8 @@ export class GroupFlow {
       seen.add(value);
       if (isGroup(value)) {
         this.issue(frame, node, `unresolved registration call ${callee}`, value);
+      } else if (isCommand(value)) {
+        (value as ObjectValue).opaque = true;
       } else if (value.kind === 'address') {
         escape(this.evaluate(value.target, value.frame));
         this.assign(value.target, undefined, { ...value.frame, conditional: frame.conditional }, false);
@@ -538,8 +807,12 @@ export class GroupFlow {
         const captured = frame.captured.map(name => frame.locals.get(name));
         return { value: values[0], leaks: this.reachable([...values, ...named, ...frame.roots, ...captured, ...this.global.values()]) };
       }
+      case 'for_statement': {
+        const unrolled = this.unroll(node, frame);
+        if (unrolled) return unrolled.result;
+        return this.conditional(node, frame);
+      }
       case 'if_statement':
-      case 'for_statement':
       case 'expression_switch_statement':
       case 'type_switch_statement':
       case 'select_statement':
@@ -557,6 +830,67 @@ export class GroupFlow {
           if (result) return result;
         }
     }
+  }
+
+  // `for _, f := range X { ... }` over a package-level slice filled only by init() appends runs its body once per
+  // element, in init order, when every element is a declared function or closure and the body cannot exit early.
+  private unroll(node: Node, frame: Frame): { result: Result | undefined } | undefined {
+    const clause = children(node).find(child => child.type === 'range_clause');
+    const right = clause && field(clause, 'right');
+    if (!clause || !right) return;
+    let key: string | undefined;
+    if (right.type === 'identifier' && !frame.locals.has(right.text)) key = `${frame.file.pkg}#${right.text}`;
+    else if (right.type === 'selector_expression' && field(right, 'operand')?.type === 'identifier' &&
+      !frame.locals.has(field(right, 'operand')!.text)) {
+      const imported = frame.file.imports.get(field(right, 'operand')!.text);
+      if (imported) key = `${imported}#${field(right, 'field')?.text}`;
+    }
+    const binding = key && this.packages.globals.get(key);
+    if (!key || !binding || binding.node.type !== 'var_spec') return;
+    const value = this.globalValue(key);
+    const type = field(binding.node, 'type');
+    const tracked = type?.type === 'slice_type' || binding.value?.type === 'call_expression' &&
+      field(binding.value, 'function')?.text === 'make' || binding.value?.type === 'composite_literal';
+    if (!tracked) return;
+    const body = field(node, 'body');
+    const left = children(field(clause, 'left'));
+    const elements = typeof value === 'object' && value.kind === 'sequence' ? value.values : undefined;
+    const resolved = elements?.every(element => typeof element === 'object' && element.kind === 'reference' && element.def &&
+      field(element.def.node, 'body'));
+    let exiting = false;
+    const stack = body ? [body] : [];
+    while (stack.length) {
+      const current = stack.pop()!;
+      if (exits.has(current.type)) exiting = true;
+      if (current.type !== 'func_literal') stack.push(...children(current));
+    }
+    const leftList = field(clause, 'left');
+    const declared = !leftList || clause.text.slice(leftList.endIndex - clause.startIndex).trimStart().startsWith(':=');
+    if (!elements || !resolved || !this.sliceSafe(key) || exiting || !body || left.length > 2 ||
+      !declared) {
+      // The slice holds functions that may register routes, but its contents or the loop are not modeled.
+      const reach = !elements || !resolved || elements.some(element => typeof element === 'object' && element.kind === 'reference' &&
+        element.def && this.reachesGin(element.def)) || (body && this.reachesGin({ file: frame.file, node: body }));
+      if (reach) this.issue(frame, node, `router function slice ${right.text} unresolved`);
+      return;
+    }
+    let result: Result | undefined;
+    for (const element of elements) {
+      const inner: Frame = { ...frame, locals: new Map(frame.locals), declared: new Set() };
+      left.forEach((name, index) => {
+        if (name.text === '_') return;
+        inner.declared.add(name.text);
+        inner.locals.set(name.text, index === 1 ? element : undefined);
+      });
+      result = this.statements(body, inner);
+      frame.conditional ||= inner.conditional;
+      frame.guards = inner.guards;
+      for (const name of frame.locals.keys()) {
+        if (!inner.declared.has(name)) frame.locals.set(name, inner.locals.get(name));
+      }
+      if (result) break;
+    }
+    return { result };
   }
 
   // Only the keywords true and false, and constants with one literal declaration in a file without build constraints,
@@ -592,11 +926,39 @@ export class GroupFlow {
           return a === true || b === true ? true : a === false && b === false ? false : undefined;
         }
         if (operator !== '==' && operator !== '!=') return;
+        const isNil = this.nilCheck(left, right, node, frame) ?? this.nilCheck(right, left, node, frame);
+        if (isNil !== undefined) return operator === '==' ? isNil : !isNil;
         const a = this.constant(left, frame);
         const b = this.constant(right, frame);
         if (typeof a !== 'string' || typeof b !== 'string') return;
         return operator === '==' ? a === b : a !== b;
       }
+    }
+  }
+
+  // `x == nil` for a local holding an engine (never nil), or holding a library getter's first read when the if
+  // statement it guards calls the matching setter: the registry is assumed empty until its setter first runs.
+  private nilCheck(operand: Node, other: Node, condition: Node, frame: Frame): boolean | undefined {
+    if (other.type !== 'nil' || operand.type !== 'identifier' || !frame.locals.has(operand.text) ||
+      this.shadowed('nil', other, { ...frame, locals: new Map() }, frame.file.pkg)) return;
+    const value = frame.locals.get(operand.text);
+    if (isGroup(value) && !value.byValue) return false;
+    if (typeof value !== 'object' || value.kind !== 'unset') return;
+    const statement = condition.parent;
+    if (statement?.type !== 'if_statement' || !field(statement, 'condition')?.equals(condition)) return;
+    // The nil branch is the consequence of `== nil` and the alternative of `!= nil`.
+    const negated = field(condition, 'operator')?.text === '!=';
+    const branch = field(statement, negated ? 'alternative' : 'consequence');
+    const stack = branch ? [branch] : [];
+    while (stack.length) {
+      const current = stack.pop()!;
+      const callee = current.type === 'call_expression' ? field(current, 'function') : undefined;
+      if (callee?.type === 'selector_expression' && field(callee, 'field')?.text === `Set${value.suffix}` &&
+        text(field(callee, 'operand')!) === value.receiver) {
+        value.checked = true;
+        return true;
+      }
+      if (current.type !== 'func_literal') stack.push(...children(current));
     }
   }
 
@@ -654,6 +1016,22 @@ export class GroupFlow {
     const condition = field(node, 'condition') ?? field(node, 'value');
     if (condition) this.evaluate(condition, outer);
     const decided = node.type === 'if_statement' && condition ? this.truth(condition, outer) : undefined;
+    const switched = node.type === 'type_switch_statement' && condition ? this.engineCase(node, condition, outer) : undefined;
+    if (switched) {
+      // A type switch on a tracked engine whose first case is *gin.Engine runs that case and never the others.
+      const branch: Frame = { ...outer, locals: new Map(outer.locals), declared: new Set() };
+      for (const alias of children(field(node, 'alias'))) {
+        branch.declared.add(alias.text);
+        branch.locals.set(alias.text, this.evaluate(condition!, outer));
+      }
+      const result = this.statements(switched, branch);
+      for (const key of frame.locals.keys()) {
+        if (!outer.declared.has(key) && !branch.declared.has(key)) frame.locals.set(key, branch.locals.get(key));
+      }
+      frame.conditional ||= branch.conditional;
+      frame.guards = branch.guards;
+      return result;
+    }
     if (decided !== undefined) {
       // A decided condition runs one branch unconditionally and never the other.
       const taken = field(node, decided ? 'consequence' : 'alternative');
@@ -701,6 +1079,21 @@ export class GroupFlow {
         group.issues.push(...change.issues);
       }
     }
+  }
+
+  private engineCase(node: Node, value: Node, frame: Frame) {
+    if (value.type !== 'identifier') return;
+    const group = this.evaluate(value, frame);
+    if (!isGroup(group) || !group.engine || group.byValue) return;
+    const first = children(node).find(child => child.type === 'type_case');
+    if (!first || !fields(first, 'type').some(type => this.enginePointer(frame.file, type))) return;
+    const stack = [first];
+    while (stack.length) {
+      const current = stack.pop()!;
+      if (exits.has(current.type) && current.type !== 'return_statement') return;
+      if (current.type !== 'func_literal') stack.push(...children(current));
+    }
+    return first;
   }
 
   private assign(left: Node, value: Value, frame: Frame, declare: boolean) {
