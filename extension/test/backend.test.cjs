@@ -1762,6 +1762,22 @@ test('FastAPI names dotenv files that can override a settings-derived prefix', t
   assert.match(query('GET /api/ping'), /settings prefix may be overridden by env file \(\.env:1\)/);
 });
 
+test('FastAPI keeps later answers partial when an env file can move a settings-derived prefix', t => {
+  // Runtime (fastapi 0.79.1, .env API_PREFIX=/api): GET /api/v1/health runs require_admin and admin_health, because
+  // the router included first now sits at /api. Routes registered before it, and other apps, are unaffected.
+  const { cwd, query, edit } = wasmProject(t, 'fastapi-env-prefix');
+  const env = /^# partial: settings prefix may be overridden by env file \(\.env:1\)$/m;
+  const later = query('GET /api/v1/health');
+  assert.match(later, /^handler main\.py:\d+ public_health$/m);
+  assert.match(later, env);
+  assert.doesNotMatch(later, /^# complete/m);
+  assert.match(query('GET /nothing/here'), env);
+  assert.match(query('GET /status'), /^# complete: indexed backend chains$/m);
+  fs.rmSync(path.join(cwd, '.env'));
+  edit('main.py', text => text.replace('    class Config:\n        env_file = ".env"\n', ''));
+  assert.match(query('GET /api/v1/health'), /^# complete: indexed backend chains$/m);
+});
+
 test('FastAPI reports uncertain registration order when modules share an app', t => {
   const { cwd, edit, query } = wasmProject(t, 'fastapi-review/decorators');
   fs.writeFileSync(path.join(cwd, 'extra.py'), `
