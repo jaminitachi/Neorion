@@ -3678,13 +3678,14 @@ test('Nest decides env- and config-gated app layers at the default config', t =>
   golden('nest-defaults', orders);
   assert.doesNotMatch(orders, /^# complete/m);
   assert.doesNotMatch(orders, /\[cond\]/);
-  // .env.example is never applied; a .env that ConfigModule.forRoot reads by default may set any key.
+  // .env.example is never applied; a .env that ConfigModule.forRoot reads by default sets the keys it holds.
   const withEnv = project(t, fixtureDir);
   fs.writeFileSync(path.join(withEnv.cwd, '.env'), 'ENABLE_HELMET=true\n');
   const envFile = withEnv.query('GET /api/orders');
-  assert.match(envFile, /^1 src\/main.ts:15 middleware helmet\(\) .*\[cond\]$/m);
-  assert.match(envFile, /^\d+ src\/main.ts:21 interceptor TimeoutInterceptor\(new\) .*\[cond\]$/m);
-  assert.doesNotMatch(envFile, /default config/);
+  assert.match(envFile, /^1 src\/main.ts:15 middleware helmet\(\) \[[^\]]*\]$/m);
+  assert.match(envFile, /^# partial: layer helmet on at default config \(config.helmetEnabled; ENABLE_HELMET=true from \.env\)/m);
+  assert.match(envFile, /^# partial: layer TimeoutInterceptor off at default config; enabled when config.isProduction \(src\/main.ts:20\)$/m);
+  assert.doesNotMatch(envFile, /\[cond\]/);
   // A schema default computed by a function call is not read: that layer stays conditional, the others are decided.
   const computed = project(t, fixtureDir);
   computed.edit('src/config/env.ts', text => text
@@ -3711,14 +3712,20 @@ test('FastAPI decides settings- and env-gated middleware at the default config',
   // An env file the settings do not configure is not applied.
   fs.writeFileSync(path.join(cwd, '.env.example'), 'APP_ENV=production\n');
   assert.equal(query('GET /api/orders/').replace(/\(index [^,]*, \w+\)/, ''), orders.replace(/\(index [^,]*, \w+\)/, ''));
-  // A configured env file present in the project may set any field: the settings-gated layers stay conditional.
+  // A configured env file present in the project sets the fields it holds (env_prefix applies, parsed by the field type).
   fs.writeFileSync(path.join(cwd, '.env'), 'APP_ENV=production\n');
   edit('app/core/config.py', text => text.replace('env_prefix="APP_"', 'env_prefix="APP_", env_file=".env"'));
   const envFile = query('GET /api/orders/');
-  assert.match(envFile, /^\d+ app\/main.py:17 middleware DebugToolbarMiddleware .*\[cond\]$/m);
-  assert.match(envFile, /^\d+ app\/main.py:26 middleware GZipMiddleware\(minimum_size=1000\) .*\[cond\]$/m);
+  assert.doesNotMatch(envFile, /^\d+ .*DebugToolbarMiddleware/m);
+  assert.match(envFile, /^# partial: layer DebugToolbarMiddleware off at default config; enabled when settings.is_development\(\); APP_ENV=production from \.env \(app\/main.py:16\)$/m);
+  assert.match(envFile, /^\d+ app\/main.py:20 middleware TrustedHostMiddleware\(.*\) \[[^\]]*\]$/m);
+  assert.match(envFile, /^\d+ app\/main.py:26 middleware GZipMiddleware\(minimum_size=1000\) \[[^\]]*\]$/m);
+  assert.doesNotMatch(envFile, /\[cond\]/);
   // os.environ checks do not depend on the settings env file.
   assert.match(envFile, /^# partial: layer log_requests off at default config; enabled when os.environ.get\("REQUEST_LOG", "false"\).lower\(\) == "true" \(app\/main.py:31\)$/m);
+  // A value the field type cannot parse statically leaves the layers conditional.
+  fs.writeFileSync(path.join(cwd, '.env'), 'APP_ENV=${DEPLOY_ENV}\n');
+  assert.match(query('GET /api/orders/'), /^\d+ app\/main.py:17 middleware DebugToolbarMiddleware .*\[cond\]$/m);
   fs.rmSync(path.join(cwd, '.env'));
   edit('app/core/config.py', text => text.replace(', env_file=".env"', '')
     .replace('ENABLE_GZIP: bool = True', 'ENABLE_GZIP: bool = gzip_default()')
@@ -3726,15 +3733,22 @@ test('FastAPI decides settings- and env-gated middleware at the default config',
   const computed = query('GET /api/orders/');
   assert.match(computed, /^\d+ app\/main.py:\d+ middleware GZipMiddleware\(minimum_size=1000\) .*\[cond\]$/m);
   assert.match(computed, /^# partial: layer CORSMiddleware off at default config; enabled when not settings.is_development\(\) \(app\/main.py:\d+\)$/m);
-  // A dotenv loader may put any variable into the environment.
+  // load_dotenv() reads the .env it finds: absent, nothing is set; present, its variables are.
   edit('app/main.py', text => text.replace('import os\n', 'import os\n\nfrom dotenv import load_dotenv\n\nload_dotenv()\n'));
+  const noFile = query('GET /api/orders/');
+  assert.match(noFile, /^# partial: layer log_requests off at default config; enabled when os.environ.get/m);
+  fs.writeFileSync(path.join(cwd, '.env'), 'REQUEST_LOG=true\n');
   const dotenv = query('GET /api/orders/');
-  assert.match(dotenv, /^\d+ app\/main.py:\d+ middleware log_requests .*\[cond\]$/m);
-  assert.match(dotenv, /^\d+ app\/main.py:\d+ middleware DebugToolbarMiddleware .*\[cond\]$/m);
+  assert.match(dotenv, /^\d+ app\/main.py:\d+ middleware log_requests \[[^\]]*\]$/m);
+  assert.match(dotenv, /^# partial: layer log_requests on at default config \(os.environ.get\("REQUEST_LOG", "false"\).lower\(\) == "true"; REQUEST_LOG=true from \.env\)/m);
+  // A run target that sets a variable makes it undecidable.
+  fs.writeFileSync(path.join(cwd, 'Makefile'), 'run:\n\tAPP_ENV=production uvicorn app.main:app\n');
+  const make = query('GET /api/orders/');
+  assert.match(make, /^\d+ app\/main.py:\d+ middleware DebugToolbarMiddleware .*\[cond\]$/m);
 });
 
 test('Gin decides code-default config gates at the default config', t => {
-  const { query, edit } = wasmProject(t, 'gin-defaults');
+  const { query, edit, cwd } = wasmProject(t, 'gin-defaults');
   const products = query('GET /api/products');
   golden('gin-defaults-products', products);
   assert.doesNotMatch(products, /^# complete/m);
@@ -3749,10 +3763,17 @@ test('Gin decides code-default config gates at the default config', t => {
   assert.match(computed, /^# partial: layer middleware.Gzip on at default config \(cfg.Compression\); env, flags or config may change it/m);
   edit('internal/server/server.go', text => text.replace('"os"\n', '"os"\n\n\t"github.com/joho/godotenv"\n')
     .replace('func ParseFlags() { flag.Parse() }', 'func ParseFlags() { flag.Parse(); _ = godotenv.Load() }'));
+  // godotenv.Load() reads .env: absent, nothing is set; present, its variables are.
   const dotenv = query('GET /api/products');
-  assert.match(dotenv, /^\d+ \S+ engine-middleware middleware.Metrics .*\[cond\]$/m);
-  assert.match(dotenv, /^\d+ \S+ engine-middleware middleware.Gzip\(\) .*\[cond\]$/m);
+  assert.match(dotenv, /^# partial: layer middleware.Metrics off at default config; enabled when os.Getenv\("METRICS_TOKEN"\) != ""/m);
   assert.match(dotenv, /^# partial: layer middleware.Trace off at default config; enabled when \*trace/m);
+  fs.writeFileSync(path.join(cwd, '.env'), 'METRICS_TOKEN=secret\nDISABLE_COMPRESSION=1\n');
+  const loaded = query('GET /api/products');
+  assert.match(loaded, /^\d+ \S+ engine-middleware middleware.Metrics \[[^\]]*\]$/m);
+  assert.match(loaded, /^# partial: layer middleware.Metrics on at default config \(os.Getenv\("METRICS_TOKEN"\) != ""; METRICS_TOKEN=secret from \.env\)/m);
+  // A run target that sets a variable makes it undecidable.
+  fs.writeFileSync(path.join(cwd, 'Procfile'), 'web: APP_ENV=production ./catalog\n');
+  assert.match(query('GET /api/products'), /^\d+ \S+ engine-middleware middleware.Secure\(\) .*\[cond\]$/m);
 });
 
 test('Gin reads viper defaults only when no configuration file is read', t => {
@@ -3766,4 +3787,67 @@ test('Gin reads viper defaults only when no configuration file is read', t => {
   // A configuration file read at run time may set the key.
   edit('internal/server/server.go', text => text.replace('viper.AutomaticEnv()', 'viper.AutomaticEnv()\n\t_ = viper.ReadInConfig()'));
   assert.match(query('GET /api/products'), /^\d+ \S+ engine-middleware middleware.Trace .*\[cond\]$/m);
+});
+
+// The default configuration is how the project starts by default: variables the default start command sets
+// (package.json scripts.start) are set; a variable only another script sets is undecidable; env files ConfigModule
+// reads from a fixed path apply when the project has them (an ignored file is not part of it).
+test('Nest decides env-gated layers with the default start command environment', t => {
+  const fixtureDir = path.join(__dirname, 'fixtures/nest-defaults');
+  const setup = (scripts) => {
+    const app = project(t, fixtureDir);
+    app.edit('package.json', text => JSON.stringify({ ...JSON.parse(text), scripts }));
+    fs.writeFileSync(path.join(app.cwd, 'src/common/env.ts'), "export const isDev = process.env.NODE_ENV === 'development';\n");
+    fs.writeFileSync(path.join(app.cwd, 'src/common/request-log.interceptor.ts'),
+      fs.readFileSync(path.join(fixtureDir, 'src/common/timeout.interceptor.ts'), 'utf8').replace('TimeoutInterceptor', 'RequestLogInterceptor'));
+    app.edit('src/main.ts', text => text
+      .replace("import { requestLogger }", "import { RequestLogInterceptor } from './common/request-log.interceptor';\nimport { isDev } from './common/env';\nimport { requestLogger }")
+      .replace('  app.useGlobalPipes(', '  if (isDev) {\n    app.useGlobalInterceptors(new RequestLogInterceptor());\n  }\n  app.useGlobalPipes('));
+    return app;
+  };
+  const scripts = {
+    build: 'nest build',
+    start: 'cross-env NODE_ENV=development nest start',
+    'start:dev': 'cross-env NODE_ENV=development nest start --watch',
+    'start:debug': 'cross-env NODE_ENV=development nest start --debug --watch',
+    'start:prod': 'cross-env NODE_ENV=production node dist/main',
+  };
+  // The default start command sets NODE_ENV=development: the layer runs by default, partial.
+  const dev = setup(scripts).query('GET /api/orders');
+  assert.match(dev, /^\d+ src\/main.ts:\d+ interceptor RequestLogInterceptor\(new\) \[[^\]]*\]$/m);
+  assert.doesNotMatch(dev, /RequestLogInterceptor\(new\) .*\[cond\]/);
+  assert.match(dev, /^# partial: layer RequestLogInterceptor on at default config \(isDev; NODE_ENV=development from scripts.start\); env or config may change it \(src\/main.ts:\d+\)$/m);
+  assert.match(dev, /^# partial: layer TimeoutInterceptor off at default config; enabled when config.isProduction; NODE_ENV=development from scripts.start \(src\/main.ts:\d+\)$/m);
+  assert.doesNotMatch(dev, /^# complete/m);
+  // The other forms of the default start command.
+  for (const start of ['NODE_ENV=development nest start', 'env NODE_ENV=development node dist/main', 'npm run start:dev']) {
+    const other = setup({ ...scripts, start }).query('GET /api/orders');
+    assert.match(other, /^# partial: layer RequestLogInterceptor on at default config \(isDev; NODE_ENV=development from scripts\.start\)/m, start);
+  }
+  // Only start:prod sets it: undecidable, conditional as before.
+  const prod = setup({ ...scripts, start: 'nest start', 'start:dev': 'nest start --watch', 'start:debug': 'nest start --debug' }).query('GET /api/orders');
+  assert.match(prod, /^\d+ src\/main.ts:\d+ interceptor RequestLogInterceptor\(new\) .*\[cond\]$/m);
+  assert.match(prod, /^\d+ src\/main.ts:\d+ interceptor TimeoutInterceptor\(new\) .*\[cond\]$/m);
+  assert.doesNotMatch(prod, /RequestLogInterceptor (?:on|off) at default config/);
+  // No script sets it: unset, the layer is off with a partial.
+  const none = setup({ start: 'nest start', build: 'nest build' }).query('GET /api/orders');
+  assert.doesNotMatch(none, /^\d+ .*RequestLogInterceptor/m);
+  assert.match(none, /^# partial: layer RequestLogInterceptor off at default config; enabled when isDev \(src\/main.ts:\d+\)$/m);
+  // A dotenv file the default command loads.
+  const dotenv = setup({ start: 'dotenv -e .env.local -- nest start', 'start:prod': 'NODE_ENV=production node dist/main' });
+  fs.writeFileSync(path.join(dotenv.cwd, '.env.local'), 'NODE_ENV=development\n');
+  assert.match(dotenv.query('GET /api/orders'), /^# partial: layer RequestLogInterceptor on at default config \(isDev; NODE_ENV=development from \.env\.local\)/m);
+
+  // ConfigModule.forRoot() reads .env: a .env in the project sets the variable; one git ignores is not part of it.
+  const withEnv = setup({ start: 'nest start' });
+  fs.writeFileSync(path.join(withEnv.cwd, '.env'), 'ENABLE_HELMET=true\nNODE_ENV=development\n');
+  const envFile = withEnv.query('GET /api/orders');
+  assert.match(envFile, /^1 src\/main.ts:\d+ middleware helmet\(\) \[[^\]]*\]$/m);
+  assert.match(envFile, /^# partial: layer helmet on at default config \(config.helmetEnabled; ENABLE_HELMET=true from \.env\); env or config may change it/m);
+  assert.match(envFile, /^# partial: layer RequestLogInterceptor on at default config \(isDev; NODE_ENV=development from \.env\)/m);
+  assert.doesNotMatch(envFile, /\[cond\]/);
+  fs.writeFileSync(path.join(withEnv.cwd, '.gitignore'), 'node_modules\n.env\n');
+  const ignored = withEnv.query('GET /api/orders');
+  assert.match(ignored, /^# partial: layer helmet off at default config; enabled when config.helmetEnabled \(src\/main.ts:\d+\)$/m);
+  assert.match(ignored, /^# partial: layer RequestLogInterceptor off at default config; enabled when isDev/m);
 });

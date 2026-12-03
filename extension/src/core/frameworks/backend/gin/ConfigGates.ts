@@ -3,6 +3,7 @@ import { join, posix } from 'node:path';
 import type { Node } from 'web-tree-sitter';
 import { children, field, fields, goString } from '../treesitter/GoSyntax';
 import type { Binding, GoFile, GoPackages } from './GoPackages';
+import { StartEnvironment } from '../StartEnvironment';
 
 // A boolean `if` condition that reads one field of a configuration struct, evaluated at the app's default
 // configuration: the file a literal (or flag default) path names, decoded the way the loader decodes it.
@@ -11,7 +12,12 @@ import type { Binding, GoFile, GoPackages } from './GoPackages';
 // flag defaults, unset environment variables): `when` is the condition text, and the reason names each layer it decides.
 export type ConfigGate = { value: boolean; taken: boolean; reason: string; code?: boolean; when?: string };
 // A value at the default configuration, and whether environment variables, flags or configuration may change it.
-type Default = { value: boolean | string | number; env: boolean };
+// `from` names the run script or env file that set a variable read.
+type Default = { value: boolean | string | number; env: boolean; from?: string };
+const sources = (...parts: (Default | undefined)[]) => {
+  const found = [...new Set(parts.flatMap(part => part?.from ? part.from.split('; ') : []))];
+  return found.length ? found.join('; ') : undefined;
+};
 
 type Style = 'viper' | 'yaml' | 'json';
 // A decode of a configuration file into Go values: viper.Unmarshal(Key), yaml.Unmarshal or json.Unmarshal.
@@ -81,7 +87,8 @@ export class ConfigGates {
         if (!result) {
           const found = this.defaultValue(condition, file, 0);
           if (found?.env && typeof found.value === 'boolean') {
-            result = { value: found.value, taken: found.value, reason: '', code: true, when: condition.text.replace(/\s+/g, ' ') };
+            result = { value: found.value, taken: found.value, reason: '', code: true,
+              when: condition.text.replace(/\s+/g, ' ') + (found.from ? `; ${found.from}` : '') };
           }
         }
       } catch {
@@ -145,6 +152,9 @@ export class ConfigGates {
       // Viper without a configuration file: a key is its SetDefault value, else the zero value (env may set it).
       const fallback = this.viperKeys(resolved.site, resolved.keys);
       if (fallback === 'unknown' || this.fieldWritten(path)) return;
+      // A variable viper reads for the key set at the default configuration is not decoded here.
+      const bound = this.viperEnv(resolved.site.viper, resolved.keys.join('.'));
+      if (!bound || bound.value !== '') return;
       if (fallback === undefined && (!resolved.zero || resolved.absentOk.some(ok => !ok))) return;
       const value = fallback ?? false;
       const text = (negated ? '!' : '') + [root, ...segments].join('.');
@@ -793,7 +803,7 @@ export class ConfigGates {
     if (!node || depth > 8) return;
     this.scan();
     const both = (a: Default | undefined, b: Default | undefined, value: Default['value']) =>
-      a && b ? { value, env: a.env || b.env } : undefined;
+      a && b ? { value, env: a.env || b.env, from: sources(a, b) } : undefined;
     switch (node.type) {
       case 'true': case 'false':
         return this.local(node.text, node) ? undefined : { value: node.type === 'true', env: false };
@@ -808,7 +818,7 @@ export class ConfigGates {
         const operand = unwrap(field(node, 'operand'));
         if (operator === '!') {
           const inner = this.defaultValue(operand, file, depth + 1);
-          return inner && typeof inner.value === 'boolean' ? { value: !inner.value, env: inner.env } : undefined;
+          return inner && typeof inner.value === 'boolean' ? { ...inner, value: !inner.value } : undefined;
         }
         if (operator === '*' && (operand?.type === 'identifier' || operand?.type === 'selector_expression')) {
           const flag = this.flagValue(operand, file);
@@ -824,7 +834,7 @@ export class ConfigGates {
           if (left && typeof left.value === 'boolean' && left.value === (operator === '||')) return left;
           const right = this.defaultValue(field(node, 'right'), file, depth + 1);
           if (!left || !right || typeof left.value !== 'boolean' || typeof right.value !== 'boolean') return;
-          return { value: right.value, env: left.env || right.env };
+          return { value: right.value, env: left.env || right.env, from: sources(left, right) };
         }
         const right = this.defaultValue(field(node, 'right'), file, depth + 1);
         if (!left || !right || typeof left.value !== typeof right.value) return;
@@ -872,12 +882,12 @@ export class ConfigGates {
     const pkg = operand?.type === 'identifier' && !this.local(operand.text, operand) ? file.imports.get(operand.text) : undefined;
     if (pkg === 'os' && name === 'Getenv' && args.length === 1) {
       const key = this.text(args[0], file, 0);
-      return key === undefined || !this.envUnset(key) ? undefined : { value: '', env: true };
+      return key === undefined ? undefined : this.envValue(key);
     }
     if (pkg === 'strings' && ['ToLower', 'ToUpper', 'TrimSpace'].includes(name) && args.length === 1) {
       const inner = this.defaultValue(args[0], file, depth + 1);
       if (typeof inner?.value !== 'string') return;
-      return { value: name === 'ToLower' ? inner.value.toLowerCase() : name === 'ToUpper' ? inner.value.toUpperCase() : inner.value.trim(), env: inner.env };
+      return { ...inner, value: name === 'ToLower' ? inner.value.toLowerCase() : name === 'ToUpper' ? inner.value.toUpperCase() : inner.value.trim() };
     }
     const viper = operand && this.viperInstance(operand, file);
     if (viper && /^Get(?:Bool|String)$/.test(name) && args.length === 1) {
@@ -885,6 +895,14 @@ export class ConfigGates {
       if (!key || !this.viperUnread(viper)) return;
       const fallback = this.viperKeys({ style: 'viper', file, viper }, key.split('.'));
       if (fallback === 'unknown') return;
+      // A variable viper reads for the key (AutomaticEnv, BindEnv) set at the default configuration.
+      const bound = this.viperEnv(viper, key);
+      if (!bound) return;
+      if (bound.value !== '') {
+        if (name === 'GetString') return bound;
+        const parsed = /^(?:1|t|T|TRUE|true|True)$/.test(String(bound.value)) ? true : /^(?:0|f|F|FALSE|false|False)$/.test(String(bound.value)) ? false : undefined;
+        return parsed === undefined ? undefined : { ...bound, value: parsed };
+      }
       if (name === 'GetBool') return { value: fallback ?? false, env: true };
       // A string default: only a literal SetDefault, or none at all.
       const defaults = (this.viperCalls.get(viper) ?? []).filter(call => call.method === 'SetDefault' &&
@@ -911,19 +929,80 @@ export class ConfigGates {
     return this.defaultValue(returned[0], def.file, depth + 1);
   }
 
-  // Whether an environment variable is unset at the default configuration: no dotenv loader reads a file into the
-  // environment, and no code sets the variable (or a variable whose name is not a literal).
-  private envUnset(key: string) {
-    if (this.packages.files.some(file => [...file.imports.values()].some(path => /(?:^|\/)(?:godotenv|gotenv|dotenv|envfile)(?:\/|$)/i.test(path)))) {
-      return false;
-    }
-    return !this.calls.some(({ file, node }) => {
+  // An environment variable at the default configuration: set by the default start command or an env file a dotenv
+  // loader reads (see StartEnvironment), else unset (''). Undefined when another run target sets it, or code sets it.
+  private startEnv?: StartEnvironment;
+  private envValue(key: string): Default | undefined {
+    const written = this.calls.some(({ file, node }) => {
       const callee = unwrap(field(node, 'function'));
       const pkg = callee?.type === 'selector_expression' ? unwrap(field(callee, 'operand')) : undefined;
       if (pkg?.type !== 'identifier' || file.imports.get(pkg.text) !== 'os' || field(callee!, 'field')?.text !== 'Setenv') return false;
       const name = this.text(children(field(node, 'arguments'))[0], file, 0);
       return name === undefined || name === key;
     });
+    if (written) return;
+    this.startEnv ??= new StartEnvironment(this.packages.root);
+    const found = this.startEnv.lookup(key, this.dotenvFiles());
+    if (found.kind === 'unknown') return;
+    if (found.kind === 'unset') return { value: '', env: true };
+    return { value: found.value, env: true, from: `${key}=${found.value} from ${found.source}` };
+  }
+
+  // Env files a dotenv loader reads into the environment: godotenv.Load() (.env) or Load("a", "b") with literal paths,
+  // the godotenv autoload import. Null for any other loader or form.
+  private dotenvLoads?: (string | null)[];
+  private dotenvFiles() {
+    if (this.dotenvLoads) return this.dotenvLoads;
+    this.scan();
+    const files: (string | null)[] = [];
+    for (const file of this.packages.files) {
+      for (const path of file.imports.values()) {
+        if (path === 'github.com/joho/godotenv/autoload') files.push('.env');
+        else if (path !== 'github.com/joho/godotenv' && /(?:^|\/)(?:godotenv|gotenv|dotenv|envfile)(?:\/|$)/i.test(path)) files.push(null);
+      }
+    }
+    for (const { file, node } of this.calls) {
+      const callee = unwrap(field(node, 'function'));
+      const pkg = callee?.type === 'selector_expression' ? unwrap(field(callee, 'operand')) : undefined;
+      if (pkg?.type !== 'identifier' || file.imports.get(pkg.text) !== 'github.com/joho/godotenv') continue;
+      const method = field(callee!, 'field')?.text;
+      if (method !== 'Load' && method !== 'Overload') continue;
+      const args = children(field(node, 'arguments'));
+      if (method === 'Overload') files.push(null);
+      else if (!args.length) files.push('.env');
+      else for (const arg of args) files.push(this.text(arg, file, 0) ?? null);
+    }
+    this.dotenvLoads = files;
+    return files;
+  }
+
+  // The environment variable viper reads for a key: BindEnv(key, name), or AutomaticEnv with SetEnvPrefix. Its value
+  // ('' when unset or not read); undefined when it cannot be named.
+  private viperEnv(viper: string, key: string): Default | undefined {
+    const calls = this.viperCalls.get(viper) ?? [];
+    const binds = calls.filter(call => call.method === 'BindEnv' && this.text(call.args[0], call.file, 0)?.toLowerCase() === key.toLowerCase());
+    const names: string[] = [];
+    const prefixes = calls.filter(call => call.method === 'SetEnvPrefix').map(call => this.text(call.args[0], call.file, 0));
+    if (prefixes.length > 1 || prefixes.some(prefix => prefix === undefined)) return;
+    const automatic = calls.some(call => call.method === 'AutomaticEnv');
+    const plain = (prefixes[0] ? prefixes[0].toUpperCase() + '_' : '') + key.toUpperCase();
+    for (const bind of binds) {
+      if (bind.args.length === 1) names.push(plain);
+      for (const arg of bind.args.slice(1)) {
+        const name = this.text(arg, bind.file, 0);
+        if (name === undefined) return;
+        names.push(name);
+      }
+    }
+    if (automatic) {
+      if (/[.-]/.test(key) && calls.some(call => call.method === 'SetEnvKeyReplacer')) return;
+      names.push(plain);
+    }
+    for (const name of names) {
+      const found = this.envValue(name);
+      if (!found || found.value !== '') return found;
+    }
+    return { value: '', env: true };
   }
 
   // The struct type of a local, parameter, global or field selector.

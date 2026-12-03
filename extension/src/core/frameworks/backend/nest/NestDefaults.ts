@@ -1,26 +1,37 @@
-import { statSync } from 'node:fs';
-import { join } from 'node:path';
 import { Node, SyntaxKind, type SourceFile } from 'ts-morph';
 import { definition, functionScope, imported, prop } from './NestSyntax';
+import { StartEnvironment } from '../StartEnvironment';
 
-// Values of conditions at the default configuration: no environment variables set, configuration at the defaults the
-// code declares. `env` holds when an environment variable or configuration value was read (they may change it).
+// Values of conditions at the default configuration: the environment the default start command gives (package.json
+// scripts.start, see StartEnvironment) and the env files the code or ConfigModule loads, configuration at the defaults
+// the code declares. `env` holds when an environment variable or configuration value was read (they may change it);
+// `from` names the start script or env file that set a variable read.
 type JsValue = undefined | null | boolean | number | string;
-type Default = { value: JsValue; env: boolean };
+type Default = { value: JsValue; env: boolean; from?: string };
 // Parameters bound by a followed function or method call, and the class `this` refers to in it.
 type Context = { params: Map<Node, Default>; self?: Node };
 export type Decision = { runs: boolean; text: string; at: Node };
 
 const truthy = (value: JsValue) => !!value;
+const sources = (...values: (Default | undefined)[]) => {
+  const found = [...new Set(values.flatMap(value => value?.from ? value.from.split('; ') : []))];
+  return found.length ? found.join('; ') : undefined;
+};
+const combine = (value: JsValue, ...parts: (Default | undefined)[]): Default =>
+  ({ value, env: parts.some(part => part?.env), from: sources(...parts) });
 const wrappers = (node: Node): Node => Node.isParenthesizedExpression(node) || Node.isAsExpression(node) ||
   Node.isNonNullExpression(node) || Node.isSatisfiesExpression(node) || Node.isTypeAssertion(node) ? wrappers(node.getExpression()) : node;
 const outside = (node: Node) => node.getSourceFile().isDeclarationFile() || /[\\/]node_modules[\\/]/.test(node.getSourceFile().getFilePath());
 
 export class NestDefaults {
-  private environment?: boolean;
+  private envWritten?: boolean;
+  private loaders?: (string | null)[];
   private configModule?: { files: string[]; schema?: Node; loads: Node[]; opaque: boolean };
+  private readonly start: StartEnvironment;
 
-  constructor(private readonly root: string, private readonly files: SourceFile[]) {}
+  constructor(root: string, private readonly files: SourceFile[]) {
+    this.start = new StartEnvironment(root);
+  }
 
   // The guards between a registration and its function body, decided at the default configuration. Undefined when any
   // construct that makes the registration conditional is not an if statement whose condition is decided there.
@@ -34,7 +45,7 @@ export class NestDefaults {
         const decided = this.condition(condition);
         if (!decided) return;
         const then = child === parent.getThenStatement();
-        const text = condition.getText().replace(/\s+/g, ' ');
+        const text = condition.getText().replace(/\s+/g, ' ') + (decided.from ? `; ${decided.from}` : '');
         found.push({ runs: then === decided.value, text: then ? text : `!(${text})`, at: condition });
         continue;
       }
@@ -46,26 +57,83 @@ export class NestDefaults {
   }
 
   // A condition decided at the default configuration, only when it depends on the environment or configuration.
-  condition(node: Node): { value: boolean } | undefined {
+  condition(node: Node): { value: boolean; from?: string } | undefined {
     try {
       const found = this.evaluate(node, 0, { params: new Map() });
-      return found?.env ? { value: truthy(found.value) } : undefined;
+      return found?.env ? { value: truthy(found.value), from: found.from } : undefined;
     } catch {
       return undefined;
     }
   }
 
-  // Whether code puts values into the environment: a dotenv loader, writes to process.env, or a ConfigModule that reads
-  // an env file present in the project.
-  private environmentWritten() {
-    if (this.environment === undefined) {
-      this.environment = this.files.some(file => file.getImportDeclarations().some(declaration =>
-        /^(?:dotenv|dotenv-flow|dotenv-expand|env-cmd)(?:\/|$)/.test(declaration.getModuleSpecifierValue())) ||
-        /\brequire\(\s*['"]dotenv(?:\/config)?['"]\s*\)|\bprocess\.env(?:\.\w+|\[[^\]\n]*\])\s*(?:=(?!=)|\?\?=|\|\|=)|Object\.assign\(\s*process\.env\b/.test(file.getFullText()));
-      const config = this.config();
-      if (config.opaque || config.files.some(path => statSync(join(this.root, path), { throwIfNoEntry: false })?.isFile())) this.environment = true;
+  // Whether code puts values into the environment that cannot be read statically: writes to process.env, or an env
+  // loader other than a dotenv call with literal paths.
+  private codeWritten() {
+    this.envWritten ??= this.files.some(file => file.getImportDeclarations().some(declaration =>
+      /^(?:dotenv-flow|env-cmd|@dotenvx\/dotenvx)(?:\/|$)/.test(declaration.getModuleSpecifierValue())) ||
+      /\bprocess\.env(?:\.\w+|\[[^\]\n]*\])\s*(?:=(?!=)|\?\?=|\|\|=)|Object\.assign\(\s*process\.env\b|\bprocess\.loadEnvFile\s*\(\s*[^)\s]/.test(file.getFullText()));
+    return this.envWritten;
+  }
+
+  // Env files a dotenv loader in the code reads into the environment (`import 'dotenv/config'`, `dotenv.config()` and
+  // `config({ path })` with literal paths, `process.loadEnvFile()`), in load order; null for one that is not literal.
+  private dotenvFiles() {
+    if (this.loaders) return this.loaders;
+    const loaders: (string | null)[] = [];
+    this.loaders = loaders;
+    for (const file of this.files) {
+      if (outside(file)) continue;
+      for (const declaration of file.getImportDeclarations()) {
+        if (/^dotenv\/config$/.test(declaration.getModuleSpecifierValue())) loaders.push('.env');
+      }
+      for (const call of file.getDescendantsOfKind(SyntaxKind.CallExpression)) {
+        const callee = call.getExpression();
+        const text = callee.getText();
+        if (/^require$/.test(text) && /^['"]dotenv\/config['"]$/.test(call.getArguments()[0]?.getText() ?? '')) {
+          loaders.push('.env');
+          continue;
+        }
+        if (text === 'process.loadEnvFile' && !call.getArguments().length) {
+          loaders.push('.env');
+          continue;
+        }
+        const name = Node.isPropertyAccessExpression(callee) ? callee.getName() : text;
+        if (name !== 'config' && name !== 'configDotenv') continue;
+        const base = Node.isPropertyAccessExpression(callee) ? callee.getExpression() : callee;
+        const fromDotenv = imported(Node.isPropertyAccessExpression(callee) ? base : callee, 'dotenv') !== undefined ||
+          Node.isCallExpression(base) && /^require\(\s*['"]dotenv['"]\s*\)$/.test(base.getText());
+        if (!fromDotenv) continue;
+        const [options] = call.getArguments();
+        if (!options) {
+          loaders.push('.env');
+          continue;
+        }
+        const path = Node.isObjectLiteralExpression(options) ? prop(options, 'path') : undefined;
+        if (Node.isObjectLiteralExpression(options) && !path && options.getProperties().every(entry => Node.isPropertyAssignment(entry) &&
+            !['processEnv', 'override'].includes(entry.getName()))) {
+          loaders.push('.env');
+          continue;
+        }
+        const paths = path && Node.isArrayLiteralExpression(path) ? path.getElements() : path ? [path] : [];
+        if (!paths.length || prop(options as import('ts-morph').ObjectLiteralExpression, 'override')) loaders.push(null);
+        for (const entry of paths) {
+          loaders.push(Node.isStringLiteral(entry) || Node.isNoSubstitutionTemplateLiteral(entry) ? entry.getLiteralText() : null);
+        }
+      }
     }
-    return this.environment;
+    return loaders;
+  }
+
+  // An environment variable at the default configuration: set by the default start command, an env file the code or
+  // ConfigModule loads, else unset. Undefined when another start script sets it or the code writes the environment.
+  private env(name: string): Default | undefined {
+    if (this.codeWritten()) return;
+    const config = this.config();
+    const files = [...this.dotenvFiles(), ...(config.opaque ? [null] : config.files)];
+    const found = this.start.lookup(name, files);
+    if (found.kind === 'unknown') return;
+    if (found.kind === 'unset') return { value: undefined, env: true };
+    return { value: found.value, env: true, from: `${name}=${found.value} from ${found.source}` };
   }
 
   // ConfigModule.forRoot options: the env files it reads (`.env` by default), a Joi validation schema, and the load
@@ -132,12 +200,12 @@ export class NestDefaults {
     }
     if (Node.isPrefixUnaryExpression(node) && node.getOperatorToken() === SyntaxKind.ExclamationToken) {
       const inner = this.evaluate(node.getOperand(), depth + 1, context);
-      return inner && { value: !truthy(inner.value), env: inner.env };
+      return inner && { ...inner, value: !truthy(inner.value) };
     }
     if (Node.isConditionalExpression(node)) {
       const test = this.evaluate(node.getCondition(), depth + 1, context);
       const chosen = test && this.evaluate(truthy(test.value) ? node.getWhenTrue() : node.getWhenFalse(), depth + 1, context);
-      return chosen && { value: chosen.value, env: test!.env || chosen.env };
+      return chosen && combine(chosen.value, test, chosen);
     }
     if (Node.isBinaryExpression(node)) return this.binary(node, depth, context);
     if (Node.isCallExpression(node)) return this.call(node, depth, context);
@@ -157,8 +225,9 @@ export class NestDefaults {
     const operator = node.getOperatorToken().getKind();
     if (operator === SyntaxKind.InKeyword) {
       const key = this.evaluate(node.getLeft(), depth + 1, context);
-      if (typeof key?.value !== 'string' || !this.processEnv(node.getRight()) || this.environmentWritten()) return;
-      return { value: false, env: true };
+      if (typeof key?.value !== 'string' || !this.processEnv(node.getRight())) return;
+      const found = this.env(key.value);
+      return found && { ...found, value: found.value !== undefined };
     }
     const left = this.evaluate(node.getLeft(), depth + 1, context);
     if (!left) return;
@@ -167,22 +236,21 @@ export class NestDefaults {
         operator === SyntaxKind.QuestionQuestionToken && left.value !== undefined && left.value !== null) return left;
     const right = this.evaluate(node.getRight(), depth + 1, context);
     if (!right) return;
-    const env = left.env || right.env;
     switch (operator) {
       case SyntaxKind.AmpersandAmpersandToken: case SyntaxKind.BarBarToken: case SyntaxKind.QuestionQuestionToken:
-        return { value: right.value, env };
-      case SyntaxKind.EqualsEqualsEqualsToken: return { value: left.value === right.value, env };
-      case SyntaxKind.ExclamationEqualsEqualsToken: return { value: left.value !== right.value, env };
+        return combine(right.value, left, right);
+      case SyntaxKind.EqualsEqualsEqualsToken: return combine(left.value === right.value, left, right);
+      case SyntaxKind.ExclamationEqualsEqualsToken: return combine(left.value !== right.value, left, right);
       // Loose equality only between values of one type, or null and undefined.
       case SyntaxKind.EqualsEqualsToken: case SyntaxKind.ExclamationEqualsToken: {
         const nullish = (value: JsValue) => value === undefined || value === null;
         if (typeof left.value !== typeof right.value && !(nullish(left.value) && nullish(right.value))) {
-          if (nullish(left.value) || nullish(right.value)) return { value: operator !== SyntaxKind.EqualsEqualsToken, env };
+          if (nullish(left.value) || nullish(right.value)) return combine(operator !== SyntaxKind.EqualsEqualsToken, left, right);
           return;
         }
         // eslint-disable-next-line eqeqeq
         const equal = left.value == right.value;
-        return { value: operator === SyntaxKind.EqualsEqualsToken ? equal : !equal, env };
+        return combine(operator === SyntaxKind.EqualsEqualsToken ? equal : !equal, left, right);
       }
     }
   }
@@ -209,25 +277,28 @@ export class NestDefaults {
     const key = this.key(node, depth, context);
     if (key === undefined) return;
     const object = node.getExpression();
-    if (this.processEnv(object)) return this.environmentWritten() ? undefined : { value: undefined, env: true };
+    if (this.processEnv(object)) return this.env(key);
     // A value parsed from the environment by a schema: `cleanEnv(process.env, { X: bool({ default: false }) })`,
-    // `schema.parse(process.env)`, each taking the declared default of a field.
+    // `schema.parse(process.env)`: the variable parsed by the field's type when set, else the field's declared default.
     const parsed = this.parsedEnvironment(object);
     if (parsed !== undefined) {
       const field = parsed && prop(parsed, key);
-      const fallback = field && this.schemaDefault(field, depth);
-      return fallback && !this.environmentWritten() ? { value: fallback.value, env: true } : undefined;
+      const found = field && this.env(key);
+      if (!found) return;
+      if (found.value !== undefined) return this.coerce(field, found);
+      const fallback = this.schemaDefault(field, depth);
+      return fallback && { value: fallback.value, env: true };
     }
     const declaration = Node.isPropertyAccessExpression(node) ? definition(node.getNameNode()) ?? this.member(object, key) : undefined;
     if (!declaration || outside(declaration)) {
       // A property of an object a followed call returned.
       const base = this.evaluate(object, depth + 1, context);
-      return base && typeof base.value === 'string' && key === 'length' ? { value: base.value.length, env: base.env } : undefined;
+      return base && typeof base.value === 'string' && key === 'length' ? { ...base, value: base.value.length } : undefined;
     }
     const self = Node.isThisExpression(wrappers(object)) ? context.self : declaration.getFirstAncestorByKind(SyntaxKind.ClassDeclaration);
     if (Node.isGetAccessorDeclaration(declaration)) {
       const result = this.body(declaration, new Map(), depth, self);
-      return result && { value: result.value, env: true };
+      return result && { ...result, env: true };
     }
     if (Node.isPropertyDeclaration(declaration)) {
       if (declaration.isStatic() && !declaration.isReadonly() || this.written(declaration)) return;
@@ -312,7 +383,7 @@ export class NestDefaults {
       const options = node.getArguments()[0];
       if (!kind || !Node.isObjectLiteralExpression(options) || prop(options, 'devDefault') || !prop(options, 'default')) return;
       const value = this.evaluate(prop(options, 'default'), depth + 1, { params: new Map() });
-      return value && { value: value.value, env: true };
+      return value && { value: value.value, env: true, from: value.from };
     }
     while (Node.isCallExpression(node) && Node.isPropertyAccessExpression(node.getExpression()) &&
       ['describe', 'label', 'description'].includes((node.getExpression() as import('ts-morph').PropertyAccessExpression).getName())) {
@@ -340,12 +411,12 @@ export class NestDefaults {
         if (inner.value === undefined && !callee.hasQuestionDotToken()) return;
         if (typeof inner.value !== 'string') return inner.value === undefined ? inner : undefined;
         const value = method === 'toLowerCase' ? inner.value.toLowerCase() : method === 'toUpperCase' ? inner.value.toUpperCase() : inner.value.trim();
-        return { value, env: inner.env };
+        return { ...inner, value };
       }
       if (method === 'parse' && Node.isIdentifier(receiver) && receiver.getText() === 'JSON' && args.length === 1) {
         const inner = this.evaluate(args[0], depth + 1, context);
         if (typeof inner?.value !== 'string' || !/^(?:true|false|null|\d+)$/.test(inner.value)) return;
-        return { value: JSON.parse(inner.value), env: inner.env };
+        return { ...inner, value: JSON.parse(inner.value) };
       }
       if (['get', 'getOrThrow'].includes(method) && this.configService(receiver)) {
         if (method === 'getOrThrow') return;
@@ -357,9 +428,9 @@ export class NestDefaults {
       if (declaration && !outside(declaration)) return;
       const inner = this.evaluate(args[0], depth + 1, context);
       if (!inner) return;
-      if (callee.getText() === 'Boolean') return { value: truthy(inner.value), env: inner.env };
-      if (callee.getText() === 'String') return { value: String(inner.value), env: inner.env };
-      return { value: Number(inner.value), env: inner.env };
+      if (callee.getText() === 'Boolean') return { ...inner, value: truthy(inner.value) };
+      if (callee.getText() === 'String') return { ...inner, value: String(inner.value) };
+      return { ...inner, value: Number(inner.value) };
     }
     // A project function or method whose body is a single return, with parameters bound to the evaluated arguments.
     if (depth > 8) return;
@@ -410,7 +481,7 @@ export class NestDefaults {
   // load factory, else the default argument.
   private configValue(args: Node[], depth: number, context: Context): Default | undefined {
     const key = args[0] && this.evaluate(args[0], depth + 1, context);
-    if (typeof key?.value !== 'string' || args.length > 2 || this.environmentWritten()) return;
+    if (typeof key?.value !== 'string' || args.length > 2) return;
     const config = this.config();
     if (config.opaque) return;
     const options = args[1] && wrappers(args[1]);
@@ -418,26 +489,51 @@ export class NestDefaults {
     const fallback = options && !Node.isObjectLiteralExpression(options) ? this.evaluate(options, depth + 1, context) :
       { value: undefined, env: false };
     if (!fallback) return;
+    const variable = this.env(key.value);
+    if (!variable) return;
+    let field: Node | undefined;
     if (config.schema) {
       const schema = wrappers(config.schema);
       const declaration = Node.isIdentifier(schema) ? definition(schema) : undefined;
       const value = Node.isVariableDeclaration(declaration) ? wrappers(declaration.getInitializer()!) : schema;
       const shape = Node.isCallExpression(value) && /\.object$/.test(value.getExpression().getText()) ? wrappers(value.getArguments()[0]) : undefined;
       if (!Node.isObjectLiteralExpression(shape)) return;
-      const field = prop(shape, key.value);
-      if (field) {
-        const found = this.schemaDefault(field, depth);
-        if (found) return { value: found.value, env: true };
-        // A default that cannot be read, or a required key, leaves the value unknown.
-        if (/\.(?:required|default|when|empty)\s*\(/.test(field.getText())) return;
-      }
+      field = prop(shape, key.value);
+    }
+    // A variable set by the start command or an env file: as the validation schema converts it, else the string.
+    if (variable.value !== undefined) return field ? this.coerce(field, variable) : variable;
+    if (field) {
+      const found = this.schemaDefault(field, depth);
+      if (found) return { value: found.value, env: true };
+      // A default that cannot be read, or a required key, leaves the value unknown.
+      if (/\.(?:required|default|when|empty)\s*\(/.test(field.getText())) return;
     }
     for (const load of config.loads) {
       const found = this.loaded(load, key.value, depth);
       if (found === null) return;
-      if (found && found.value !== undefined) return { value: found.value, env: true };
+      if (found && found.value !== undefined) return { ...found, env: true };
     }
     return { value: fallback.value, env: true };
+  }
+
+  // A variable's string as a schema field parses it (Joi, envalid, zod). Undefined when the conversion is not known.
+  private coerce(field: Node, variable: Default): Default | undefined {
+    const raw = String(variable.value);
+    const text = field.getText().replace(/\s+/g, '');
+    const kind = /^(?:Joi\.|joi\.)?(\w+)\(/.exec(text)?.[1];
+    const zod = /^z\.(coerce\.)?(\w+)\(/.exec(text);
+    const boolean = (value: string) => /^(?:true|1|yes|on|t)$/i.test(value) ? true : /^(?:false|0|no|off|f)$/i.test(value) ? false : undefined;
+    let value: JsValue | null | undefined;
+    if (zod) {
+      if (['string', 'enum', 'literal'].includes(zod[2]) && !zod[1]) value = raw;
+      else if (zod[1] && zod[2] === 'boolean') value = raw !== '';
+      else if (zod[1] && zod[2] === 'number') value = raw.trim() === '' || Number.isNaN(Number(raw)) ? undefined : Number(raw);
+      else return;
+    } else if (kind === 'string' || kind === 'str' || kind === 'url' || kind === 'host' || kind === 'email') value = raw;
+    else if (kind === 'boolean' || kind === 'bool') value = /^Joi/i.test(text) ? /^(?:true|false)$/i.test(raw) ? raw.toLowerCase() === 'true' : undefined : boolean(raw);
+    else if (kind === 'number' || kind === 'num' || kind === 'port') value = raw.trim() === '' || Number.isNaN(Number(raw)) ? undefined : Number(raw);
+    else return;
+    return value === undefined ? undefined : { ...variable, value };
   }
 
   // A key of a load factory: `() => ({ ... })`, or `registerAs('ns', () => ({ ... }))` for 'ns.key'. Null when unknown.

@@ -9,6 +9,7 @@ import { argumentsOf, callee, callText, children, definition, descendants, field
 import { bindFunction, classMember, dependencyList, Depends, type Dependency } from './Depends';
 import { launchCommands, pyprojectEntrypoint, type Launch } from './Launchers';
 import { identity, PyModules, ref, site, type Ref, type Scope } from './PyModules';
+import { StartEnvironment } from '../StartEnvironment';
 
 const ignored = new Set(['node_modules', 'vendor', 'venv', '__pycache__', 'site-packages', 'build', 'dist']);
 const appConstructor = /^(?:fastapi\.(?:applications\.)?FastAPI|starlette\.(?:applications\.)?Starlette)$/;
@@ -44,7 +45,14 @@ type Gate = { at: Site; text: string; env: boolean };
 // `text` is the condition they need. It decides middleware layers only.
 type Decision = { at: Site; text: string; runs: boolean };
 type PyValue = boolean | number | string | null | { member: string; value: string | number | boolean | null; str: boolean };
-type PyDefault = { value: PyValue; env: boolean };
+// `from` names the run script or env file that set a variable read.
+type PyDefault = { value: PyValue; env: boolean; from?: string };
+const sources = (...parts: (PyDefault | undefined)[]) => {
+  const found = [...new Set(parts.flatMap(part => part?.from ? part.from.split('; ') : []))];
+  return found.length ? found.join('; ') : undefined;
+};
+const combine = (value: PyValue, ...parts: (PyDefault | undefined)[]): PyDefault =>
+  ({ value, env: parts.some(part => part?.env), from: sources(...parts) });
 type SettingsSelf = { cls: Ref; receiver: Ref; name: string };
 
 const truthy = (value: PyValue): boolean => typeof value === 'object' && value !== null ? true : !!value;
@@ -444,18 +452,53 @@ class Registration {
     return { value: (fallback.type === 'true') !== negate, flag: value.text, negate, env: issues.length > 0 };
   }
 
-  // Whether environment variables may hold values set by the code itself: a dotenv loader, or writes to os.environ.
+  // Whether code writes environment variables in ways not read statically: os.environ writes, putenv.
   private envWritten?: boolean;
   private environmentWritten() {
     this.envWritten ??= [...this.modules.modules.values()].some(scope =>
-      /\b(?:load_dotenv|dotenv_values|find_dotenv)\b|\bos\.environ\s*\[[^\]\n]*\]\s*=(?!=)|\bos\.environ\.(?:setdefault|update)\s*\(|\bos\.putenv\s*\(/
+      /\bos\.environ\s*\[[^\]\n]*\]\s*=(?!=)|\bos\.environ\.(?:setdefault|update)\s*\(|\bos\.putenv\s*\(/
         .test(scope.module.tree.rootNode.text));
     return this.envWritten;
   }
 
-  // Whether an env file a settings class reads may exist: a configured `env_file` (class Config, model_config or the
-  // `_env_file` argument) that is not a literal, or names a file in the project.
-  private settingsEnvFile(cls: Ref, receiver: Ref) {
+  // Env files python-dotenv loads into the environment: `load_dotenv()` (or `load_dotenv(find_dotenv())`) searches from
+  // the calling module's directory up to the project root; `load_dotenv("path")` reads that path. Null for any other form.
+  private dotenvLoads?: (string | null)[];
+  private dotenvFiles() {
+    if (this.dotenvLoads) return this.dotenvLoads;
+    const files: (string | null)[] = [];
+    for (const scope of this.modules.modules.values()) {
+      const text = scope.module.tree.rootNode.text;
+      for (const match of text.matchAll(/\bload_dotenv\s*\(([^()]*(?:\([^()]*\))?[^()]*)\)/g)) {
+        const args = match[1].trim();
+        if (!args || /^find_dotenv\(\s*\)$/.test(args)) {
+          const parts = scope.module.file.split('/').slice(0, -1);
+          for (let index = parts.length; index >= 0; index--) files.push([...parts.slice(0, index), '.env'].join('/'));
+          continue;
+        }
+        const path = /^(?:dotenv_path\s*=\s*)?(?:r|f)?["']([^"'{}]+)["']$/.exec(args);
+        files.push(path ? path[1] : null);
+      }
+    }
+    this.dotenvLoads = files;
+    return files;
+  }
+
+  private startEnv?: StartEnvironment;
+  // An environment variable at the default configuration: set by the default start command or a loaded env file,
+  // else unset. Undefined when another run target sets it or code writes the environment.
+  private envValue(name: string, settingsFiles: readonly (string | null)[] = [], caseInsensitive = false): PyDefault | undefined {
+    if (this.environmentWritten()) return;
+    this.startEnv ??= new StartEnvironment(this.root);
+    const found = this.startEnv.lookup(name, [...this.dotenvFiles(), ...settingsFiles], { caseInsensitive });
+    if (found.kind === 'unknown') return;
+    if (found.kind === 'unset') return { value: null, env: true };
+    return { value: found.value, env: true, from: `${name}=${found.value} from ${found.source}` };
+  }
+
+  // The env files a settings class reads, highest priority first (pydantic gives later `env_file` entries priority):
+  // a configured `env_file` (class Config, model_config or the `_env_file` argument). Null for a non-literal path.
+  private settingsEnvFiles(cls: Ref, receiver: Ref): (string | null)[] {
     const config = classMember(this.modules, cls, 'Config');
     const envFile = config?.node.type === 'class_definition' && classMember(this.modules, config, 'env_file');
     const modelConfig = classMember(this.modules, cls, 'model_config');
@@ -465,10 +508,70 @@ class Registration {
       (envEntry ? field(envEntry, 'value') : undefined) ?? (envFile || undefined)?.node;
     const files = configured?.type === 'tuple' || configured?.type === 'list' ? children(configured) :
       configured && configured.type !== 'none' ? [configured] : [];
-    return files.some(file => {
-      const path = stringLiteral(file);
-      return path === undefined || !!statSync(join(this.root, path), { throwIfNoEntry: false })?.isFile();
-    });
+    return files.map(file => stringLiteral(file) ?? null).reverse();
+  }
+
+  // A literal option of a settings class (model_config entry or class Config attribute): a string, a boolean, or null
+  // when it is set to something else.
+  private settingsOption(cls: Ref, name: string): string | boolean | null | undefined {
+    const config = classMember(this.modules, cls, 'Config');
+    const old = config?.node.type === 'class_definition' ? classMember(this.modules, config, name) : undefined;
+    const modelConfig = classMember(this.modules, cls, 'model_config');
+    const entry = modelConfig?.node.type === 'dictionary' ?
+      children(modelConfig.node).find(item => stringLiteral(field(item, 'key')) === name) : undefined;
+    const node = (modelConfig && modelConfig.node.type !== 'dictionary' ? keyword(modelConfig.node, name) : undefined) ??
+      (entry ? field(entry, 'value') : undefined) ?? old?.node;
+    if (!node) return;
+    if (node.type === 'true' || node.type === 'false') return node.type === 'true';
+    return stringLiteral(node) ?? null;
+  }
+
+  // A settings field at the default configuration: the environment variable pydantic reads for it (prefix + name, or
+  // a literal alias) parsed by the field's annotation, else its declared default.
+  private settingsField(cls: Ref, receiver: Ref, member: Ref, name: string, depth: number): PyDefault | undefined {
+    const prefix = this.settingsOption(cls, 'env_prefix') ?? '';
+    const sensitive = this.settingsOption(cls, 'case_sensitive') ?? false;
+    if (typeof prefix !== 'string' || typeof sensitive !== 'boolean') return;
+    let variable = prefix + name;
+    if (member.node.type === 'call') {
+      const alias = keyword(member.node, 'validation_alias') ?? keyword(member.node, 'alias') ?? keyword(member.node, 'env');
+      if (alias) {
+        const literal = stringLiteral(alias);
+        if (literal === undefined) return;
+        variable = literal;
+      }
+    }
+    const found = this.envValue(variable, this.settingsEnvFiles(cls, receiver), !sensitive);
+    if (!found) return;
+    if (found.value === null) {
+      const fallback = this.settingsDefault(member);
+      const value = fallback && this.defaultOf(fallback.scope, fallback.node, depth + 1);
+      return value && { value: value.value, env: true, from: value.from };
+    }
+    const assignment = member.node.parent?.type === 'assignment' ? member.node.parent : undefined;
+    const annotation = unwrap(assignment && field(assignment, 'type'));
+    const raw = String(found.value);
+    const type = annotation?.type === 'type' ? unwrap(children(annotation)[0]) : annotation;
+    if (type?.type === 'identifier' && ['bool', 'str', 'int'].includes(type.text) && !this.value(ref(member.scope, type))) {
+      if (type.text === 'str') return found;
+      if (type.text === 'int') return /^-?\d+$/.test(raw.trim()) ? { ...found, value: Number(raw) } : undefined;
+      const value = /^(?:1|true|yes|on|t|y)$/i.test(raw.trim()) ? true : /^(?:0|false|no|off|f|n)$/i.test(raw.trim()) ? false : undefined;
+      return value === undefined ? undefined : { ...found, value };
+    }
+    const enumType = type && this.value(ref(member.scope, type));
+    if (enumType?.node.type !== 'class_definition' || !this.enumClass(enumType)) return;
+    const body = field(enumType.node, 'body');
+    for (const statement of children(body)) {
+      const assign = statement.type === 'expression_statement' ? children(statement)[0] : undefined;
+      if (assign?.type !== 'assignment') continue;
+      const left = field(assign, 'left');
+      const literal = this.defaultOf(enumType.scope, field(assign, 'right'), depth + 1);
+      if (left?.type !== 'identifier' || !literal) continue;
+      if (String(literal.value) === raw) {
+        return { ...found, value: { member: `${identity(enumType)}.${left.text}`, value: literal.value as string | number | boolean | null,
+          str: this.enumClass(enumType) === 'str' } };
+      }
+    }
   }
 
   // The value of an expression at the default config: environment variables unset, settings fields at their declared
@@ -487,7 +590,7 @@ class Registration {
       }
       case 'not_operator': {
         const inner = this.defaultOf(scope, field(node, 'argument'), depth + 1, self);
-        return inner && { value: !truthy(inner.value), env: inner.env };
+        return inner && { ...inner, value: !truthy(inner.value) };
       }
       case 'boolean_operator': {
         const and = node.children.some(child => child?.type === 'and');
@@ -495,7 +598,7 @@ class Registration {
         if (!left) return;
         if (truthy(left.value) !== and) return left;
         const right = this.defaultOf(scope, field(node, 'right'), depth + 1, self);
-        return right && { value: right.value, env: left.env || right.env };
+        return right && combine(right.value, left, right);
       }
       case 'comparison_operator': {
         const operands = children(node);
@@ -503,20 +606,20 @@ class Registration {
         if (operands.length !== 2) return;
         if (operator === 'in' || operator === 'not in') {
           const key = this.defaultOf(scope, operands[0], depth + 1, self);
-          if (typeof key?.value !== 'string' || !this.environ(scope, operands[1]) || this.environmentWritten()) return;
-          return { value: operator === 'not in', env: true };
+          if (typeof key?.value !== 'string' || !this.environ(scope, operands[1])) return;
+          const found = this.envValue(key.value);
+          return found && { ...found, value: (found.value !== null) === (operator === 'in') };
         }
         const left = this.defaultOf(scope, operands[0], depth + 1, self);
         const right = left && this.defaultOf(scope, operands[1], depth + 1, self);
         if (!left || !right) return;
-        const env = left.env || right.env;
         if (operator === 'is' || operator === 'is not') {
           if (left.value !== null && right.value !== null) return;
-          return { value: (left.value === right.value) === (operator === 'is'), env };
+          return combine((left.value === right.value) === (operator === 'is'), left, right);
         }
         const equal = pyEqual(left.value, right.value);
         if (equal === undefined || operator !== '==' && operator !== '!=') return;
-        return { value: equal === (operator === '=='), env };
+        return combine(equal === (operator === '=='), left, right);
       }
       case 'call': return this.defaultCall(scope, node, depth, self);
       case 'identifier': case 'attribute': {
@@ -587,7 +690,7 @@ class Registration {
 
   // A settings field at its declared default, or a no-argument property whose body is a single return.
   private settingsValue(cls: Ref, receiver: Ref, name: string, depth: number): PyDefault | undefined {
-    if (this.settingsEnvFile(cls, receiver) || this.environmentWritten() || this.settingsRewritten(cls) || depth > 8) return;
+    if (this.environmentWritten() || this.settingsRewritten(cls) || depth > 8) return;
     const member = this.settingsMember(cls, receiver, name);
     if (!member) return;
     if (member.node.type === 'function_definition') {
@@ -595,9 +698,7 @@ class Registration {
       if (!decorated || !children(decorated).some(child => child.type === 'decorator' && /^@\s*(?:property|cached_property|functools\.cached_property)\s*$/.test(child.text))) return;
       return this.methodValue(cls, receiver, member, depth);
     }
-    const fallback = this.settingsDefault(member);
-    const value = fallback && this.defaultOf(fallback.scope, fallback.node, depth + 1);
-    return value && { value: value.value, env: true };
+    return this.settingsField(cls, receiver, member, name, depth);
   }
 
   private methodValue(cls: Ref, receiver: Ref, method: Ref, depth: number): PyDefault | undefined {
@@ -606,7 +707,7 @@ class Registration {
     const body = statements(method.node).filter(statement => !(statement.type === 'expression_statement' && children(statement)[0]?.type === 'string'));
     if (body.length !== 1 || body[0].type !== 'return_statement') return;
     const value = this.defaultOf(method.scope, children(body[0])[0], depth + 1, { cls, receiver, name: parameters[0].text });
-    return value && { value: value.value, env: true };
+    return value && { ...value, env: true };
   }
 
   private defaultCall(scope: Scope, node: PyNode, depth: number, self?: SettingsSelf): PyDefault | undefined {
@@ -616,14 +717,16 @@ class Registration {
     const name = fn && this.modules.external(ref(scope, fn));
     if (name === 'os.getenv' || name === 'os.environ.get') {
       const key = this.defaultOf(scope, positional(node), depth + 1, self);
-      if (typeof key?.value !== 'string' || this.environmentWritten() || args.length > 2) return;
+      if (typeof key?.value !== 'string' || args.length > 2) return;
+      const found = this.envValue(key.value);
+      if (!found || found.value !== null) return found;
       const fallback = positional(node, 1) ?? keyword(node, 'default');
       const value = fallback ? this.defaultOf(scope, fallback, depth + 1, self) : { value: null, env: false };
-      return value && { value: value.value, env: true };
+      return value && { ...value, env: true };
     }
     if (fn?.type === 'identifier' && fn.text === 'bool' && !this.value(ref(scope, fn)) && args.length === 1) {
       const inner = this.defaultOf(scope, args[0], depth + 1, self);
-      return inner && { value: truthy(inner.value), env: inner.env };
+      return inner && { ...inner, value: truthy(inner.value) };
     }
     if (fn?.type !== 'attribute') return;
     const method = field(fn, 'attribute')?.text ?? '';
@@ -631,7 +734,7 @@ class Registration {
     if (['lower', 'upper', 'strip'].includes(method) && !args.length) {
       const inner = this.defaultOf(scope, object, depth + 1, self);
       if (typeof inner?.value !== 'string') return;
-      return { value: method === 'lower' ? inner.value.toLowerCase() : method === 'upper' ? inner.value.toUpperCase() : inner.value.trim(), env: inner.env };
+      return { ...inner, value: method === 'lower' ? inner.value.toLowerCase() : method === 'upper' ? inner.value.toUpperCase() : inner.value.trim() };
     }
     if (args.length) return;
     // A no-argument settings method: `settings.is_development()`, `self.is_production()` inside another one.
@@ -642,7 +745,7 @@ class Registration {
       const resolved = this.value(ref(scope, fn));
       target = resolved?.node.type === 'attribute' ? this.settingsTarget(resolved) : undefined;
     }
-    if (!target || this.settingsEnvFile(target.cls, target.receiver) || this.environmentWritten() || this.settingsRewritten(target.cls)) return;
+    if (!target || this.environmentWritten() || this.settingsRewritten(target.cls)) return;
     const member = this.settingsMember(target.cls, target.receiver, method);
     if (member?.node.type !== 'function_definition' || member.node.parent?.type === 'decorated_definition') return;
     return this.methodValue(target.cls, target.receiver, member, depth);
@@ -652,7 +755,7 @@ class Registration {
   private decide(scope: Scope, condition: PyNode | undefined): { value: boolean; text: string; at: Site } | undefined {
     const found = this.defaultOf(scope, condition);
     if (!found?.env || !condition) return;
-    return { value: truthy(found.value), text: condition.text.replace(/\s+/g, ' '), at: site(ref(scope, condition)) };
+    return { value: truthy(found.value), text: condition.text.replace(/\s+/g, ' ') + (found.from ? `; ${found.from}` : ''), at: site(ref(scope, condition)) };
   }
 
   private path(value: Ref | undefined, issues: BackendIssue[], notes: string[], kind: string) {

@@ -29,6 +29,8 @@ export function projectSnapshot(root: string, backend?: import('./frameworks/Bac
                 visit(file + '/');
             } else if (inputs.test(file) || entry.name === 'pnpm-workspace.yaml' ||
                 backend === 'gin' && /(?:\.go|\bgo\.(?:mod|sum))$/.test(file) ||
+                // Files that set the default start environment (see StartEnvironment).
+                backend && /^(?:\.env(?:\..+)?|\.gitignore|[Mm]akefile|GNUmakefile|Procfile(?:\..+)?|justfile|Taskfile\.ya?ml|Dockerfile|.+\.Dockerfile|(?:docker-)?compose[\w.-]*\.ya?ml)$/.test(entry.name) ||
                 backend === 'fastapi' && (entry.name === '.env' || launchFile(entry.name) || /(?:\.pyi?|\.toml|\.cfg|\.lock|Pipfile)$/.test(file))) {
                 const info = statSync(join(root, file), { throwIfNoEntry: false });
                 if (info?.isFile()) hash.update(JSON.stringify([file, info.size, info.mtimeMs, info.ctimeMs]));
