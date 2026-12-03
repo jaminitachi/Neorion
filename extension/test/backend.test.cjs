@@ -3466,3 +3466,45 @@ test('Nest keeps several applications partial unless exactly one may serve', t =
   assert.match(variant('await NestFactory.create(AppModule);', 'await NestFactory.createApplicationContext(AppModule);'), /# complete:/);
   assert.match(variant('await bootApp.close();', ''), /# complete:/);
 });
+
+test('Nest counts applications started by helpers the entry file imports', t => {
+  const { cwd, edit, query } = project(t, configBootstrap);
+  const ops = body => fs.writeFileSync(path.join(cwd, 'src/ops.ts'), `
+import { Module } from '@nestjs/common';
+import { NestFactory } from '@nestjs/core';
+import { HealthController } from './health.controller';
+import { requestId } from './request-id.middleware';
+
+@Module({ controllers: [HealthController] })
+export class OpsModule {}
+
+export async function startOps() {
+${body}
+}
+`);
+  // A second listener on another port, started from an imported helper, serves /health with its own middleware.
+  ops(`  const app = await NestFactory.create(OpsModule);
+  app.use(requestId);
+  await app.listen(9090);`);
+  edit('src/main.ts', content => content.replace("import { requestId } from './request-id.middleware';",
+    "import { startOps } from './ops';").replace('  app.use(requestId);\n', '  await startOps();\n'));
+  const repro = query('GET /health');
+  assert.match(repro, /# partial: multiple Nest applications/, repro);
+  assert.doesNotMatch(repro, /# complete:/);
+  // The helper only reads configuration from an application context and closes it.
+  ops(`  const context = await NestFactory.createApplicationContext(OpsModule);
+  context.get(OpsModule);
+  await context.close();`);
+  const context = query('GET /health');
+  assert.match(context, /handler src\/health.controller.ts:\d+ HealthController.check\n# complete:/, context);
+  // A helper application that is created and closed without listening serves nothing either.
+  ops(`  const app = await NestFactory.create(OpsModule);
+  app.get(OpsModule);
+  await app.close();`);
+  assert.match(query('GET /health'), /# complete:/);
+  // A factory in a script the entry never imports runs in another process.
+  ops(`  const app = await NestFactory.create(OpsModule);
+  await app.listen(9090);`);
+  edit('src/main.ts', content => content.replace("import { startOps } from './ops';", '').replace('  await startOps();\n', ''));
+  assert.match(query('GET /health'), /# complete:/);
+});

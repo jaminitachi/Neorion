@@ -274,6 +274,30 @@ function servingRole(factory: CallExpression): 'serving' | 'idle' | undefined {
   return serving ? 'serving' : idle ? 'idle' : undefined;
 }
 
+// The project files that may run in the process started from `entries`: the entry files and every
+// file they import, re-export, require or dynamically import, transitively (module-level code of an
+// imported file runs, and any function it holds may be called). `unsure` when a relative module
+// reference in one of them does not resolve to a project file, so a reachable file may be missing.
+function reachableFiles(entries: SourceFile[], files: SourceFile[]) {
+  const project = new Set(files);
+  const seen = new Set<SourceFile>(entries);
+  const queue = [...entries];
+  let unsure = false;
+  while (queue.length) {
+    const file = queue.pop()!;
+    const resolved = new Set(file.getLiteralsReferencingOtherSourceFiles());
+    if (file.getImportStringLiterals().some(literal => !resolved.has(literal) && /^\.\.?(?:\/|$)/.test(literal.getLiteralText()))) {
+      unsure = true;
+    }
+    for (const next of file.getReferencedSourceFiles()) {
+      if (!project.has(next) || seen.has(next)) continue;
+      seen.add(next);
+      queue.push(next);
+    }
+  }
+  return { files: seen, unsure };
+}
+
 // The one application that serves HTTP among several, when the others are idle (see servingRole).
 function servingApplication(list: CallExpression[]) {
   const roles = new Map(list.map(call => [call, servingRole(call)]));
@@ -303,15 +327,21 @@ export function nestApplication(projectRoot: string, files: SourceFile[], model:
   let factory = factories[0];
   let alternatives = factories.slice(1);
   if (alternatives.length) {
-    // The startup metadata names the entry file; within it (or among all applications when no
-    // entry file holds one) a single serving application wins over idle ones, such as an
-    // application created only to read configuration and closed before the real one listens.
+    // The startup metadata names the entry file. Every application created in a file the entry
+    // reaches through imports may run in the same process (the entry itself, an imported helper
+    // such as `startOps()` that creates and listens on its own application, module-level code);
+    // factories elsewhere (seed or generator scripts, serverless handlers) belong to other
+    // processes. Among the reachable ones (or among all applications when no entry file reaches
+    // one) a single serving application wins over idle ones, such as an application created only
+    // to read configuration and closed before the real one listens. When a reachable file may be
+    // missing, factories outside the reachable set may run too, so they all count.
     let candidates = factories;
     for (const entries of applicationEntryPoints(projectRoot)) {
-      const found = factories.filter(call => entries.includes(
-        normalizeEntry(relative(projectRoot, call.getSourceFile().getFilePath()))));
+      const entryFiles = files.filter(file => entries.includes(normalizeEntry(relative(projectRoot, file.getFilePath()))));
+      const reach = reachableFiles(entryFiles, files);
+      const found = factories.filter(call => reach.files.has(call.getSourceFile()));
       if (!found.length) continue;
-      candidates = found;
+      if (!reach.unsure) candidates = found;
       break;
     }
     const selected = candidates.length === 1 ? candidates[0] : servingApplication(candidates);
