@@ -1,0 +1,1 @@
+{"name":"orders-api","private":true,"scripts":{"start":"nest start"},"dependencies":{"@nestjs/core":"^10.4.22","@nestjs/common":"^10.4.22","@nestjs/platform-express":"^10.4.22","compression":"^1.7.4","helmet":"^7.1.0","envalid":"^8.0.0"}}

@@ -44,7 +44,9 @@ type Gate = { at: Site; text: string; env: boolean };
 // A guard around the statements being scanned, decided at the default config: `runs` says whether they run there,
 // `text` is the condition they need. It decides middleware layers only.
 type Decision = { at: Site; text: string; runs: boolean };
-type PyValue = boolean | number | string | null | { member: string; value: string | number | boolean | null; str: boolean };
+type PyValue = boolean | number | string | null | { member: string; value: string | number | boolean | null; str: boolean } |
+  // A set, tuple or list display of known values.
+  { items: PyValue[] };
 // `from` names the run script or env file that set a variable read.
 type PyDefault = { value: PyValue; env: boolean; from?: string };
 const sources = (...parts: (PyDefault | undefined)[]) => {
@@ -53,12 +55,17 @@ const sources = (...parts: (PyDefault | undefined)[]) => {
 };
 const combine = (value: PyValue, ...parts: (PyDefault | undefined)[]): PyDefault =>
   ({ value, env: parts.some(part => part?.env), from: sources(...parts) });
-type SettingsSelf = { cls: Ref; receiver: Ref; name: string };
+// The settings instance `self` names in a followed method, its other parameters bound to the call's values, and how many
+// settings methods deep the evaluation is.
+type SettingsSelf = { cls: Ref; receiver: Ref; name: string; params?: Map<string, PyDefault>; level?: number };
+// Settings methods followed through calls inside the settings class (a method calling another one, up to this many).
+const METHOD_LEVELS = 3;
 
-const truthy = (value: PyValue): boolean => typeof value === 'object' && value !== null ? true : !!value;
+const truthy = (value: PyValue): boolean => typeof value === 'object' && value !== null ? 'items' in value ? value.items.length > 0 : true : !!value;
 // Python == on default values: Enum members by identity (a str Enum member also equals its string value).
 function pyEqual(a: PyValue, b: PyValue): boolean | undefined {
-  const member = (value: PyValue) => typeof value === 'object' && value !== null ? value : undefined;
+  if (typeof a === 'object' && a !== null && 'items' in a || typeof b === 'object' && b !== null && 'items' in b) return;
+  const member = (value: PyValue) => typeof value === 'object' && value !== null && !('items' in value) ? value : undefined;
   const ma = member(a);
   const mb = member(b);
   if (ma && mb) return ma.member === mb.member;
@@ -588,6 +595,11 @@ class Registration {
         const value = stringLiteral(node);
         return value === undefined || value.includes('\\') ? undefined : { value, env: false };
       }
+      case 'set': case 'tuple': case 'list': {
+        const items = children(node).map(item => item.type.endsWith('splat') ? undefined : this.defaultOf(scope, item, depth + 1, self));
+        if (items.some(item => !item)) return;
+        return combine({ items: items.map(item => item!.value) }, ...items);
+      }
       case 'not_operator': {
         const inner = this.defaultOf(scope, field(node, 'argument'), depth + 1, self);
         return inner && { ...inner, value: !truthy(inner.value) };
@@ -606,9 +618,22 @@ class Registration {
         if (operands.length !== 2) return;
         if (operator === 'in' || operator === 'not in') {
           const key = this.defaultOf(scope, operands[0], depth + 1, self);
-          if (typeof key?.value !== 'string' || !this.environ(scope, operands[1])) return;
-          const found = this.envValue(key.value);
-          return found && { ...found, value: (found.value !== null) === (operator === 'in') };
+          if (!key) return;
+          if (this.environ(scope, operands[1])) {
+            if (typeof key.value !== 'string') return;
+            const found = this.envValue(key.value);
+            return found && { ...found, value: (found.value !== null) === (operator === 'in') };
+          }
+          // Membership in a set, tuple or list of known values (or a substring of a known string).
+          const container = this.defaultOf(scope, operands[1], depth + 1, self);
+          if (!container) return;
+          let found: boolean | undefined;
+          if (typeof container.value === 'string' && typeof key.value === 'string') found = container.value.includes(key.value);
+          else if (typeof container.value === 'object' && container.value !== null && 'items' in container.value) {
+            const equal = container.value.items.map(item => pyEqual(key.value, item));
+            found = equal.includes(true) ? true : equal.every(item => item === false) ? false : undefined;
+          }
+          return found === undefined ? undefined : combine(found === (operator === 'in'), key, container);
         }
         const left = this.defaultOf(scope, operands[0], depth + 1, self);
         const right = left && this.defaultOf(scope, operands[1], depth + 1, self);
@@ -623,6 +648,7 @@ class Registration {
       }
       case 'call': return this.defaultCall(scope, node, depth, self);
       case 'identifier': case 'attribute': {
+        if (node.type === 'identifier' && self?.params?.has(node.text)) return self.params.get(node.text);
         if (node.type === 'attribute' && self) {
           const object = unwrap(field(node, 'object'));
           if (object?.type === 'identifier' && object.text === self.name) {
@@ -701,12 +727,35 @@ class Registration {
     return this.settingsField(cls, receiver, member, name, depth);
   }
 
-  private methodValue(cls: Ref, receiver: Ref, method: Ref, depth: number): PyDefault | undefined {
+  // A settings method or property whose body is a single return, its parameters after self bound to the call's
+  // arguments (positional or keyword, else the parameter's default).
+  private methodValue(cls: Ref, receiver: Ref, method: Ref, depth: number, call?: { scope: Scope; node: PyNode; self?: SettingsSelf }, level = 1): PyDefault | undefined {
+    if (level > METHOD_LEVELS + 1 || method.node.text.match(/^\s*async\b/)) return;
     const parameters = children(field(method.node, 'parameters'));
-    if (parameters.length !== 1 || parameters[0].type !== 'identifier') return;
+    if (!parameters.length || parameters[0].type !== 'identifier') return;
+    const args = call ? argumentsOf(call.node) : [];
+    const positionalArgs = args.filter(arg => arg.type !== 'keyword_argument');
+    if (positionalArgs.length > parameters.length - 1) return;
+    const params = new Map<string, PyDefault>();
+    const used = new Set<string>();
+    for (const [index, parameter] of parameters.slice(1).entries()) {
+      if (!['identifier', 'typed_parameter', 'default_parameter', 'typed_default_parameter'].includes(parameter.type)) return;
+      const name = parameter.type === 'identifier' ? parameter.text : parameter.type === 'typed_parameter' ?
+        children(parameter).find(child => child.type === 'identifier')?.text : field(parameter, 'name')?.text;
+      if (!name) return;
+      const named = args.find(arg => arg.type === 'keyword_argument' && nameOf(arg) === name);
+      const argument = positionalArgs[index] ?? (named && field(named, 'value'));
+      if (named) used.add(name);
+      let bound: PyDefault | undefined;
+      if (argument && call) bound = this.defaultOf(call.scope, argument, depth + 1, call.self);
+      else if (field(parameter, 'value')) bound = this.defaultOf(method.scope, field(parameter, 'value'), depth + 1);
+      if (!bound) return;
+      params.set(name, bound);
+    }
+    if (args.some(arg => arg.type === 'keyword_argument' && !used.has(nameOf(arg)))) return;
     const body = statements(method.node).filter(statement => !(statement.type === 'expression_statement' && children(statement)[0]?.type === 'string'));
     if (body.length !== 1 || body[0].type !== 'return_statement') return;
-    const value = this.defaultOf(method.scope, children(body[0])[0], depth + 1, { cls, receiver, name: parameters[0].text });
+    const value = this.defaultOf(method.scope, children(body[0])[0], depth + 1, { cls, receiver, name: parameters[0].text, params, level });
     return value && { ...value, env: true };
   }
 
@@ -736,8 +785,7 @@ class Registration {
       if (typeof inner?.value !== 'string') return;
       return { ...inner, value: method === 'lower' ? inner.value.toLowerCase() : method === 'upper' ? inner.value.toUpperCase() : inner.value.trim() };
     }
-    if (args.length) return;
-    // A no-argument settings method: `settings.is_development()`, `self.is_production()` inside another one.
+    // A settings method: `settings.is_development()`, `self.is_environment({...})` inside another one.
     let target: { cls: Ref; receiver: Ref } | undefined;
     const base = unwrap(object);
     if (self && base?.type === 'identifier' && base.text === self.name) target = self;
@@ -748,7 +796,8 @@ class Registration {
     if (!target || this.environmentWritten() || this.settingsRewritten(target.cls)) return;
     const member = this.settingsMember(target.cls, target.receiver, method);
     if (member?.node.type !== 'function_definition' || member.node.parent?.type === 'decorated_definition') return;
-    return this.methodValue(target.cls, target.receiver, member, depth);
+    const level = target === self ? (self.level ?? 1) + 1 : 1;
+    return this.methodValue(target.cls, target.receiver, member, depth, { scope, node, self }, level);
   }
 
   // A condition decided at the default config, read only when it depends on the environment or settings.

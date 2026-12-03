@@ -1,0 +1,14 @@
+# wrappers GET /api/products : 3 layers, 3 files (index <timestamp>, fresh)
+# route: internal/server/server.go:30 GET /api/products
+# framework: gin v1.10.0 (lockfile)
+# not shown: Gin router internals, static files, and 404/405 handlers
+# registered via: server.New(cfg) at main.go:12
+# partial: layer middleware.AccessLog on at default config (cfg.AccessLog); env, flags or config may change it (internal/server/server.go:17)
+# partial: layer middleware.RateLimit off at default config; enabled when cfg.RateLimit (internal/server/server.go:20)
+# partial: layer middleware.Profile on at default config (cfg.Profiling); env, flags or config may change it (internal/server/server.go:23)
+# partial: layer middleware.Secure off at default config; enabled when cfg.Environment == "production" (internal/server/server.go:26)
+1 internal/server/server.go:13 engine-middleware gin.Recovery() [app; r.Use]
+2 internal/server/server.go:18 engine-middleware middleware.AccessLog() [app; r.Use; def internal/middleware/middleware.go:5]
+3 internal/server/server.go:24 engine-middleware middleware.Profile [app; r.Use; def internal/middleware/middleware.go:8]
+handler internal/handlers/products.go:5 handlers.ListProducts
+# partial: layer middleware.Debug off at default config; enabled when cfg.Server.Debug (internal/server/server.go:14)

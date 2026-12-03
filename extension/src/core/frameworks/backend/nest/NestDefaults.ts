@@ -279,16 +279,10 @@ export class NestDefaults {
     const object = node.getExpression();
     if (this.processEnv(object)) return this.env(key);
     // A value parsed from the environment by a schema: `cleanEnv(process.env, { X: bool({ default: false }) })`,
-    // `schema.parse(process.env)`: the variable parsed by the field's type when set, else the field's declared default.
-    const parsed = this.parsedEnvironment(object);
-    if (parsed !== undefined) {
-      const field = parsed && prop(parsed, key);
-      const found = field && this.env(key);
-      if (!found) return;
-      if (found.value !== undefined) return this.coerce(field, found);
-      const fallback = this.schemaDefault(field, depth);
-      return fallback && { value: fallback.value, env: true };
-    }
+    // `schema.parse(process.env)`, Joi `schema.validate(process.env).value`, `plainToInstance(Env, process.env)`: the
+    // variable parsed by the field's type when set, else the field's declared default.
+    const parsed = this.parsedEnvironment(object, depth, context);
+    if (parsed !== undefined) return parsed ? this.parsedField(parsed, key, depth) : undefined;
     const declaration = Node.isPropertyAccessExpression(node) ? definition(node.getNameNode()) ?? this.member(object, key) : undefined;
     if (!declaration || outside(declaration)) {
       // A property of an object a followed call returned.
@@ -301,8 +295,8 @@ export class NestDefaults {
       return result && { ...result, env: true };
     }
     if (Node.isPropertyDeclaration(declaration)) {
-      if (declaration.isStatic() && !declaration.isReadonly() || this.written(declaration)) return;
-      return this.evaluate(declaration.getInitializer(), depth + 1, { params: new Map(), self });
+      const value = this.fieldValue(declaration);
+      return value && this.evaluate(value, depth + 1, { params: new Map(), self });
     }
     if (Node.isPropertyAssignment(declaration)) {
       const holder = declaration.getParent();
@@ -331,47 +325,208 @@ export class NestDefaults {
     return cls.getGetAccessor(name) ?? cls.getMethod(name) ?? cls.getInstanceProperty(name);
   }
 
-  // Whether code anywhere assigns a property with this declaration (outside a constructor's initialization of it).
-  private written(declaration: Node) {
+  // Whether code anywhere assigns a property with this declaration, other than the assignment `except`. A write with a
+  // computed key counts when it may reach an instance (`this[key] = ...`, or an object typed any or as the class).
+  private written(declaration: Node, except?: Node) {
     const name = (declaration as import('ts-morph').PropertyDeclaration).getName();
+    const cls = declaration.getFirstAncestorByKind(SyntaxKind.ClassDeclaration);
     for (const file of this.files) {
+      if (outside(file)) continue;
+      if (/\bObject\.(?:assign|defineProperty)\(\s*this\b/.test(file.getFullText()) && cls && file === cls.getSourceFile()) return true;
       for (const binary of file.getDescendantsOfKind(SyntaxKind.BinaryExpression)) {
         const kind = binary.getOperatorToken().getKind();
-        if (kind < SyntaxKind.FirstAssignment || kind > SyntaxKind.LastAssignment) continue;
+        if (kind < SyntaxKind.FirstAssignment || kind > SyntaxKind.LastAssignment || binary === except) continue;
         const left = wrappers(binary.getLeft());
-        if ((Node.isPropertyAccessExpression(left) && left.getName() === name) || Node.isElementAccessExpression(left)) return true;
+        if (Node.isPropertyAccessExpression(left) && left.getName() === name) return true;
+        if (!Node.isElementAccessExpression(left)) continue;
+        const key = left.getArgumentExpression() && wrappers(left.getArgumentExpression()!);
+        if (Node.isStringLiteral(key) || Node.isNoSubstitutionTemplateLiteral(key)) {
+          if (key.getLiteralText() === name) return true;
+          continue;
+        }
+        if (Node.isNumericLiteral(key)) continue;
+        const target = wrappers(left.getExpression());
+        if (Node.isThisExpression(target)) return true;
+        try {
+          const type = target.getType();
+          if (type.isAny() || type.isUnknown() || cls && type.getSymbol()?.getDeclarations()[0] === cls) return true;
+        } catch {
+          return true;
+        }
       }
     }
     return false;
   }
 
-  // The schema object an expression parses the environment with, null when it parses it with an unknown schema, or
-  // undefined when the expression is not such a parse.
-  private parsedEnvironment(object: Node): Node | null | undefined {
-    const declaration = Node.isIdentifier(wrappers(object)) ? definition(wrappers(object)) : undefined;
-    if (!Node.isVariableDeclaration(declaration) || outside(declaration)) return;
-    const init = declaration.getInitializer() && wrappers(declaration.getInitializer()!);
-    if (!Node.isCallExpression(init)) return;
+  // The value a class property holds after construction: its initializer, or the one unconditional assignment
+  // `this.name = value` in the constructor body when it has none. Undefined when other code writes it.
+  private fieldValue(declaration: import('ts-morph').PropertyDeclaration): Node | undefined {
+    if (declaration.isStatic() && !declaration.isReadonly()) return;
+    const init = declaration.getInitializer();
+    if (init) return this.written(declaration) ? undefined : init;
+    if (declaration.hasQuestionToken() || declaration.getDecorators().length) return;
+    const cls = declaration.getParent();
+    if (!Node.isClassDeclaration(cls)) return;
+    const constructors = cls.getConstructors().filter(ctor => ctor.getBody());
+    if (constructors.length !== 1) return;
+    const assignments = constructors[0].getStatements().flatMap(statement => {
+      const expression = Node.isExpressionStatement(statement) ? wrappers(statement.getExpression()) : undefined;
+      if (!Node.isBinaryExpression(expression) || expression.getOperatorToken().getKind() !== SyntaxKind.EqualsToken) return [];
+      const left = wrappers(expression.getLeft());
+      return Node.isPropertyAccessExpression(left) && Node.isThisExpression(wrappers(left.getExpression())) &&
+        left.getName() === declaration.getName() ? [expression] : [];
+    });
+    if (assignments.length !== 1 || this.written(declaration, assignments[0])) return;
+    return assignments[0].getRight();
+  }
+
+  // The expression a value comes from: a const's initializer, or a class field's value (see fieldValue).
+  private source(object: Node, context: Context): Node | undefined {
+    const target = wrappers(object);
+    if (Node.isIdentifier(target)) {
+      const declaration = definition(target);
+      if (Node.isVariableDeclaration(declaration) && declaration.getVariableStatement()?.getDeclarationKind() === 'const' &&
+          !outside(declaration)) return declaration.getInitializer() && wrappers(declaration.getInitializer()!);
+      // `const { value } = schema.validate(process.env)`: Joi's validated value.
+      if (Node.isBindingElement(declaration) && !outside(declaration) && !declaration.getDotDotDotToken()) {
+        const property = declaration.getPropertyNameNode()?.getText() ?? declaration.getName();
+        const variable = declaration.getParent()?.getParent();
+        if (property !== 'value' || !Node.isVariableDeclaration(variable) || variable.getVariableStatement()?.getDeclarationKind() !== 'const') return;
+        const init = variable.getInitializer() && wrappers(variable.getInitializer()!);
+        return Node.isCallExpression(init) && this.joiValidate(init) ? target : undefined;
+      }
+      return;
+    }
+    if (Node.isPropertyAccessExpression(target) && Node.isThisExpression(wrappers(target.getExpression()))) {
+      const declaration = definition(target.getNameNode()) ??
+        (Node.isClassDeclaration(context.self) ? context.self.getInstanceProperty(target.getName()) : undefined);
+      if (!Node.isPropertyDeclaration(declaration) || outside(declaration)) return;
+      const value = this.fieldValue(declaration);
+      return value && wrappers(value);
+    }
+    return target;
+  }
+
+  // A Joi `schema.validate(process.env[, options])` call: the schema, or null when it is not a literal Joi object.
+  private joiValidate(call: import('ts-morph').CallExpression): Node | null | undefined {
+    const callee = call.getExpression();
+    const args = call.getArguments();
+    if (!Node.isPropertyAccessExpression(callee) || callee.getName() !== 'validate' || !args[0] || !this.processEnv(args[0]) || args.length > 2) return;
+    if (args[1] && (!Node.isObjectLiteralExpression(wrappers(args[1])) || /\bconvert\s*:\s*false\b/.test(args[1].getText()))) return null;
+    return this.joiShape(callee.getExpression());
+  }
+
+  // The keys of a Joi object schema: `Joi.object({ ... })`, possibly followed by `.unknown()`/`.options()`/`.prefs()`.
+  private joiShape(schema: Node): Node | null {
+    let node = this.resolveConst(schema);
+    while (Node.isCallExpression(node) && Node.isPropertyAccessExpression(node.getExpression()) &&
+      ['unknown', 'options', 'prefs', 'preferences', 'required', 'label', 'description'].includes((node.getExpression() as import('ts-morph').PropertyAccessExpression).getName())) {
+      node = wrappers((node.getExpression() as import('ts-morph').PropertyAccessExpression).getExpression());
+    }
+    if (!Node.isCallExpression(node) || !/^(?:Joi|joi)\.object$/.test(node.getExpression().getText())) return null;
+    const shape = this.resolveConst(node.getArguments()[0]);
+    return Node.isObjectLiteralExpression(shape) ? shape : null;
+  }
+
+  private resolveConst(node: Node | undefined): Node | undefined {
+    const target = node && wrappers(node);
+    const declaration = Node.isIdentifier(target) ? definition(target) : undefined;
+    const value = Node.isVariableDeclaration(declaration) && declaration.getVariableStatement()?.getDeclarationKind() === 'const' ?
+      declaration.getInitializer() : target;
+    return value && wrappers(value);
+  }
+
+  // The schema an expression parses the environment with: an object of fields (envalid, zod, Joi) or a class
+  // (class-transformer); null when it parses it with a schema that cannot be read; undefined when it is not such a parse.
+  private parsedEnvironment(object: Node, depth: number, context: Context, seen = 0): { shape: Node } | { cls: import('ts-morph').ClassDeclaration; implicit: boolean } | null | undefined {
+    if (seen > 3) return;
+    const source = this.source(object, context);
+    if (!source) return;
+    if (Node.isIdentifier(source)) return source === wrappers(object) ? this.parsedJoi(source) : this.parsedEnvironment(source, depth, context, seen + 1);
+    if (Node.isPropertyAccessExpression(source) && source.getName() === 'value' && Node.isCallExpression(wrappers(source.getExpression()))) {
+      const validated = this.joiValidate(wrappers(source.getExpression()) as import('ts-morph').CallExpression);
+      return validated === undefined ? undefined : validated && { shape: validated };
+    }
+    if (!Node.isCallExpression(source)) return;
+    const init = source;
     const args = init.getArguments();
     const callee = init.getExpression();
-    const resolve = (node: Node | undefined) => {
-      const target = node && wrappers(node);
-      const decl = Node.isIdentifier(target) ? definition(target) : undefined;
-      const value = Node.isVariableDeclaration(decl) ? decl.getInitializer() : target;
-      return value && wrappers(value);
-    };
     if (imported(callee, 'envalid') === 'cleanEnv' && args[0] && this.processEnv(args[0])) {
-      const spec = resolve(args[1]);
-      return Node.isObjectLiteralExpression(spec) ? spec : null;
+      const spec = this.resolveConst(args[1]);
+      return Node.isObjectLiteralExpression(spec) ? { shape: spec } : null;
+    }
+    // Joi: `Joi.attempt(process.env, schema)`.
+    if (/^(?:Joi|joi)\.attempt$/.test(callee.getText()) && args[0] && this.processEnv(args[0])) {
+      const shape = args.length === 2 ? this.joiShape(args[1]) : null;
+      return shape && { shape };
+    }
+    // class-transformer: `plainToInstance(Env, process.env, options)` (or plainToClass).
+    const transformer = imported(callee, 'class-transformer');
+    if ((transformer === 'plainToInstance' || transformer === 'plainToClass') && args[1] && this.processEnv(args[1])) {
+      const cls = definition(args[0]);
+      const options = args[2] && wrappers(args[2]);
+      if (!Node.isClassDeclaration(cls) || outside(cls) || options && !Node.isObjectLiteralExpression(options) ||
+          options && /\b(?:excludeExtraneousValues|groups|strategy|exposeDefaultValues)\b/.test(options.getText())) return null;
+      return { cls, implicit: !!options && /\benableImplicitConversion\s*:\s*true\b/.test(options.getText()) };
     }
     // zod: `schema.parse(process.env)`, with `schema = z.object({ ... })`.
     if (Node.isPropertyAccessExpression(callee) && ['parse', 'safeParse'].includes(callee.getName()) && args[0] && this.processEnv(args[0])) {
       if (callee.getName() === 'safeParse') return null;
-      const schema = resolve(callee.getExpression());
+      const schema = this.resolveConst(callee.getExpression());
       const shape = Node.isCallExpression(schema) && Node.isPropertyAccessExpression(schema.getExpression()) &&
-        (schema.getExpression() as import('ts-morph').PropertyAccessExpression).getName() === 'object' ? resolve(schema.getArguments()[0]) : undefined;
-      return Node.isObjectLiteralExpression(shape) ? shape : null;
+        (schema.getExpression() as import('ts-morph').PropertyAccessExpression).getName() === 'object' ? this.resolveConst(schema.getArguments()[0]) : undefined;
+      return Node.isObjectLiteralExpression(shape) ? { shape } : null;
     }
+    // A project function with no parameters whose body returns such a parse: `loadEnvironment()`.
+    if (args.length) return;
+    const declaration = definition(callee);
+    const fn = Node.isVariableDeclaration(declaration) ? declaration.getInitializer() && wrappers(declaration.getInitializer()!) : declaration;
+    if (!fn || outside(fn) || !(Node.isFunctionDeclaration(fn) || Node.isArrowFunction(fn) || Node.isFunctionExpression(fn)) ||
+        fn.getParameters().length || fn.isAsync()) return;
+    const body = fn.getBody();
+    const statements = Node.isBlock(body) ? body.getStatements() : undefined;
+    const returned = statements ? statements.length === 1 && Node.isReturnStatement(statements[0]) ? statements[0].getExpression() : undefined : body;
+    return returned && this.parsedEnvironment(returned, depth, { params: new Map() }, seen + 1);
+  }
+
+  // `const { value } = schema.validate(process.env)`.
+  private parsedJoi(binding: Node) {
+    const declaration = definition(binding);
+    const variable = declaration?.getParent()?.getParent();
+    const init = Node.isVariableDeclaration(variable) && variable.getInitializer() ? wrappers(variable.getInitializer()!) : undefined;
+    const shape = Node.isCallExpression(init) ? this.joiValidate(init) : undefined;
+    return shape === undefined ? undefined : shape && { shape };
+  }
+
+  // A key of a parsed environment: the variable as the field's type parses it when set, else the field's default.
+  private parsedField(parsed: { shape: Node } | { cls: import('ts-morph').ClassDeclaration; implicit: boolean }, key: string, depth: number): Default | undefined {
+    if ('cls' in parsed) {
+      const property = parsed.cls.getInstanceProperty(key);
+      if (!Node.isPropertyDeclaration(property) || property.getDecorators().some(decorator => /^(?:Transform|Type)$/.test(decorator.getName()))) return;
+      const found = this.env(key);
+      if (!found) return;
+      if (found.value !== undefined) {
+        const type = property.getTypeNode()?.getText();
+        const raw = String(found.value);
+        if (!parsed.implicit || type === 'string') return found;
+        if (type === 'boolean') return { ...found, value: raw !== '' };
+        if (type === 'number') return { ...found, value: Number(raw) };
+        return;
+      }
+      const init = property.getInitializer();
+      if (!init) return { value: undefined, env: true };
+      const fallback = this.evaluate(init, depth + 1, { params: new Map() });
+      return fallback && { value: fallback.value, env: true };
+    }
+    const field = prop(parsed.shape, key);
+    const found = field && this.env(key);
+    if (!found) return;
+    if (found.value !== undefined) return this.coerce(field, found);
+    const fallback = this.schemaDefault(field, depth);
+    if (fallback) return { value: fallback.value, env: true };
+    // An optional field without a default is undefined; a required one fails the parse.
+    const text = field.getText().replace(/\s+/g, '');
+    if (/\.optional\(\)$/.test(text) && !/\.(?:required|default|when|empty|transform|preprocess|pipe)\(/.test(text)) return { value: undefined, env: true };
   }
 
   // The default a schema field declares: envalid `bool({ default: false })`, or a builder chain whose last call is

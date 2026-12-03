@@ -1,0 +1,10 @@
+# wrappers GET /api/orders : 2 layers, 3 files (index <timestamp>, fresh)
+# route: src/orders.controller.ts:5 GET /api/orders
+# framework: nestjs 10.4.22 (lockfile)
+# not shown: Nest default body parsers
+# partial: layer requestLogger on at default config (cfg.get('AUDIT_LOG') && !enabled); env or config may change it (src/main.ts:17)
+# partial: layer TimeoutInterceptor off at default config; enabled when cfg.logFormat !== 'json' (src/main.ts:20)
+1 src/main.ts:18 middleware requestLogger [app; app.use; def src/common/request-logger.middleware.ts:1]
+2 src/main.ts:23 middleware compression() [app; app.use; library compression]
+handler src/orders.controller.ts:6 OrdersController.findAll
+# partial: layer helmet off at default config; enabled when enabled || cfg.get('FEATURE_B') (src/main.ts:14)

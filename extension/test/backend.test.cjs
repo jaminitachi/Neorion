@@ -3789,6 +3789,167 @@ test('Gin reads viper defaults only when no configuration file is read', t => {
   assert.match(query('GET /api/products'), /^\d+ \S+ engine-middleware middleware.Trace .*\[cond\]$/m);
 });
 
+// A config service that wraps a schema validator: `app.get(Service).get('KEY')` follows the class's get method to the
+// field it indexes, the constructor assignment of that field and the validator's per-key default (envalid, Joi, zod,
+// class-transformer). Locals assigned from such calls and ||, &&, !, ===/!== are evaluated.
+test('Nest decides layers gated by a config service over a schema validator', t => {
+  const fixtureDir = path.join(__dirname, 'fixtures/nest-config-schema');
+  const base = project(t, fixtureDir);
+  const orders = base.query('GET /api/orders');
+  golden('nest-config-schema', orders);
+  assert.doesNotMatch(orders, /\[cond\]/);
+  assert.doesNotMatch(orders, /^# complete/m);
+  assert.doesNotMatch(orders, /^\d+ .*helmet/m);
+  assert.match(orders, /^# partial: layer helmet off at default config; enabled when enabled \|\| cfg.get\('FEATURE_B'\) \(src\/main.ts:14\)$/m);
+  assert.match(orders, /^# partial: layer requestLogger on at default config \(cfg.get\('AUDIT_LOG'\) && !enabled\); env or config may change it \(src\/main.ts:17\)$/m);
+  assert.match(orders, /^# partial: layer TimeoutInterceptor off at default config; enabled when cfg.logFormat !== 'json' \(src\/main.ts:20\)$/m);
+  // A default-true key keeps the layer, unflagged, with a partial.
+  const on = project(t, fixtureDir);
+  on.edit('src/config/environment.ts', text => text.replace('FEATURE_B: bool({ default: false })', 'FEATURE_B: bool({ default: true })'));
+  const enabled = on.query('GET /api/orders');
+  assert.match(enabled, /^1 src\/main.ts:15 middleware helmet\(\) \[[^\]]*\]$/m);
+  assert.match(enabled, /^# partial: layer helmet on at default config \(enabled \|\| cfg.get\('FEATURE_B'\)\); env or config may change it \(src\/main.ts:14\)$/m);
+  assert.doesNotMatch(enabled, /\[cond\]/);
+  // The default start command sets FEATURE_A: parsed by the field type (envalid bool).
+  const started = project(t, fixtureDir);
+  started.edit('package.json', text => JSON.stringify({ ...JSON.parse(text), scripts: { start: 'FEATURE_A=true nest start' } }));
+  const feature = started.query('GET /api/orders');
+  assert.match(feature, /^# partial: layer helmet on at default config \(enabled \|\| cfg.get\('FEATURE_B'\); FEATURE_A=true from scripts.start\)/m);
+  assert.match(feature, /^# partial: layer requestLogger off at default config; enabled when cfg.get\('AUDIT_LOG'\) && !enabled; FEATURE_A=true from scripts.start/m);
+  // Only another script sets it: undecidable.
+  const other = project(t, fixtureDir);
+  other.edit('package.json', text => JSON.stringify({ ...JSON.parse(text), scripts: { start: 'nest start', 'start:prod': 'FEATURE_A=true node dist/main' } }));
+  const undecided = other.query('GET /api/orders');
+  assert.match(undecided, /^\d+ src\/main.ts:15 middleware helmet\(\) .*\[cond\]$/m);
+  assert.match(undecided, /^# partial: layer TimeoutInterceptor off at default config/m);
+  // Other validators the service may wrap.
+  const service = (body, imports) => {
+    const app = project(t, fixtureDir);
+    fs.writeFileSync(path.join(app.cwd, 'src/config/app-config.service.ts'), `import { Injectable } from '@nestjs/common';
+${imports}
+
+@Injectable()
+export class AppConfigService {
+  private readonly environment: any;
+
+  constructor() {
+${body}
+  }
+
+  get(key: string) {
+    return this.environment[key];
+  }
+
+  get logFormat(): string {
+    return this.environment.LOG_FORMAT;
+  }
+}
+`);
+    return app.query('GET /api/orders');
+  };
+  const joi = service(`    const { value } = schema.validate(process.env, { allowUnknown: true });
+    this.environment = value;`, `import * as Joi from 'joi';
+
+const schema = Joi.object({
+  FEATURE_A: Joi.boolean().default(false),
+  FEATURE_B: Joi.boolean().default(false),
+  AUDIT_LOG: Joi.boolean().default(true),
+  LOG_FORMAT: Joi.string().default('json'),
+}).unknown();`);
+  const zod = service('    this.environment = schema.parse(process.env);', `import { z } from 'zod';
+
+const schema = z.object({
+  FEATURE_A: z.coerce.boolean().default(false),
+  FEATURE_B: z.coerce.boolean().default(false),
+  AUDIT_LOG: z.coerce.boolean().default(true),
+  LOG_FORMAT: z.string().default('json'),
+});`);
+  const transformer = service('    this.environment = plainToInstance(Environment, process.env, { enableImplicitConversion: true });',
+    `import { plainToInstance } from 'class-transformer';
+import { IsBoolean, IsString } from 'class-validator';
+
+class Environment {
+  @IsBoolean() FEATURE_A: boolean = false;
+  @IsBoolean() FEATURE_B: boolean = false;
+  @IsBoolean() AUDIT_LOG: boolean = true;
+  @IsString() LOG_FORMAT: string = 'json';
+}`);
+  for (const [name, output] of Object.entries({ joi, zod, transformer })) {
+    assert.match(output, /^# partial: layer helmet off at default config; enabled when enabled \|\| cfg.get\('FEATURE_B'\) \(src\/main.ts:14\)$/m, name);
+    assert.match(output, /^# partial: layer requestLogger on at default config/m, name);
+    assert.match(output, /^# partial: layer TimeoutInterceptor off at default config/m, name);
+    assert.doesNotMatch(output, /\[cond\]/, name);
+  }
+  // A field other code writes is not read from the constructor.
+  const written = service(`    this.environment = cleanEnv(process.env, environmentSchema);`,
+    `import { cleanEnv } from 'envalid';\nimport { environmentSchema } from './environment';\n\nexport function reset(config: AppConfigService) {\n  (config as any).environment = {};\n}`);
+  assert.match(written, /^\d+ src\/main.ts:15 middleware helmet\(\) .*\[cond\]$/m);
+});
+
+// Settings methods that delegate to other settings methods with arguments (`self.is_environment({...})`), compare with
+// ==, in (...), not, and/or, or test `"X" in os.environ` are followed up to three levels inside the settings class.
+test('FastAPI decides layers gated by delegating settings methods', t => {
+  const { query, edit, cwd } = wasmProject(t, 'fastapi-settings-methods');
+  const orders = query('GET /api/orders/');
+  golden('fastapi-settings-methods', orders);
+  assert.doesNotMatch(orders, /\[cond\]/);
+  assert.doesNotMatch(orders, /^# complete/m);
+  assert.doesNotMatch(orders, /^\d+ .*TrustedHostMiddleware/m);
+  assert.match(orders, /^# partial: layer TrustedHostMiddleware off at default config; enabled when settings.is_deployed\(\) \(app\/main.py:12\)$/m);
+  assert.match(orders, /^# partial: layer HostedProxyMiddleware off at default config; enabled when settings.is_hosted\(\) \(app\/main.py:15\)$/m);
+  assert.match(orders, /^\d+ app\/main.py:19 middleware LocalDevMiddleware \[[^\]]*\]$/m);
+  assert.match(orders, /^# partial: layer LocalDevMiddleware on at default config \(settings.is_local\(\)\); env or settings may change it \(app\/main.py:18\)$/m);
+  // A default inside the delegated set keeps the layer, with a partial.
+  edit('app/core/config.py', text => text.replace('ENV: Environment = Environment.development', 'ENV: Environment = Environment.test'));
+  const staging = query('GET /api/orders/');
+  assert.match(staging, /^\d+ app\/main.py:13 middleware TrustedHostMiddleware\(.*\) \[[^\]]*\]$/m);
+  assert.match(staging, /^# partial: layer TrustedHostMiddleware on at default config \(settings.is_deployed\(\)\); env or settings may change it/m);
+  assert.match(staging, /^# partial: layer LocalDevMiddleware off at default config; enabled when settings.is_local\(\)/m);
+  assert.doesNotMatch(staging, /\[cond\]/);
+  // Keyword arguments and parameter defaults bind too.
+  edit('app/core/config.py', text => text.replace('ENV: Environment = Environment.test', 'ENV: Environment = Environment.development')
+    .replace('return self.is_environment({Environment.staging, Environment.test})', 'return self.is_environment(envs=(Environment.staging, Environment.test))'));
+  assert.match(query('GET /api/orders/'), /^# partial: layer TrustedHostMiddleware off at default config; enabled when settings.is_deployed\(\)/m);
+  // A variable a run target sets is undecidable; one the environment sets for HOSTED is too.
+  fs.writeFileSync(path.join(cwd, 'Makefile'), 'run:\n\tENV=staging HOSTED=1 uvicorn app.main:app\n');
+  const make = query('GET /api/orders/');
+  assert.match(make, /^\d+ app\/main.py:13 middleware TrustedHostMiddleware.*\[cond\]$/m);
+  assert.match(make, /^\d+ app\/main.py:16 middleware HostedProxyMiddleware.*\[cond\]$/m);
+  fs.rmSync(path.join(cwd, 'Makefile'));
+  // Beyond three levels of settings methods the guard stays conditional.
+  edit('app/core/config.py', text => text.replace('    def is_hosted(self) -> bool:',
+    '    def is_any(self) -> bool:\n        return self.is_local() or self.is_deployed()\n\n    def is_hosted(self) -> bool:'));
+  edit('app/main.py', text => text.replace('if settings.is_local():', 'if settings.is_any():'));
+  assert.match(query('GET /api/orders/'), /^\d+ app\/main.py:19 middleware LocalDevMiddleware .*\[cond\]$/m);
+});
+
+// A struct built by a constructor (`func Default() *Config { return &Config{...} }`) whose caller sets fields from
+// viper keys (`cfg.X = viper.GetBool("x")` after `viper.SetDefault("x", ...)`) has those keys' defaults.
+test('Gin decides layers gated by constructor defaults and viper SetDefault', t => {
+  const { query, edit } = wasmProject(t, 'gin-config-defaults');
+  const products = query('GET /api/products');
+  golden('gin-config-defaults-products', products);
+  assert.doesNotMatch(products, /\[cond\]/);
+  assert.doesNotMatch(products, /^# complete/m);
+  assert.doesNotMatch(products, /^\d+ .*middleware.(?:Debug|RateLimit|Secure)/m);
+  assert.match(products, /^# partial: layer middleware.Debug off at default config; enabled when cfg.Server.Debug \(internal\/server\/server.go:14\)$/m);
+  assert.match(products, /^# partial: layer middleware.RateLimit off at default config; enabled when cfg.RateLimit \(internal\/server\/server.go:20\)$/m);
+  assert.match(products, /^\d+ \S+ engine-middleware middleware.Profile \[[^\]]*\]$/m);
+  assert.match(products, /^# partial: layer middleware.Profile on at default config \(cfg.Profiling\); env, flags or config may change it/m);
+  // The constructor default switched on keeps the layer, with a partial.
+  edit('internal/config/config.go', text => text.replace('Debug: false}', 'Debug: true}'));
+  const debug = query('GET /api/products');
+  assert.match(debug, /^\d+ \S+ engine-middleware middleware.Debug\(\) \[[^\]]*\]$/m);
+  assert.match(debug, /^# partial: layer middleware.Debug on at default config \(cfg.Server.Debug\); env, flags or config may change it/m);
+  // An assignment made only on some paths does not replace the constructor default.
+  edit('internal/config/config.go', text => text.replace('\tcfg.Profiling = viper.GetBool("profiling")',
+    '\tif viper.IsSet("profiling") {\n\t\tcfg.Profiling = viper.GetBool("profiling")\n\t}'));
+  assert.match(query('GET /api/products'), /^\d+ \S+ engine-middleware middleware.Profile .*\[cond\]$/m);
+  // A configuration file read at run time may set the keys.
+  edit('internal/config/config.go', text => text.replace('func Load() *Config {', 'func Load() *Config {\n\t_ = viper.ReadInConfig()'));
+  assert.match(query('GET /api/products'), /^\d+ \S+ engine-middleware middleware.RateLimit .*\[cond\]$/m);
+});
+
 // The default configuration is how the project starts by default: variables the default start command sets
 // (package.json scripts.start) are set; a variable only another script sets is undecidable; env files ConfigModule
 // reads from a fixed path apply when the project has them (an ignored file is not part of it).

@@ -1064,6 +1064,9 @@ export class ConfigGates {
       const elements = children(field(literal, 'body'));
       if (elements.some(element => element.type !== 'keyed_element')) return;
       const keyed = elements.find(element => (children(element).map(child => children(child)[0] ?? child)[0])?.text === name);
+      // A value whose field is set again before anything reads it (`cfg := Default(); cfg.X = ...`): the assignment
+      // below gives the field its value.
+      if (this.overridden(literal, name)) continue;
       if (!keyed) {
         values.push({ value: zero, env: false });
         continue;
@@ -1095,6 +1098,77 @@ export class ConfigGates {
     }
     if (!values.length || values.some(entry => entry.value !== values[0].value)) return;
     return { value: values[0].value, env: true };
+  }
+
+  // Whether every value a composite literal builds has the field assigned again before it is used: the literal (or its
+  // address) is held by a local `v := ...`, or returned by a function whose every call is held by such a local or
+  // returned in turn, and the function holding it assigns `v.name = ...` as a later top-level statement with no return
+  // in between.
+  private overridden(literal: Node, name: string, depth = 0): boolean {
+    if (depth > 3) return false;
+    let node = literal;
+    while (node.parent?.type === 'parenthesized_expression' ||
+      node.parent?.type === 'unary_expression' && field(node.parent, 'operator')?.text === '&' && node === literal) node = node.parent;
+    const list = node.parent;
+    if (list?.type !== 'expression_list') return false;
+    const holder = list.parent;
+    if (holder?.type === 'short_var_declaration' && field(holder, 'right')?.equals(list)) {
+      const names = children(field(holder, 'left'));
+      const values = children(list);
+      const index = values.findIndex(value => value.equals(node));
+      if (values.length !== names.length || index < 0 || names[index].type !== 'identifier') return false;
+      return this.assignedAfter(holder, names[index].text, name);
+    }
+    if (holder?.type !== 'return_statement' || children(list).length !== 1) return false;
+    const fn = this.enclosing(holder)[0];
+    if (fn?.type !== 'function_declaration' && fn?.type !== 'method_declaration') return false;
+    const fnName = field(fn, 'name')?.text;
+    if (!fnName) return false;
+    const callers = this.calls.filter(({ file, node: call }) => {
+      const callee = unwrap(field(call, 'function'));
+      let def: { node: Node } | undefined;
+      if (callee?.type === 'identifier' && callee.text === fnName && !this.local(callee.text, callee)) def = this.packages.functions.get(`${file.pkg}#${fnName}`);
+      else if (callee?.type === 'selector_expression' && field(callee, 'field')?.text === fnName) {
+        const operand = unwrap(field(callee, 'operand'));
+        const pkg = operand?.type === 'identifier' && !this.local(operand.text, operand) ? file.imports.get(operand.text) : undefined;
+        if (pkg) def = this.packages.functions.get(`${pkg}#${fnName}`);
+        else if (fn.type === 'method_declaration') return true;
+      }
+      return !!def && def.node.equals(fn);
+    });
+    // A function used as a value (not called) may hand its result anywhere.
+    const references = this.valueUses.get(fnName) ?? this.packages.files.some(file => {
+      let found = false;
+      walk(file.tree.rootNode, current => {
+        if (found || current.type !== 'identifier' && current.type !== 'field_identifier' || current.text !== fnName) return;
+        const parent = current.parent;
+        const called = parent?.type === 'call_expression' && field(parent, 'function')?.equals(current) ||
+          parent?.type === 'selector_expression' && parent.parent?.type === 'call_expression' && field(parent.parent, 'function')?.equals(parent);
+        if (!called && !(parent && field(parent, 'name')?.equals(current))) found = true;
+      });
+      return found;
+    });
+    this.valueUses.set(fnName, references);
+    return callers.length > 0 && !references && callers.every(({ node: call }) => this.overridden(call, name, depth + 1));
+  }
+
+  private readonly valueUses = new Map<string, boolean>();
+
+  private assignedAfter(decl: Node, variable: string, name: string) {
+    const block = decl.parent;
+    if (block?.type !== 'statement_list') return false;
+    for (const statement of children(block).filter(statement => statement.startIndex > decl.startIndex)) {
+      if (statement.type === 'assignment_statement' && field(statement, 'operator')?.text === '=' &&
+          children(field(statement, 'left')).some(target => {
+            const selector = unwrap(target);
+            const operand = selector?.type === 'selector_expression' ? unwrap(field(selector, 'operand')) : undefined;
+            return field(selector!, 'field')?.text === name && operand?.type === 'identifier' && operand.text === variable;
+          })) return true;
+      let returns = false;
+      walk(statement, current => { if (current.type === 'return_statement' || current.type === 'go_statement' || current.type === 'defer_statement') returns = true; });
+      if (returns) return false;
+    }
+    return false;
   }
 
   // Whether an address of a value that may be of a type is handed to a call outside the module (a decoder or flag set).
