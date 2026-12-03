@@ -79,7 +79,7 @@ export class GoPackages {
         for (const spec of specs) {
           const path = goString(field(spec, 'path')?.text ?? '');
           if (!path) continue;
-          const name = field(spec, 'name')?.text ?? packageNames.get(path) ?? basename(path);
+          const name = field(spec, 'name')?.text ?? packageNames.get(path) ?? importName(path);
           file.imports.set(name, path);
         }
       }
@@ -168,10 +168,12 @@ export class GoPackages {
   }
 
   // A function declared again in a file with build constraints (a platform variant) never replaces the declaration
-  // from a file every build includes.
+  // from a file every build includes. Between two constrained files, one the default build excludes (a custom tag
+  // such as a code generator's `//go:build wireinject` template) never replaces one it may include.
   private declare(key: string, declaration: Declaration) {
     const previous = this.functions.get(key);
     if (previous && !constrained(previous.file) && constrained(declaration.file)) return;
+    if (previous && constrained(previous.file) && defaultBuild(declaration.file) === false && defaultBuild(previous.file) !== false) return;
     this.functions.set(key, declaration);
   }
 
@@ -188,6 +190,59 @@ const goos = 'aix android darwin dragonfly freebsd hurd illumos ios js linux nac
 const goarch = '386 amd64 amd64p32 arm armbe arm64 arm64be loong64 mips mipsle mips64 mips64le mips64p32 mips64p32le ppc ' +
   'ppc64 ppc64le riscv riscv64 s390 s390x sparc sparc64 wasm';
 const platform = new Set([...goos.split(' '), ...goarch.split(' ')]);
+
+// The package name an unaliased import of a module outside the analyzed source binds: its last path element without a
+// major version suffix (`github.com/go-chi/chi/v5` is chi, `gopkg.in/yaml.v3` is yaml).
+function importName(path: string) {
+  const parts = path.split('/');
+  if (parts.length > 1 && /^v\d+$/.test(parts.at(-1)!)) parts.pop();
+  return parts.at(-1)!.replace(/\.v\d+$/, '');
+}
+
+// Whether the default build (no custom tags, any platform) includes a file, from its //go:build line: false only when
+// the expression is false whatever the platform, Go version and cgo setting. Undefined when it may be included.
+export function defaultBuild(file: GoFile): boolean | undefined {
+  const line = buildHeader(file.tree.rootNode).match(/^\s*\/\/go:build\s+(.*?)\s*$/m)?.[1];
+  if (!line) return constrained(file) ? undefined : true;
+  const tokens = line.match(/\(|\)|!|&&|\|\||[\w.]+/g) ?? [];
+  let index = 0;
+  // Three-valued: true, false, or undefined for tags set by the platform or toolchain.
+  const and = (a: boolean | undefined, b: boolean | undefined) => a === false || b === false ? false : a && b ? true : undefined;
+  const or = (a: boolean | undefined, b: boolean | undefined) => a === true || b === true ? true : a === false && b === false ? false : undefined;
+  const primary = (): boolean | undefined => {
+    const token = tokens[index++];
+    if (token === '!') {
+      const value = primary();
+      return value === undefined ? undefined : !value;
+    }
+    if (token === '(') {
+      const value = disjunction();
+      index++;
+      return value;
+    }
+    if (!token) return undefined;
+    if (platform.has(token) || /^(?:go1\.\d+|cgo|gc|gccgo|unix)$/.test(token)) return undefined;
+    return false;
+  };
+  const conjunction = () => {
+    let value = primary();
+    while (tokens[index] === '&&') {
+      index++;
+      value = and(value, primary());
+    }
+    return value;
+  };
+  const disjunction = () => {
+    let value = conjunction();
+    while (tokens[index] === '||') {
+      index++;
+      value = or(value, conjunction());
+    }
+    return value;
+  };
+  const value = disjunction();
+  return value === false ? false : undefined;
+}
 
 const buildHeader = (root: Node) => root.text.slice(0, children(root).find(node => node.type === 'package_clause')?.startIndex ?? 0);
 

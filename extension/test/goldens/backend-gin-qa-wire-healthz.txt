@@ -1,0 +1,10 @@
+# wrappers GET /healthz : 2 layers, 2 files (index <timestamp>, fresh)
+# route: internal/base/server/http.go:29 GET /healthz
+# framework: gin v1.10.0 (lockfile)
+# not shown: Gin router internals, static files, and 404/405 handlers
+# registered via: cmd.Main() at cmd/qa/main.go:6 > Execute() at cmd/main.go:13 > rootCmd.Execute() at cmd/command.go:49 > cobra "run" Run > runApp() at cmd/command.go:23 > initApplication(c.Debug, c.Server, c.UI) at cmd/main.go:21 > server.NewHTTPServer(debug, staticRouter, answerAPIRouter, uiRouter, authUserMiddleware, uiConf) at cmd/wire_gen.go:38
+# partial: cobra command selection unresolved: 2 commands may register routes (cmd/command.go:49)
+1 internal/base/server/http.go:28 engine-middleware gin.Recovery() [app; r.Use]
+2 internal/base/server/http.go:28 engine-middleware middleware.ExtractAndSetAcceptLanguage [app; r.Use; def internal/base/middleware/auth.go:45]
+handler internal/base/server/http.go:29 func literal at internal/base/server/http.go:29
+# partial: routes of 2 CLI commands match; shown for the server command "run" ("init" not shown) (cmd/command.go:49)
