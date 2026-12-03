@@ -1045,7 +1045,7 @@ export class GroupFlow {
   // runs: every answer is partial.
   private unfollowedField(key: string, value: Node, frame: Frame) {
     if (followedFields.has(key) || !this.scanMayRegister(frame.file, [value], frame.locals, true)) return;
-    this.issue(frame, value, `CLI callback unresolved: ${key} of a command is not followed and may reach Gin`);
+    this.issue(frame, value, `CLI command ${key} not followed; it may register middleware or routes`);
   }
 
   // Whether code under the given nodes may add routes or middleware: an identifier holding an engine in the closure, or a
@@ -1063,8 +1063,10 @@ export class GroupFlow {
         if (inner) stack.push(inner);
         continue;
       }
-      if (node.type === 'selector_expression' && serving.test(field(node, 'field')?.text ?? '') &&
-        field(node, 'operand')?.type === 'identifier' && call?.type === 'call_expression' && field(call, 'function')?.equals(node)) {
+      // A serve call on a value that may be a user type (`dev.Run()` with a declared Run method) may build a router.
+      const operand = node.type === 'selector_expression' ? field(node, 'operand') : undefined;
+      if (operand?.type === 'identifier' && serving.test(field(node, 'field')!.text) && call?.type === 'call_expression' &&
+        field(call, 'function')?.equals(node) && (closure?.has(operand.text) || !this.methods(field(node, 'field')!.text).length)) {
         continue;
       }
       if (node.type === 'identifier' && closure?.has(node.text)) {
@@ -1755,21 +1757,26 @@ export class GroupFlow {
     return typeof value === 'string' && !value.includes('<?>') ? { path: value, fields: [] } : undefined;
   }
 
+  // Methods declared in the analyzed source with the given name.
+  private methods(name: string): Declaration[] {
+    if (!this.methodsByName) {
+      this.methodsByName = new Map();
+      for (const [key, declaration] of this.packages.functions) {
+        const member = key.slice(key.indexOf('#') + 1);
+        if (!member.includes('.')) continue;
+        const method = member.slice(member.lastIndexOf('.') + 1);
+        this.methodsByName.set(method, [...this.methodsByName.get(method) ?? [], declaration]);
+      }
+    }
+    return this.methodsByName.get(name) ?? [];
+  }
+
   // Over-approximates whether a call can reach Gin registration: it, or anything it may call or read by name, names a
   // router type, creates an engine, or takes a type that holds one. Unknown or very large reach counts as reachable.
   private reachesGin(start: Declaration): boolean {
     const key = (declaration: Declaration) => `${declaration.file.path}:${declaration.node.startIndex}`;
     const known = this.ginReach.get(key(start));
     if (known !== undefined) return known;
-    if (!this.methodsByName) {
-      this.methodsByName = new Map();
-      for (const [name, declaration] of this.packages.functions) {
-        const member = name.slice(name.indexOf('#') + 1);
-        if (!member.includes('.')) continue;
-        const method = member.slice(member.lastIndexOf('.') + 1);
-        this.methodsByName.set(method, [...this.methodsByName.get(method) ?? [], declaration]);
-      }
-    }
     const seen = new Map<string, Declaration>([[key(start), start]]);
     const queue = [start];
     const visit = (declaration: Declaration | undefined) => {
@@ -1811,7 +1818,7 @@ export class GroupFlow {
           else if (imported) {
             visit(this.packages.functions.get(`${imported}#${name}`));
             visit(this.packages.globals.get(`${imported}#${name}`));
-          } else for (const method of this.methodsByName.get(name) ?? []) visit(method);
+          } else for (const method of this.methods(name)) visit(method);
         } else if (current.type === 'identifier') {
           visit(this.packages.functions.get(`${file.pkg}#${current.text}`));
           visit(this.packages.globals.get(`${file.pkg}#${current.text}`));
