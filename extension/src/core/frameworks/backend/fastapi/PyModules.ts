@@ -119,12 +119,55 @@ export class PyModules {
     if (!match) return;
     const module = this.location(scope, match[1]).map(path => this.moduleAt(path)).find(Boolean);
     if (!module) return;
-    // Use the identifier at its binding site so repeated assignments remain visible to registration.
+    return this.assignedAt(module, match[2]);
+  }
+
+  // Use the identifier at its binding site so repeated assignments remain visible to registration.
+  private assignedAt(module: Scope, name: string) {
     for (const statement of statements(module.module.tree.rootNode).reverse()) {
       if (statement.type !== 'expression_statement') continue;
       const left = field(children(statement)[0], 'left');
-      if (left?.type === 'identifier' && left.text === match[2]) return ref(module, left);
+      if (left?.type === 'identifier' && left.text === name) return ref(module, left);
     }
+  }
+
+  // The module a launch command outside Python names (`uvicorn pkg.app:app`), looked up from the directories it may
+  // run in: the project root, the launch file's directory and the src/ and backend/ layouts. The working directory is
+  // not known for certain (a Dockerfile may copy a subdirectory into it, a script may `cd`), so the module must be the
+  // only one in the project at that relative path; with `anywhere` (a directory change that is not followed) that
+  // only module is taken wherever it is.
+  commandModule(dotted: string, bases: string[], anywhere = false): Scope | undefined {
+    if (!/^[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*$/.test(dotted)) return;
+    const suffix = dotted.replace(/\./g, '/');
+    const only = this.onlyModule([suffix + '.py', suffix + '/__init__.py']);
+    if (!only || anywhere) return only;
+    const found = new Set([...bases, 'src', 'backend'].map(base => this.moduleAt(posix.join(base, suffix))).filter(Boolean));
+    return found.size === 1 && found.has(only) ? only : undefined;
+  }
+
+  // The single indexed module at one of these relative paths under any directory of the project.
+  onlyModule(paths: string[]): Scope | undefined {
+    const found = new Set<Scope>();
+    for (const [file, scope] of this.modules) {
+      if (paths.some(path => file === path || file.endsWith('/' + path))) found.add(scope);
+    }
+    return found.size === 1 ? [...found][0] : undefined;
+  }
+
+  // The module-level object a launch command serves (`module:attr`): its last top-level assignment, else a name the
+  // module imports (`from .main import app` in a package __init__). Any other binding (conditional, a function, a
+  // loop target) is unresolved.
+  commandBinding(module: Scope, name: string): Ref | undefined {
+    if (module.locals.has(name)) return module.locals.get(name) ? this.assignedAt(module, name) : undefined;
+    if (!module.imports.has(name)) return;
+    const value = this.lookup(module, name, new Set());
+    return value && 'node' in value ? value : undefined;
+  }
+
+  // A module-level function a launch command calls to build the app (`uvicorn --factory`, `gunicorn 'pkg:create()'`).
+  commandFunction(module: Scope, name: string): Ref | undefined {
+    const value = module.locals.has(name) ? module.locals.get(name) : this.lookup(module, name, new Set());
+    return value && 'node' in value && value.node.type === 'function_definition' ? value : undefined;
   }
 
   importsOf(scope: Scope): Scope[] {
