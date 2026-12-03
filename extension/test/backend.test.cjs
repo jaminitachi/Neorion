@@ -1581,7 +1581,10 @@ test('FastAPI keeps settings-gated and unresolved mounts from shadowing resolved
     const on = query('GET /metrics/x');
     assert.match(on, /^# route: app\/core\/server\.py:\d+ \* \/metrics\/:path$/m, declared);
     assert.match(on, /^handler app\/core\/server\.py:\d+ mount metrics_app \[cond\]$/m, declared);
-    assert.match(query('GET /api/v1/items'), complete);
+    // The mount at /metrics cannot take it; users' /{pk} under another USERS_PREFIX (env) can.
+    const items = query('GET /api/v1/items');
+    assert.doesNotMatch(items, /METRICS/, items);
+    assert.ok(items.split('\n').includes('# partial: prefix from settings.USERS_PREFIX may be overridden by environment (app/api/v1/users.py:6)'), items);
   }
   // Same router, /users/{pk} registered before /users/me: Starlette takes the first match.
   edit('app/api/v1/users.py', text => text.replace('@router.get("/me")', '@router.get("/{pk}")\ndef read_user_first(pk: int):\n    return {"id": pk}\n\n\n@router.get("/me")'));
@@ -1624,6 +1627,39 @@ test('FastAPI keeps answers after a mount at a settings default partial, since e
   const both = query('GET /ops/health');
   assert.match(both, /ambiguous|^route .* \(app app\/other\.py:\d+\)$/m, both);
   assert.doesNotMatch(both, /^handler /m, both);
+});
+
+test('FastAPI keeps answers after routes under a settings-default prefix partial, since env may move the prefix', t => {
+  // fastapi 0.79.1: a router with GET /health (require_user) included with prefix=settings.API_V1_STR, where
+  // API_V1_STR = Field(default="/api/v1"), before GET /api/health on the app; the Dockerfile sets API_V1_STR=/api.
+  // BaseSettings reads every field from the environment, so at runtime the router route answers GET /api/health.
+  const { cwd, query, edit } = wasmProject(t, 'fastapi-settings-mount-env');
+  fs.writeFileSync(path.join(cwd, 'Dockerfile'), fs.readFileSync(path.join(cwd, 'Dockerfile'), 'utf8').replace('ENV ADMIN_PREFIX=/ops', 'ENV API_V1_STR=/api'));
+  edit('app/config.py', text => text + '    API_V1_STR: str = Field(default="/api/v1")\n');
+  fs.writeFileSync(path.join(cwd, 'app/api.py'), 'from fastapi import APIRouter, Depends\n\n\ndef require_user():\n    return True\n\n\n' +
+    'router = APIRouter()\n\n\n@router.get("/health", dependencies=[Depends(require_user)])\ndef api_health():\n    return {"ok": True}\n');
+  fs.writeFileSync(path.join(cwd, 'app/main.py'), 'from fastapi import FastAPI\n\nfrom app.api import router\nfrom app.config import Settings\n\n' +
+    'settings = Settings()\napp = FastAPI()\napp.include_router(router, prefix=settings.API_V1_STR)\n\n\n' +
+    '@app.get("/api/health")\ndef later_health():\n    return {"ok": True}\n');
+  const moved = '# partial: prefix from settings.API_V1_STR may be overridden by environment (app/main.py:8)';
+  const later = query('GET /api/health');
+  assert.match(later, /^handler app\/main\.py:12 later_health$/m, later);
+  assert.ok(later.split('\n').includes(moved), later);
+  assert.doesNotMatch(later, /^# complete/m, later);
+  // The routes under the prefix themselves still assume the default.
+  assert.match(query('GET /api/v1/health'), /^handler app\/api\.py:12 api_health$/m);
+  // A class attribute default, and an APIRouter(prefix=...) at a settings default, are the same.
+  edit('app/config.py', text => text.replace('Field(default="/api/v1")', '"/api/v1"'));
+  assert.ok(query('GET /api/health').split('\n').includes(moved));
+  edit('app/api.py', text => text.replace('from fastapi import', 'from app.config import Settings\nfrom fastapi import')
+    .replace('router = APIRouter()', 'router = APIRouter(prefix=Settings().API_V1_STR)'));
+  edit('app/main.py', text => text.replace('app.include_router(router, prefix=settings.API_V1_STR)', 'app.include_router(router)'));
+  const constructed = query('GET /api/health');
+  assert.match(constructed, /^# partial: prefix from Settings\(\)\.API_V1_STR may be overridden by environment \(app\/api\.py:9\)$/m, constructed);
+  assert.doesNotMatch(constructed, /^# complete/m, constructed);
+  // A router route with another method cannot take the request.
+  edit('app/main.py', text => text.replace('@app.get("/api/health")', '@app.post("/api/health")'));
+  assert.match(query('POST /api/health'), /^# complete: indexed backend chains$/m);
 });
 
 test('FastAPI does not assume a settings default that the settings constructor overrides', t => {
@@ -2155,7 +2191,10 @@ test('FastAPI keeps later answers partial when an env file can move a settings-d
   assert.match(query('GET /status'), /^# complete: indexed backend chains$/m);
   fs.rmSync(path.join(cwd, '.env'));
   edit('main.py', text => text.replace('    class Config:\n        env_file = ".env"\n', ''));
-  assert.match(query('GET /api/v1/health'), /^# complete: indexed backend chains$/m);
+  // Without an env file, an env var may still set API_PREFIX.
+  const vars = query('GET /api/v1/health');
+  assert.doesNotMatch(vars, env);
+  assert.ok(vars.split('\n').includes('# partial: prefix from settings.api_prefix may be overridden by environment (main.py:30)'), vars);
 });
 
 test('FastAPI reports uncertain registration order when modules share an app', t => {

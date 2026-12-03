@@ -20,7 +20,12 @@ const inert = new Set(['add_event_handler', 'add_exception_handler', 'exception_
 type Route = {
   path: string; methods: string[]; handler: Ref; binding: Ref; dependencies: Dependency[];
   conditional: boolean; inject: boolean; opaqueHandler: boolean; issues: BackendIssue[]; notes: string[];
+  // The path with \0 in place of each prefix at a settings default (see settingsPrefix), and those prefixes.
+  loose?: string; overrides?: Override[];
 };
+// A router prefix at a settings default (`include_router(r, prefix=settings.API_V1_STR)`, `APIRouter(prefix=...)`):
+// any env var may set another one, and the routes under it then match other requests.
+type Override = { name: string; issue: BackendIssue };
 // A mounted ASGI app (`app.mount(path, sub)`, `Mount(path, sub)` in `routes=`). It sits in the router's route list
 // before routes[index]: Starlette tries routes in registration order and a Mount matches `^{path}/(?P<path>.*)$`
 // (starlette routing.py Mount.__init__ compiles path.rstrip('/') + '/{path:path}') as a full match whatever the
@@ -36,7 +41,7 @@ type Mount = {
 // A settings flag condition that is off at the default config, and the registrations it keeps out.
 type Gate = { at: Site; text: string; env: boolean };
 type Router = {
-  app: boolean; starlette: boolean; binding: Ref; prefix: string; dependencies: Dependency[];
+  app: boolean; starlette: boolean; binding: Ref; prefix: string; override?: Override; dependencies: Dependency[];
   routes: Route[]; mounts: Mount[]; middleware: BackendLayer[]; issues: BackendIssue[]; notes: string[];
   // FastAPI built-in docs routes, relative to the app (see docsPaths).
   docs: string[];
@@ -389,6 +394,12 @@ class Registration {
     if (text !== undefined) return text;
     this.issue(issues, kind + ' unresolved', value);
     return '/<?>';
+  }
+
+  // The settings attribute whose default a path read with path() took, from the notes that read added.
+  private settingsPrefix(notes: string[], from: number, at: Ref): Override | undefined {
+    const name = notes.slice(from).map(note => /^# assumes default (.+?)="/.exec(note)?.[1]).find(Boolean);
+    return name ? { name, issue: { ...site(at), reason: `prefix from ${name} may be overridden by environment` } } : undefined;
   }
 
   // A path string: a literal, a name bound to one, a settings attribute default, or an f-string of literals and names.
@@ -877,6 +888,7 @@ class Registration {
     const node = keyword(resolved.node, 'prefix');
     const prefix = this.path(node && ref(resolved.scope, node), issues, notes, 'prefix');
     const router: Router = { app, starlette: name.startsWith('starlette.'), binding: resolved, prefix,
+      override: this.settingsPrefix(notes, 0, resolved),
       dependencies: this.dependencies(resolved, app ? 'app' : 'router', issues), routes: [], mounts: [], middleware: [], issues, notes, docs: [] };
     this.routers.set(key, router);
     // The constructor's own routes belong to the router wherever it is first read, not to the caller's gate.
@@ -913,10 +925,12 @@ class Registration {
       const issues: BackendIssue[] = [...registrationIssues, ...included.issues];
       const notes: string[] = [...included.notes];
       const path = this.path(prefix && ref(scope, prefix), issues, notes, 'prefix');
+      const override = this.settingsPrefix(notes, included.notes.length, binding);
       const dependencies = this.dependencies(binding, 'router', issues);
       if (argumentsOf(node).some(arg => arg.type.endsWith('_splat'))) this.issue(issues, 'include_router arguments unresolved', binding);
       for (const route of included.routes) router.routes.push({
         ...route, path: router.prefix + path + route.path, conditional: conditional || route.conditional,
+        ...looseRoute(router, override ? '\0' : path, route.loose ?? route.path, [override, ...route.overrides ?? []]),
         dependencies: [...route.inject ? [...router.dependencies, ...dependencies, ...route.dependencies] : []],
         issues: [...issues, ...route.issues], notes: [...notes, ...route.notes]
       });
@@ -985,7 +999,7 @@ class Registration {
     if (methods.some(method => !method)) this.issue(issues, 'route methods unresolved', binding);
     const inject = !router.starlette && !['route', 'add_route'].includes(operation);
     if (!inject && methods.includes('GET') && !methods.includes('HEAD')) methods.push('HEAD');
-    router.routes.push({ path: router.prefix + raw, methods: methods.map(method => method ?? '*'), handler, binding,
+    router.routes.push({ path: router.prefix + raw, ...looseRoute(router, '', raw, []), methods: methods.map(method => method ?? '*'), handler, binding,
       dependencies: inject ? [...router.dependencies, ...this.dependencies(binding, 'route', issues)] : [], inject, opaqueHandler: !!unknownDecorators.length, conditional, issues, notes });
   }
 
@@ -1482,8 +1496,29 @@ class Registration {
   }
 }
 
+// The loose path and settings prefixes of a route registered on router under path, when any prefix is a settings default.
+function looseRoute(router: Router, path: string, rest: string, overrides: (Override | undefined)[]): Pick<Route, 'loose' | 'overrides'> {
+  const found = [router.override, ...overrides].filter((override): override is Override => !!override);
+  return found.length ? { loose: (router.override ? '\0' : router.prefix) + path + rest, overrides: found } : {};
+}
+
+// Whether a request may match both a loose route path (\0: any whole segments, the value of a settings prefix) and a
+// path: segments match when equal or when either is a parameter or unresolved; a path parameter matches the rest.
+function mayMatch(loose: string, path: string) {
+  const split = (text: string) => text.replace(/\0/g, '/\0/').split('/').filter(Boolean);
+  const wild = (segment: string) => segment.includes('{') || segment.includes('<?>');
+  const rest = (segment: string) => /\{\w+:path\}/.test(segment);
+  const match = (a: string[], b: string[]): boolean => {
+    if (a[0] === '\0') return match(a.slice(1), b) || b.length > 0 && match(a, b.slice(1));
+    if (!a.length || !b.length) return a.length === b.length || [...a, ...b].some(rest);
+    if (rest(a[0]) || rest(b[0])) return true;
+    return (wild(a[0]) || wild(b[0]) || a[0] === b[0]) && match(a.slice(1), b.slice(1));
+  };
+  return match(split(loose), split(path));
+}
+
 type Entry = {
-  route?: Route; mount?: Mount; path: string; middleware: BackendLayer[]; issues: BackendIssue[]; notes: string[]; conditional: boolean;
+  route?: Route; mount?: Mount; path: string; loose?: string; middleware: BackendLayer[]; issues: BackendIssue[]; notes: string[]; conditional: boolean;
   shadow?: BackendEndpoint['shadow'];
 };
 
@@ -1525,7 +1560,7 @@ function* entries(router: Router, prefix = '', middleware = router.middleware, i
         issues: reason ? [...inherited, { ...site(mount.binding), reason }] : inherited };
     }
     const route = router.routes[index];
-    if (route) yield { route, path: prefix + route.path, middleware, issues: [...issues, ...route.issues], notes: [...notes, ...route.notes],
+    if (route) yield { route, path: prefix + route.path, loose: route.loose && prefix + route.loose, middleware, issues: [...issues, ...route.issues], notes: [...notes, ...route.notes],
       conditional: conditional || route.conditional, shadow };
   }
 }
@@ -1636,12 +1671,25 @@ export async function analyzeFastApi(root: string) {
       // every field from the environment (any env var, not only an env file), so under another value such a mount
       // matches any request under that path and takes it from every later entry.
       const overridable: { under: string; issue: BackendIssue }[] = [];
+      // Routes registered earlier under a router prefix at a settings default: under another value one may match the
+      // request of a later entry (whatever its method for a mount). Not of a later route under the same setting,
+      // which moves with it.
+      const prefixed: { loose: string; methods: string[]; overrides: Override[] }[] = [];
       for (const entry of served.get(app)!) {
         const { route, mount } = entry;
         const issues = [...apps.length > 1 ? app.issues : [], ...entry.issues];
         for (const issue of earlier) if (!issues.some(other => other.file === issue.file && other.line === issue.line && other.reason === issue.reason)) issues.push(issue);
         for (const issue of entry.issues) if (moved(issue) && !earlier.some(other => other.file === issue.file && other.line === issue.line)) earlier.push(issue);
         for (const { under, issue } of overridable) if (!under || entry.path.startsWith(under + '/')) issues.push(issue);
+        for (const earlier of prefixed) {
+          if (route && !earlier.methods.includes('*') && !route.methods.some(method => method === '*' || earlier.methods.includes(method))) continue;
+          if (!mayMatch(earlier.loose, entry.path)) continue;
+          for (const { name, issue } of earlier.overrides) {
+            if (route?.overrides?.some(other => other.name === name) || issues.includes(issue)) continue;
+            issues.push(issue);
+          }
+        }
+        if (route?.overrides && entry.loose) prefixed.push({ loose: entry.loose, methods: route.methods, overrides: route.overrides });
         if (mount?.settings && !route) overridable.push({
           under: entry.path.slice(0, entry.path.length - '/{path:path}'.length - mount.path.length),
           issue: { ...site(mount.binding), reason: `mount path from ${mount.settings} may be overridden by environment` }
