@@ -1732,6 +1732,22 @@ def health():
   assert.doesNotMatch(output, /^# complete/m);
 });
 
+test('FastAPI counts a compose command block list as an unknown launch', t => {
+  // compose `command:` overrides the image CMD; a block list or block scalar is not read, so it cannot confirm or
+  // contradict the Dockerfile target: every app stays a candidate.
+  const { cwd, query } = wasmProject(t, 'fastapi-launch');
+  const write = (file, content) => fs.writeFileSync(path.join(cwd, file), content);
+  assert.match(query('GET /admin/'), /^# complete: indexed backend chains$/m);
+  write('compose.yaml', 'services:\n  api:\n    build: .\n    command:\n      - uvicorn\n      - "pkg.auth:app"\n');
+  let output = query('GET /admin/');
+  assert.doesNotMatch(output, /^# complete/m);
+  assert.match(output, /uvicorn target unresolved or conflicting \(compose\.yaml:4\)/);
+  write('compose.yaml', 'services:\n  api:\n    build: .\n    entrypoint: >\n      uvicorn pkg.auth:app\n');
+  assert.doesNotMatch(query('GET /admin/'), /^# complete/m);
+  write('compose.yaml', 'services:\n  api:\n    build: .\n    command: uvicorn pkg.app:app --port 80\n');
+  assert.match(query('GET /admin/'), /^# complete: indexed backend chains$/m);
+});
+
 test('FastAPI reads launchers only at command position', t => {
   const { cwd, query } = wasmProject(t, 'fastapi-launch');
   const write = (file, content) => fs.writeFileSync(path.join(cwd, file), content);

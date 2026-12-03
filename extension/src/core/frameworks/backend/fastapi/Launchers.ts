@@ -245,6 +245,14 @@ function commands(root: string, content: string, file: string) {
   const composeMoved = composeFile(file) && composeChdir(content);
   const lines: [number, string, boolean][] = dockerfile(file) ? dockerLines(root, file, content)
     : logicalLines(content).map(([line, text]) => [line, text, composeMoved]);
+  // A compose `command:`/`entrypoint:` written as a block list or block scalar overrides the image's CMD but is not
+  // read line by line: it counts as a launch whose target is unknown.
+  if (composeFile(file)) {
+    for (const match of content.matchAll(/^([^\S\n]*)(command|entrypoint):[^\S\n]*(?:[>|][-+]?)?[^\S\n]*(?:#[^\n]*)?$/gm)) {
+      const line = content.slice(0, match.index).split('\n').length;
+      found.push({ file, line, server: 'uvicorn', unresolved: `compose ${match[2]} list not read`, text: match[0].trim() });
+    }
+  }
   // A `cd` in a shell script holds for the lines after it.
   let scriptMoved = false;
   for (const [line, text, fileMoved] of lines) {
