@@ -3,7 +3,7 @@ import type { Node } from 'web-tree-sitter';
 import type { BackendEndpoint, BackendIndex, BackendIssue, BackendLayer, Site } from '../BackendTypes';
 import { ginModule } from '../../BackendProbe';
 import { children, field, fields, goString } from '../treesitter/GoSyntax';
-import { constrained, declarationName, type Binding, type Declaration, type GoFile, type GoPackages } from './GoPackages';
+import { constrained, constraintOf, declarationName, type Binding, type Declaration, type GoFile, type GoPackages } from './GoPackages';
 
 // A guard marks code that may not run: a branch body, or the rest of an invocation after a possible early return.
 // A return guard records the engines its early return may hand back to callers (returned or stored where tracked).
@@ -42,6 +42,8 @@ type Frame = {
   guards: Guard[]; invocations: number[];
   // Values a caller can still observe when this invocation returns: receiver, arguments and captured variables.
   roots: Value[]; captured: string[];
+  // Set when a return of this invocation may hand back something other than an engine (nil, an error path, unknown).
+  returns?: { other: boolean };
 };
 type Result = { value: Value; leaks?: Set<Origin> };
 type Argument = { value: Value; node: Node; spread?: boolean };
@@ -130,6 +132,8 @@ export class GroupFlow {
   // Issues recorded on routers. Those no endpoint carries explain missing routes instead.
   private readonly routerIssues: BackendIssue[] = [];
   private cobraExecuted = false;
+  // Engines returned by a call that has another return path which may yield nil or a non-engine value.
+  private readonly maybeNil = new Set<Group>();
   // Router issues that reached at least one endpoint.
   private readonly reported = new Set<BackendIssue>();
 
@@ -938,7 +942,7 @@ export class GroupFlow {
     }
     const frame: Frame = { ...caller, file: def.file, locals: new Map(closure), declared: new Set(), calls: [...caller.calls, def],
       invocations: [...caller.invocations, ++this.invocationCount], roots: [receiver, ...args.map(arg => arg.value)],
-      captured: [...closure?.keys() ?? []] };
+      captured: [...closure?.keys() ?? []], returns: { other: false } };
     this.visited.add(def);
     const recv = children(field(def.node, 'receiver'))[0];
     if (recv) for (const name of fields(recv, 'name')) {
@@ -966,6 +970,8 @@ export class GroupFlow {
     }
     const body = field(def.node, 'body');
     const result = body && this.statements(body, frame)?.value;
+    // An engine returned on one path does not prove the call never returns nil when another path returns something else.
+    if (isGroup(result) && frame.returns!.other) this.maybeNil.add(result);
     for (const key of closure?.keys() ?? []) {
       if (!frame.declared.has(key)) closure!.set(key, frame.locals.get(key));
     }
@@ -1012,6 +1018,8 @@ export class GroupFlow {
       case 'return_statement': {
         const values = children(children(node)[0]).map(value => this.assignmentValue(value, frame));
         const call = frame.invocations.at(-1);
+        const first = values[0];
+        if (frame.returns && (!isGroup(first) || first.byValue || this.maybeNil.has(first))) frame.returns.other = true;
         // Only a return inside a branch of this invocation is early. Record what its caller could receive.
         if (!frame.guards.some(guard => guard.kind === 'branch' && guard.call === call)) return { value: values[0] };
         const named = values.length ? [] : [...frame.locals.values()];
@@ -1156,7 +1164,7 @@ export class GroupFlow {
     if (other.type !== 'nil' || operand.type !== 'identifier' || !frame.locals.has(operand.text) ||
       this.shadowed('nil', other, { ...frame, locals: new Map() }, frame.file.pkg)) return;
     const value = frame.locals.get(operand.text);
-    if (isGroup(value) && !value.byValue) return false;
+    if (isGroup(value) && !value.byValue) return this.maybeNil.has(value) ? undefined : false;
     if (typeof value !== 'object' || value.kind !== 'unset') return;
     const statement = condition.parent;
     if (statement?.type !== 'if_statement' || !field(statement, 'condition')?.equals(condition)) return;
@@ -1392,10 +1400,21 @@ export class GroupFlow {
     }
   }
 
+  // A registration made in, or naming a function declared in, a file with build constraints holds only for some builds.
+  // The constraint is not evaluated: the affected router stays partial and names it.
+  private constraints(target: Group, args: Argument[], node: Node, frame: Frame) {
+    const files = [frame.file, ...args.map(arg => typeof arg.value === 'object' && arg.value.kind === 'reference' ? arg.value.def?.file : undefined)];
+    for (const file of new Set(files)) {
+      const constraint = file && constrained(file) ? constraintOf(file) : undefined;
+      if (constraint) this.issue(frame, node, `Gin registration from build-constrained file ${file!.path} (${constraint})`, target);
+    }
+  }
+
   private groupCall(group: Group, method: string, args: Argument[], node: Node, frame: Frame): Value {
     const callee = text(field(node, 'function')!);
     if (method === 'Use') {
       this.mutable(group, frame);
+      this.constraints(group, args, node, frame);
       this.addLayers(group, this.expanded(args, frame, group), node, frame, group.engine ? 'app' : 'group', callee);
       return group;
     }
@@ -1408,6 +1427,7 @@ export class GroupFlow {
     const pathIndex = method === 'Handle' || method === 'Match' ? 1 : 0;
     const relative = args[pathIndex]?.value;
     current.path = joinGin(group.path, typeof relative === 'string' ? relative : '<?>');
+    this.constraints(current, args, node, frame);
     if (typeof relative !== 'string' || relative.includes('<?>')) {
       this.issue(frame, node, method === 'Group' ? 'prefix unresolved' : 'route path unresolved', current);
     }

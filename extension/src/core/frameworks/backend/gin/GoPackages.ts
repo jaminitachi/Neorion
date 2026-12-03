@@ -203,6 +203,14 @@ export function constrained(file: GoFile) {
     basename(file.path, '.go').split('_').slice(1).some(part => platform.has(part));
 }
 
+// The build constraint of a constrained file, as shown to the user: its first build line, else its file name suffix.
+export function constraintOf(file: GoFile) {
+  const line = buildHeader(file.tree.rootNode).match(/^\s*\/\/\s*((?:go:build|\+build)\s.*?)\s*$/m)?.[1];
+  if (line) return `//${line}`;
+  const suffix = basename(file.path, '.go').split('_').slice(1).filter(part => platform.has(part));
+  return suffix.length ? `_${suffix.join('_')}.go file name` : undefined;
+}
+
 export const declarationName = ({ file, node }: Declaration) => {
   const receiver = field(children(field(node, 'receiver'))[0], 'type')?.text.replace(/^\*/, '');
   const name = field(node, 'name')?.text;

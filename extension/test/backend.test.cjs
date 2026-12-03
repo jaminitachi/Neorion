@@ -2513,7 +2513,7 @@ test('Gin keeps unmodeled cobra selections, router slices and engine registries 
   partial(/# partial: conditional assignment of Gin router/);
 });
 
-function goProject(t, main) {
+function goProject(t, main, files = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'neorion-go-inline-'));
   const cwd = path.join(root, 'app');
   fs.mkdirSync(cwd);
@@ -2521,9 +2521,51 @@ function goProject(t, main) {
   fs.writeFileSync(path.join(cwd, 'go.mod'), 'module example.com/app\n\ngo 1.22\n\nrequire (\n\tgithub.com/gin-gonic/gin v1.10.0\n' +
     '\tgithub.com/spf13/cobra v1.8.1\n)\n');
   fs.writeFileSync(path.join(cwd, 'main.go'), main);
+  for (const [file, source] of Object.entries(files)) fs.writeFileSync(path.join(cwd, file), source);
   const env = { ...process.env, XDG_CACHE_HOME: path.join(root, 'cache') };
   return target => execFileSync(process.execPath, [cli, 'query', 'wrappers', target], { cwd, env, encoding: 'utf8' });
 }
+
+test('Gin keeps a nil fallback partial when the factory may return nil on another path', t => {
+  // Reviewer repro: customRouter returns nil unless APP_CUSTOM_ROUTER is set, and main falls back to gin.Default().
+  // The engine on one return path does not prove the factory never returns nil.
+  const header = 'package main\n\nimport (\n\t"os"\n\n\t"github.com/gin-gonic/gin"\n)\n\n' +
+    'func customRouter() *gin.Engine { if os.Getenv("APP_CUSTOM_ROUTER") == "" { return nil }; r := gin.New(); ' +
+    'r.Use(gin.Recovery()); return r }\n';
+  const main = 'func main() { r := customRouter(); if r == nil { r = gin.Default() }; r.GET("/health", health); _ = r.Run() }\n' +
+    'func health(c *gin.Context) { c.Status(204) }\n';
+  const factory = goProject(t, header + main)('GET /health');
+  assert.match(factory, /^# partial: conditional reassignment of Gin router/m, factory);
+  assert.doesNotMatch(factory, /^# complete/m, factory);
+  // A wrapper that forwards such a factory may return nil too.
+  const wrapped = goProject(t, header + 'func router() *gin.Engine { return customRouter() }\n' +
+    main.replace('customRouter()', 'router()'))('GET /health');
+  assert.match(wrapped, /^# partial: conditional reassignment of Gin router/m, wrapped);
+  assert.doesNotMatch(wrapped, /^# complete/m, wrapped);
+});
+
+test('Gin keeps a matched route partial when a build-constrained file registers on its path', t => {
+  const main = 'package main\n\nimport "github.com/gin-gonic/gin"\n\nvar r = gin.New()\n\n' +
+    'func health(c *gin.Context) { c.Status(204) }\nfunc main() { r.GET("/health", health); _ = r.Run() }\n';
+  const init = 'package main\n\nimport "github.com/gin-gonic/gin"\n\nfunc init() { r.Use(gin.Recovery()) }\n';
+  // An init() in a GOOS file name suffix file adds middleware only on that platform.
+  const suffix = goProject(t, main, { 'init_windows.go': init })('GET /health');
+  assert.match(suffix, /^# partial: Gin registration from build-constrained file init_windows.go \(_windows.go file name\)/m, suffix);
+  assert.doesNotMatch(suffix, /^# complete/m, suffix);
+  // A //go:build constraint other than ignore.
+  const tagged = goProject(t, main, { 'init_debug.go': '//go:build debug\n\n' + init })('GET /health');
+  assert.match(tagged, /^# partial: Gin registration from build-constrained file init_debug.go \(\/\/go:build debug\)/m, tagged);
+  assert.doesNotMatch(tagged, /^# complete/m, tagged);
+  // A middleware declared only in a constrained file.
+  const declared = goProject(t, main.replace('r.GET', 'r.Use(Auth); r.GET'),
+    { 'auth_darwin_arm64.go': 'package main\n\nimport "github.com/gin-gonic/gin"\n\nfunc Auth(c *gin.Context) { c.Next() }\n' })('GET /health');
+  assert.match(declared, /^# partial: Gin registration from build-constrained file auth_darwin_arm64.go \(_darwin_arm64.go file name\)/m, declared);
+  assert.doesNotMatch(declared, /^# complete/m, declared);
+  // The ignore tag excludes the file: nothing is added and the answer stays complete.
+  const ignored = goProject(t, main, { 'gen.go': '//go:build ignore\n\n' + init })('GET /health');
+  assert.doesNotMatch(ignored, /Recovery/, ignored);
+  assert.match(ignored, /^# complete/m, ignored);
+});
 
 test('Gin keeps a matched route partial when a callback that may add middleware is handed to unanalyzed code', t => {
   const header = 'package main\n\nimport (\n\t"sync"\n\n\t"github.com/gin-gonic/gin"\n\t"github.com/spf13/cobra"\n)\n\n' +
