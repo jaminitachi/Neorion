@@ -2918,10 +2918,10 @@ test('Gin keeps a prefix read from a variable unresolved inside a followed hook 
   assert.match(literal, /adminAudit/, literal);
 });
 
-test('Gin does not follow urfave/cli command trees and never calls such an app complete', t => {
+test('Gin follows urfave/cli command trees and never calls such an app complete', t => {
   const gomod = version => ({ 'go.mod': 'module example.com/app\n\ngo 1.22\n\nrequire (\n\tgithub.com/gin-gonic/gin v1.10.0\n' +
     `\tgithub.com/urfave/cli/${version}\n)\n` });
-  const notFollowed = /^# partial: urfave\/cli command tree not followed \(main.go:\d+\)$/m;
+  const notFollowed = /^# partial: urfave\/cli command hooks and flag callbacks not verified \(main.go:\d+\)$/m;
   // Reviewer repro, verbatim: a v2 Subcommands action calls Run on a local dev value whose middleware installs
   // gin.Logger() before gin.Recovery().
   const serve = 'func health(c *gin.Context) { c.Status(200) }\n\n' +
@@ -3712,4 +3712,89 @@ ${body}
   emitter(`    await app.init();
     fs.writeFileSync('openapi.json', JSON.stringify(app.getHttpAdapter().getInstance()));`);
   partial();
+});
+
+test('Gin finds the engine of the one cobra subcommand that serves it, without unrelated command noise', t => {
+  const { query, edit, cwd } = wasmProject(t, 'gin-cobra-cli');
+  const original = file => fs.readFileSync(path.join(__dirname, 'fixtures/gin-cobra-cli', file), 'utf8');
+  const restore = file => fs.writeFileSync(path.join(cwd, file), original(file));
+  const names = output => [...output.matchAll(/^\d+ \S+ [a-z-]+ (.+?) \[/gm)].map(match => match[1]);
+  const items = query('GET /v2/items');
+  golden('gin-cobra-cli-v2-items', items);
+  assert.deepEqual(names(items), ['gin.Logger', 'gin.Recovery', 'cors.New(cors.Config{AllowOrigins: s.cfg.CORSOrigins})',
+    'middleware.RequestID()', 'middleware.RateLimit(100)', 'middleware.Audit']);
+  const remove = query('DELETE /api/v1/items/7');
+  golden('gin-cobra-cli-delete', remove);
+  assert.deepEqual(names(remove), ['gin.Logger', 'gin.Recovery', 'cors.New(cors.Config{AllowOrigins: s.cfg.CORSOrigins})',
+    'middleware.RequestID()', 'middleware.Auth(s.store)', 'middleware.RequireRole("admin")', 'middleware.Audit']);
+  for (const output of [items, remove, query('GET /healthz')]) {
+    assert.match(output, /^# complete: indexed backend chains$/m, output);
+    assert.match(output, /cobra "web" RunE > srv\.Start\(\) at cmd\/web\.go:14 > s\.router\(\) at internal\/httpapi\/server\.go:28/, output);
+    // The worker, cron and migrate commands cannot reach an engine: their sync.Once, goroutine, errgroup, AfterFunc,
+    // scheduler and retry callbacks and recursive helpers add nothing to the answer.
+    assert.doesNotMatch(output, /worker|cron|migrate|scheduler|retry|depth|recursive|commands may register/, output);
+  }
+
+  // A flag the root pre-run hook binds gates a middleware: the gate keeps the chain partial.
+  edit('internal/config/config.go', source => source + '\nvar Metrics bool\n');
+  edit('cmd/root.go', source => source.replace('\trootCmd.AddCommand(', '\trootCmd.PersistentFlags().BoolVar(&config.Metrics, "metrics", false, "export metrics")\n\trootCmd.AddCommand('));
+  edit('internal/httpapi/router.go', source => source.replace('\tr.Use(middleware.RequestID())\n',
+    '\tr.Use(middleware.RequestID())\n\tif config.Metrics {\n\t\tr.Use(middleware.Audit)\n\t}\n')
+    .replace('import (', 'import (\n\t"example.com/fleetctl/internal/config"'));
+  const gated = query('GET /healthz');
+  assert.doesNotMatch(gated, /^# complete/m, gated);
+  assert.match(gated, /^# partial: .*(?:conditional registration|config).*internal\/httpapi\/router\.go/m, gated);
+  for (const file of ['internal/config/config.go', 'cmd/root.go', 'internal/httpapi/router.go']) restore(file);
+
+  // A second command building its own engine for the same path: which one runs depends on os.Args.
+  fs.writeFileSync(path.join(cwd, 'cmd/admin.go'), 'package cmd\n\nimport (\n\t"github.com/gin-gonic/gin"\n\t"github.com/spf13/cobra"\n)\n\n' +
+    'var adminCmd = &cobra.Command{\n\tUse: "admin",\n\tRunE: func(cmd *cobra.Command, args []string) error {\n\t\tr := gin.New()\n' +
+    '\t\tr.Use(gin.Recovery())\n\t\tr.GET("/healthz", func(c *gin.Context) { c.Status(204) })\n\t\treturn r.Run(":9090")\n\t},\n}\n');
+  edit('cmd/root.go', source => source.replace('versionCmd)', 'versionCmd, adminCmd)'));
+  const health = query('GET /healthz');
+  assert.match(health, /^# partial: routes of 2 CLI commands match; shown for the server command "web" \("admin" not shown\)/m, health);
+  assert.match(health, /^# partial: cobra command selection unresolved: 2 commands may register routes/m, health);
+  assert.doesNotMatch(health, /^# complete/m, health);
+  fs.rmSync(path.join(cwd, 'cmd/admin.go'));
+  restore('cmd/root.go');
+
+  // A callback handed to sync.Once that registers on the engine is not followed: the answer stays partial.
+  edit('internal/httpapi/router.go', source => source.replace('\treturn r\n}', '\tdebugOnce.Do(func() { r.Use(middleware.Audit) })\n\treturn r\n}\n\nvar debugOnce sync.Once')
+    .replace('import (', 'import (\n\t"sync"'));
+  const once = query('GET /v2/items');
+  assert.match(once, /^# partial: Gin registration function func literal at internal\/httpapi\/router\.go:\d+ passed to debugOnce\.Do unresolved/m, once);
+  assert.doesNotMatch(once, /^# complete/m, once);
+  restore('internal/httpapi/router.go');
+
+  // A worker callback that does reach the engine (a goroutine restarting the server) is followed or named.
+  edit('cmd/worker.go', source => source.replace('\tgo func() {\n\t\t<-stop\n', '\tgo func() {\n\t\t<-stop\n\t\t_ = httpapi.NewServer(config.Current()).Start()\n')
+    .replace('import (', 'import (\n\t"example.com/fleetctl/internal/httpapi"'));
+  const restart = query('GET /v2/items');
+  assert.doesNotMatch(restart, /^# complete/m, restart);
+  assert.match(restart, /commands may register routes/, restart);
+});
+
+test('Gin follows the urfave/cli Action that serves the engine and keeps such an app partial', t => {
+  const { query } = wasmProject(t, 'gin-urfave-cli');
+  const hooks = query('POST /hooks/github');
+  golden('gin-urfave-cli-hooks', hooks);
+  assert.deepEqual([...hooks.matchAll(/^\d+ \S+ [a-z-]+ (.+?) \[/gm)].map(match => match[1]),
+    ['gin.Recovery()', 'api.requestLog()', 'api.verify(a.cfg.Secret)']);
+  assert.match(hooks, /^handler internal\/api\/api\.go:\d+ API\.receive$/m, hooks);
+  assert.match(hooks, /cli "serve" Action > api\.New\(settings\.Get\(\)\)\.Run\(\)/, hooks);
+  assert.deepEqual(hooks.match(/^# partial: .*/gm),
+    ['# partial: urfave/cli command hooks and flag callbacks not verified (cmd/relay/main.go:10)']);
+  assert.doesNotMatch(hooks, /consumer|depth|recursive/, hooks);
+});
+
+test('Gin follows a flag-dispatched subcommand to its engine and ignores the others', t => {
+  const output = goProject(t, 'package main\n\nimport (\n\t"os"\n\t"sync"\n\t"time"\n\n\t"github.com/gin-gonic/gin"\n)\n\n' +
+    'type Worker struct{ n int }\n\nfunc (w *Worker) Run() { w.step(0) }\nfunc (w *Worker) step(i int) { if i < w.n { w.step(i + 1) } }\n\n' +
+    'type Server struct{ addr string }\n\nfunc (s *Server) Run() error {\n\tr := gin.New()\n\tr.Use(gin.Recovery())\n' +
+    '\tr.GET("/ping", func(c *gin.Context) { c.Status(204) })\n\treturn r.Run(s.addr)\n}\n\n' +
+    'func work() {\n\tw := &Worker{n: 3}\n\tvar once sync.Once\n\tonce.Do(func() { w.Run() })\n\tgo w.Run()\n' +
+    '\ttime.AfterFunc(time.Second, func() { w.Run() })\n}\n\n' +
+    'func main() {\n\tswitch os.Args[1] {\n\tcase "serve":\n\t\t_ = (&Server{addr: ":8080"}).Run()\n\tcase "work":\n\t\twork()\n\t}\n}\n')('GET /ping');
+  assert.match(output, /^1 main\.go:\d+ engine-middleware gin\.Recovery\(\)/m, output);
+  assert.match(output, /^# complete: indexed backend chains$/m, output);
 });

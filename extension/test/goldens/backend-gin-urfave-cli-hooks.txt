@@ -1,0 +1,10 @@
+# wrappers POST /hooks/:source : 3 layers, 1 files (index <timestamp>, fresh)
+# route: internal/api/api.go:24 POST /hooks/:source
+# framework: gin v1.10.0 (lockfile)
+# not shown: Gin router internals, static files, and 404/405 handlers
+# registered via: app.Run(os.Args) at cmd/relay/main.go:38 > cli "serve" Action > api.New(settings.Get()).Run() at cmd/relay/main.go:44 > a.routes() at internal/api/api.go:17
+1 internal/api/api.go:22 engine-middleware gin.Recovery() [app; r.Use]
+2 internal/api/api.go:22 engine-middleware api.requestLog() [app; r.Use; def internal/api/api.go:29]
+3 internal/api/api.go:23 group-middleware api.verify(a.cfg.Secret) [group; r.Group; def internal/api/api.go:31]
+handler internal/api/api.go:39 API.receive
+# partial: urfave/cli command hooks and flag callbacks not verified (cmd/relay/main.go:10)

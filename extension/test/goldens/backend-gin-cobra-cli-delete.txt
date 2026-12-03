@@ -1,0 +1,14 @@
+# wrappers DELETE /api/v1/items/:id : 7 layers, 3 files (index <timestamp>, fresh)
+# route: internal/httpapi/router.go:25 DELETE /api/v1/items/:id
+# framework: gin v1.10.0 (lockfile)
+# not shown: Gin router internals, static files, and 404/405 handlers
+# registered via: cmd.Execute() at main.go:6 > rootCmd.Execute() at cmd/root.go:23 > cobra "web" RunE > srv.Start() at cmd/web.go:14 > s.router() at internal/httpapi/server.go:28
+1 internal/httpapi/router.go:11 engine-middleware gin.Logger [app; gin.Default()]
+2 internal/httpapi/router.go:11 engine-middleware gin.Recovery [app; gin.Default()]
+3 internal/httpapi/router.go:12 engine-middleware cors.New(cors.Config{AllowOrigins: s.cfg.CORSOrigins}) [app; r.Use]
+4 internal/httpapi/router.go:13 engine-middleware middleware.RequestID() [app; r.Use; def internal/httpapi/middleware/middleware.go:12]
+5 internal/httpapi/router.go:20 group-middleware middleware.Auth(s.store) [group; api.Use; copied into /api/v1 at internal/httpapi/router.go:22; def internal/httpapi/middleware/middleware.go:19]
+6 internal/httpapi/router.go:25 route-middleware middleware.RequireRole("admin") [route; v1.DELETE; def internal/httpapi/middleware/middleware.go:29]
+7 internal/httpapi/router.go:25 route-middleware middleware.Audit [route; v1.DELETE; def internal/httpapi/middleware/middleware.go:43]
+handler internal/httpapi/handlers/handlers.go:26 Handler.DeleteItem
+# complete: indexed backend chains
