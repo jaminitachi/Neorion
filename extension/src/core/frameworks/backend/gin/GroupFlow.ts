@@ -84,6 +84,10 @@ const wireModule = /^github\.com\/google\/wire(?:\/|$)/;
 const urfaveModule = /^github\.com\/urfave\/cli(?:\/v[23])?$/;
 const isUrfave = (value: Value) => typeof value === 'object' && value.kind === 'object' &&
   urfaveModule.test(value.type.slice(0, value.type.indexOf('#'))) && /#(?:App|Command)$/.test(value.type);
+// Command fields whose callbacks are followed when the command runs. Any other field (a urfave flag Action, cobra Args or
+// ValidArgsFunction, OnUsageError) holds callbacks the CLI may run that are not followed.
+const followedFields = new Set(['Action', 'Before', 'After', 'Commands',
+  ...['PersistentPreRun', 'PreRun', 'Run', 'PostRun', 'PersistentPostRun'].flatMap(name => [name, name + 'E'])]);
 // Command names conventionally used for the command that starts the server. Only used to prefer one engine when routes
 // of several commands match a request; the answer stays partial.
 const serverCommands = new Set(['serve', 'server', 'run', 'start', 'web', 'daemon', 'http']);
@@ -492,7 +496,10 @@ export class GroupFlow {
     for (const member of members) {
       const key = children(field(member, 'key'))[0]?.text;
       if (member.type !== 'keyed_element' || !key) command.opaque = true;
-      else command.members.set(key, this.assignmentValue(field(member, 'value')!, frame));
+      else {
+        command.members.set(key, this.assignmentValue(field(member, 'value')!, frame));
+        this.unfollowedField(key, field(member, 'value')!, frame);
+      }
     }
     return command;
   }
@@ -763,6 +770,10 @@ export class GroupFlow {
         ids.push(endpoint.id);
       }
       if (ids.length) this.index.issues.push({ ...issue, endpoints: ids });
+      // Only engines are restored between commands. Groups of an engine built before the commands are shared, so
+      // middleware one command adds to them may show for another.
+      if (ids.length && engines.length) this.index.issues.push({ ...issue, endpoints: ids,
+        reason: `${kind} commands share a Gin router built before them; middleware of another command may show` });
     }
     this.hint(frame, node, reason);
     return undefined;
@@ -1014,21 +1025,43 @@ export class GroupFlow {
       typeof held === 'object' && held.kind === 'reference' && !!held.def && held.call === undefined && this.reachesGin(held.def);
     const name = (def.node.type === 'func_literal' ? '' : field(def.node, 'name')?.text) ?? '';
     if (def.node.type !== 'func_literal') return this.reachesGin(def) || !serving.test(name) && engines(value.receiver);
-    const stack = [...children(def.node)];
+    return this.scanMayRegister(def.file, children(def.node), value.closure);
+  }
+
+  // A command field the CLI does not run through followed hooks (a flag Action, cobra Args). When one of its callbacks
+  // may reach Gin (captures an engine, or names code that reaches Gin), it may add middleware or routes before the server
+  // runs: every answer is partial.
+  private unfollowedField(key: string, value: Node, frame: Frame) {
+    if (followedFields.has(key) || !this.scanMayRegister(frame.file, [value], frame.locals, true)) return;
+    this.issue(frame, value, `CLI callback unresolved: ${key} of a command is not followed and may reach Gin`);
+  }
+
+  // Whether code under the given nodes may add routes or middleware: an identifier holding an engine in the closure, or a
+  // name whose declaration reaches Gin. Calls that only serve or stop a router do not count. With `values`, the keys of
+  // keyed elements (struct field names) are skipped.
+  private scanMayRegister(file: GoFile, nodes: Node[], closure?: Map<string, Value>, values = false) {
+    const engines = (held: Value) => this.reachable([held]).size > 0 ||
+      typeof held === 'object' && held.kind === 'reference' && !!held.def && held.call === undefined && this.reachesGin(held.def);
+    const stack = [...nodes];
     while (stack.length) {
       const node = stack.pop()!;
       const call = node.parent;
+      if (values && node.type === 'keyed_element') {
+        const inner = field(node, 'value');
+        if (inner) stack.push(inner);
+        continue;
+      }
       if (node.type === 'selector_expression' && serving.test(field(node, 'field')?.text ?? '') &&
         field(node, 'operand')?.type === 'identifier' && call?.type === 'call_expression' && field(call, 'function')?.equals(node)) {
         continue;
       }
-      if (node.type === 'identifier' && value.closure?.has(node.text)) {
-        if (engines(value.closure.get(node.text))) return true;
+      if (node.type === 'identifier' && closure?.has(node.text)) {
+        if (engines(closure.get(node.text))) return true;
         continue;
       }
       if (node.type === 'identifier' || node.type === 'selector_expression' || node.type === 'type_identifier' ||
         node.type === 'qualified_type') {
-        if (this.reachesGin({ file: def.file, node })) return true;
+        if (this.reachesGin({ file, node })) return true;
         if (node.type !== 'selector_expression') continue;
       }
       stack.push(...children(node));
@@ -1146,6 +1179,12 @@ export class GroupFlow {
       case 'short_var_declaration':
       case 'assignment_statement': {
         const values = children(field(node, 'right')).map(value => this.assignmentValue(value, frame));
+        children(field(node, 'left')).forEach((left, index) => {
+          const right = children(field(node, 'right'))[index];
+          if (left.type !== 'selector_expression' || !right) return;
+          const base = this.dereference(this.evaluate(field(left, 'operand')!, frame));
+          if (isCommand(base) || isUrfave(base)) this.unfollowedField(field(left, 'field')!.text, right, frame);
+        });
         children(field(node, 'left')).forEach((left, index) => this.assign(left, values[index], frame, node.type === 'short_var_declaration'));
         return;
       }

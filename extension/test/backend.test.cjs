@@ -2714,6 +2714,45 @@ function goProject(t, main, files = {}) {
   return target => execFileSync(process.execPath, [cli, 'query', 'wrappers', target], { cwd, env, encoding: 'utf8' });
 }
 
+test('Gin keeps answers partial when a CLI callback that is not followed may reach the engine', t => {
+  // Reviewer repro: a urfave-cli v3 flag Action adds gin.Logger() to the engine when --access-log is set. Flag
+  // callbacks are not followed, so the Recovery-only chain is not the whole runtime chain.
+  const gomod = { 'go.mod': 'module example.com/app\n\ngo 1.22\n\nrequire (\n\tgithub.com/gin-gonic/gin v1.10.0\n' +
+    '\tgithub.com/urfave/cli/v3 v3.0.0-beta1\n\tgithub.com/spf13/cobra v1.8.1\n)\n' };
+  const urfave = flagAction => 'package main\n\nimport (\n\t"context"\n\t"os"\n\n\t"github.com/gin-gonic/gin"\n\t"github.com/urfave/cli/v3"\n)\n\n' +
+    'func health(c *gin.Context) { c.Status(204) }\n\nfunc main() {\n\tr := gin.New()\n\tapp := &cli.Command{\n\t\tName: "server",\n' +
+    '\t\tFlags: []cli.Flag{\n\t\t\t&cli.BoolFlag{\n\t\t\t\tName: "access-log",\n' +
+    `\t\t\t\tAction: func(ctx context.Context, c *cli.Command, v bool) error {\n\t\t\t\t\tif v {\n\t\t\t\t\t\t${flagAction}\n\t\t\t\t\t}\n\t\t\t\t\treturn nil\n\t\t\t\t},\n` +
+    '\t\t\t},\n\t\t},\n\t\tAction: func(ctx context.Context, c *cli.Command) error {\n\t\t\tr.Use(gin.Recovery())\n' +
+    '\t\t\tr.GET("/health", health)\n\t\t\treturn r.Run(":8080")\n\t\t},\n\t}\n' +
+    '\tif err := app.Run(context.Background(), os.Args); err != nil {\n\t\tos.Exit(1)\n\t}\n}\n';
+  const logged = goProject(t, urfave('r.Use(gin.Logger())'), gomod)('GET /health');
+  assert.match(logged, /^1 main.go:\d+ engine-middleware gin.Recovery\(\)/m, logged);
+  assert.match(logged, /^# partial: CLI callback unresolved: Flags of a command is not followed and may reach Gin \(main.go:17\)$/m, logged);
+  assert.doesNotMatch(logged, /^# complete/m, logged);
+  // A flag callback that cannot reach Gin keeps the answer complete.
+  assert.match(goProject(t, urfave('os.Setenv("ACCESS_LOG", "1")'), gomod)('GET /health'), /^# complete/m);
+  // The same holds for a field set by assignment and for cobra fields that are not run hooks (Args).
+  const assigned = goProject(t, urfave('os.Setenv("ACCESS_LOG", "1")').replace('\tif err := app.Run',
+    '\tapp.OnUsageError = func(ctx context.Context, c *cli.Command, err error, sub bool) error { r.Use(gin.Logger()); return err }\n\tif err := app.Run'),
+  gomod)('GET /health');
+  assert.match(assigned, /^# partial: CLI callback unresolved: OnUsageError of a command is not followed and may reach Gin/m, assigned);
+  const cobra = goProject(t, 'package main\n\nimport (\n\t"github.com/gin-gonic/gin"\n\t"github.com/spf13/cobra"\n)\n\n' +
+    'func health(c *gin.Context) { c.Status(204) }\n\nfunc main() {\n\tr := gin.New()\n\troot := &cobra.Command{\n\t\tUse: "server",\n' +
+    '\t\tArgs: func(cmd *cobra.Command, args []string) error { r.Use(gin.Logger()); return nil },\n' +
+    '\t\tRun: func(cmd *cobra.Command, args []string) { r.Use(gin.Recovery()); r.GET("/health", health); r.Run() },\n\t}\n\troot.Execute()\n}\n',
+  gomod)('GET /health');
+  assert.match(cobra, /^# partial: CLI callback unresolved: Args of a command is not followed and may reach Gin/m, cobra);
+  // Sibling commands sharing a group built before them: one command's middleware may show for another.
+  const shared = goProject(t, urfave('os.Setenv("ACCESS_LOG", "1")').replace(/\tapp := [\s\S]*\n\tif err/,
+    '\tapi := r.Group("/api")\n\tapp := &cli.Command{Name: "app", Commands: []*cli.Command{\n' +
+    '\t\t&cli.Command{Name: "admin", Action: func(ctx context.Context, c *cli.Command) error { api.Use(gin.Logger()); api.GET("/admin", health); return r.Run() }},\n' +
+    '\t\t&cli.Command{Name: "serve", Action: func(ctx context.Context, c *cli.Command) error { api.GET("/health", health); return r.Run() }},\n' +
+    '\t}}\n\tif err'), gomod)('GET /api/health');
+  assert.match(shared, /^# partial: CLI commands share a Gin router built before them; middleware of another command may show/m, shared);
+  assert.doesNotMatch(shared, /^# complete/m, shared);
+});
+
 test('Gin keeps a nil fallback partial when the factory may return nil on another path', t => {
   // Reviewer repro: customRouter returns nil unless APP_CUSTOM_ROUTER is set, and main falls back to gin.Default().
   // The engine on one return path does not prove the factory never returns nil.
