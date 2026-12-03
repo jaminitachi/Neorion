@@ -1480,12 +1480,114 @@ test('FastAPI keeps answers partial when a mounted app may also be served on its
   // `uvicorn service:app` (e.g. from a Dockerfile) serves the mounted app directly; without a launch target in the
   // code, neither app is known to be the served one, so the answers stay partial as for any two applications.
   const { query, edit } = wasmProject(t, 'fastapi-mount-standalone');
-  assert.match(query('GET /health'), /^# partial: multiple application registrations/m);
+  // Both apps answer GET /health with their own route: the answer lists both instead of picking one.
+  assert.match(query('GET /health'), /^# ambiguous wrappers GET \/health/m);
+  assert.match(query('GET /health'), /^route gateway\.py:\d+ GET \/health \(app gateway\.py:\d+\)$/m);
+  assert.match(query('GET /health'), /^route service\.py:\d+ GET \/health \(app service\.py:\d+\)$/m);
   assert.doesNotMatch(query('GET /health'), /^# complete/m);
   assert.doesNotMatch(query('GET /internal/health'), /^# complete/m);
   edit('gateway.py', text => text + '\nimport uvicorn\n\nif __name__ == "__main__":\n    uvicorn.run(gateway)\n');
   assert.match(query('GET /internal/health'), /^# complete: indexed backend chains$/m);
   assert.match(query('GET /internal/health'), /GZipMiddleware/);
+});
+
+test('FastAPI reads the served app from launch files outside Python', t => {
+  // A gateway mounts dashboard ('/admin') and auth ('/') apps; only the Dockerfile says which app uvicorn serves.
+  const { cwd, query, edit } = wasmProject(t, 'fastapi-launch');
+  const write = (file, content) => fs.writeFileSync(path.join(cwd, file), content);
+  const remove = file => fs.rmSync(path.join(cwd, file));
+  const gateway = output => {
+    assert.match(output, /^# route: pkg\/dashboard\.py:\d+ GET \/admin\/$/m);
+    assert.match(output, /^1 pkg\/(?:app|factory)\.py:\d+ middleware (?:GZipMiddleware|CORSMiddleware)/m);
+    assert.match(output, /^2 pkg\/dashboard\.py:\d+ dependency current_admin /m);
+    assert.match(output, /^handler pkg\/dashboard\.py:\d+ index$/m);
+    assert.match(output, /^# complete: indexed backend chains$/m);
+  };
+  const unresolved = output => {
+    assert.doesNotMatch(output, /^# complete/m);
+    assert.doesNotMatch(output, /^handler pkg\/auth\.py/m);
+    assert.match(output, /^# ambiguous wrappers GET \/admin\//m);
+    assert.match(output, /^route pkg\/auth\.py:\d+ GET \/:tenant_slug\/ \(app pkg\/auth\.py:\d+\)$/m);
+    assert.match(output, /^route pkg\/dashboard\.py:\d+ GET \/admin\/ \(app pkg\/app\.py:\d+\)$/m);
+  };
+  let output = query('GET /admin/');
+  gateway(output);
+  assert.match(output, /^# launch target: Dockerfile:5 uvicorn pkg\.app:app$/m);
+  assert.match(output, /GZipMiddleware/);
+  // A request only the auth app answers keeps its route through the gateway's '/' mount.
+  assert.match(query('GET /acme/'), /^handler pkg\/auth\.py:\d+ tenant_home$/m);
+
+  // Without the Dockerfile every app is a candidate: GET /admin/ is never the standalone auth route alone.
+  remove('Dockerfile');
+  unresolved(query('GET /admin/'));
+  // The same auth route answers through the gateway (behind GZipMiddleware) and standalone: two different chains.
+  output = query('GET /acme/');
+  assert.match(output, /^route pkg\/auth\.py:\d+ GET \/:tenant_slug\/ \(app pkg\/app\.py:\d+\)$/m);
+  assert.match(output, /^route pkg\/auth\.py:\d+ GET \/:tenant_slug\/ \(app pkg\/auth\.py:\d+\)$/m);
+
+  // Launch files that disagree, or a target read from a variable, leave the served app unknown.
+  write('Dockerfile', 'FROM python:3.11-slim\nCMD ["uvicorn", "pkg.app:app", "--host", "0.0.0.0"]\n');
+  write('Procfile', 'web: uvicorn pkg.auth:auth_app --port $PORT\n');
+  output = query('GET /admin/');
+  unresolved(output);
+  assert.match(output, /^# partial: uvicorn target unresolved or conflicting \(Procfile:1\)$/m);
+  write('Procfile', 'web: uvicorn $APP_MODULE --port $PORT\n');
+  unresolved(query('GET /admin/'));
+  // Install lines and dependency lists naming the servers are not launches.
+  write('Procfile', 'release: pip install uvicorn gunicorn\n');
+  write('pyproject.toml', fs.readFileSync(path.join(cwd, 'pyproject.toml'), 'utf8') + '\n[tool.poetry.dependencies]\nuvicorn = "^0.20"\n');
+  gateway(query('GET /admin/'));
+
+  // gunicorn with a uvicorn worker agrees with the Dockerfile; without one (config-file worker) it is not followed.
+  write('Procfile', 'web: gunicorn -w 4 -k uvicorn.workers.UvicornWorker --bind 0.0.0.0:$PORT pkg.app:app\n');
+  output = query('GET /admin/');
+  gateway(output);
+  assert.match(output, /^# launch target: Procfile:1 gunicorn pkg\.app:app$/m);
+  write('Procfile', 'web: gunicorn -c gunicorn.conf.py pkg.app:app\n');
+  unresolved(query('GET /admin/'));
+  remove('Procfile');
+
+  // uvicorn --factory and gunicorn's call form evaluate a project factory nobody calls in code.
+  write('pkg/factory.py', `from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
+
+from pkg.auth import auth_app
+from pkg.dashboard import dashboard_app
+
+
+def create_app():
+    application = FastAPI()
+    application.add_middleware(CORSMiddleware, allow_origins=["*"])
+    application.mount("/admin", dashboard_app)
+    application.mount("/", auth_app)
+    return application
+`);
+  write('Dockerfile', 'FROM python:3.11-slim\nCMD ["uvicorn", "pkg.factory:create_app", "--factory", "--port", "80"]\n');
+  output = query('GET /admin/');
+  gateway(output);
+  assert.match(output, /^1 pkg\/factory\.py:\d+ middleware CORSMiddleware/m);
+  assert.doesNotMatch(output, /GZipMiddleware/);
+  assert.match(output, /^# launch target: Dockerfile:2 uvicorn pkg\.factory:create_app --factory$/m);
+  write('Dockerfile', 'FROM python:3.11-slim\nCMD gunicorn -k uvicorn.workers.UvicornWorker "pkg.factory:create_app()"\n');
+  assert.match(query('GET /admin/'), /^1 pkg\/factory\.py:\d+ middleware CORSMiddleware/m);
+  // Without --factory uvicorn would serve the function itself.
+  write('Dockerfile', 'FROM python:3.11-slim\nCMD ["uvicorn", "pkg.factory:create_app"]\n');
+  assert.doesNotMatch(query('GET /admin/'), /^# complete/m);
+
+  // fastapi run: an explicit path, `[tool.fastapi] entrypoint`, or (fastapi-cli 0.0.34) main.py/app.py/... discovery.
+  write('Dockerfile', 'FROM python:3.11-slim\nCMD ["fastapi", "run", "pkg/app.py", "--port", "80"]\n');
+  output = query('GET /admin/');
+  gateway(output);
+  assert.match(output, /^# launch target: Dockerfile:2 fastapi run pkg\/app\.py$/m);
+  write('Dockerfile', 'FROM python:3.11-slim\nCMD ["fastapi", "run"]\n');
+  unresolved(query('GET /admin/'));
+  write('pyproject.toml', fs.readFileSync(path.join(cwd, 'pyproject.toml'), 'utf8') + '\n[tool.fastapi]\nentrypoint = "pkg.app:app"\n');
+  output = query('GET /admin/');
+  gateway(output);
+  assert.match(output, /^# launch target: Dockerfile:2 fastapi run \(pyproject\.toml \[tool\.fastapi\] entrypoint pkg\.app:app\)$/m);
+  // A launch in code must agree with the launch files.
+  edit('pkg/auth.py', text => 'import uvicorn\n' + text + '\nif __name__ == "__main__":\n    uvicorn.run(auth_app)\n');
+  unresolved(query('GET /admin/'));
 });
 
 test('FastAPI loads dotted module imports before copying routers at include sites', t => {

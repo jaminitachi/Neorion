@@ -3,6 +3,7 @@ import { lstatSync, readFileSync, readdirSync, realpathSync, statSync } from 'no
 import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 
 import { pythonManifestPaths } from './frameworks/BackendProbe';
+import { launchFile } from './frameworks/backend/LaunchFiles';
 import { nestPackages, packageCandidates } from './frameworks/backend/nest/NestVersion';
 import { workspaceDirectories } from './FindProject';
 
@@ -28,7 +29,7 @@ export function projectSnapshot(root: string, backend?: import('./frameworks/Bac
                 visit(file + '/');
             } else if (inputs.test(file) || entry.name === 'pnpm-workspace.yaml' ||
                 backend === 'gin' && /(?:\.go|\bgo\.(?:mod|sum))$/.test(file) ||
-                backend === 'fastapi' && (entry.name === '.env' || /(?:\.pyi?|\.toml|\.cfg|\.lock|Pipfile)$/.test(file))) {
+                backend === 'fastapi' && (entry.name === '.env' || launchFile(entry.name) || /(?:\.pyi?|\.toml|\.cfg|\.lock|Pipfile)$/.test(file))) {
                 const info = statSync(join(root, file), { throwIfNoEntry: false });
                 if (info?.isFile()) hash.update(JSON.stringify([file, info.size, info.mtimeMs, info.ctimeMs]));
             }

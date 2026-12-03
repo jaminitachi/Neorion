@@ -1,12 +1,13 @@
 import { classify } from '../VerifiedVersions';
 import { readFileSync, readdirSync, statSync } from 'node:fs';
-import { dirname, join, resolve } from 'node:path';
+import { dirname, join, posix, resolve } from 'node:path';
 import { BACKEND_INDEX_REVISION } from '../../../../mcp/Index';
 import { pythonManifestPaths, readPythonManifest } from '../../BackendProbe';
 import type { BackendEndpoint, BackendIndex, BackendIssue, BackendLayer, Site } from '../BackendTypes';
 import { loadParser } from '../treesitter/Load';
 import { argumentsOf, callee, callText, children, definition, descendants, field, keyword, nameOf, positional, statements, stringLiteral, unwrap, type PyModule, type PyNode } from '../treesitter/PySyntax';
 import { bindFunction, classMember, dependencyList, Depends, type Dependency } from './Depends';
+import { launchCommands, pyprojectEntrypoint, type Launch } from './Launchers';
 import { identity, PyModules, ref, site, type Ref, type Scope } from './PyModules';
 
 const ignored = new Set(['node_modules', 'vendor', 'venv', '__pycache__', 'site-packages', 'build', 'dist']);
@@ -253,6 +254,14 @@ class Registration {
   private readonly loops = new Set<Scope>();
   // Apps mounted in another app: served through it, not as applications of their own.
   private readonly mounted = new Set<Router>();
+  // Apps built by argument-free calls of each app factory (keyed by the function), for launch commands that call it.
+  private readonly factoryCalls = new Map<string, Set<Router>>();
+  // App factories the project calls anywhere, with or without arguments.
+  private readonly calledFactories = new Set<string>();
+  // applications() selected the served app from launch targets that all agree.
+  launchResolved = false;
+  // Launch sites whose targets are unresolved or disagree, reported when no single route answers.
+  readonly launchConflicts: BackendIssue[] = [];
 
   constructor(private readonly modules: PyModules, private readonly root: string, private readonly frontend = false) {}
 
@@ -770,6 +779,7 @@ class Registration {
       const branches = target.node.type === 'lambda' ? [] : [...returns(bodyNode)].filter(node => node.id !== last?.id || !returned);
       if (!returned && !branches.length) return;
       this.activeFactories.add(factory);
+      this.calledFactories.add(factory);
       try {
         const returnedValue = returned && ref(local, returned);
         const result = this.router(returnedValue);
@@ -797,6 +807,10 @@ class Registration {
         if (app) {
           if (returnedValue && this.wrapped(returnedValue)) this.wrappedCalls.set(key, app);
           this.routers.set(key, app);
+          if (app.app && target.node.type === 'function_definition' && !argumentsOf(resolved.node).length) {
+            if (!this.factoryCalls.has(factory)) this.factoryCalls.set(factory, new Set());
+            this.factoryCalls.get(factory)!.add(app);
+          }
         }
         return app;
       } finally {
@@ -1246,8 +1260,76 @@ class Registration {
     return false;
   }
 
-  applications() {
-    const selected = this.launches.map(binding => {
+  // The app an argument-free call of `fn` builds, when the project makes exactly one such call.
+  factoryApp(fn: Ref) {
+    const apps = this.factoryCalls.get(identity(fn));
+    return apps?.size === 1 ? [...apps][0] : undefined;
+  }
+
+  // The app a launch command outside Python serves, when it is a project FastAPI app. `evaluate` builds the app of a
+  // factory the command calls (uvicorn --factory, `gunicorn 'pkg:create()'`).
+  commandApp(launch: Launch, entrypoint: string | null | undefined, evaluate: (fn: Ref) => { scope: Scope; name: string } | undefined) {
+    if (launch.unresolved) return;
+    const directory = posix.dirname(launch.file);
+    const bases = [...new Set([directory === '.' ? '' : directory, ''])];
+    const app = (value: Ref | undefined) => {
+      const router = value && this.servedApp(value);
+      return router?.app ? router : undefined;
+    };
+    // fastapi-cli serves an object that is a FastAPI instance itself (isinstance check), not a Starlette app or wrapper.
+    const fastapi = (value: Ref | undefined) => {
+      const router = value && !this.wrapped(value) ? this.router(value) : undefined;
+      return router?.app && !router.starlette ? router : undefined;
+    };
+    if (launch.server !== 'fastapi' || launch.target) {
+      const { target } = launch;
+      const module = target && this.modules.commandModule(target.module, bases);
+      if (!target || !module) return;
+      if (target.call) {
+        const fn = this.modules.commandFunction(module, target.attr);
+        const factory = fn && this.factoryApp(fn);
+        // A factory the project only calls with arguments is not evaluated again for the command: its body may
+        // change module-level routers, and the command's argument-free call may build a different app.
+        if (factory || !fn || this.calledFactories.has(identity(fn))) return factory;
+        const call = evaluate(fn);
+        return call && app(this.modules.commandBinding(call.scope, call.name));
+      }
+      const binding = this.modules.commandBinding(module, target.attr);
+      return launch.server === 'fastapi' ? fastapi(binding) : app(binding);
+    }
+    // fastapi run|dev (fastapi-cli 0.0.34 cli.py `_run` and discover.py): a path or --app selects the module by path,
+    // defaulting to the first of main.py, app.py, api.py, app/main.py, app/app.py, app/api.py in the working
+    // directory; otherwise `[tool.fastapi] entrypoint` in pyproject.toml. Without --app it serves `app`, else `api`,
+    // when that is a FastAPI instance, else the first FastAPI instance in dir(module), which is not followed here.
+    let module: Scope | undefined;
+    if (launch.path !== undefined) {
+      const found = new Set(bases.flatMap(base => {
+        const path = posix.normalize(posix.join(base, launch.path!)).replace(/\/+$/, '');
+        return [this.modules.modules.get(path), this.modules.modules.get(path + '/__init__.py')];
+      }).filter(Boolean));
+      if (found.size !== 1) return;
+      module = [...found][0];
+    } else if (launch.app === undefined && entrypoint !== undefined) {
+      const match = entrypoint && /^([\w.]+):(\w+)$/.exec(entrypoint);
+      const target = match && this.modules.commandModule(match[1], ['']);
+      return target ? fastapi(this.modules.commandBinding(target, match[2])) : undefined;
+    } else {
+      // The working directory is taken to be the project root, so only a root launch file is followed.
+      if (directory !== '.') return;
+      const file = ['main.py', 'app.py', 'api.py', 'app/main.py', 'app/app.py', 'app/api.py'].find(file => this.modules.modules.has(file));
+      module = file ? this.modules.modules.get(file) : undefined;
+    }
+    if (!module) return;
+    if (launch.app !== undefined) return fastapi(this.modules.commandBinding(module, launch.app));
+    for (const name of ['app', 'api']) {
+      if (!module.locals.has(name) && !module.imports.has(name)) continue;
+      // A name fastapi-cli would skip only when it is not a FastAPI instance, which is not proven here.
+      return fastapi(this.modules.commandBinding(module, name));
+    }
+  }
+
+  applications(external: { site: Site; app?: Router }[] = []) {
+    const inCode = this.launches.map(binding => {
       const node = positional(binding.node) ?? keyword(binding.node, 'app');
       if (!node) return;
       const literal = stringLiteral(node);
@@ -1256,18 +1338,27 @@ class Registration {
       const app = this.servedApp(target);
       return app?.app ? app : undefined;
     });
+    const all = [...new Set(this.routers.values())].filter(router => router.app);
+    // A launch file whose target is not read (`uvicorn $APP_MODULE`) cannot pick between apps; with a single app it
+    // leaves the answers as they were without the file.
+    const commands = all.length > 1 ? external : external.filter(launch => launch.app);
+    const selected = [...inCode, ...commands.map(launch => launch.app)];
     const first = selected[0];
     if (first && selected.every(app => app === first)) {
       first.issues.push(...this.wrappers.get(first) ?? [], ...this.cutoffs);
+      this.launchResolved = commands.length > 0;
       return this.served([first]);
     }
-    const all = [...new Set(this.routers.values())].filter(router => router.app);
     // Without a resolved launch target a mounted app may also be served on its own (e.g. `uvicorn service:app` next to a
     // gateway that mounts it), so every app stays a candidate and the answers stay partial, as for any two apps.
     const apps = all;
+    for (const launch of [...this.launches.map(site), ...commands.map(launch => launch.site)]) {
+      this.launchConflicts.push({ ...launch, reason: 'uvicorn target unresolved or conflicting' });
+    }
     for (const app of apps) {
       app.issues.push(...this.wrappers.get(app) ?? [], ...this.cutoffs);
       for (const launch of this.launches) this.issue(app.issues, 'uvicorn target unresolved or conflicting', launch);
+      for (const launch of commands) app.issues.push({ ...launch.site, reason: 'uvicorn target unresolved or conflicting' });
     }
     return this.served(apps);
   }
@@ -1337,6 +1428,8 @@ function* docsRoutes(router: Router, prefix = '', path = new Set([router])): Gen
 export async function analyzeFastApi(root: string) {
   const parser = await loadParser('python');
   const parsed: PyModule[] = [];
+  // Modules standing for a launch command's factory call, released with the parsed sources.
+  const synthetic: PyModule[] = [];
   const backend: BackendIndex = {
     framework: 'fastapi', revision: BACKEND_INDEX_REVISION, version: version(root), layers: [], endpoints: [], issues: [],
     notes: ['# not shown: ServerErrorMiddleware, ExceptionMiddleware, AsyncExitStackMiddleware (FastAPI), exception handlers']
@@ -1360,7 +1453,41 @@ export async function analyzeFastApi(root: string) {
     const modules = new PyModules(parsed);
     const registration = new Registration(modules, root, hasFrontend(backend.version));
     for (const module of modules.modules.values()) registration.module(module);
-    const apps = registration.applications();
+    const { launches, limit } = launchCommands(root);
+    const entrypoint = pyprojectEntrypoint(root);
+    // A factory a launch command calls with no arguments and the project never calls that way is evaluated through
+    // a module holding just that call, placed at the launch file line so call-site partials point at the command.
+    const evaluate = (launch: Launch) => (fn: Ref) => {
+      const dotted = fn.scope.module.file.replace(/(?:\/__init__)?\.py$/, '').replace(/\//g, '.');
+      const name = nameOf(fn.node);
+      if (!name || !/^[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*$/.test(dotted) || fn.scope.parent) return;
+      const binding = '__neorion_launch_app__';
+      const tree = parser.parse('\n'.repeat(launch.line - 1) + `from ${dotted} import ${name}; ${binding} = ${name}()\n`);
+      if (!tree) return;
+      const module = { file: launch.file, tree };
+      synthetic.push(module);
+      const scope = modules.scope(module, tree.rootNode, `${launch.file}:${launch.line}#launch`);
+      registration.module(scope);
+      return { scope, name: binding };
+    };
+    const external: { site: Site; app?: Router; text?: string }[] = launches.flatMap(launch => {
+      const app = registration.commandApp(launch, entrypoint, evaluate(launch));
+      const at = { site: { file: launch.file, line: launch.line }, text: launch.text };
+      // gunicorn serving a project app without a visible uvicorn worker class (it may be set in a config file) is
+      // counted as unresolved; one serving anything else (a WSGI app) is not about this project's FastAPI apps.
+      if (launch.worker === false) return app ? [at] : [];
+      return [{ ...at, app }];
+    });
+    // Launch files past the scan limit were not read: one of them may serve another app.
+    if (limit) external.push({ site: { file: limit, line: 1 } });
+    const apps = registration.applications(external);
+    if (registration.launchResolved) {
+      for (const { site: at, text, app } of external) {
+        const configured = entrypoint && (text === 'fastapi run' || text === 'fastapi dev') ? ` (pyproject.toml [tool.fastapi] entrypoint ${entrypoint})` : '';
+        if (app) backend.notes!.push(`# launch target: ${at.file}:${at.line} ${text}${configured}`);
+      }
+    }
+    if (apps.length > 1) for (const issue of registration.launchConflicts) backend.issues.push({ ...issue, endpoints: [] });
     const layerIds = new Map<string, number>();
     const intern = (layer: BackendLayer) => {
       const key = JSON.stringify(layer);
@@ -1417,7 +1544,7 @@ export async function analyzeFastApi(root: string) {
           const endpoint: BackendEndpoint = {
             id: backend.endpoints.length, path: entry.path.replace(/\{(\w+)(?::\w+)?\}/g, ':$1') || '/',
             rawPath: entry.path, method, handler, site: site(route?.binding ?? mount!.binding), chain,
-            flags: entry.conditional ? ['cond'] : undefined, notes: [...notes]
+            flags: entry.conditional ? ['cond'] : undefined, notes: [...notes], app: apps.length > 1 ? site(app.binding) : undefined
           };
           backend.endpoints.push(endpoint);
           for (const issue of issues) backend.issues.push({ ...issue, endpoints: [endpoint.id] });
@@ -1426,7 +1553,7 @@ export async function analyzeFastApi(root: string) {
     }
     return { backend, files: parsed.map(module => module.file) };
   } finally {
-    for (const module of parsed) module.tree.delete();
+    for (const module of [...parsed, ...synthetic]) module.tree.delete();
     parser.delete();
   }
 }

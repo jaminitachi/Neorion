@@ -37,7 +37,15 @@ export function backendWrappers(index: BackendIndex, target: string, expired: ()
   const matches = method && exact.length ? exact : endpoints;
   // A path-only lookup can refer to different requests. A concrete HTTP
   // request uses registration order. Unknown paths may change the winner.
-  const ambiguous = matches.length > 1 && (!method || /[:{}\[\]]/.test(path) ||
+  // FastAPI without a launch target that selects the served app: each candidate app answers with its own first
+  // match, so matches in different apps are different answers, never one picked by app order.
+  const perApp = new Map<string, typeof endpoints[number]>();
+  for (const endpoint of endpoints) {
+    const key = endpoint.app && `${endpoint.app.file}:${endpoint.app.line}`;
+    if (key && !perApp.has(key)) perApp.set(key, endpoint);
+  }
+  const apps = perApp.size > 1 ? [...perApp.values()] : undefined;
+  const ambiguous = !!apps || matches.length > 1 && (!method || /[:{}\[\]]/.test(path) ||
     endpoints.some(endpoint => endpoint.path.includes('<?>')) ||
     gin && compareGinPaths(matches[0].path, matches[1].path) === 0);
   const endpoint = (ambiguous ? undefined : (method && !/[:{}\[\]]/.test(path) ? endpoints : matches)[0]);
@@ -62,7 +70,8 @@ export function backendWrappers(index: BackendIndex, target: string, expired: ()
     ...issueRows.map(([reason, file]) => row(`# partial: ${reason}`, ...file ? [file] : []))
   ];
   if (!endpoint) return { ambiguous, result: {
-    rows: matches.map(match => row(`route ${match.site.file}:${match.site.line} ${label(match.method, match.path)}`, match.site.file)),
+    rows: (method && apps || matches).map(match => row(`route ${match.site.file}:${match.site.line} ${label(match.method, match.path)}` +
+      (match.app ? ` (app ${match.app.file}:${match.app.line})` : ''), match.site.file)),
     notes, limit: 10
   } satisfies QueryResult };
   if (redirects.includes(endpoint)) notes.push(row(`# route accepts a trailing-slash redirect to ${alternate}`));
