@@ -145,7 +145,11 @@ test('Nest prefers the application selected by startup metadata', t => {
     import { Module } from '@nestjs/common';
     import { NestFactory } from '@nestjs/core';
     @Module({}) class Admin {}
-    const app = NestFactory.create(Admin);
+    async function serve() {
+      const app = await NestFactory.create(Admin);
+      await app.listen(3001);
+    }
+    serve();
   `);
   const target = 'GET /api/records/member/read';
   assert.match(query(target), /multiple Nest applications/);
@@ -3287,4 +3291,371 @@ test('FastAPI dependency cache keys follow the detected release: scopes in use, 
   edit('pyproject.toml', text => text.replace('fastapi>=0.115', 'fastapi>=0.124,<1'));
   route('GET /plain', 'get_db read_plain.user > load_user.db [yield]', 'load_user read_plain.user');
   assert.doesNotMatch(query('GET /token'), /caching may differ|possible/);
+});
+
+const tsconfigPaths = path.join(__dirname, 'fixtures/nest-tsconfig-paths');
+
+test('Nest resolves tsconfig path aliases declared through the entry config extends chain', t => {
+  const { query } = project(t, tsconfigPaths);
+  // apps/api/tsconfig.app.json -> tsconfig.json -> ../../tsconfig.base.json (JSONC, paths + baseUrl).
+  golden('nest-tsconfig-paths', query('GET /api/v1/users/:id'));
+  golden('nest-tsconfig-paths-v2', query('GET /api/v2/users'));
+  assert.match(query('GET /api/v1/health'), /# complete:/);
+  assert.match(query('GET /api/v1/users'), /0 results/);
+});
+
+test('Nest keeps an alias missing from tsconfig paths partial', t => {
+  const { edit, query } = project(t, tsconfigPaths);
+  edit('tsconfig.base.json', content => content.replace(/\s*"@acme\/common\/\*": \[[^\]]*\],[^\n]*/, ''));
+  const output = query('GET /api/v1/users/:id');
+  assert.match(output, /^# partial: /m, output);
+  assert.doesNotMatch(output, /# complete:/);
+  assert.doesNotMatch(output, /def libs\/common/);
+});
+
+test('Nest follows tsc semantics for tsconfig paths, baseUrl and extends', t => {
+  const { cwd, edit, query } = project(t, tsconfigPaths);
+  const target = 'GET /api/v1/users/:id';
+  const complete = output => {
+    assert.match(output, /guard ThrottleGuard .*\n.*guard AuthGuard .*\n.*guard RolesGuard /, output);
+    assert.match(output, /# complete:/, output);
+  };
+  // Without baseUrl, paths targets are relative to the config that declares them.
+  edit('tsconfig.base.json', content => content.replace('"baseUrl": ".",', '').replace(/"(apps|libs)\//g, '"./$1/'));
+  complete(query(target));
+  // baseUrl is relative to its own config, and paths targets to that baseUrl.
+  edit('tsconfig.base.json', content => content.replace('"paths"', '"baseUrl": "apps",\n    "paths"')
+    .replace('"./apps/api/src/*"', '"api/src/*"').replace('"./libs/common/src/lib/*"', '"../libs/common/src/lib/*"'));
+  complete(query(target));
+  // Multiple targets are tried in order and a longer prefix wins.
+  edit('tsconfig.base.json', content => content.replace('"@acme/common/*": [', '"@acme/*": ["missing/*"],\n      "@acme/common/*": ["missing/*", '));
+  complete(query(target));
+  // A child's paths replace the inherited map rather than merging with it.
+  edit('apps/api/tsconfig.json', content => content.replace('"esModuleInterop": true',
+    '"esModuleInterop": true, "baseUrl": ".", "paths": { "@acme/api/*": ["src/*"] }'));
+  let output = query(target);
+  assert.doesNotMatch(output, /# complete:/);
+  assert.doesNotMatch(output, /def libs\/common/);
+  edit('apps/api/tsconfig.json', content => content.replace(', "baseUrl": ".", "paths": { "@acme/api/*": ["src/*"] }', ''));
+  // Array extends (TS 5), with the later config overriding the earlier one.
+  fs.writeFileSync(path.join(cwd, 'tsconfig.empty.json'), '{ "compilerOptions": { "paths": {} } }');
+  edit('apps/api/tsconfig.json', content => content.replace('"extends": "../../tsconfig.base.json"',
+    '"extends": ["../../tsconfig.empty.json", "../../tsconfig.base.json"]'));
+  complete(query(target));
+  edit('apps/api/tsconfig.json', content => content.replace('["../../tsconfig.empty.json", "../../tsconfig.base.json"]',
+    '["../../tsconfig.base.json", "../../tsconfig.empty.json"]'));
+  assert.doesNotMatch(query(target), /# complete:/);
+  // A package specifier resolves from node_modules.
+  fs.mkdirSync(path.join(cwd, 'node_modules/@acme/tsconfig'), { recursive: true });
+  fs.renameSync(path.join(cwd, 'tsconfig.base.json'), path.join(cwd, 'node_modules/@acme/tsconfig/base.json'));
+  edit('node_modules/@acme/tsconfig/base.json', content => content.replace('"baseUrl": "apps"', '"baseUrl": "../../../apps"'));
+  edit('apps/api/tsconfig.json', content => content.replace('["../../tsconfig.base.json", "../../tsconfig.empty.json"]',
+    '"@acme/tsconfig/base.json"'));
+  complete(query(target));
+  // An edit to the inherited config outside the project sources refreshes the index.
+  edit('node_modules/@acme/tsconfig/base.json', content => content.replace('"@acme/common/*"', '"@acme/shared/*"'));
+  assert.doesNotMatch(query(target), /# complete:/);
+});
+
+test('Nest reports a missing extends target and disagreeing project configs as partial', t => {
+  const { cwd, edit, query } = project(t, tsconfigPaths);
+  const target = 'GET /api/v1/users/:id';
+  edit('apps/api/tsconfig.json', content => content.replace('../../tsconfig.base.json', '../../tsconfig.missing.json'));
+  let output = query(target);
+  assert.match(output, /^# partial: tsconfig extends unresolved \(apps\/api\/tsconfig\.json:2\)$/m, output);
+  assert.doesNotMatch(output, /# complete:/);
+  edit('apps/api/tsconfig.json', content => content.replace('../../tsconfig.missing.json', '../../tsconfig.base.json'));
+  // The build config named by nest-cli.json and the nearest config map the aliases differently.
+  fs.writeFileSync(path.join(cwd, 'tsconfig.build.json'), `{
+    "extends": "./tsconfig.base.json",
+    "compilerOptions": { "paths": { "@acme/api/*": ["apps/api/src/*"], "@acme/common/*": ["libs/other/*"] } },
+    "include": ["apps/**/*.ts", "libs/**/*.ts"]
+  }`);
+  edit('nest-cli.json', content => content.replace(/"tsConfigPath": "apps\/api\/tsconfig.app.json"/g, '"tsConfigPath": "tsconfig.build.json"'));
+  output = query(target);
+  assert.match(output, /^# partial: tsconfig paths differ between configs for the entry file \(tsconfig.build.json:1\)$/m, output);
+  assert.doesNotMatch(output, /# complete:/);
+  // An Nx-style project.json naming the nearest config, without nest-cli.json.
+  fs.unlinkSync(path.join(cwd, 'nest-cli.json'));
+  fs.unlinkSync(path.join(cwd, 'tsconfig.build.json'));
+  fs.writeFileSync(path.join(cwd, 'apps/api/project.json'),
+    '{ "name": "api", "targets": { "build": { "options": { "main": "apps/api/src/main.ts", "tsConfig": "apps/api/tsconfig.app.json" } } } }');
+  assert.match(query(target), /# complete:/);
+});
+
+test('Nest applies tsconfig paths despite option values newer than the bundled compiler', t => {
+  const { edit, query } = project(t, tsconfigPaths);
+  const target = 'GET /api/v1/users/:id';
+  const expected = query(target);
+  assert.match(expected, /guard ThrottleGuard .*\n.*guard AuthGuard .*\n.*guard RolesGuard /, expected);
+  // Values a newer tsc accepts and the bundled one rejects, in the inherited config and the entry config.
+  edit('tsconfig.base.json', content => content.replace('"target": "es2021"', '"target": "ES2024", "lib": ["es2024", "esnext.disposable"]')
+    .replace('"module": "esnext"', '"module": "preserve", "moduleResolution": "bundler", "erasableSyntaxOnly": true'));
+  const app = 'apps/api/tsconfig.app.json';
+  let current = '"module": "commonjs"';
+  for (const [module, version] of [['node20', 'ES2023'], ['node18', 'ES2024'], ['nodenext', 'ESNext'], ['preserve', 'es2024'], ['ESNext', 'ES2023']]) {
+    const next = `"module": "${module}", "moduleResolution": "${/^node\d|nodenext/.test(module) ? 'nodenext' : 'bundler'}", "target": "${version}"`;
+    edit(app, content => content.replace(current, next).replace('"target": "es2021"', '"noUncheckedSideEffectImports": true'));
+    current = next;
+    const output = query(target);
+    assert.equal(output.replace(/\(index [^)]*\)/, ''), expected.replace(/\(index [^)]*\)/, ''), `${module}/${version}\n${output}`);
+    assert.doesNotMatch(output, /# partial: tsconfig/);
+  }
+  // An option value that decides how an alias resolves and is not understood is reported, and the aliases still apply.
+  edit(app, content => content.replace(current, '"moduleResolution": "node22"'));
+  const output = query(target);
+  assert.match(output, /^# partial: tsconfig moduleResolution value not understood \(apps\/api\/tsconfig\.app\.json:5\)$/m, output);
+  assert.match(output, /guard ThrottleGuard .*\n.*guard AuthGuard .*\n.*guard RolesGuard /, output);
+});
+
+test('Nest reports an unparseable tsconfig as partial', t => {
+  const { edit, query } = project(t, tsconfigPaths);
+  edit('tsconfig.base.json', content => content.replace('"baseUrl": ".",', '"baseUrl" ".",'));
+  const output = query('GET /api/v1/users/:id');
+  assert.match(output, /^# partial: tsconfig unreadable \(tsconfig\.base\.json:\d+\)$/m, output);
+  assert.doesNotMatch(output, /# complete:/);
+});
+
+test('Nest adds no tsconfig partial for newer option values when no config declares paths', t => {
+  const { cwd, edit, query } = project(t);
+  const target = 'GET /api/records/member/read';
+  const strip = output => output.replace(/\(index [^)]*\)/, '');
+  const expected = strip(query(target));
+  edit('tsconfig.json', () => '{ "compilerOptions": { "experimentalDecorators": true, "target": "ES2024", "lib": ["ES2024"], ' +
+    '"module": "node20", "moduleResolution": "node16", "baseUrl": "./", "strict": true, "erasableSyntaxOnly": true }, "include": ["*.ts"] }');
+  fs.writeFileSync(path.join(cwd, 'tsconfig.build.json'), '{ "extends": "./tsconfig.json", "compilerOptions": { "module": "preserve", "target": "ES2023" } }');
+  assert.equal(strip(query(target)), expected);
+});
+
+const configBootstrap = path.join(__dirname, 'fixtures/nest-config-bootstrap');
+
+test('Nest serves from the application that listens when a config application is closed first', t => {
+  const { query } = project(t, configBootstrap);
+  golden('nest-config-bootstrap', query('GET /api/v1/items/:id'));
+  golden('nest-config-bootstrap-v2', query('POST /api/v2/items'));
+  // VERSION_NEUTRAL with a prefix exclusion, controller version lists and a method @Version.
+  assert.match(query('GET /health'), /handler src\/health.controller.ts:\d+ HealthController.check\n# complete:/);
+  assert.match(query('GET /api/v1/reports'), /# complete:/);
+  assert.match(query('GET /api/v2/reports'), /# complete:/);
+  assert.match(query('GET /api/v3/reports/latest'), /# complete:/);
+  assert.match(query('GET /api/v1/reports/latest'), /0 results/);
+  assert.match(query('GET /api/items/:id'), /0 results/);
+});
+
+test('Nest keeps several applications partial unless exactly one may serve', t => {
+  const { edit, query } = project(t, configBootstrap);
+  const target = 'GET /api/v1/items/:id';
+  const original = fs.readFileSync(path.join(configBootstrap, 'src/main.ts'), 'utf8');
+  const variant = (from, to) => {
+    edit('src/main.ts', () => original.replace(from, to));
+    return query(target);
+  };
+  const partial = output => {
+    assert.match(output, /# partial: multiple Nest applications \(src\/main.ts:\d+\)/, output);
+    assert.doesNotMatch(output, /# complete:/);
+  };
+  // Two listening applications.
+  partial(variant('await bootApp.close();', 'await bootApp.listen(3001);'));
+  // The config application passed to an unknown function before close.
+  partial(variant('await bootApp.close();', 'inspect(bootApp);\n  await bootApp.close();'));
+  // A closed application whose instance escapes.
+  partial(variant('await bootApp.close();', '(globalThis as any).boot = bootApp;\n  await bootApp.close();'));
+  // Listening in a branch may serve as well.
+  partial(variant('await bootApp.close();', 'if (process.env.BOOT) await bootApp.listen(3001);\n  await bootApp.close();'));
+  // An application context is not an HTTP application; a never-started application serves nothing.
+  assert.match(variant('await NestFactory.create(AppModule);', 'await NestFactory.createApplicationContext(AppModule);'), /# complete:/);
+  assert.match(variant('await bootApp.close();', ''), /# complete:/);
+});
+
+test('Nest counts applications started by helpers the entry file imports', t => {
+  const { cwd, edit, query } = project(t, configBootstrap);
+  const ops = body => fs.writeFileSync(path.join(cwd, 'src/ops.ts'), `
+import { Module } from '@nestjs/common';
+import { NestFactory } from '@nestjs/core';
+import { HealthController } from './health.controller';
+import { requestId } from './request-id.middleware';
+
+@Module({ controllers: [HealthController] })
+export class OpsModule {}
+
+export async function startOps() {
+${body}
+}
+`);
+  // A second listener on another port, started from an imported helper, serves /health with its own middleware.
+  ops(`  const app = await NestFactory.create(OpsModule);
+  app.use(requestId);
+  await app.listen(9090);`);
+  edit('src/main.ts', content => content.replace("import { requestId } from './request-id.middleware';",
+    "import { startOps } from './ops';").replace('  app.use(requestId);\n', '  await startOps();\n'));
+  const repro = query('GET /health');
+  assert.match(repro, /# partial: multiple Nest applications/, repro);
+  assert.doesNotMatch(repro, /# complete:/);
+  // The helper only reads configuration from an application context and closes it.
+  ops(`  const context = await NestFactory.createApplicationContext(OpsModule);
+  context.get(OpsModule);
+  await context.close();`);
+  const context = query('GET /health');
+  assert.match(context, /handler src\/health.controller.ts:\d+ HealthController.check\n# complete:/, context);
+  // A helper application that is created and closed without listening serves nothing either.
+  ops(`  const app = await NestFactory.create(OpsModule);
+  app.get(OpsModule);
+  await app.close();`);
+  assert.match(query('GET /health'), /# complete:/);
+  // A factory in a script the entry never imports runs in another process.
+  ops(`  const app = await NestFactory.create(OpsModule);
+  await app.listen(9090);`);
+  edit('src/main.ts', content => content.replace("import { startOps } from './ops';", '').replace('  await startOps();\n', ''));
+  assert.match(query('GET /health'), /# complete:/);
+});
+
+test('Nest keeps an initialized application with an HTTP adapter or a chained listener partial', t => {
+  const { cwd, edit, query } = project(t, configBootstrap);
+  const original = fs.readFileSync(path.join(configBootstrap, 'src/main.ts'), 'utf8');
+  const partial = output => {
+    assert.match(output, /# partial: multiple Nest applications/, output);
+    assert.doesNotMatch(output, /# complete:/);
+  };
+  const second = (imports, body) => {
+    edit('src/main.ts', () => original.replace("import { AppModule } from './app.module';",
+      `import { AppModule } from './app.module';\n${imports}`).replace('  await app.listen(port);\n', `  await app.listen(port);\n${body}\n`));
+    return query('GET /health');
+  };
+  // An operations listener served through its adapter's server (the Nest multiple-servers recipe).
+  partial(second("import * as express from 'express';\nimport { createServer } from 'http';\nimport { ExpressAdapter } from '@nestjs/platform-express';",
+    `  const server = express();
+  const ops = await NestFactory.create(AppModule, new ExpressAdapter(server));
+  await ops.init();
+  createServer(server).listen(9090);`));
+  // A server value or an unreadable options value as the second argument.
+  partial(second("import * as express from 'express';",
+    `  const server = express();
+  const ops = await NestFactory.create(AppModule, server as any);
+  await ops.init();`));
+  partial(second("import { opsOptions } from './ops-options';",
+    `  const ops = await NestFactory.create(AppModule, opsOptions);
+  await ops.init();`));
+  // A listener chained on another application call.
+  partial(second('', `  const ops = await NestFactory.create(AppModule);
+  await ops.enableShutdownHooks().listen(9090);`));
+  // An initialized application whose init() result is chained or awaited elsewhere.
+  partial(second('', `  const ops = await NestFactory.create(AppModule);
+  await ops.init().then(started => started.listen(9090));`));
+  partial(second('', `  const ops = await NestFactory.create(AppModule);
+  await Promise.all([ops.init()]);`));
+  // The Firebase recipe beside a local main.ts that listens, with no Nest CLI entry configured.
+  edit('src/main.ts', () => original);
+  fs.rmSync(path.join(cwd, 'nest-cli.json'));
+  edit('package.json', content => content.replace('"scripts":{"start":"nest start"}', '"main":"lib/index.js","scripts":{"start":"npm run shell"}'));
+  const firebase = body => fs.writeFileSync(path.join(cwd, 'src/index.ts'), `
+import * as express from 'express';
+import * as functions from 'firebase-functions';
+import { NestFactory } from '@nestjs/core';
+import { ExpressAdapter } from '@nestjs/platform-express';
+import { AppModule } from './app.module';
+
+const server = express();
+
+export const createNestServer = async (expressInstance: express.Express) => {
+  const app = await NestFactory.create(AppModule, new ExpressAdapter(expressInstance));
+${body}
+};
+
+createNestServer(server).then(() => console.log('Nest Ready'));
+export const api = functions.https.onRequest(server);
+`);
+  firebase('  return app.init();');
+  partial(query('GET /api/v1/items/:id'));
+  firebase('  await app.init();');
+  partial(query('GET /api/v1/items/:id'));
+  // The same lambda handler with a serverless-express wrapper.
+  fs.rmSync(path.join(cwd, 'src/index.ts'));
+  edit('package.json', content => content.replace('"main":"lib/index.js","scripts":{"start":"npm run shell"}', '"scripts":{"start":"node -r dotenv/config dist/main"}'));
+  fs.writeFileSync(path.join(cwd, 'src/lambda.ts'), `
+import serverlessExpress from '@vendia/serverless-express';
+import * as express from 'express';
+import { NestFactory } from '@nestjs/core';
+import { ExpressAdapter } from '@nestjs/platform-express';
+import { AppModule } from './app.module';
+
+let cached: any;
+export const handler = async (event: any, context: any) => {
+  if (!cached) {
+    const expressApp = express();
+    const app = await NestFactory.create(AppModule, new ExpressAdapter(expressApp));
+    await app.init();
+    cached = serverlessExpress({ app: expressApp });
+  }
+  return cached(event, context);
+};
+`);
+  partial(query('GET /api/v1/items/:id'));
+});
+
+test('Nest ignores a docs emitter application that only initializes, in a branch exclusive with the server', t => {
+  const { cwd, edit, query } = project(t, configBootstrap);
+  const original = fs.readFileSync(path.join(configBootstrap, 'src/main.ts'), 'utf8');
+  fs.mkdirSync(path.join(cwd, 'src/tools'));
+  // The docs module imports a library module the index does not resolve.
+  const emitter = body => fs.writeFileSync(path.join(cwd, 'src/tools/emit-docs.ts'), `
+import * as fs from 'fs';
+import { Injectable, Module } from '@nestjs/common';
+import { NestFactory } from '@nestjs/core';
+import { DocsKitModule } from '@acme/docs-kit';
+
+@Injectable()
+export class DocsService {
+  build() { return '{}'; }
+}
+
+@Module({ imports: [DocsKitModule], providers: [DocsService] })
+export class DocsModule {}
+
+export async function emitDocs() {
+  try {
+    const app = await NestFactory.create(DocsModule);
+${body}
+  } catch (error) {
+    console.error(error);
+  }
+}
+`);
+  const main = branches => edit('src/main.ts', () => original
+    .replace("import { requestId } from './request-id.middleware';",
+      "import { requestId } from './request-id.middleware';\nimport { emitDocs } from './tools/emit-docs';")
+    .replace(/\nbootstrap\(\);\n$/, `\n${branches}\n`));
+  const answered = () => {
+    for (const [target, handler] of [['GET /health', 'HealthController.check'], ['GET /api/v1/items/:id', 'ItemsController.findOne']]) {
+      const output = query(target);
+      assert.match(output, new RegExp(`src/main.ts:\\d+ middleware requestId [^\\n]*\\n(?:.*\\n)*handler src/[\\w.]+:\\d+ ${handler}\\n`), output);
+      assert.doesNotMatch(output, /0 results|multiple Nest applications|emit-docs/, output);
+    }
+  };
+  emitter(`    await app.init();
+    const doc = app.get(DocsService).build();
+    fs.writeFileSync('openapi.json', doc);`);
+  main('if (process.env.EMIT_DOCS) {\n  emitDocs();\n} else {\n  bootstrap();\n}');
+  answered();
+  main('if (!process.env.EMIT_DOCS) {\n  bootstrap();\n} else {\n  emitDocs();\n}');
+  answered();
+  // Closed after reading, or never closed: still not serving.
+  emitter(`    await app.init();
+    fs.writeFileSync('openapi.json', app.get(DocsService).build());
+    await app.close();`);
+  answered();
+  const partial = () => {
+    const output = query('GET /health');
+    assert.match(output, /# partial: multiple Nest applications/, output);
+    assert.doesNotMatch(output, /# complete:/);
+  };
+  // An emitter that also listens, or hands its instance to an unknown function, may serve.
+  emitter(`    await app.init();
+    await app.listen(8081);`);
+  partial();
+  emitter(`    await app.init();
+    publish(app);`);
+  partial();
+  emitter(`    await app.init();
+    fs.writeFileSync('openapi.json', JSON.stringify(app.getHttpAdapter().getInstance()));`);
+  partial();
 });

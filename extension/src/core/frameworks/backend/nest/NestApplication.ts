@@ -240,6 +240,102 @@ function afterExit(body: Node, frame: Node | undefined, calls: CallExpression[])
   return calls.filter(call => exits.some(statement => statement.getEnd() <= call.getStart()));
 }
 
+// Whether the application a NestFactory.create call builds serves HTTP. Only listen() binds a port
+// (core nest-application.js listen); init() wires modules and lifecycle hooks but accepts no
+// requests by itself. An application created with an HTTP adapter or server instance does serve
+// through that server once initialized (`new ExpressAdapter(server)` with `http.createServer(server)`,
+// serverless-express, `functions.https.onRequest`), so it is never idle. 'serving' when a call chain
+// on the instance reaches listen() or the instance is returned or exported; 'idle' only when the
+// factory takes the module and at most a readable options object and every use of the instance is a
+// direct call that cannot serve: get(), select() or resolve() (their results are providers), or
+// init(), close(), useLogger() or enableShutdownHooks() as a statement of its own; undefined (not
+// decided) for anything else. The modules of an idle application are never walked, so an unresolved
+// import in its module tree does not matter.
+const readsOnly = new Set(['get', 'select', 'resolve']);
+const lifecycleOnly = new Set(['init', 'close', 'useLogger', 'enableShutdownHooks']);
+function servingRole(factory: CallExpression): 'serving' | 'idle' | undefined {
+  let node: Node = factory;
+  while (wrapped(node.getParent()) || Node.isAwaitExpression(node.getParent())) node = node.getParent()!;
+  const holder = node.getParent();
+  if (Node.isReturnStatement(holder)) return 'serving';
+  const name = Node.isVariableDeclaration(holder) && holder.getInitializer() === node &&
+    holder.getVariableStatement()?.getDeclarationKind() === 'const' ? holder.getNameNode() : undefined;
+  if (!Node.isIdentifier(name)) return;
+  if (Node.isVariableDeclaration(holder) && holder.getVariableStatement()?.isExported()) return 'serving';
+  const [, second, third] = factory.getArguments();
+  const options = second && value(second);
+  let idle = !third && (!second || Node.isObjectLiteralExpression(options) && !opaqueObject(options));
+  let serving = false;
+  const up = (start: Node) => {
+    let at = start;
+    while (wrapped(at.getParent()) || Node.isAwaitExpression(at.getParent())) at = at.getParent()!;
+    return at;
+  };
+  for (const reference of name.findReferencesAsNodes()) {
+    if (reference === name) continue;
+    const use = unwrapUp(reference);
+    const parent = use.getParent();
+    if (Node.isReturnStatement(parent) || Node.isExportAssignment(parent) || Node.isExportSpecifier(parent)) {
+      serving = true;
+      continue;
+    }
+    // Follow the call chain rooted at the instance: `app.enableShutdownHooks().listen(9090)` listens.
+    let receiver: Node = use;
+    let first: CallExpression | undefined;
+    let methodName: string | undefined;
+    for (;;) {
+      const access = receiver.getParent();
+      const call = access?.getParent();
+      if (!Node.isPropertyAccessExpression(access) || access.getExpression() !== receiver ||
+          !Node.isCallExpression(call) || call.getExpression() !== access) break;
+      if (access.getName() === 'listen') serving = true;
+      if (!first) {
+        first = call;
+        methodName = access.getName();
+      }
+      receiver = up(call);
+    }
+    if (!first || !methodName) {
+      idle = false;
+      continue;
+    }
+    if (readsOnly.has(methodName)) continue;
+    if (!lifecycleOnly.has(methodName) || !Node.isExpressionStatement(up(first).getParent())) idle = false;
+  }
+  return serving ? 'serving' : idle ? 'idle' : undefined;
+}
+
+// The project files that may run in the process started from `entries`: the entry files and every
+// file they import, re-export, require or dynamically import, transitively (module-level code of an
+// imported file runs, and any function it holds may be called). `unsure` when a relative module
+// reference in one of them does not resolve to a project file, so a reachable file may be missing.
+function reachableFiles(entries: SourceFile[], files: SourceFile[]) {
+  const project = new Set(files);
+  const seen = new Set<SourceFile>(entries);
+  const queue = [...entries];
+  let unsure = false;
+  while (queue.length) {
+    const file = queue.pop()!;
+    const resolved = new Set(file.getLiteralsReferencingOtherSourceFiles());
+    if (file.getImportStringLiterals().some(literal => !resolved.has(literal) && /^\.\.?(?:\/|$)/.test(literal.getLiteralText()))) {
+      unsure = true;
+    }
+    for (const next of file.getReferencedSourceFiles()) {
+      if (!project.has(next) || seen.has(next)) continue;
+      seen.add(next);
+      queue.push(next);
+    }
+  }
+  return { files: seen, unsure };
+}
+
+// The one application that serves HTTP among several, when the others are idle (see servingRole).
+function servingApplication(list: CallExpression[]) {
+  const roles = new Map(list.map(call => [call, servingRole(call)]));
+  const live = list.filter(call => roles.get(call) !== 'idle');
+  return live.length === 1 && roles.get(live[0]) === 'serving' ? live[0] : undefined;
+}
+
 export function nestApplication(projectRoot: string, files: SourceFile[], model: NestModel) {
   const calls = files.flatMap(file => file.getDescendantsOfKind(SyntaxKind.CallExpression));
   const factories = calls.filter(call => {
@@ -262,15 +358,27 @@ export function nestApplication(projectRoot: string, files: SourceFile[], model:
   let factory = factories[0];
   let alternatives = factories.slice(1);
   if (alternatives.length) {
+    // The startup metadata names the entry file. Every application created in a file the entry
+    // reaches through imports may run in the same process (the entry itself, an imported helper
+    // such as `startOps()` that creates and listens on its own application, module-level code);
+    // factories elsewhere (seed or generator scripts, serverless handlers) belong to other
+    // processes. Among the reachable ones (or among all applications when no entry file reaches
+    // one) a single serving application wins over idle ones, such as an application created only
+    // to read configuration and closed before the real one listens. When a reachable file may be
+    // missing, factories outside the reachable set may run too, so they all count.
+    let candidates = factories;
     for (const entries of applicationEntryPoints(projectRoot)) {
-      const candidates = factories.filter(call => entries.includes(
-        normalizeEntry(relative(projectRoot, call.getSourceFile().getFilePath()))));
-      if (!candidates.length) continue;
-      if (candidates.length === 1) {
-        factory = candidates[0];
-        alternatives = [];
-      }
+      const entryFiles = files.filter(file => entries.includes(normalizeEntry(relative(projectRoot, file.getFilePath()))));
+      const reach = reachableFiles(entryFiles, files);
+      const found = factories.filter(call => reach.files.has(call.getSourceFile()));
+      if (!found.length) continue;
+      if (!reach.unsure) candidates = found;
       break;
+    }
+    const selected = candidates.length === 1 ? candidates[0] : servingApplication(candidates);
+    if (selected) {
+      factory = selected;
+      alternatives = [];
     }
   }
   if (!factory) {

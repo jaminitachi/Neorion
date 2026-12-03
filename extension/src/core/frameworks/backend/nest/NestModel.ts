@@ -1,4 +1,5 @@
 import { Node, SyntaxKind, type CallExpression, type ClassDeclaration, type Decorator } from 'ts-morph';
+import { unresolvedImport } from './NestTsconfig';
 import type { BackendIssue, BackendLayer, Site } from '../BackendTypes';
 import { bindArguments, common, core, definition, elements, imported, literal, localFunction, opaqueObject, prop, returned,
   substitute, value, type Arguments } from './NestSyntax';
@@ -135,6 +136,12 @@ export class NestModel {
           /^(?:@[\w.-]+\/)?[\w.-]+(?:\/.*)?$/.test(path) ? `library ${path}` : `import ${path}`;
       }).find(Boolean);
       const external = !!library;
+      // A package-looking specifier that neither resolves nor names a declared or installed package is a project
+      // import (typically a path alias) that could not be followed, not a library.
+      if (library) {
+        const importNode = callee?.getSymbol()?.getDeclarations()[0]?.getFirstAncestorByKind(SyntaxKind.ImportDeclaration);
+        if (importNode && unresolvedImport(importNode)) this.issue(`${kind} import unresolved`, importNode, context.ids);
+      }
       const callable = Node.isFunctionDeclaration(decl) || Node.isClassDeclaration(decl) ||
         Node.isFunctionExpression(resolved) || Node.isArrowFunction(resolved);
       if (!callee || !(callable || external || invocation && decl && !Node.isParameterDeclaration(decl))) {
