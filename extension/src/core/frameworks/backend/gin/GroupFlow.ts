@@ -560,7 +560,7 @@ export class GroupFlow {
   // except a nil check that guards this setter. Returns false for setters unrelated to engines.
   private writeCell(key: string, value: Value, node: Node, frame: Frame) {
     const cell = this.cells.get(key) ?? { reads: [] };
-    if (!isGroup(value) && !cell.value && !cell.reads.length) return false;
+    if (!isGroup(value) && !cell.value) return false;
     this.cells.set(key, cell);
     if (cell.poisoned) {
       if (isGroup(value)) this.issue(frame, node, 'Gin engine registry unresolved', value);

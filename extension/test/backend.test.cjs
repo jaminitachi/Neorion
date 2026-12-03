@@ -2255,6 +2255,12 @@ test('Gin keeps unmodeled cobra selections, router slices and engine registries 
   edit('cmd/api/server.go', source => source.replace('r.Use(common.RequestId())', 'r.Use(common.RequestId())\n\tsdk.Runtime.SetEngine(gin.New())'));
   partial(/# partial: Gin engine registry unresolved/);
   restore('cmd/api/server.go');
+  // Unrelated accessors on the same registry do not affect the engine.
+  edit('cmd/api/server.go', source => source.replace('func setup() {',
+    'func setup() {\n\tif db := sdk.Runtime.GetDb(); db == nil {\n\t\tsdk.Runtime.SetDb("memory")\n\t}'));
+  const accessors = query('GET /api/v1/sys-api/list');
+  assert.match(accessors, /# complete: indexed backend chains/, accessors);
+  restore('cmd/api/server.go');
   // A getter read before the setter without the nil check that guards it.
   edit('cmd/api/server.go', source => source.replace('func setup() {', 'func setup() {\n\tcommon.InitMiddleware(sdk.Runtime.GetEngine().(*gin.Engine))'));
   partial(/# partial: Gin engine registry unresolved/);
