@@ -1211,6 +1211,59 @@ test('FastAPI follows editable installs to deep packages and names undeclared Fa
   assert.doesNotMatch(undeclared.output, /found no tsconfig\.json/);
 });
 
+function setupHelperMonorepo(t) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'neorion-fastapi-setup-helper-'));
+  const repo = path.join(root, 'repo');
+  fs.cpSync(path.join(__dirname, 'fixtures/fastapi-setup-helper'), repo, { recursive: true });
+  fs.mkdirSync(path.join(repo, '.git'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const env = { ...process.env, XDG_CACHE_HOME: path.join(root, 'cache') };
+  const run = (dir, ...args) => execFileSync(process.execPath, [cli, ...args], { cwd: path.join(repo, dir), env, encoding: 'utf8' });
+  const attempt = (dir, ...args) => {
+    try {
+      return { status: 0, output: run(dir, ...args) };
+    } catch (error) {
+      return { status: error.status, output: String(error.stdout) + String(error.stderr) };
+    }
+  };
+  const query = (target, dir = '.') => run(dir, 'query', 'wrappers', target);
+  const edit = (file, change) => fs.writeFileSync(path.join(repo, file), change(fs.readFileSync(path.join(repo, file), 'utf8')));
+  return { repo, attempt, query, edit };
+}
+
+test('FastAPI infers the declaration of a setup.py whose install_requires calls an exec-loaded helper', t => {
+  // packages/app-server/setup.py concatenates its own requires.txt (no fastapi) with a helper exec'd from
+  // ../__packaging__.py that reads packages/requires.txt (fastapi>=0.135.0,<1): which file it reads is not evaluated.
+  const { repo, attempt, query, edit } = setupHelperMonorepo(t);
+  const server = path.join(repo, 'packages/app-server');
+  for (const dir of ['.', 'packages', 'packages/app-server']) {
+    const output = query('GET /api/items/', dir);
+    assert.equal(output.match(/^Project: (.*)$/m)?.[1], server);
+    assert.match(output, /^# route: app_server\/routers\/items\.py:\d+ GET \/api\/items\/$/m);
+    assert.match(output, /^# framework: fastapi >=0\.135\.0,<1 \(setup\.py helper, inferred\)$/m);
+    assert.match(output, /^# partial: fastapi version >=0\.135\.0,<1 inferred from \.\.\/requires\.txt /m);
+    assert.doesNotMatch(output, /^# complete/m);
+  }
+  // Even a verified pin read this way stays inferred: never complete.
+  edit('packages/requires.txt', text => text.replace('fastapi>=0.135.0,<1', 'fastapi==0.79.1'));
+  const pinned = query('GET /health');
+  assert.match(pinned, /^# framework: fastapi ==0\.79\.1 \(setup\.py helper, inferred\)$/m);
+  assert.match(pinned, /^# partial: fastapi version ==0\.79\.1 inferred /m);
+  assert.doesNotMatch(pinned, /^# complete/m);
+  // A literal install_requires is evaluated exactly: the shared file is not a candidate, and FastAPI code
+  // nothing declares keeps the "FastAPI imports found" message.
+  edit('packages/app-server/setup.py', text => text.replace(/install_requires=[^\n]*/, 'install_requires=["httpx>=0.27", "uvicorn"],'));
+  const literal = attempt('.', 'query', 'wrappers', 'GET /health');
+  assert.notEqual(literal.status, 0);
+  assert.match(literal.output, /FastAPI imports found under .*\/app_server but no manifest declares fastapi/);
+  // Computed again, but no candidate list declares fastapi: same message.
+  edit('packages/app-server/setup.py', text => text.replace(/install_requires=[^\n]*/, 'install_requires=server_install_requires + about.get_install_requires(project_root),'));
+  edit('packages/requires.txt', text => text.replace(/^fastapi.*\n/m, ''));
+  const undeclared = attempt('.', 'query', 'wrappers', 'GET /health');
+  assert.notEqual(undeclared.status, 0);
+  assert.match(undeclared.output, /FastAPI imports found under .*\/app_server but no manifest declares fastapi/);
+});
+
 test('FastAPI ignores an ancestor lock pin outside the project manifest constraint', t => {
   const { repo, query } = monorepoProject(t);
   const manifest = path.join(repo, 'backend/pyproject.toml');

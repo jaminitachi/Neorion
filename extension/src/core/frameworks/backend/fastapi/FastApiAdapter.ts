@@ -2,7 +2,7 @@ import { classify } from '../VerifiedVersions';
 import { readFileSync, readdirSync, statSync } from 'node:fs';
 import { dirname, join, posix, resolve } from 'node:path';
 import { BACKEND_INDEX_REVISION } from '../../../../mcp/Index';
-import { ancestorLockfile, pythonManifestPaths, readPythonManifest, requirementLineManifest } from '../../BackendProbe';
+import { ancestorLockfile, pythonInferredDeclarationPaths, pythonManifestPaths, readPythonManifest, requirementLineManifest } from '../../BackendProbe';
 import type { BackendEndpoint, BackendIndex, BackendIssue, BackendLayer, Site } from '../BackendTypes';
 import { loadParser } from '../treesitter/Load';
 import { argumentsOf, callee, callText, children, definition, descendants, field, keyword, nameOf, positional, statements, stringLiteral, unwrap, type PyModule, type PyNode } from '../treesitter/PySyntax';
@@ -158,10 +158,16 @@ function version(root: string): BackendIndex['version'] {
   let exact: string | undefined;
   const ancestors: [string, string][] = [];
   let declared: [string, boolean][] | undefined = [];
+  const candidates = new Set(pythonInferredDeclarationPaths(root));
+  const inferred: string[] = [];
   for (const file of pythonManifestPaths(root)) {
     const content = readPythonManifest(root, file) ?? '';
     if (ancestorLockfile(file)) {
       ancestors.push([file, content]);
+      continue;
+    }
+    if (candidates.has(file)) {
+      inferred.push(file);
       continue;
     }
     const pinned = /^(?:poetry|uv)\.lock$/.test(file) ? lockPin(content) : undefined;
@@ -191,8 +197,14 @@ function version(root: string): BackendIndex['version'] {
       if (pinned) return { value: pinned, basis: 'ancestor lockfile', verified: false };
     }
   }
-  return range ? { value: range, basis: 'manifest-range', verified: classify('fastapi', range).verified } :
-    { basis: 'unknown', verified: false };
+  if (range) return { value: range, basis: 'manifest-range', verified: classify('fastapi', range).verified };
+  // A requirement list near a setup.py whose install_requires is computed (helper calls, exec-loaded
+  // modules): which list the helper reads is not evaluated, so the version is only inferred, never verified.
+  for (const file of inferred) {
+    const found = requirementSpecifier(readPythonManifest(root, file) ?? '');
+    if (found) return { value: found, basis: 'setup.py helper, inferred', verified: false, source: file };
+  }
+  return { basis: 'unknown', verified: false };
 }
 
 // Calls a helper body makes when it runs: nested definitions only contribute their decorators.
@@ -1515,7 +1527,9 @@ export async function analyzeFastApi(root: string) {
     if (!apps.length) backend.issues.push({ file: '.', line: 1, reason: 'FastAPI app registration unresolved' });
     if (!backend.version.verified) backend.issues.push({
       file: apps[0] ? site(apps[0].binding).file : '.', line: apps[0] ? site(apps[0].binding).line : 1,
-      reason: backend.version.value ? `semantics not verified for fastapi ${backend.version.value}` : 'fastapi version unknown'
+      reason: backend.version.basis === 'setup.py helper, inferred'
+        ? `fastapi version ${backend.version.value} inferred from ${backend.version.source} (setup.py install_requires not evaluated)`
+        : backend.version.value ? `semantics not verified for fastapi ${backend.version.value}` : 'fastapi version unknown'
     });
     if (apps.length === 1) backend.issues.push(...apps[0].issues);
     // Registrations that may hide routes are reported on unmatched targets as well as on the routes that carry them.

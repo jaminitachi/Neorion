@@ -131,16 +131,64 @@ function fileDirectives(file: string, content: string) {
   return [...dynamic.matchAll(/"([^"\n]+)"/g)].map(match => match[1]);
 }
 
-// Files a Python project's dependency declarations come from beyond its own manifests, relative to
-// it (posix, `../` for a parent): setup.py, the requirement files setup.py or a `file:` directive reads
-// (from the project directory or a parent inside the checkout), and the files requirement lists include
-// with -r. Nearest and own files first.
-export function pythonDeclarationPaths(root: string) {
+// The Python expression starting at index, up to a top-level `,`, closing bracket or line end.
+function expressionAt(content: string, start: number) {
+  let depth = 0;
+  let index = start;
+  for (; index < content.length; index++) {
+    const char = content[index];
+    if (char === '"' || char === "'") {
+      const triple = content.startsWith(char.repeat(3), index);
+      const end = content.indexOf(triple ? char.repeat(3) : char, index + (triple ? 3 : 1));
+      if (end < 0) break;
+      index = end + (triple ? 2 : 0);
+    } else if (char === '#') {
+      const end = content.indexOf('\n', index);
+      if (end < 0) break;
+      index = end - 1;
+    } else if ('([{'.includes(char)) depth++;
+    else if (')]}'.includes(char)) {
+      if (!depth) break;
+      depth--;
+    } else if (!depth && (char === ',' || char === '\n' && content[index - 1] !== '\\' && content.slice(start, index).trim())) break;
+  }
+  return content.slice(start, index).replace(/#[^\n]*/g, '').trim();
+}
+
+// The expressions setup.py passes as install_requires (keyword arguments and dict entries), as written.
+function installRequiresValues(content: string) {
+  return [...content.matchAll(/^[^#\n]*?(?<![\w.])(?:install_requires\s*=|["']install_requires["']\s*:)/gm)]
+    .map(match => expressionAt(content, match.index + match[0].length));
+}
+
+const stringLiteral = String.raw`[rRbBuU]?(?:"[^"\\\n]*"|'[^'\\\n]*')`;
+const literalList = new RegExp(String.raw`^[\[(]\s*(?:${stringLiteral}\s*,\s*)*(?:${stringLiteral}\s*,?\s*)?[\])]$`);
+
+// Whether every install_requires setup.py passes is a list of string literals, or a name bound once to
+// one and never extended. Anything else (a call, a name built from calls, concatenation, `**kwargs`,
+// exec/runpy-loaded helpers) cannot be evaluated exactly.
+function installRequiresExact(content: string) {
+  const values = installRequiresValues(content);
+  if (!values.length) return !/\bsetup\s*\([^)]*\*\*/.test(content);
+  return values.every(value => {
+    if (literalList.test(value)) return true;
+    if (!/^[A-Za-z_]\w*$/.test(value)) return false;
+    const bindings = [...content.matchAll(new RegExp(String.raw`^\s*${value}\s*(?:\+?=|\.(?:append|extend|insert)\s*\()`, 'gm'))];
+    if (bindings.length !== 1 || !/^\s*\w+\s*=/.test(bindings[0][0])) return false;
+    return literalList.test(expressionAt(content, bindings[0].index + bindings[0][0].length));
+  });
+}
+
+// Requirement-list names setup.py helpers conventionally read: requires*.txt, requirements*.txt.
+const candidateList = /^(?:requires|requirements)[\w.-]*\.txt$/i;
+
+function declarations(root: string) {
   const base = resolve(root);
   const scope = declarationScope(base);
   const top = scope[scope.length - 1];
   const seen = new Set<string>();
   const lists: string[] = [];
+  const candidates: string[] = [];
   const own = pythonManifests(base);
   for (const name of own) if (requirementList.test(name)) lists.push(join(base, name));
   for (const name of ['setup.cfg', 'pyproject.toml']) {
@@ -153,14 +201,52 @@ export function pythonDeclarationPaths(root: string) {
       const found = scope.map(directory => resolve(directory, name)).find(path => within(path, top) && isFile(path));
       if (found) lists.push(found);
     }
+    // install_requires Neorion cannot evaluate: the requirement lists of the package directory and its
+    // parents (up to the checkout, three levels) are candidate sources, nearest first.
+    if (!installRequiresExact(setup)) {
+      for (const directory of scope) {
+        let names: string[];
+        try {
+          names = readdirSync(directory).filter(name => candidateList.test(name)).sort();
+        } catch (error) {
+          if (!['ENOENT', 'ENOTDIR', 'EACCES', 'EPERM'].includes((error as NodeJS.ErrnoException).code ?? '')) throw error;
+          continue;
+        }
+        for (const name of names) if (isFile(join(directory, name))) candidates.push(join(directory, name));
+      }
+    }
   }
   for (const list of lists) requirementIncludes(list, top, seen);
-  const files = setup !== undefined ? ['setup.py'] : [];
-  for (const file of seen) {
-    const path = posixRelative(base, file);
-    if (!own.includes(path) && !files.includes(path)) files.push(path);
+  const inferred = new Set<string>();
+  for (const list of candidates) {
+    const found = new Set<string>(seen);
+    requirementIncludes(list, top, found);
+    for (const file of found) if (!seen.has(file)) inferred.add(file);
   }
-  return files;
+  const files = setup !== undefined ? ['setup.py'] : [];
+  const inferredPaths: string[] = [];
+  for (const file of [...seen, ...inferred]) {
+    const path = posixRelative(base, file);
+    if (own.includes(path) || files.includes(path)) continue;
+    files.push(path);
+    if (inferred.has(file)) inferredPaths.push(path);
+  }
+  return { files, inferred: inferredPaths };
+}
+
+// Files a Python project's dependency declarations come from beyond its own manifests, relative to
+// it (posix, `../` for a parent): setup.py, the requirement files setup.py or a `file:` directive reads
+// (from the project directory or a parent inside the checkout), and the files requirement lists include
+// with -r. Nearest and own files first. When setup.py computes install_requires, the requirement lists
+// of its directory and parents follow as inferred sources (pythonInferredDeclarationPaths).
+export function pythonDeclarationPaths(root: string) {
+  return declarations(root).files;
+}
+
+// The paths of pythonDeclarationPaths that are only candidates: requirement lists near a setup.py whose
+// install_requires cannot be evaluated exactly. A version read from them is inferred.
+export function pythonInferredDeclarationPaths(root: string) {
+  return declarations(root).inferred;
 }
 
 // Local directories that a directory's requirement lists install (`-e ./packages/server`,
@@ -252,9 +338,11 @@ const setupRequirement = /(["'])\s*fastapi(?:\s*\[[^\]"'\n]*\])?\s*(?:[<>=~!;@][
 // 'inherited' when only a requirement file read from a parent directory does.
 export function declaresFastapi(directory: string): 'own' | 'inherited' | undefined {
   let inherited = false;
-  for (const file of [...pythonManifests(directory), ...pythonDeclarationPaths(directory)]) {
-    if (inherited && file.startsWith('../')) continue;
-    const parent = file.startsWith('../');
+  const { files, inferred } = declarations(directory);
+  for (const file of [...pythonManifests(directory), ...files]) {
+    // A requirement list only inferred as a setup.py source counts as inherited, like a parent's.
+    const parent = file.startsWith('../') || inferred.includes(file);
+    if (inherited && parent) continue;
     const content = readPythonManifest(directory, file) ?? '';
     if (file === 'setup.py') {
       if (content.split(/\r?\n/).some(line => !/^\s*#/.test(line) && setupRequirement.test(line) &&
