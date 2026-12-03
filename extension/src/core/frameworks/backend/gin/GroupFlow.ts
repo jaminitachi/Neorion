@@ -1040,56 +1040,33 @@ export class GroupFlow {
     return this.scanMayRegister(def.file, children(def.node), value.closure);
   }
 
-  // A command field the CLI does not run through followed hooks (urfave v2 Subcommands, a flag Action, cobra Args). Any
-  // subcommand or callback in it may run and add middleware or routes, whether or not it seems to reach Gin: every answer
-  // served from the CLI is partial.
+  // A command field the CLI does not run through followed hooks (a flag Action, cobra Args). When one of its callbacks
+  // may reach Gin (captures an engine, or names code that reaches Gin), it may add middleware or routes before the server
+  // runs: every answer is partial.
   private unfollowedField(key: string, value: Node, frame: Frame) {
-    if (followedFields.has(key) || key !== 'Subcommands' && !this.holdsCallback(value, frame)) return;
+    if (followedFields.has(key) || !this.scanMayRegister(frame.file, [value], frame.locals, true)) return;
     this.issue(frame, value, `CLI command ${key} not followed; it may register middleware or routes`);
   }
 
-  // Whether a field value holds a command or callback: a function literal, a name of a function or method declared in
-  // the analyzed source, or a local holding a function value or a command. Struct field names are skipped.
-  private holdsCallback(value: Node, frame: Frame) {
-    const file = frame.file;
-    const stack = [value];
-    while (stack.length) {
-      const node = stack.pop()!;
-      if (node.type === 'func_literal') return true;
-      if (node.type === 'keyed_element') {
-        const inner = field(node, 'value');
-        if (inner) stack.push(inner);
-        continue;
-      }
-      if (node.type === 'identifier') {
-        const held = frame.locals.has(node.text) ? frame.locals.get(node.text) : undefined;
-        if (this.packages.functions.has(`${file.pkg}#${node.text}`) || isCommand(held) || isUrfave(held) || this.carries([held])) {
-          return true;
-        }
-        continue;
-      }
-      if (node.type === 'selector_expression') {
-        const operand = field(node, 'operand');
-        const name = field(node, 'field')!.text;
-        const imported = operand?.type === 'identifier' ? file.imports.get(operand.text) : undefined;
-        if (imported ? this.packages.functions.has(`${imported}#${name}`) : this.methods(name).length) return true;
-      }
-      stack.push(...children(node));
-    }
-    return false;
-  }
-
   // Whether code under the given nodes may add routes or middleware: an identifier holding an engine in the closure, or a
-  // name whose declaration reaches Gin. Calls that only serve or stop a router do not count.
-  private scanMayRegister(file: GoFile, nodes: Node[], closure?: Map<string, Value>) {
+  // name whose declaration reaches Gin. Calls that only serve or stop a router do not count. With `values`, the keys of
+  // keyed elements (struct field names) are skipped.
+  private scanMayRegister(file: GoFile, nodes: Node[], closure?: Map<string, Value>, values = false) {
     const engines = (held: Value) => this.reachable([held]).size > 0 ||
       typeof held === 'object' && held.kind === 'reference' && !!held.def && held.call === undefined && this.reachesGin(held.def);
     const stack = [...nodes];
     while (stack.length) {
       const node = stack.pop()!;
       const call = node.parent;
-      if (node.type === 'selector_expression' && serving.test(field(node, 'field')?.text ?? '') &&
-        field(node, 'operand')?.type === 'identifier' && call?.type === 'call_expression' && field(call, 'function')?.equals(node)) {
+      if (values && node.type === 'keyed_element') {
+        const inner = field(node, 'value');
+        if (inner) stack.push(inner);
+        continue;
+      }
+      // A serve call on a value that may be a user type (`dev.Run()` with a declared Run method) may build a router.
+      const operand = node.type === 'selector_expression' ? field(node, 'operand') : undefined;
+      if (operand?.type === 'identifier' && serving.test(field(node, 'field')!.text) && call?.type === 'call_expression' &&
+        field(call, 'function')?.equals(node) && (closure?.has(operand.text) || !this.methods(field(node, 'field')!.text).length)) {
         continue;
       }
       if (node.type === 'identifier' && closure?.has(node.text)) {
