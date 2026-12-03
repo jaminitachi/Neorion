@@ -104,6 +104,10 @@ const serverCommands = new Set(['serve', 'server', 'run', 'start', 'web', 'daemo
 // Registration helpers followed per call chain. A cobra hook adds two frames (Execute and the hook literal) to the usual
 // main > setup > router > group-helper > slice-element chain of layered apps.
 const maxDepth = 12;
+// Appends without spreading into arguments: a spread of a very large array exceeds the call stack.
+const append = <T>(target: T[], items: Iterable<T>) => {
+  for (const item of items) target.push(item);
+};
 const exits = new Set(['break_statement', 'continue_statement', 'goto_statement', 'return_statement', 'labeled_statement']);
 
 // Query rows are capped at 400 bytes. A long call chain (cobra hooks, slice elements) first elides call arguments,
@@ -171,7 +175,10 @@ export class GroupFlow {
   private readonly prefixes: ConfigPrefix;
   private readonly reach: GinReach;
 
-  constructor(private readonly packages: GoPackages, private readonly index: BackendIndex) {
+  // `legacy` runs the forward search from main without the engine-anchored call graph (GinReach): every call is followed
+  // and reach is decided by name. It is the fallback when that search cannot decide which CLI command serves Gin, fails or
+  // exceeds its budget (see GinAdapter).
+  constructor(private readonly packages: GoPackages, private readonly index: BackendIndex, private readonly legacy = false) {
     this.gates = new ConfigGates(packages);
     this.prefixes = new ConfigPrefix(packages);
     this.reach = new GinReach(packages);
@@ -256,13 +263,18 @@ export class GroupFlow {
     // Specific reasons for missing routes come before generic ones.
     const specific = (issue: BackendIssue) => /^(?:cobra|Gin engine registry|router function slice|Gin registration)/.test(issue.reason);
     this.unmatched.sort((a, b) => Number(specific(b)) - Number(specific(a)));
-    this.index.issues.push(...this.unmatched.filter(issue => {
+    append(this.index.issues, this.unmatched.filter(issue => {
       const key = `${issue.file}:${issue.line}:${issue.reason}:${issue.endpoints ? 'missing' : ''}`;
       if (seen.has(key)) return false;
       seen.add(key);
       return true;
     }));
     for (const routes of this.registries) this.checkPaths(routes);
+    if (!this.legacy && this.reach.exhausted) {
+      // Past its budget, GinReach counts everything as reaching Gin: every call was followed.
+      // First, so that it is not cut from a long answer.
+      this.index.issues.unshift({ file: 'go.mod', line: 1, reason: 'Gin call graph budget exceeded: every call followed' });
+    }
   }
 
   private frame(file: GoFile): Frame {
@@ -291,8 +303,8 @@ export class GroupFlow {
       if (typeof value !== 'object' || seen.has(value)) continue;
       seen.add(value);
       if (isGroup(value)) origins.add(value.origin);
-      else if (value.kind === 'object') stack.push(...value.members.values());
-      else if (value.kind === 'sequence') stack.push(...value.values);
+      else if (value.kind === 'object') append(stack, value.members.values());
+      else if (value.kind === 'sequence') append(stack, value.values);
       else if (value.kind === 'address') stack.push(this.evaluate(value.target, value.frame));
       else if (value.kind === 'reference') stack.push(value.receiver, ...value.closure?.values() ?? []);
     }
@@ -562,10 +574,14 @@ export class GroupFlow {
       if (typeof receiver === 'object' && receiver.kind === 'package' && receiver.path === cobraModule &&
         (method === 'OnInitialize' || method === 'OnFinalize')) {
         if (args.some(arg => arg.spread) || frame.guards.some(guard => guard.kind === 'branch')) this.cobraHooks.opaque = true;
-        this.cobraHooks[method === 'OnInitialize' ? 'initializers' : 'finalizers'].push(...args.map(arg => arg.value));
+        append(this.cobraHooks[method === 'OnInitialize' ? 'initializers' : 'finalizers'], args.map(arg => arg.value));
         return;
       }
-      if (/^Execute(?:Context)?C?$/.test(method) && !isCommand(receiver) &&
+      // A value the standard library returned (`template.ParseFiles(...)` then `t.Execute(w, data)`) is not a command. A
+      // value from another module's package may be one (a wrapper returning the root command).
+      const library = typeof receiver === 'object' && receiver.kind === 'reference' && !!receiver.external &&
+        !receiver.external.slice(0, receiver.external.indexOf('#')).split('/')[0].includes('.');
+      if (/^Execute(?:Context)?C?$/.test(method) && !isCommand(receiver) && !library &&
         [...frame.file.imports.values()].includes(cobraModule)) {
         // Its commands may add middleware to an engine that other matched routes share.
         this.issue(frame, node, `cobra command selection unresolved: ${text(callee)} is not a resolved cobra.Command`);
@@ -630,7 +646,7 @@ export class GroupFlow {
         // A call that cannot reach Gin, carries nothing that can, and writes nothing route registration reads is followed
         // only for its result, one call deep: its own calls of that kind are not followed. Its result is then a value of
         // its declared type.
-        const follow = this.follows(def, target, args);
+        const follow = this.legacy || this.follows(def, target, args);
         const unused = ['expression_statement', 'go_statement', 'defer_statement'].includes(node.parent?.type ?? '');
         if (follow || !frame.idle && !unused) return this.invoke(def, args, target.receiver, { ...frame, via, idle: !follow }, target.closure);
         this.forget([target.receiver, ...args.map(arg => arg.value)], frame);
@@ -776,8 +792,9 @@ export class GroupFlow {
   // one that runs depends on os.Args: each runs on its own state, its routes carry the command, and the default command
   // (a runnable root) or else the only one named like a server command is preferred.
   private runCommands(commands: CliCommand[], kind: 'cobra' | 'CLI', node: Node, frame: Frame, flagged: boolean): Value {
-    const reaches = (value: Value) => typeof value !== 'object' || value.kind !== 'reference' || !value.def ||
-      this.mayRegister(value);
+    const reaches = (value: Value) => typeof value !== 'object' || value.kind !== 'reference' || !value.def || (this.legacy ?
+      value.receiver !== undefined || this.carries([...value.closure?.values() ?? []]) || this.reachesGin(value.def) :
+      this.mayRegister(value));
     const selected = commands.filter(command => command.hooks.some(hook => reaches(hook.value)));
     const callee = text(field(node, 'function')!);
     if (!selected.length) {
@@ -885,7 +902,7 @@ export class GroupFlow {
     const values = [...current.values];
     for (const arg of args.slice(1)) {
       if (!arg.spread) values.push(arg.value);
-      else if (typeof arg.value === 'object' && arg.value.kind === 'sequence') values.push(...arg.value.values);
+      else if (typeof arg.value === 'object' && arg.value.kind === 'sequence') append(values, arg.value.values);
       else return;
     }
     return { kind: 'sequence', values };
@@ -1139,8 +1156,8 @@ export class GroupFlow {
       if (value.kind === 'reference') {
         if (value.def && value.call === undefined && !value.external && this.mayRegister(value)) return true;
         stack.push(value.receiver);
-      } else if (value.kind === 'object') stack.push(...value.members.values());
-      else if (value.kind === 'sequence') stack.push(...value.values);
+      } else if (value.kind === 'object') append(stack, value.members.values());
+      else if (value.kind === 'sequence') append(stack, value.values);
       else if (value.kind === 'address') stack.push(this.evaluate(value.target, value.frame));
     }
     return false;
@@ -1169,7 +1186,7 @@ export class GroupFlow {
       seen.add(value);
       if (value.kind === 'address') this.assign(value.target, undefined, { ...value.frame, conditional: frame.conditional }, false);
       else if (value.kind === 'object' && !isCommand(value) && !isUrfave(value)) {
-        stack.push(...value.members.values());
+        append(stack, value.members.values());
         if (value.pointer) value.members.clear();
       }
     }
@@ -1209,7 +1226,9 @@ export class GroupFlow {
       if (groups.length) for (const group of groups) this.issue(caller, args.find(arg => arg.value === group)!.node, reason, group);
       // Only a call that may reach Gin, or that is handed an engine or a function value that may, can miss routes or
       // middleware at the cutoff. A function-typed parameter given an unknown value may be anything.
-      else if (this.reach.reaches(def) || this.carriesRelevant([receiver, ...args.map(arg => arg.value)]) ||
+      else if (this.legacy ? closure || def.node.type === 'func_literal' || this.carries([receiver, ...args.map(arg => arg.value)]) ||
+        children(field(def.node, 'parameters')).some(param => field(param, 'type')?.type === 'function_type') ||
+        this.reachesGin(def) : this.reachesGin(def) || this.carriesRelevant([receiver, ...args.map(arg => arg.value)]) ||
         closure && this.mayRegister({ kind: 'reference', name: '', def, closure }) ||
         children(field(def.node, 'parameters')).some((param, index) => field(param, 'type')?.type === 'function_type' &&
           args[index]?.value === undefined)) this.issue(this.frame(def.file), def.node, reason);
@@ -1589,8 +1608,8 @@ export class GroupFlow {
     for (const [group, changes] of alternatives) {
       this.mutable(group, frame);
       for (const change of changes) {
-        group.layers.push(...change.layers);
-        group.issues.push(...change.issues);
+        append(group.layers, change.layers);
+        append(group.issues, change.issues);
       }
     }
   }
@@ -1777,7 +1796,7 @@ export class GroupFlow {
         conditions.push(off.gate!.issue);
         return [];
       }
-      conditions.push(...own.flatMap(guard => guard.gate ? [guard.gate.issue] : []));
+      append(conditions, own.flatMap(guard => guard.gate ? [guard.gate.issue] : []));
       if (!own.some(guard => !guard.gate)) return [this.intern(layer)];
       conditions.push({ file: layer.file, line: layer.line, reason: 'conditional registration' });
       return [this.intern({ ...layer, flags: ['cond'] })];
@@ -1861,7 +1880,88 @@ export class GroupFlow {
   // Whether a call can reach Gin registration: it, or anything it may call or read, creates an engine or uses a router
   // (see GinReach).
   private reachesGin(start: Declaration): boolean {
-    return this.reach.reaches(start);
+    return this.legacy ? this.reachesByName(start) : this.reach.reaches(start);
+  }
+
+  // The legacy reach (see the constructor): it, or anything it may call or read by name, names a router type, creates an
+  // engine, or takes a type that holds one. Unknown or very large reach counts as reachable.
+  private readonly nameReach = new Map<string, boolean>();
+  private reachesByName(start: Declaration): boolean {
+    const key = (declaration: Declaration) => `${declaration.file.path}:${declaration.node.startIndex}`;
+    const known = this.nameReach.get(key(start));
+    if (known !== undefined) return known;
+    const seen = new Map<string, Declaration>([[key(start), start]]);
+    const queue = [start];
+    const visit = (declaration: Declaration | undefined) => {
+      if (declaration && !seen.has(key(declaration))) {
+        seen.set(key(declaration), declaration);
+        queue.push(declaration);
+      }
+    };
+    const types = new Set<string>();
+    const typeReaches = (start: string): boolean => {
+      const stack = [start];
+      while (stack.length) {
+        const type = this.packages.resolveType(stack.pop()!);
+        if (ginType.has(type)) return true;
+        if (types.has(type)) continue;
+        types.add(type);
+        for (const ref of this.packages.typeRefs.get(type) ?? []) stack.push(ref);
+      }
+      return false;
+    };
+    let reaches = false;
+    for (let index = 0; index < queue.length && !reaches; index++) {
+      if (index >= 2000) {
+        reaches = true;
+        break;
+      }
+      const { file, node } = queue[index];
+      const ginImport = (name: string) => file.imports.get(name)?.startsWith(ginModule) ?? false;
+      if (ginImport('.')) reaches = true;
+      const stack = [node];
+      while (stack.length && !reaches) {
+        const current = stack.pop()!;
+        for (const child of children(current)) stack.push(child);
+        if (current.type === 'type_identifier' || current.type === 'qualified_type') {
+          const name = current.type === 'qualified_type' ? field(current, 'name')?.text : current.text;
+          const pkg = current.type === 'qualified_type' ? field(current, 'package')?.text : undefined;
+          reaches = pkg && ginImport(pkg) ? ginRouterMembers.has(name ?? '') : typeReaches(this.packages.typeKey(file, current));
+        } else if (current.type === 'selector_expression') {
+          const operand = field(current, 'operand');
+          const name = field(current, 'field')?.text ?? '';
+          const imported = operand?.type === 'identifier' ? file.imports.get(operand.text) : undefined;
+          if (imported?.startsWith(ginModule)) reaches = ginRouterMembers.has(name);
+          else if (imported) {
+            visit(this.packages.functions.get(`${imported}#${name}`));
+            visit(this.packages.globals.get(`${imported}#${name}`));
+          } else for (const method of this.methods(name)) visit(method);
+        } else if (current.type === 'identifier') {
+          visit(this.packages.functions.get(`${file.pkg}#${current.text}`));
+          visit(this.packages.globals.get(`${file.pkg}#${current.text}`));
+          const dot = file.imports.get('.');
+          if (dot) visit(this.packages.functions.get(`${dot}#${current.text}`) ?? this.packages.globals.get(`${dot}#${current.text}`));
+        }
+      }
+    }
+    if (reaches) this.nameReach.set(key(start), true);
+    else for (const id of seen.keys()) this.nameReach.set(id, false);
+    return reaches;
+  }
+
+  // Legacy (see the constructor): values that may carry an engine or a function value into a call.
+  private carries(values: Value[]) {
+    const seen = new Set<object>();
+    const stack = [...values];
+    while (stack.length) {
+      const value = stack.pop();
+      if (typeof value !== 'object' || seen.has(value)) continue;
+      seen.add(value);
+      if (isGroup(value) || value.kind === 'address' || value.kind === 'reference' && value.call === undefined) return true;
+      if (value.kind === 'object') for (const member of value.members.values()) stack.push(member);
+      else if (value.kind === 'sequence') for (const item of value.values) stack.push(item);
+    }
+    return false;
   }
 
   private checkPaths(routes: BackendEndpoint[]) {

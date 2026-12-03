@@ -3798,3 +3798,60 @@ test('Gin follows a flag-dispatched subcommand to its engine and ignores the oth
   assert.match(output, /^1 main\.go:\d+ engine-middleware gin\.Recovery\(\)/m, output);
   assert.match(output, /^# complete: indexed backend chains$/m, output);
 });
+
+test('Gin keeps the routes of a cobra app whose command selection the call graph cannot decide', t => {
+  // A cobra root adds package-level StartCmd values of three packages. The migrate command runs an Execute the call
+  // graph cannot type (a Runner from a map), so it may run a command tree, and reads the engine registry before the
+  // server command sets it; text/template Execute calls are not commands. The engine-anchored search loses every
+  // receiver there; the forward search from main is used instead and the selection stays partial.
+  const { query } = wasmProject(t, 'gin-cobra-pkgcmds');
+  const user = query('GET /api/v1/sys-user/1');
+  assert.match(user, /^# route: app\/router\/router\.go:\d+ GET \/api\/v1\/sys-user\/:id$/m, user);
+  assert.match(user, /cobra "server" RunE > run\(\) at cmd\/api\/server\.go:\d+ > f\(\) at cmd\/api\/server\.go:\d+ > registerUserRouter\(v1\)/, user);
+  assert.match(user, /^1 cmd\/api\/server\.go:\d+ engine-middleware gin\.Recovery\(\)/m, user);
+  assert.match(user, /^handler app\/apis\/apis\.go:\d+ User\.Get$/m, user);
+  assert.match(user, /^# partial: cobra command selection unresolved: \d commands may register routes \(cmd\/cobra\.go:\d+\)$/m, user);
+  assert.doesNotMatch(user, /^# complete/m, user);
+  // text/template Execute calls are not commands (version's helper does build one).
+  assert.doesNotMatch(user, /receiver unresolved|t1\.Execute|t2\.Execute is not/, user);
+  for (const route of ['GET /health', 'GET /api/v1/post', 'DELETE /api/v1/role/3']) {
+    const output = query(route);
+    assert.match(output, /^handler app\/apis\/apis\.go:\d+ /m, output);
+    assert.doesNotMatch(output, /0 results|receiver unresolved/, output);
+  }
+});
+
+test('Gin builds the call graph of several mains sharing an engine constructor with deep recursive chains', t => {
+  const { query, cwd } = wasmProject(t, 'gin-multi-main');
+  // A 6000-deep chain of helpers ending in a cycle back to its start and into a recursive tree walk, reached from every
+  // main; mutually recursive router methods, a recursive closure and an interface method set are in the fixture.
+  const chain = 6000;
+  const lines = ['package walk\n\ntype Node struct{ Kids []Node }\n\nfunc Tree(n Node, d int) int {\n\ts := d\n' +
+    '\tfor _, k := range n.Kids {\n\t\ts += Tree(k, d+1)\n\t}\n\treturn s + f0(d)\n}\n'];
+  for (let i = 0; i < chain; i++) {
+    const next = i + 1 < chain ? `f${i + 1}(n + 1)` : 'f0(n + 1) + Tree(Node{}, n)';
+    lines.push(`func f${i}(n int) int {\n\tif n > ${i} {\n\t\treturn g${i % 50}(n)\n\t}\n\treturn ${next}\n}\n`);
+  }
+  for (let i = 0; i < 50; i++) lines.push(`func g${i}(n int) int {\n\tif n%2 == 0 {\n\t\treturn g${(i + 1) % 50}(n / 2)\n\t}\n\treturn n\n}\n`);
+  fs.writeFileSync(path.join(cwd, 'internal/walk/walk.go'), lines.join('\n'));
+  const users = query('GET /api/v1/users/1');
+  assert.doesNotMatch(users, /failed|Maximum call stack/, users);
+  assert.match(users, /^# ambiguous wrappers GET \/api\/v1\/users\/1 : 3 results/m, users);
+  assert.equal([...users.matchAll(/^route internal\/router\/router\.go:\d+ GET \/api\/v1\/users\/:id$/gm)].length, 3, users);
+  // Recursion in route registration is named; the helper chain cannot reach Gin and adds nothing.
+  assert.match(users, /^# partial: recursive Gin registration call/m, users);
+  assert.doesNotMatch(users, /walk\.go/, users);
+
+  // Struct types embedding each other 300 deep, the innermost holding the engine: the type lookups stop at their depth
+  // limit, every call is followed and the answer is partial instead of failing.
+  const types = ['package router\n\nimport "github.com/gin-gonic/gin"\n\ntype E0 struct{ R *gin.Engine }\n'];
+  for (let i = 1; i < 300; i++) types.push(`type E${i} struct{ E${i - 1} }\n`);
+  types.push('func Deep(e *gin.Engine) {\n\tv := E299{}\n\tv.R = e\n\tv.R.GET("/deep", ping)\n}\n');
+  fs.writeFileSync(path.join(cwd, 'internal/router/deep.go'), types.join('\n'));
+  fs.writeFileSync(path.join(cwd, 'common/engine.go'), fs.readFileSync(path.join(cwd, 'common/engine.go'), 'utf8')
+    .replace('\trt.Register(e)\n', '\trt.Register(e)\n\trouter.Deep(e)\n'));
+  const deep = query('GET /deep');
+  assert.doesNotMatch(deep, /failed|Maximum call stack/, deep);
+  assert.equal([...deep.matchAll(/^route internal\/router\/deep\.go:\d+ GET \/deep$/gm)].length, 3, deep);
+  assert.match(deep, /^# partial: Gin call graph budget exceeded: every call followed/m, deep);
+});

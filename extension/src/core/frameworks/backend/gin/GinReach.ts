@@ -26,6 +26,12 @@ const cliOf = (type: string): Cli | undefined => type === `${cobraModule}#Comman
   urfaveModule.test(type.slice(0, type.indexOf('#'))) && /#(?:App|Command)$/.test(type) ? 'urfave' : undefined;
 type Lookup = Declaration[] | 'none' | 'unknown';
 
+// Syntax nodes the whole analysis may visit, and how deep type lookups through embedded types may recurse. Past either,
+// every declaration counts as reaching Gin (the forward search then follows every call, as without this analysis) and
+// `exhausted` is set so that answers are partial.
+const workBudget = 20_000_000;
+const maxTypeDepth = 200;
+
 const keyOf = ({ file, node }: Declaration) => `${file.path}:${node.startIndex}:${node.endIndex}:${node.type}`;
 
 // The static call graph of the module, walked backward from Gin engine construction and router use.
@@ -55,6 +61,8 @@ export class GinReach {
   private readonly reachMemo = new Map<string, boolean>();
   private readonly scopes = new Map<string, Map<string, Binding[]>>();
   private routerFields?: Set<string>;
+  private work = 0;
+  exhausted = false;
 
   constructor(private readonly packages: GoPackages) {
     for (const [key, declaration] of packages.functions) {
@@ -62,7 +70,9 @@ export class GinReach {
       const member = key.slice(key.indexOf('#') + 1);
       if (!member.includes('.')) continue;
       const method = member.slice(member.lastIndexOf('.') + 1);
-      this.methodsByName.set(method, [...this.methodsByName.get(method) ?? [], declaration]);
+      const list = this.methodsByName.get(method);
+      if (list) list.push(declaration);
+      else this.methodsByName.set(method, [declaration]);
     }
     for (const initializer of packages.initializers) this.nodes.set(keyOf(initializer), initializer);
     for (const binding of packages.globals.values()) this.nodes.set(keyOf(binding), binding);
@@ -78,12 +88,20 @@ export class GinReach {
 
   // Whether code may reach Gin: create an engine, or register routes or middleware on a router.
   reaches(start: Declaration): boolean {
-    return this.test(start, this.reachingSet(), this.memo);
+    if (this.exhausted) return true;
+    const result = this.test(start, this.reachingSet(), this.memo);
+    return this.exhausted || result;
   }
 
   // Whether a call should be followed: it reaches Gin, runs a CLI command tree, or may write a package-level variable that
   // code reaching Gin (or a function such code calls) reads, such as a configuration value read when routes are registered.
   invokes(start: Declaration): boolean {
+    if (this.exhausted) return true;
+    const result = this.invokesWithin(start);
+    return this.exhausted || result;
+  }
+
+  private invokesWithin(start: Declaration): boolean {
     const read = this.read ??= this.readSet();
     // Running a CLI command tree is always followed: it decides which command's hooks run, and names why none reaches Gin.
     const invoking = this.invoking ??= this.closure(key => this.fact(key).seed || this.fact(key).executes.size > 0 ||
@@ -140,10 +158,16 @@ export class GinReach {
     if (!this.builders) {
       this.builders = new Map();
       for (const key of this.nodes.keys()) {
-        for (const cli of this.fact(key).commands) this.builders.set(cli, [...this.builders.get(cli) ?? [], key]);
+        for (const cli of this.fact(key).commands) {
+          const list = this.builders.get(cli);
+          if (list) list.push(key);
+          else this.builders.set(cli, [key]);
+        }
       }
     }
-    return [...facts.edges, ...[...facts.executes].flatMap(cli => this.builders!.get(cli) ?? [])];
+    const targets = [...facts.edges];
+    for (const cli of facts.executes) for (const key of this.builders.get(cli) ?? []) targets.push(key);
+    return targets;
   }
 
   // Every graph node from which a node satisfying `seed` is reachable along call or read edges.
@@ -152,7 +176,11 @@ export class GinReach {
     const result = new Set<string>();
     const queue: string[] = [];
     for (const key of this.nodes.keys()) {
-      for (const edge of this.targets(this.fact(key))) callers.set(edge, [...callers.get(edge) ?? [], key]);
+      for (const edge of this.targets(this.fact(key))) {
+        const list = callers.get(edge);
+        if (list) list.push(key);
+        else callers.set(edge, [key]);
+      }
       if (seed(key)) {
         result.add(key);
         queue.push(key);
@@ -188,8 +216,12 @@ export class GinReach {
     };
     const stack = [root];
     while (stack.length) {
+      if (++this.work > workBudget) {
+        this.exhausted = true;
+        break;
+      }
       const node = stack.pop()!;
-      stack.push(...children(node));
+      for (const child of children(node)) stack.push(child);
       if (node.type === 'qualified_type') {
         const pkg = field(node, 'package')?.text ?? '';
         if (gin(pkg) ? ginRouterMembers.has(field(node, 'name')?.text ?? '') : this.holds(this.packages.typeKey(file, node))) facts.seed = true;
@@ -209,8 +241,11 @@ export class GinReach {
         if (runs.some(([, pattern]) => pattern.test(name)) && operand) {
           const imported = operand.type === 'identifier' && !this.local(file, operand, operand.text) && file.imports.has(operand.text);
           const type = imported ? undefined : this.typeOf(file, operand, 0, new Set());
+          // A value a library other than the CLI returns (`template.ParseFiles(...)` then `t.Execute(w, data)`) is not
+          // a command.
+          const library = !imported && !type && this.libraryResult(file, operand);
           for (const [cli, pattern] of runs) {
-            if (!imported && pattern.test(name) && (!type || cliOf(type) === cli)) facts.executes.add(cli);
+            if (!imported && !library && pattern.test(name) && (!type || cliOf(type) === cli)) facts.executes.add(cli);
           }
         }
         // A hook set on a command value (`cmd.RunE = serve`, `app.Action = serve`).
@@ -259,6 +294,22 @@ export class GinReach {
       }
     }
     return facts;
+  }
+
+  // Whether an expression is, or a local is only ever bound to, the result of calling a standard library function (its
+  // import path has no dot in its first element). Another module's package may return a CLI command.
+  private libraryResult(file: GoFile, node: Node): boolean {
+    const call = (value: Node) => {
+      if (value.type !== 'call_expression') return false;
+      const callee = field(value, 'function');
+      const operand = callee?.type === 'selector_expression' ? field(callee, 'operand') : undefined;
+      if (operand?.type !== 'identifier' || this.local(file, operand, operand.text)) return false;
+      const path = file.imports.get(operand.text);
+      return !!path && !path.split('/')[0].includes('.') && !this.packages.sourcePackages(path).length;
+    };
+    if (node.type !== 'identifier') return call(node);
+    const bindings = this.bindings(file, node, node.text);
+    return bindings.length > 0 && bindings.every(binding => binding.kind === 'value' && binding.index <= 1 && call(binding.node));
   }
 
   // The package-level variable an assignment target, increment or address-of operand writes, if any.
@@ -424,7 +475,7 @@ export class GinReach {
   }
 
   private fieldType(type: string, name: string, seen: Set<string>): string | undefined {
-    if (seen.has(type)) return;
+    if (seen.has(type) || seen.size > maxTypeDepth) return;
     seen.add(type);
     const struct = this.structs.get(type);
     if (!struct) return;
@@ -448,6 +499,7 @@ export class GinReach {
     const own = this.packages.functions.get(`${type}.${name}`);
     if (own) return [own];
     if (seen.has(type)) return 'none';
+    if (seen.size > maxTypeDepth) return 'unknown';
     seen.add(type);
     const pkg = type.slice(0, type.indexOf('#'));
     const local = this.packages.sourcePackages(pkg).length > 0;
@@ -465,22 +517,26 @@ export class GinReach {
       if (!key) return 'unknown';
       const inner = this.method(key, name, seen);
       if (inner === 'unknown') return 'unknown';
-      if (inner !== 'none') found.push(...inner);
+      if (inner !== 'none') for (const declaration of inner) found.push(declaration);
     }
     return found.length ? found : 'none';
   }
 
   // A type that holds a router itself: a Gin router type, a struct embedding one, or a declared non-struct type (an
   // interface, a function or slice type) that mentions one.
-  private holds(type: string): boolean {
+  private holds(type: string, depth = 0): boolean {
     type = this.packages.resolveType(type);
+    if (depth > maxTypeDepth) {
+      this.exhausted = true;
+      return true;
+    }
     if (ginType.has(type)) return true;
     if (!type || type.startsWith(ginModule)) return false;
     const known = this.holdsMemo.get(type);
     if (known !== undefined) return known;
     this.holdsMemo.set(type, false);
     const struct = this.structs.get(type);
-    const result = struct ? struct.fields.some(member => member.embedded && this.holds(this.packages.typeKey(struct.file, member.type))) :
+    const result = struct ? struct.fields.some(member => member.embedded && this.holds(this.packages.typeKey(struct.file, member.type), depth + 1)) :
       this.packages.typeNodes.has(type) && this.typeReaches(type);
     this.holdsMemo.set(type, result);
     return result;
@@ -498,7 +554,7 @@ export class GinReach {
       if (ginType.has(type)) result = true;
       else if (!seen.has(type)) {
         seen.add(type);
-        stack.push(...this.packages.typeRefs.get(type) ?? []);
+        for (const ref of this.packages.typeRefs.get(type) ?? []) stack.push(ref);
       }
     }
     this.reachMemo.set(start, result);
@@ -508,6 +564,7 @@ export class GinReach {
   // A struct field whose declared type holds a router (see holds) or a type expression that names one directly.
   private fieldHolds(type: string, name: string, seen = new Set<string>()): boolean {
     if (seen.has(type)) return false;
+    if (seen.size > maxTypeDepth) return true;
     seen.add(type);
     const struct = this.structs.get(type);
     if (!struct) return false;
