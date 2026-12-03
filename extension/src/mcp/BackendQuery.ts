@@ -14,7 +14,7 @@ export function backendWrappers(index: BackendIndex, target: string, expired: ()
   const ginTarget = path.replace(/([\[{])(\w+)[\]}]/g, ':$2');
   const starlette = index.framework === 'fastapi' && !patternQuery;
   const alternate = path.length > 1 && (path.endsWith('/') ? path.slice(0, -1) : path + '/');
-  const endpoints = [];
+  const endpoints: BackendIndex['endpoints'] = [];
   const redirects = [];
   let wrongMethod = false;
   for (const endpoint of index.endpoints) {
@@ -24,13 +24,20 @@ export function backendWrappers(index: BackendIndex, target: string, expired: ()
     if (starlette) {
       if (matchStarlettePath(endpoint.rawPath, path)) {
         if (eligible) endpoints.push(endpoint);
-        else wrongMethod = true;
+        else if (!endpoint.shadow?.absent) wrongMethod = true;
       } else if (eligible && alternate && matchStarlettePath(endpoint.rawPath, alternate)) redirects.push(endpoint);
     } else if (gin) {
       if (eligible && matchGinPath(endpoint.path, ginTarget)) endpoints.push(endpoint);
     } else if (eligible && matchPath(endpoint.path, path, false, index.framework === 'nestjs')) endpoints.push(endpoint);
   }
   if (!endpoints.length && !wrongMethod) endpoints.push(...redirects);
+  // FastAPI shadow endpoints (see BackendEndpoint.shadow) leave the candidates whenever a resolved one of the same app
+  // matches; absent ones always do. Each candidate app (no launch target selects one) is decided on its own.
+  const appOf = (endpoint: BackendIndex['endpoints'][number]) => endpoint.app ? `${endpoint.app.file}:${endpoint.app.line}` : '';
+  const shadows = endpoints.filter(endpoint => endpoint.shadow);
+  const answered = new Set(endpoints.filter(endpoint => !endpoint.shadow).map(appOf));
+  endpoints.splice(0, endpoints.length, ...endpoints.filter(endpoint => !endpoint.shadow ||
+    !endpoint.shadow.absent && !answered.has(appOf(endpoint))));
   if (gin && method) endpoints.sort((a, b) => compareGinPaths(a.path, b.path));
   const exact = endpoints.filter(endpoint => gin ? endpoint.path === ginTarget : endpoint.path === path ||
     /[:{}\[\]]/.test(path) && matchPath(path, endpoint.path));
@@ -54,7 +61,11 @@ export function backendWrappers(index: BackendIndex, target: string, expired: ()
   // An issue with an empty endpoint list explains why a target may be missing; it is shown only when nothing matched.
   const issues = index.issues.filter(issue => !issue.endpoints || (endpoint ? issue.endpoints.includes(endpoint.id) ||
     !!head && issue.endpoints.includes(head.id) : !issue.endpoints.length));
-  const issueRows = [...new Map(issues.map(issue => [
+  // A shadow that matches and comes earlier in the answering app's route order may take the request instead. When
+  // nothing answers, a matching mount that is off at the default config explains why.
+  const before = shadows.filter(other => !endpoints.includes(other) && (!endpoint ? !!other.shadow!.absent :
+    other.id < endpoint.id && other.app?.file === endpoint.app?.file && other.app?.line === endpoint.app?.line));
+  const issueRows = [...new Map([...issues, ...before.map(other => other.shadow!)].map(issue => [
     `${issue.reason} (${issue.file}:${issue.line})`, issue.file
   ])).entries()];
   // A non-canonical UUID segment matches only on some Starlette versions.
