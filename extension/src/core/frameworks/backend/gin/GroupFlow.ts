@@ -459,7 +459,11 @@ export class GroupFlow {
           return { ...this.command(members, frame), type: typeKey };
         }
         const object = this.object(this.packages.typeKey(frame.file, type));
-        if (!object) return;
+        if (!object) {
+          // A literal of an unmodeled type (a flag with Destination: &prefix) may write through the addresses it holds.
+          this.escapeAddresses(members, frame);
+          return;
+        }
         const keys = [...this.packages.types.get(object.type)!.fields.keys()];
         members.forEach((member, index) => {
           const key = children(field(member, 'key'))[0]?.text ?? keys[index];
@@ -1015,6 +1019,25 @@ export class GroupFlow {
       }
     };
     for (const arg of args) escape(arg.value);
+  }
+
+  // Variables whose address `&x` sits in a literal of an unmodeled type: library code (flag parsing) may write them,
+  // so their value is unknown from here on. Routers and modeled objects keep their value.
+  private escapeAddresses(nodes: Node[], frame: Frame) {
+    const stack = [...nodes];
+    while (stack.length) {
+      const current = stack.pop()!;
+      if (current.type === 'func_literal' || current.type === 'call_expression') continue;
+      const operand = current.type === 'unary_expression' && goOperator(current) === '&' ? field(current, 'operand') : undefined;
+      if (operand && ['identifier', 'selector_expression', 'index_expression'].includes(operand.type)) {
+        const value = this.evaluate(operand, frame);
+        if (typeof value !== 'object' || value.kind !== 'group' && value.kind !== 'object') {
+          this.assign(operand, undefined, frame, false);
+        }
+        continue;
+      }
+      stack.push(...children(current));
+    }
   }
 
   // Whether a function value handed to unanalyzed code may add routes or middleware. Its declaration reaches Gin, or it

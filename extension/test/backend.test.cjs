@@ -2753,6 +2753,23 @@ test('Gin keeps answers partial when a CLI callback that is not followed may rea
   assert.doesNotMatch(shared, /^# complete/m, shared);
 });
 
+test('Gin keeps a prefix read from a flag Destination variable unresolved inside a followed CLI Action', t => {
+  // Reviewer repro: --admin-prefix defaults to /internal and writes adminPrefix through Destination before the Action
+  // runs, so GET /api/items reaches the tenant route at runtime. The initial "/api" is not the prefix.
+  const gomod = { 'go.mod': 'module example.com/app\n\ngo 1.22\n\nrequire (\n\tgithub.com/gin-gonic/gin v1.10.0\n' +
+    '\tgithub.com/urfave/cli/v2 v2.27.7\n)\n' };
+  const output = goProject(t, 'package main\n\nimport (\n\t"net/http"\n\t"os"\n\n\t"github.com/gin-gonic/gin"\n\t"github.com/urfave/cli/v2"\n)\n\n' +
+    'func tenantAudit(c *gin.Context) { c.Next() }\nfunc adminAudit(c *gin.Context) { c.Next() }\n' +
+    'func items(c *gin.Context) { c.Status(200) }\nfunc adminItems(c *gin.Context) { c.Status(200) }\n\n' +
+    'func main() {\n\tr := gin.New()\n\tr.GET("/:tenant/items", tenantAudit, items)\n\tadminPrefix := "/api"\n' +
+    '\tapp := &cli.App{Flags: []cli.Flag{&cli.StringFlag{Name: "admin-prefix", Value: "/internal", Destination: &adminPrefix}},\n' +
+    '\t\tAction: func(_ *cli.Context) error { r.Group(adminPrefix, adminAudit).GET("/items", adminItems); return http.ListenAndServe(":8080", r) }}\n' +
+    '\t_ = app.Run(os.Args)\n}\n', gomod)('GET /api/items');
+  assert.doesNotMatch(output, /^# complete/m, output);
+  assert.match(output, /^route main\.go:21 GET \/<\?>\/items$/m, output);
+  assert.doesNotMatch(output, /GET \/api\/items$/m, output);
+});
+
 test('Gin keeps a nil fallback partial when the factory may return nil on another path', t => {
   // Reviewer repro: customRouter returns nil unless APP_CUSTOM_ROUTER is set, and main falls back to gin.Default().
   // The engine on one return path does not prove the factory never returns nil.
