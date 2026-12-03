@@ -1,0 +1,13 @@
+# wrappers GET /api/items/:id : 7 layers, 5 files (index <timestamp>, fresh)
+# route: src/items/items.controller.ts:9 GET /api/items/:id
+# framework: nestjs 10.4.22 (lockfile)
+# not shown: Nest default body parsers
+1 src/bootstrap/server.ts:15 middleware cookieParser() [app; app.use; library cookie-parser]
+2 src/bootstrap/server.ts:16 middleware json({ limit: '10mb' }) [app; app.use; library express]
+3 src/bootstrap/security.ts:5 middleware cors({ credentials: true }) [app; enableCors]
+4 src/bootstrap/server.ts:21 middleware compression() [app; app.use; library compression]
+5 src/bootstrap/server.ts:22 middleware PageRenderer.middleware() [app; app.use; app.get(PageRenderer); def src/render/page-renderer.service.ts:5]
+6 src/bootstrap/security.ts:6 guard RequestIdGuard(new) [app; useGlobalGuards; def src/common/request-id.guard.ts:3]
+7 src/bootstrap/server.ts:23 pipe ValidationPipe(new { whitelist: true }) [app; useGlobalPipes; library @nestjs/common]
+handler src/items/items.controller.ts:10 ItemsController.show
+# complete: indexed backend chains

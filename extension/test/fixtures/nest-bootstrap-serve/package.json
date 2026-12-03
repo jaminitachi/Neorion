@@ -1,0 +1,1 @@
+{"name":"bootstrap-serve","scripts":{"build":"tsc -p tsconfig.json","check":"ts-node src/cli/check.ts"},"dependencies":{"@nestjs/core":"^10.4.22","@nestjs/common":"^10.4.22","@nestjs/platform-express":"^10.4.22","compression":"^1.7.4","cookie-parser":"^1.4.6","express":"^4.21.2"}}

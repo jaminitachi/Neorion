@@ -245,7 +245,8 @@ function afterExit(body: Node, frame: Node | undefined, calls: CallExpression[])
 // requests by itself. An application created with an HTTP adapter or server instance does serve
 // through that server once initialized (`new ExpressAdapter(server)` with `http.createServer(server)`,
 // serverless-express, `functions.https.onRequest`), so it is never idle. 'serving' when a call chain
-// on the instance reaches listen() or the instance is returned or exported; 'idle' only when the
+// on the instance reaches listen(), the instance is passed to a project helper that listens on it on
+// every path (helperListens), or the instance is returned or exported; 'idle' only when the
 // factory takes the module and at most a readable options object and every use of the instance is a
 // direct call that cannot serve: get(), select() or resolve() (their results are providers), or
 // init(), close(), useLogger() or enableShutdownHooks() as a statement of its own; undefined (not
@@ -288,7 +289,8 @@ function listensThrough(end: Node) {
 // Whether a call the application is passed to may make it listen. A project function
 // (`configureApp(app)`, `await setup(app)`) may when its body calls listen() or passes one of its
 // parameters on to a call that may; SwaggerModule.createDocument only reads the routes; any other
-// function may do anything with it. Passing the application to a helper is never evidence that it serves.
+// function may do anything with it. Passing the application to a helper is not by itself evidence
+// that it serves; a helper that listens on every path is (helperListens).
 function helperMayListen(call: CallExpression, seen: ReadonlySet<Node> = new Set()): boolean {
   const target = call.getExpression();
   const access = member(target);
@@ -300,6 +302,93 @@ function helperMayListen(call: CallExpression, seen: ReadonlySet<Node> = new Set
   const params: Node[] = helper.getParameters();
   return helper.getDescendantsOfKind(SyntaxKind.CallExpression).some(inner => member(inner.getExpression())?.getName() === 'listen' ||
     inner.getArguments().some(arg => params.includes(definition(value(arg)) as Node)) && helperMayListen(inner, path));
+}
+// Whether every path through `node` (a function body, statement or expression) that completes
+// normally makes a call `listens` accepts: a listen as a statement or an operand that always
+// runs, both branches of a conditional expression or of an if/else, or a finally block. A path
+// that leaves early (a return or throw before the call, a catch block without it) does not.
+// Function expressions are not evaluated where they are written.
+function everyPath(node: Node | undefined, listens: (call: CallExpression) => boolean): boolean {
+  const expression = (entry: Node | undefined): boolean => {
+    if (!entry) return false;
+    if (wrapped(entry) || Node.isAwaitExpression(entry) || Node.isVoidExpression(entry)) {
+      return expression((entry as { getExpression(): Node }).getExpression());
+    }
+    if (Node.isConditionalExpression(entry)) {
+      return expression(entry.getCondition()) || expression(entry.getWhenTrue()) && expression(entry.getWhenFalse());
+    }
+    if (Node.isBinaryExpression(entry)) {
+      const short = [SyntaxKind.AmpersandAmpersandToken, SyntaxKind.BarBarToken, SyntaxKind.QuestionQuestionToken]
+        .includes(entry.getOperatorToken().getKind());
+      return expression(entry.getLeft()) || !short && expression(entry.getRight());
+    }
+    if (Node.isCallExpression(entry)) {
+      if (entry.hasQuestionDotToken()) return false;
+      if (listens(entry)) return true;
+      const callee = entry.getExpression();
+      return Node.isPropertyAccessExpression(callee) && !callee.hasQuestionDotToken() && expression(callee.getExpression()) ||
+        entry.getArguments().some(arg => expression(arg));
+    }
+    return false;
+  };
+  const exits = (statement: Node) => {
+    const frame = statement.getFirstAncestor(parent => functionScope(parent));
+    return [...statement.getDescendantsOfKind(SyntaxKind.ReturnStatement), ...statement.getDescendantsOfKind(SyntaxKind.ThrowStatement)]
+      .some(exit => exit.getFirstAncestor(parent => functionScope(parent)) === frame) ||
+      Node.isReturnStatement(statement) || Node.isThrowStatement(statement);
+  };
+  const list = (statements: Node[]) => {
+    for (const statement of statements) {
+      if (always(statement)) return true;
+      if (exits(statement)) return false;
+    }
+    return false;
+  };
+  const always = (statement: Node): boolean => {
+    if (Node.isExpressionStatement(statement) || Node.isReturnStatement(statement)) return expression(statement.getExpression());
+    if (Node.isVariableStatement(statement)) return statement.getDeclarations().some(decl => expression(decl.getInitializer()));
+    if (Node.isBlock(statement)) return list(statement.getStatements());
+    if (Node.isIfStatement(statement)) {
+      const otherwise = statement.getElseStatement();
+      return expression(statement.getExpression()) || !!otherwise && always(statement.getThenStatement()) && always(otherwise);
+    }
+    if (Node.isTryStatement(statement)) {
+      const handler = statement.getCatchClause()?.getBlock();
+      const final = statement.getFinallyBlock();
+      return !!final && always(final) || always(statement.getTryBlock()) && (!handler || always(handler));
+    }
+    return false;
+  };
+  if (!node) return false;
+  return Node.isBlock(node) ? list(node.getStatements()) : Node.isStatement(node) ? always(node) : expression(node);
+}
+// Whether the project helper `call` invokes makes the application it receives as argument
+// `position` listen on every path (see everyPath): its listen is the bootstrap's listen, as if it
+// were written at the call. The listen must be on the parameter itself or on a fluent application
+// call on it (`app.enableCors().listen(port)`), or come from a nested helper that receives the
+// parameter and always listens. A listen on a provider (`app.get(Server).listen(port)`) is another server.
+function helperListens(call: CallExpression, position: number, seen: ReadonlySet<Node> = new Set()): boolean {
+  const target = call.getExpression();
+  const helper = Node.isIdentifier(target) || Node.isPropertyAccessExpression(target) ? localFunction(target) : undefined;
+  if (!helper || seen.has(helper) || seen.size > 8 || !Node.isArrowFunction(helper) && helper.isGenerator()) return false;
+  const params = helper.getParameters();
+  const parameter = params[position];
+  if (!parameter || !Node.isIdentifier(parameter.getNameNode()) || params.slice(0, position + 1).some(param => param.isRestParameter()) ||
+      call.getArguments().slice(0, position).some(arg => Node.isSpreadElement(arg))) return false;
+  const path = new Set(seen).add(helper);
+  const isParameter = (node: Node) => definition(value(node)) === parameter;
+  const onParameter = (node: Node): boolean => {
+    if (isParameter(node)) return true;
+    const inner = value(node);
+    const access = Node.isCallExpression(inner) ? member(inner.getExpression()) : undefined;
+    return !!access && listenReceivers.has(access.getName()) && onParameter(access.getExpression());
+  };
+  return everyPath(helper.getBody(), inner => {
+    const access = member(inner.getExpression());
+    if (access?.getName() === 'listen') return onParameter(access.getExpression());
+    const index = inner.getArguments().findIndex(arg => isParameter(arg));
+    return index >= 0 && helperListens(inner, index, path);
+  });
 }
 // `legacy` keeps the selection rules from before setup helpers were followed: any use of the
 // instance as a call argument leaves its role undecided. Otherwise an application closed by an
@@ -361,7 +450,14 @@ function servingRole(factory: CallExpression, legacy = false): 'serving' | 'idle
     if (!first || !methodName) {
       idle = false;
       const call = use.getParent();
-      if (!Node.isCallExpression(call) || !call.getArguments().includes(use as never) || helperMayListen(call)) escaped = true;
+      const position = Node.isCallExpression(call) ? call.getArguments().indexOf(use as never) : -1;
+      // A helper that listens on every path is the bootstrap's listen, wherever it is called (as a
+      // listen written in the creating function counts wherever it is).
+      if (!legacy && position >= 0 && helperListens(call as CallExpression, position)) {
+        serving = true;
+        continue;
+      }
+      if (position < 0 || helperMayListen(call as CallExpression)) escaped = true;
       continue;
     }
     if (readsOnly.has(methodName)) {
@@ -660,6 +756,18 @@ export function nestApplication(projectRoot: string, files: SourceFile[], model:
       if (!ok) model.issue(decl ? 'middleware factory result unresolved' : 'middleware provider unresolved', resolved!);
       return [id];
     };
+    // A listen inside branches that all listen (`await (host ? app.listen(port, host) : app.listen(port))`,
+    // an if/else with a listen in both branches) runs on every path: the outermost if statement or
+    // conditional expression around it must itself run unconditionally and listen on every path.
+    const listensAlways = (call: CallExpression, within: Node) => {
+      const branches = call.getAncestors().slice(0, call.getAncestors().indexOf(within as never))
+        .filter(ancestor => Node.isIfStatement(ancestor) || Node.isConditionalExpression(ancestor));
+      const top = branches.at(-1);
+      return !!top && !conditional(top, within) && everyPath(top, inner => {
+        const access = member(inner.getExpression());
+        return access?.getName() === 'listen' && appLike(access.getExpression());
+      });
+    };
     const involves = (call: CallExpression) => {
       const access = member(call.getExpression());
       return access && appLike(access.getExpression()) ? !inertCalls.has(access.getName()) : call.getArguments().some(arg => appLike(arg));
@@ -737,10 +845,26 @@ export function nestApplication(projectRoot: string, files: SourceFile[], model:
         // Registrations after an early return or throw in the helper run only on some paths.
         const inner = helperBody.getDescendantsOfKind(SyntaxKind.CallExpression);
         const early = afterExit(helperBody, helper, inner);
-        const firstAwait = helper.isAsync() && !awaited ? helperBody.getDescendants().find(node =>
+        // The helper suspends at the first await to complete its operand: a call that finishes
+        // before that point (`await app.listen(port)` calls listen first) runs synchronously.
+        const suspends = (node: Node) => Node.isAwaitExpression(node) ? node.getEnd() :
+          (node as import('ts-morph').ForOfStatement).getExpression().getEnd();
+        const awaits = helper.isAsync() && !awaited ? helperBody.getDescendants().filter(node =>
           (Node.isAwaitExpression(node) || Node.isForOfStatement(node) && node.isAwaited()) &&
-          node.getFirstAncestor(parent => functionScope(parent)) === helper) : undefined;
-        const late = firstAwait ? inner.filter(entry => entry.getStart() >= firstAwait.getStart()) : [];
+          node.getFirstAncestor(parent => functionScope(parent)) === helper)
+          .sort((a, b) => suspends(a) - suspends(b)) : [];
+        // An await in the other branch of an if/else or conditional expression never runs before the call.
+        const exclusive = (a: Node, b: Node) => {
+          const shared = a.getAncestors().find(ancestor => b.getAncestors().includes(ancestor));
+          const side = (node: Node) => node.getAncestors().find(ancestor => ancestor.getParent() === shared);
+          return Node.isIfStatement(shared) && [side(a), side(b)].every(branch => branch &&
+              (branch === shared.getThenStatement() || branch === shared.getElseStatement())) && side(a) !== side(b) ||
+            Node.isConditionalExpression(shared) && [side(a), side(b)].every(branch => branch &&
+              (branch === shared.getWhenTrue() || branch === shared.getWhenFalse())) && side(a) !== side(b);
+        };
+        const suspendedBefore = (entry: Node) => awaits.find(node => suspends(node) < entry.getEnd() && !exclusive(node, entry));
+        const late = inner.filter(entry => suspendedBefore(entry));
+        const firstAwait = late.length ? suspendedBefore(late[0]) : undefined;
         if (late.length) model.issue(`application setup after await in unawaited async helper ${label}`, firstAwait!);
         const isParameter = (node: Node) => definition(value(node)) === parameter;
         // The other parameters are bound to this call's arguments (read through the caller's bindings).
@@ -758,7 +882,9 @@ export function nestApplication(projectRoot: string, files: SourceFile[], model:
       const args = call.getArguments().map(argument);
       if (inertCalls.has(name)) continue;
       if (name === 'listen' || name === 'init') {
-        if (outer || conditional(call, boundary)) model.issue('conditional application initialization', call);
+        if (outer || conditional(call, boundary) && !(name === 'listen' && listensAlways(call, boundary))) {
+          model.issue('conditional application initialization', call);
+        }
         initialized = true;
         continue;
       }

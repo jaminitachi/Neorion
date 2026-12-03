@@ -250,11 +250,57 @@ test('Nest picks the serving application over a script that closes its applicati
   assert.doesNotMatch(conditionalClose, /# complete:/);
   edit('src/cli/openapi.ts', content => content.replace('    if (process.env.CLOSE) await app.close();', '    await app.close();'));
   assert.match(query('GET /api/items/:id'), /# complete:/);
-  // A helper that may listen on the application it receives is serving evidence it does not rule out.
+  // A helper that listens on every path is the server entry's listen: its application is picked.
+  edit('src/main.ts', content => content.replace('  await app.listen(process.env.PORT ?? 3000);', '  await serve(app);')
+    .concat('async function serve(app: NestExpressApplication) {\n  const port = process.env.PORT;\n',
+      '  if (port) await app.listen(port);\n  else await app.listen(3000);\n}\n'));
+  const helperServes = query('GET /api/items/:id');
+  assert.doesNotMatch(helperServes, /multiple Nest applications|conditional application initialization/);
+  assert.match(helperServes, /# complete:/);
+  // A helper that listens on some paths only does not decide which application serves.
+  edit('src/main.ts', content => content.replace('  else await app.listen(3000);\n', ''));
+  const helperMayServe = query('GET /api/items/:id');
+  assert.match(helperMayServe, twoApps);
+  assert.doesNotMatch(helperMayServe, /# complete:/);
+  edit('src/main.ts', content => content.replace('  await serve(app);', '  await app.listen(process.env.PORT ?? 3000);'));
+  // A shared helper that may listen keeps the script undecided: its listen is conditional.
   edit('src/bootstrap/security.ts', content => content.replace('  app.enableCors', '  if (process.env.PORT_B) void app.listen(4000);\n  app.enableCors'));
   const helperListens = query('GET /api/items/:id');
   assert.match(helperListens, twoApps);
   assert.doesNotMatch(helperListens, /# complete:/);
+});
+
+const bootstrapServe = path.join(__dirname, 'fixtures/nest-bootstrap-serve');
+
+test('Nest takes the listen of an unawaited bootstrap helper as the application listening', t => {
+  const { edit, query } = project(t, bootstrapServe);
+  // src/main.ts only calls startServer, which registers the setup and ends with a listen in both
+  // branches of a conditional expression; src/cli/check.ts creates an application, inits and closes it.
+  const target = 'GET /api/items/:id';
+  const show = query(target);
+  golden('nest-bootstrap-serve', show);
+  assert.doesNotMatch(show, /multiple Nest applications|conditional application initialization/);
+  assert.match(show, /# complete:/);
+  assert.match(query('GET /pages/home'), /# complete:/);
+  assert.match(query('GET /health'), /^# route: src\/items\/health.controller.ts:\d+ GET \/health$/m);
+  // A listen in both branches of an if/else, and an awaited helper.
+  const ternary = '  await (host ? app.listen(opts.port, host) : app.listen(opts.port));';
+  edit('src/bootstrap/server.ts', content => content.replace(ternary,
+    '  if (host) {\n    await app.listen(opts.port, host);\n  } else {\n    await app.listen(opts.port);\n  }'));
+  assert.match(query(target), /# complete:/);
+  edit('src/main.ts', content => content.replace('  void startServer(', '  await startServer('));
+  assert.match(query(target), /# complete:/);
+  // A listen on some paths only: the application may not serve, so neither one is picked.
+  edit('src/bootstrap/server.ts', content => content.replace('  } else {\n    await app.listen(opts.port);\n  }', '  }'));
+  const some = query(target);
+  assert.match(some, /# partial: multiple Nest applications/);
+  assert.doesNotMatch(some, /# complete:/);
+  // A listen on a provider is another server, not the application listening.
+  edit('src/bootstrap/server.ts', content => content.replace('  if (host) {\n    await app.listen(opts.port, host);\n  }',
+    '  await (app.get(opts.renderer) as any).listen(opts.port);'));
+  const provider = query(target);
+  assert.match(provider, /# partial: multiple Nest applications/);
+  assert.doesNotMatch(provider, /# complete:/);
 });
 
 test('Nest keeps unawaited, unresolved and escaping bootstrap helpers partial', t => {
