@@ -1283,7 +1283,7 @@ class Registration {
     };
     if (launch.server !== 'fastapi' || launch.target) {
       const { target } = launch;
-      const module = target && this.modules.commandModule(target.module, bases);
+      const module = target && this.modules.commandModule(target.module, bases, launch.chdir);
       if (!target || !module) return;
       if (target.call) {
         const fn = this.modules.commandFunction(module, target.attr);
@@ -1303,21 +1303,28 @@ class Registration {
     // when that is a FastAPI instance, else the first FastAPI instance in dir(module), which is not followed here.
     let module: Scope | undefined;
     if (launch.path !== undefined) {
+      // As for module targets, the path must name the only such module in the project (see commandModule).
+      const relative = posix.normalize(launch.path).replace(/^\.\/|\/+$/g, '');
+      if (relative.startsWith('../') || relative.startsWith('/')) return;
+      const only = this.modules.onlyModule([relative, relative + '/__init__.py'].filter(path => path.endsWith('.py')));
+      if (!only) return;
       const found = new Set(bases.flatMap(base => {
         const path = posix.normalize(posix.join(base, launch.path!)).replace(/\/+$/, '');
         return [this.modules.modules.get(path), this.modules.modules.get(path + '/__init__.py')];
       }).filter(Boolean));
-      if (found.size !== 1) return;
-      module = [...found][0];
+      if (!launch.chdir && (found.size !== 1 || !found.has(only))) return;
+      module = only;
     } else if (launch.app === undefined && entrypoint !== undefined) {
       const match = entrypoint && /^([\w.]+):(\w+)$/.exec(entrypoint);
-      const target = match && this.modules.commandModule(match[1], ['']);
+      // fastapi-cli reads pyproject.toml from the working directory, which a directory change moves.
+      const target = match && !launch.chdir && this.modules.commandModule(match[1], ['']);
       return target ? fastapi(this.modules.commandBinding(target, match[2])) : undefined;
     } else {
       // The working directory is taken to be the project root, so only a root launch file is followed.
-      if (directory !== '.') return;
+      if (directory !== '.' || launch.chdir) return;
       const file = ['main.py', 'app.py', 'api.py', 'app/main.py', 'app/app.py', 'app/api.py'].find(file => this.modules.modules.has(file));
-      module = file ? this.modules.modules.get(file) : undefined;
+      // Another module at the discovered path elsewhere in the project may be the one in the working directory.
+      module = file ? this.modules.onlyModule([file]) : undefined;
     }
     if (!module) return;
     if (launch.app !== undefined) return fastapi(this.modules.commandBinding(module, launch.app));

@@ -1683,6 +1683,70 @@ def create_app():
   unresolved(query('GET /admin/'));
 });
 
+test('FastAPI leaves a launch target unresolved when its working directory may hold another module', t => {
+  const { cwd, query } = wasmProject(t, 'fastapi-launch');
+  const write = (file, content) => {
+    fs.mkdirSync(path.dirname(path.join(cwd, file)), { recursive: true });
+    fs.writeFileSync(path.join(cwd, file), content);
+  };
+  const remove = file => fs.rmSync(path.join(cwd, file));
+  const health = context => `from fastapi import Depends, FastAPI
+
+
+def ${context}():
+    return None
+
+
+app = FastAPI()
+
+
+@app.get("/health", dependencies=[Depends(${context})])
+def health():
+    return {}
+`;
+  // The image copies services/api/ into its WORKDIR, so `main:app` is services/api/main.py, not the root main.py.
+  write('main.py', health('dev_context'));
+  write('services/api/main.py', health('production_context'));
+  write('Dockerfile', 'FROM python:3.11-slim\nWORKDIR /app\nCOPY services/api/ .\nCMD ["uvicorn", "main:app", "--host", "0.0.0.0"]\n');
+  let output = query('GET /health');
+  assert.doesNotMatch(output, /^# complete/m);
+  assert.doesNotMatch(output, /^# launch target:/m);
+  // Copying the whole context into the WORKDIR runs from the root, but another main.py may still be the one served.
+  write('Dockerfile', 'FROM python:3.11-slim\nWORKDIR /app\nCOPY . .\nCMD ["uvicorn", "main:app", "--host", "0.0.0.0"]\n');
+  assert.doesNotMatch(query('GET /health'), /^# complete/m);
+  // With a single main.py in the project the directory change does not matter.
+  write('Dockerfile', 'FROM python:3.11-slim\nWORKDIR /app\nCOPY services/api/ .\nCMD ["uvicorn", "main:app", "--host", "0.0.0.0"]\n');
+  remove('main.py');
+  output = query('GET /health');
+  assert.match(output, /dependency production_context/);
+  assert.match(output, /^# launch target: Dockerfile:4 uvicorn main:app$/m);
+  assert.match(output, /^# complete: indexed backend chains$/m);
+
+  // `cd api && uvicorn main:app` serves api/main.py.
+  remove('Dockerfile');
+  remove('services/api/main.py');
+  write('main.py', health('dev_context'));
+  write('api/main.py', health('production_context'));
+  write('Makefile', 'run:\n\tcd api && uvicorn main:app --reload\n');
+  output = query('GET /health');
+  assert.doesNotMatch(output, /^# complete/m);
+});
+
+test('FastAPI reads launchers only at command position', t => {
+  const { cwd, query } = wasmProject(t, 'fastapi-launch');
+  const write = (file, content) => fs.writeFileSync(path.join(cwd, file), content);
+  fs.rmSync(path.join(cwd, 'Dockerfile'));
+  // A launcher named inside another command's argument is not a launch: every app stays a candidate.
+  write('run.sh', '#!/bin/sh\nlogger "uvicorn pkg.app:app"\necho uvicorn pkg.app:app\n');
+  let output = query('GET /admin/');
+  assert.doesNotMatch(output, /^# complete/m);
+  assert.doesNotMatch(output, /^# launch target:/m);
+  write('run.sh', '#!/bin/sh\nset -e\nlogger "starting" && exec uvicorn pkg.app:app --port 80\n');
+  output = query('GET /admin/');
+  assert.match(output, /^# launch target: run\.sh:3 uvicorn pkg\.app:app$/m);
+  assert.match(output, /^# complete: indexed backend chains$/m);
+});
+
 test('FastAPI loads dotted module imports before copying routers at include sites', t => {
   const { cwd, query } = wasmProject(t);
   fs.renameSync(path.join(cwd, 'service/main.py'), path.join(cwd, 'main.py'));

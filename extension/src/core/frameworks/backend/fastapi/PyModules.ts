@@ -132,12 +132,25 @@ export class PyModules {
   }
 
   // The module a launch command outside Python names (`uvicorn pkg.app:app`), looked up from the directories it may
-  // run in: the project root, the launch file's directory and the src/ and backend/ layouts. Several different
-  // modules leave it unresolved.
-  commandModule(dotted: string, bases: string[]): Scope | undefined {
+  // run in: the project root, the launch file's directory and the src/ and backend/ layouts. The working directory is
+  // not known for certain (a Dockerfile may copy a subdirectory into it, a script may `cd`), so the module must be the
+  // only one in the project at that relative path; with `anywhere` (a directory change that is not followed) that
+  // only module is taken wherever it is.
+  commandModule(dotted: string, bases: string[], anywhere = false): Scope | undefined {
     if (!/^[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*$/.test(dotted)) return;
     const suffix = dotted.replace(/\./g, '/');
+    const only = this.onlyModule([suffix + '.py', suffix + '/__init__.py']);
+    if (!only || anywhere) return only;
     const found = new Set([...bases, 'src', 'backend'].map(base => this.moduleAt(posix.join(base, suffix))).filter(Boolean));
+    return found.size === 1 && found.has(only) ? only : undefined;
+  }
+
+  // The single indexed module at one of these relative paths under any directory of the project.
+  onlyModule(paths: string[]): Scope | undefined {
+    const found = new Set<Scope>();
+    for (const [file, scope] of this.modules) {
+      if (paths.some(path => file === path || file.endsWith('/' + path))) found.add(scope);
+    }
     return found.size === 1 ? [...found][0] : undefined;
   }
 

@@ -14,6 +14,9 @@ export type Launch = {
   // gunicorn without a visible uvicorn worker class (it may come from a config file).
   worker?: false;
   unresolved?: string;
+  // The command may run in a directory other than the launch file's or the project root (a `cd`, a Dockerfile COPY of
+  // a subdirectory or a WORKDIR away from the copied context, compose `working_dir:`/`build:`), which is not followed.
+  chdir?: true;
   text: string;
 };
 
@@ -150,26 +153,125 @@ function parse(server: Launch['server'], args: string[], file: string, line: num
   return launch;
 }
 
-function commands(content: string, file: string) {
-  const found: Launch[] = [];
+// Words that may precede the server at command position: wrappers that run the rest of the line as a command.
+const wrappers = new Set(['exec', 'env', 'sudo', 'nohup', 'time', 'then', 'do', 'else', '{', '(', '!', '--', 'opentelemetry-instrument', 'ddtrace-run']);
+const runners = new Set(['poetry', 'pipenv', 'uv', 'pdm', 'hatch', 'rye']);
+
+// The index of the command word of a shell segment, past keys (`web:`, `command:`, `start =`), environment assignments
+// and wrappers (`exec`, `sh -c`, `poetry run`, `python -m`). A word anywhere else (`echo uvicorn ...`,
+// `logger "uvicorn ..."`) is an argument of another command.
+function commandAt(segment: string[], first: boolean) {
+  let at = 0;
+  if (first && /^-$/.test(segment[at] ?? '')) at++;
+  if (first && /^[\w.-]+:$/.test(segment[at] ?? '')) at++;
+  else if (first && /^[\w.-]+$/.test(segment[at] ?? '') && segment[at + 1] === '=') at += 2;
+  while (at < segment.length) {
+    const word = segment[at];
+    const name = word.split('/').at(-1)!;
+    if (/^[A-Za-z_]\w*=/.test(word) || wrappers.has(name)) at++;
+    else if (/^(?:ba|z|da)?sh$/.test(name) && /^-\w*c$/.test(segment[at + 1] ?? '')) at += 2;
+    else if (runners.has(name) && segment[at + 1] === 'run') {
+      at += 2;
+      while (segment[at]?.startsWith('-')) at++;
+    } else if (name === 'newrelic-admin' && segment[at + 1] === 'run-program') at += 2;
+    else if ((/^python[\d.]*$/.test(name) || /^\$[({]\w+[)}]$/.test(word)) && segment[at + 1] === '-m') at += 2;
+    else break;
+  }
+  return at;
+}
+
+const dockerfile = (file: string) => /^Dockerfile(?:[.-][\w.-]+)?$|\.dockerfile$/i.test(posix.basename(file));
+const composeFile = (file: string) => /^(?:docker-)?compose(?:[.-][\w.-]+)?\.ya?ml$/i.test(posix.basename(file));
+
+// Dockerfile instructions in order, with whether a CMD/ENTRYPOINT at that point runs outside the copied build context
+// root: a subdirectory of the context copied in (`COPY services/api/ .`), or a WORKDIR other than the destination of
+// `COPY . <dir>` (resolved per stage).
+function dockerLines(root: string, file: string, content: string) {
+  const lines: [number, string, boolean][] = [];
+  let workdir = '/';
+  let context: string | undefined;
+  let moved = false;
+  const directories = [posix.dirname(file), '.'];
   for (const [line, text] of logicalLines(content)) {
+    const match = /^\s*([A-Za-z]+)\s+(.*)$/.exec(text);
+    if (!match) continue;
+    const [, instruction, rest] = match;
+    const name = instruction.toUpperCase();
+    if (name === 'FROM') {
+      workdir = '/';
+      context = undefined;
+      moved = false;
+    } else if (name === 'WORKDIR') {
+      const value = rest.trim().replace(/^["']|["']$/g, '');
+      if (value.includes('$')) moved = true;
+      workdir = posix.resolve(workdir, value);
+    } else if (name === 'COPY' || name === 'ADD') {
+      const words = rest.replace(/["',[\]]/g, ' ').split(/\s+/).filter(Boolean);
+      // A copy from another stage or image does not place the build context.
+      if (words.some(word => word.startsWith('--from'))) continue;
+      const paths = words.filter(word => !word.startsWith('--'));
+      const destination = paths.pop();
+      if (!destination) continue;
+      for (const source of paths) {
+        const normalized = posix.normalize(source).replace(/\/+$/, '') || '.';
+        if (normalized === '.') context = posix.resolve(workdir, destination);
+        else if (directories.some(directory => {
+          try {
+            return statSync(join(root, directory, normalized)).isDirectory();
+          } catch {
+            return false;
+          }
+        })) moved = true;
+      }
+    } else if (name === 'CMD' || name === 'ENTRYPOINT') {
+      lines.push([line, rest, moved || (context !== undefined && context !== workdir)]);
+    }
+  }
+  return lines;
+}
+
+// compose `working_dir:` (a container path) or a build context other than the compose file's directory.
+function composeChdir(content: string) {
+  for (const [, key, value] of content.matchAll(/^\s*(working_dir|build|context):[^\S\n]*([^#\n]*)/gm)) {
+    const path = value.trim().replace(/^["']|["']$/g, '');
+    if (key === 'working_dir' ? path !== '' : path !== '' && !['.', './'].includes(path)) return true;
+  }
+  return false;
+}
+
+function commands(root: string, content: string, file: string) {
+  const found: Launch[] = [];
+  const shell = /\.sh$/.test(file);
+  const composeMoved = composeFile(file) && composeChdir(content);
+  const lines: [number, string, boolean][] = dockerfile(file) ? dockerLines(root, file, content)
+    : logicalLines(content).map(([line, text]) => [line, text, composeMoved]);
+  // A `cd` in a shell script holds for the lines after it.
+  let scriptMoved = false;
+  for (const [line, text, fileMoved] of lines) {
     if (/^\s*#/.test(text)) continue;
     const words = tokens(text);
+    let moved = fileMoved || scriptMoved;
     let begin = 0;
     for (let index = 0; index <= words.length; index++) {
       if (index < words.length && !separators.has(words[index])) continue;
       const segment = words.slice(begin, index);
+      const first = begin === 0;
       begin = index + 1;
-      for (let at = 0; at < segment.length; at++) {
-        const server = segment[at].split('/').at(-1)!;
-        if (!/^(?:uvicorn|gunicorn|hypercorn|fastapi)$/.test(server)) continue;
-        // `pip install uvicorn`, `poetry add fastapi`, `which uvicorn`, `pkill gunicorn` name the program without starting it.
-        if (segment.slice(0, at).some(word => /^(?:install|add|remove|uninstall|which|command|type|pkill|killall|kill|echo|printf)$/.test(word))) break;
-        const launch = parse(server as Launch['server'], segment.slice(at + 1), file, line);
-        if (launch) {
-          found.push(launch);
-          break;
+      const at = commandAt(segment, first);
+      const server = segment[at]?.replace(/^@/, '').split('/').at(-1) ?? '';
+      if (/^(?:cd|pushd)$/.test(server)) {
+        const target = segment[at + 1];
+        if (target === undefined || !['.', './'].includes(target)) {
+          moved = true;
+          if (shell) scriptMoved = true;
         }
+        continue;
+      }
+      if (!/^(?:uvicorn|gunicorn|hypercorn|fastapi)$/.test(server)) continue;
+      const launch = parse(server as Launch['server'], segment.slice(at + 1), file, line);
+      if (launch) {
+        if (moved) launch.chdir = true;
+        found.push(launch);
       }
     }
   }
@@ -195,7 +297,7 @@ export function launchCommands(root: string): { launches: Launch[]; limit?: stri
     } catch {
       continue;
     }
-    launches.push(...commands(content, file));
+    launches.push(...commands(root, content, file));
   }
   return { launches };
 }
