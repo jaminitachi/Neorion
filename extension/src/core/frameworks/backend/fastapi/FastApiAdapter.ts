@@ -20,7 +20,12 @@ const inert = new Set(['add_event_handler', 'add_exception_handler', 'exception_
 type Route = {
   path: string; methods: string[]; handler: Ref; binding: Ref; dependencies: Dependency[];
   conditional: boolean; inject: boolean; opaqueHandler: boolean; issues: BackendIssue[]; notes: string[];
+  // The path with \0 in place of each prefix at a settings default (see settingsPrefix), and those prefixes.
+  loose?: string; overrides?: Override[];
 };
+// A router prefix at a settings default (`include_router(r, prefix=settings.API_V1_STR)`, `APIRouter(prefix=...)`):
+// any env var may set another one, and the routes under it then match other requests.
+type Override = { name: string; issue: BackendIssue };
 // A mounted ASGI app (`app.mount(path, sub)`, `Mount(path, sub)` in `routes=`). It sits in the router's route list
 // before routes[index]: Starlette tries routes in registration order and a Mount matches `^{path}/(?P<path>.*)$`
 // (starlette routing.py Mount.__init__ compiles path.rstrip('/') + '/{path:path}') as a full match whatever the
@@ -28,9 +33,15 @@ type Route = {
 type Mount = {
   index: number; path: string; binding: Ref; conditional: boolean; issues: BackendIssue[]; notes: string[];
   target?: Router; staticFiles?: boolean; label: string;
+  // Registered behind a settings flag that is off at the default config (see gateOf): the mount does not exist there.
+  off?: BackendIssue;
+  // The settings attribute whose default is the mount path (`settings.ADMIN_PREFIX`): any env var may set another one.
+  settings?: string;
 };
+// A settings flag condition that is off at the default config, and the registrations it keeps out.
+type Gate = { at: Site; text: string; env: boolean };
 type Router = {
-  app: boolean; starlette: boolean; binding: Ref; prefix: string; dependencies: Dependency[];
+  app: boolean; starlette: boolean; binding: Ref; prefix: string; override?: Override; dependencies: Dependency[];
   routes: Route[]; mounts: Mount[]; middleware: BackendLayer[]; issues: BackendIssue[]; notes: string[];
   // FastAPI built-in docs routes, relative to the app (see docsPaths).
   docs: string[];
@@ -258,6 +269,9 @@ class Registration {
   private readonly factoryCalls = new Map<string, Set<Router>>();
   // App factories the project calls anywhere, with or without arguments.
   private readonly calledFactories = new Set<string>();
+  // The innermost-first settings gate that is off at the default config around the statements being scanned, carried
+  // into the helpers they call (a helper body runs only when its call does). Factory and module bodies start without.
+  private gate?: Gate;
   // applications() selected the served app from launch targets that all agree.
   launchResolved = false;
   // Launch sites whose targets are unresolved or disagree, reported when no single route answers.
@@ -344,12 +358,48 @@ class Registration {
     return classMember(this.modules, cls, name);
   }
 
+  // The default a settings field declares: its value, or the default of `Field(default)` / `Field(default=...)`
+  // (pydantic). `Field(...)` (required) and `default_factory=` have no literal default.
+  private settingsDefault(member: Ref): Ref | undefined {
+    if (member.node.type !== 'call') return member;
+    if (!/^pydantic(?:\.fields)?\.Field$/.test(this.modules.constructorName(member) ?? '') || keyword(member.node, 'default_factory') ||
+        argumentsOf(member.node).some(arg => arg.type.endsWith('_splat'))) return;
+    const value = positional(member.node) ?? keyword(member.node, 'default');
+    return value && value.type !== 'ellipsis' ? ref(member.scope, value) : undefined;
+  }
+
+  // The value at the default config of a condition on a boolean settings field (`settings.METRICS_ENABLE`,
+  // `not get_settings().DEBUG`): the class attribute or Field default, read as for settings paths. The value of
+  // anything else is unknown.
+  private condition(scope: Scope, node: PyNode | undefined): { value: boolean; flag: string; negate: boolean; env: boolean } | undefined {
+    let value = unwrap(node);
+    let negate = false;
+    while (value?.type === 'not_operator') {
+      negate = !negate;
+      value = unwrap(field(value, 'argument'));
+    }
+    if (value?.type !== 'attribute') return;
+    const resolved = this.value(ref(scope, value));
+    if (resolved?.node.type !== 'attribute') return;
+    const issues: BackendIssue[] = [];
+    const member = this.settingsProperty(resolved, field(resolved.node, 'attribute')?.text ?? '', issues);
+    const fallback = member && this.settingsDefault(member)?.node;
+    if (!fallback || !['true', 'false'].includes(fallback.type)) return;
+    return { value: (fallback.type === 'true') !== negate, flag: value.text, negate, env: issues.length > 0 };
+  }
+
   private path(value: Ref | undefined, issues: BackendIssue[], notes: string[], kind: string) {
     if (!value) return '';
     const text = this.pathText(value, issues, notes, kind);
     if (text !== undefined) return text;
     this.issue(issues, kind + ' unresolved', value);
     return '/<?>';
+  }
+
+  // The settings attribute whose default a path read with path() took, from the notes that read added.
+  private settingsPrefix(notes: string[], from: number, at: Ref): Override | undefined {
+    const name = notes.slice(from).map(note => /^# assumes default (.+?)="/.exec(note)?.[1]).find(Boolean);
+    return name ? { name, issue: { ...site(at), reason: `prefix from ${name} may be overridden by environment` } } : undefined;
   }
 
   // A path string: a literal, a name bound to one, a settings attribute default, or an f-string of literals and names.
@@ -361,7 +411,7 @@ class Registration {
     // override partial stays on the answers indexed under the default.
     if (resolved?.node.type === 'attribute' && !nested) {
       const member = this.settingsProperty(resolved, field(resolved.node, 'attribute')?.text ?? '', issues);
-      const fallback = stringLiteral(member?.node);
+      const fallback = stringLiteral(member && this.settingsDefault(member)?.node);
       if (member && fallback !== undefined && !fallback.includes('\\')) {
         const at = site(member);
         notes.push(`# assumes default ${resolved.node.text}=${JSON.stringify(fallback)} (${at.file}:${at.line}; env may override)`);
@@ -540,6 +590,13 @@ class Registration {
     const raw = path ? this.path(ref(binding.scope, path), issues, notes, 'mount path') : '/<?>';
     const entry: Mount = { index: router.routes.length, path: raw.replace(/\/+$/, ''), binding, conditional, issues, notes,
       label: (app?.text ?? '<?>').replace(/\s+/g, ' ').slice(0, 60) };
+    const assumed = notes.map(note => /^# assumes default (.+?)="/.exec(note)?.[1]).find(Boolean);
+    if (assumed) entry.settings = assumed;
+    if (this.gate) {
+      const at = site(binding);
+      entry.off = { ...this.gate.at, reason: `mount ${entry.label} (${at.file}:${at.line}) behind ${this.gate.text}, off at the default config` +
+        (this.gate.env ? '; env may override' : '') };
+    }
     const argument = app && ref(binding.scope, app);
     const value = this.value(argument);
     if (value?.node.type === 'call' && /^(?:starlette|fastapi)\.staticfiles\.StaticFiles$/.test(this.modules.constructorName(value) ?? '')) {
@@ -790,7 +847,13 @@ class Registration {
           this.evaluatedCalls.add(key);
           this.factoryScopes.add(local);
           for (const dependency of this.modules.importsOf(local)) this.module(dependency);
-          this.scan(local, bodyNode, false);
+          const gate = this.gate;
+          this.gate = undefined;
+          try {
+            this.scan(local, bodyNode, false);
+          } finally {
+            this.gate = gate;
+          }
         }
         const app = returnedValue && this.servedApp(returnedValue);
         if (branches.length) {
@@ -825,9 +888,17 @@ class Registration {
     const node = keyword(resolved.node, 'prefix');
     const prefix = this.path(node && ref(resolved.scope, node), issues, notes, 'prefix');
     const router: Router = { app, starlette: name.startsWith('starlette.'), binding: resolved, prefix,
+      override: this.settingsPrefix(notes, 0, resolved),
       dependencies: this.dependencies(resolved, app ? 'app' : 'router', issues), routes: [], mounts: [], middleware: [], issues, notes, docs: [] };
     this.routers.set(key, router);
-    this.constructorOptions(router);
+    // The constructor's own routes belong to the router wherever it is first read, not to the caller's gate.
+    const gate = this.gate;
+    this.gate = undefined;
+    try {
+      this.constructorOptions(router);
+    } finally {
+      this.gate = gate;
+    }
     return router;
   }
 
@@ -854,10 +925,12 @@ class Registration {
       const issues: BackendIssue[] = [...registrationIssues, ...included.issues];
       const notes: string[] = [...included.notes];
       const path = this.path(prefix && ref(scope, prefix), issues, notes, 'prefix');
+      const override = this.settingsPrefix(notes, included.notes.length, binding);
       const dependencies = this.dependencies(binding, 'router', issues);
       if (argumentsOf(node).some(arg => arg.type.endsWith('_splat'))) this.issue(issues, 'include_router arguments unresolved', binding);
       for (const route of included.routes) router.routes.push({
         ...route, path: router.prefix + path + route.path, conditional: conditional || route.conditional,
+        ...looseRoute(router, override ? '\0' : path, route.loose ?? route.path, [override, ...route.overrides ?? []]),
         dependencies: [...route.inject ? [...router.dependencies, ...dependencies, ...route.dependencies] : []],
         issues: [...issues, ...route.issues], notes: [...notes, ...route.notes]
       });
@@ -926,7 +999,7 @@ class Registration {
     if (methods.some(method => !method)) this.issue(issues, 'route methods unresolved', binding);
     const inject = !router.starlette && !['route', 'add_route'].includes(operation);
     if (!inject && methods.includes('GET') && !methods.includes('HEAD')) methods.push('HEAD');
-    router.routes.push({ path: router.prefix + raw, methods: methods.map(method => method ?? '*'), handler, binding,
+    router.routes.push({ path: router.prefix + raw, ...looseRoute(router, '', raw, []), methods: methods.map(method => method ?? '*'), handler, binding,
       dependencies: inject ? [...router.dependencies, ...this.dependencies(binding, 'route', issues)] : [], inject, opaqueHandler: !!unknownDecorators.length, conditional, issues, notes });
   }
 
@@ -940,6 +1013,24 @@ class Registration {
   }
 
   private scan(scope: Scope, container: PyNode, conditional: boolean, main = false) {
+    const outer = this.gate;
+    try {
+      this.scanStatements(scope, container, conditional, main);
+    } finally {
+      this.gate = outer;
+    }
+  }
+
+  // A settings flag condition that holds the statements of a branch out at the default config.
+  private gateOf(scope: Scope, condition: PyNode | undefined, taken: boolean): Gate | undefined {
+    const evaluated = this.condition(scope, condition);
+    if (!evaluated || evaluated.value !== taken) return;
+    // The condition the gated statements need, which is false at the default config.
+    const text = (evaluated.negate !== taken ? 'not ' : '') + evaluated.flag;
+    return { at: site(ref(scope, condition!)), text, env: evaluated.env };
+  }
+
+  private scanStatements(scope: Scope, container: PyNode, conditional: boolean, main: boolean) {
     let returned = false;
     for (const entry of statements(container)) {
       // Statements after one that may return (an early return in a helper or factory) run only on some paths.
@@ -996,9 +1087,24 @@ class Registration {
         const mainGuard = entry.type === 'if_statement' &&
           /^(?:__name__\s*==\s*['"]__main__['"]|['"]__main__['"]\s*==\s*__name__)$/.test(field(entry, 'condition')?.text ?? '');
         const primary = field(entry, 'consequence');
+        const gated = entry.type === 'if_statement' && !mainGuard;
+        // `if <flag>:` whose flag is off at the default config: its body does not run there.
+        const off = gated ? this.gateOf(scope, field(entry, 'condition'), false) : undefined;
         for (const child of children(entry)) {
-          if (child.type === 'block') this.scan(scope, child, true, mainGuard && child.id === primary?.id);
-          else for (const block of children(child).filter(node => node.type === 'block')) this.scan(scope, block, true);
+          if (child.type === 'block') {
+            const outer = this.gate;
+            if (child.id === primary?.id && off) this.gate ??= off;
+            try {
+              this.scan(scope, child, true, mainGuard && child.id === primary?.id);
+            } finally {
+              this.gate = outer;
+            }
+          } else for (const block of children(child).filter(node => node.type === 'block')) this.scan(scope, block, true);
+        }
+        // `if not <flag>: return` whose flag is off at the default config: what follows does not run there.
+        const body = primary ? statements(primary) : [];
+        if (gated && body.length === 1 && body[0].type === 'return_statement' && !children(entry).some(child => /^(?:elif|else)_clause$/.test(child.type))) {
+          this.gate ??= this.gateOf(scope, field(entry, 'condition'), true);
         }
       }
     }
@@ -1379,13 +1485,41 @@ class Registration {
   module(scope: Scope) {
     if (this.visited.has(scope)) return;
     this.visited.add(scope);
-    for (const dependency of this.modules.importsOf(scope)) this.module(dependency);
-    this.scan(scope, scope.module.tree.rootNode, false);
+    const gate = this.gate;
+    this.gate = undefined;
+    try {
+      for (const dependency of this.modules.importsOf(scope)) this.module(dependency);
+      this.scan(scope, scope.module.tree.rootNode, false);
+    } finally {
+      this.gate = gate;
+    }
   }
 }
 
+// The loose path and settings prefixes of a route registered on router under path, when any prefix is a settings default.
+function looseRoute(router: Router, path: string, rest: string, overrides: (Override | undefined)[]): Pick<Route, 'loose' | 'overrides'> {
+  const found = [router.override, ...overrides].filter((override): override is Override => !!override);
+  return found.length ? { loose: (router.override ? '\0' : router.prefix) + path + rest, overrides: found } : {};
+}
+
+// Whether a request may match both a loose route path (\0: any whole segments, the value of a settings prefix) and a
+// path: segments match when equal or when either is a parameter or unresolved; a path parameter matches the rest.
+function mayMatch(loose: string, path: string) {
+  const split = (text: string) => text.replace(/\0/g, '/\0/').split('/').filter(Boolean);
+  const wild = (segment: string) => segment.includes('{') || segment.includes('<?>');
+  const rest = (segment: string) => /\{\w+:path\}/.test(segment);
+  const match = (a: string[], b: string[]): boolean => {
+    if (a[0] === '\0') return match(a.slice(1), b) || b.length > 0 && match(a, b.slice(1));
+    if (!a.length || !b.length) return a.length === b.length || [...a, ...b].some(rest);
+    if (rest(a[0]) || rest(b[0])) return true;
+    return (wild(a[0]) || wild(b[0]) || a[0] === b[0]) && match(a.slice(1), b.slice(1));
+  };
+  return match(split(loose), split(path));
+}
+
 type Entry = {
-  route?: Route; mount?: Mount; path: string; middleware: BackendLayer[]; issues: BackendIssue[]; notes: string[]; conditional: boolean;
+  route?: Route; mount?: Mount; path: string; loose?: string; middleware: BackendLayer[]; issues: BackendIssue[]; notes: string[]; conditional: boolean;
+  shadow?: BackendEndpoint['shadow'];
 };
 
 // What an app answers, in the order its router tries it, with each mounted app's entries in place of its mount (at
@@ -1394,8 +1528,12 @@ type Entry = {
 // route, not an APIRoute). The mounted app sees the remaining path (Mount.matches child scope `path`, or `root_path`
 // and get_route_path in newer Starlette), so its route paths follow the mount path. After them, the mount itself
 // answers every other request under its path: Starlette does not fall back to routes registered after a full match.
+//
+// A mount whose path is not fully resolved, or that is off at the default config, and everything reached through it, is
+// a shadow entry: Starlette's Mount matches only under its own prefix, so it never takes a request from a resolved
+// route; it only adds a partial to the answers it may precede (see backendWrappers).
 function* entries(router: Router, prefix = '', middleware = router.middleware, issues: BackendIssue[] = [], notes: string[] = [],
-  conditional = false, path = new Set([router])): Generator<Entry> {
+  conditional = false, path = new Set([router]), shadow?: Entry['shadow']): Generator<Entry> {
   let next = 0;
   for (let index = 0; index <= router.routes.length; index++) {
     for (; next < router.mounts.length && router.mounts[next].index === index; next++) {
@@ -1405,6 +1543,9 @@ function* entries(router: Router, prefix = '', middleware = router.middleware, i
       const seen = [...notes, ...mount.notes];
       const cond = conditional || mount.conditional;
       const { target } = mount;
+      const mountSite = site(mount.binding);
+      const hidden = shadow ?? (mount.off ? { ...mount.off, absent: true } : at.includes('<?>') ?
+        { ...mountSite, reason: `mount ${mount.label} with unresolved path ${at.replace(/\{(\w+)(?::\w+)?\}/g, ':$1')} registered earlier may match` } : undefined);
       let chain = middleware;
       let reason: string | undefined;
       if (target && (path.has(target) || path.size > 4)) reason = 'mounted sub-application depth exceeded';
@@ -1412,15 +1553,15 @@ function* entries(router: Router, prefix = '', middleware = router.middleware, i
         chain = [...middleware, ...target.middleware];
         inherited.push(...target.issues);
         seen.push(...target.notes);
-        yield* entries(target, at, chain, inherited, seen, cond, new Set(path).add(target));
+        yield* entries(target, at, chain, inherited, seen, cond, new Set(path).add(target), hidden);
         reason = 'no indexed route of the mounted application matches';
       }
-      yield { mount, path: at + '/{path:path}', middleware: chain, conditional: cond, notes: seen,
+      yield { mount, path: at + '/{path:path}', middleware: chain, conditional: cond, notes: seen, shadow: hidden,
         issues: reason ? [...inherited, { ...site(mount.binding), reason }] : inherited };
     }
     const route = router.routes[index];
-    if (route) yield { route, path: prefix + route.path, middleware, issues: [...issues, ...route.issues], notes: [...notes, ...route.notes],
-      conditional: conditional || route.conditional };
+    if (route) yield { route, path: prefix + route.path, loose: route.loose && prefix + route.loose, middleware, issues: [...issues, ...route.issues], notes: [...notes, ...route.notes],
+      conditional: conditional || route.conditional, shadow };
   }
 }
 
@@ -1526,11 +1667,33 @@ export async function analyzeFastApi(root: string) {
         (backend.builtins ??= []).push({ ...site(owner.binding), rawPath, methods: ['GET', 'HEAD'], reason: 'FastAPI built-in docs route may answer this path' });
       }
       const earlier: BackendIssue[] = [];
+      // Mounts at a settings default registered earlier, with the path their own mount is under: BaseSettings reads
+      // every field from the environment (any env var, not only an env file), so under another value such a mount
+      // matches any request under that path and takes it from every later entry.
+      const overridable: { under: string; issue: BackendIssue }[] = [];
+      // Routes registered earlier under a router prefix at a settings default: under another value one may match the
+      // request of a later entry (whatever its method for a mount). Not of a later route under the same setting,
+      // which moves with it.
+      const prefixed: { loose: string; methods: string[]; overrides: Override[] }[] = [];
       for (const entry of served.get(app)!) {
         const { route, mount } = entry;
         const issues = [...apps.length > 1 ? app.issues : [], ...entry.issues];
         for (const issue of earlier) if (!issues.some(other => other.file === issue.file && other.line === issue.line && other.reason === issue.reason)) issues.push(issue);
         for (const issue of entry.issues) if (moved(issue) && !earlier.some(other => other.file === issue.file && other.line === issue.line)) earlier.push(issue);
+        for (const { under, issue } of overridable) if (!under || entry.path.startsWith(under + '/')) issues.push(issue);
+        for (const earlier of prefixed) {
+          if (route && !earlier.methods.includes('*') && !route.methods.some(method => method === '*' || earlier.methods.includes(method))) continue;
+          if (!mayMatch(earlier.loose, entry.path)) continue;
+          for (const { name, issue } of earlier.overrides) {
+            if (route?.overrides?.some(other => other.name === name) || issues.includes(issue)) continue;
+            issues.push(issue);
+          }
+        }
+        if (route?.overrides && entry.loose) prefixed.push({ loose: entry.loose, methods: route.methods, overrides: route.overrides });
+        if (mount?.settings && !route) overridable.push({
+          under: entry.path.slice(0, entry.path.length - '/{path:path}'.length - mount.path.length),
+          issue: { ...site(mount.binding), reason: `mount path from ${mount.settings} may be overridden by environment` }
+        });
         const notes = new Set([...app.notes, ...entry.notes]);
         if (apps.length > 1) issues.push({ ...site(app.binding), reason: 'multiple application registrations' });
         const layers: BackendLayer[] = [];
@@ -1551,7 +1714,8 @@ export async function analyzeFastApi(root: string) {
           const endpoint: BackendEndpoint = {
             id: backend.endpoints.length, path: entry.path.replace(/\{(\w+)(?::\w+)?\}/g, ':$1') || '/',
             rawPath: entry.path, method, handler, site: site(route?.binding ?? mount!.binding), chain,
-            flags: entry.conditional ? ['cond'] : undefined, notes: [...notes], app: apps.length > 1 ? site(app.binding) : undefined
+            flags: entry.conditional ? ['cond'] : undefined, notes: [...notes], app: apps.length > 1 ? site(app.binding) : undefined,
+            shadow: entry.shadow
           };
           backend.endpoints.push(endpoint);
           for (const issue of issues) backend.issues.push({ ...issue, endpoints: [endpoint.id] });
