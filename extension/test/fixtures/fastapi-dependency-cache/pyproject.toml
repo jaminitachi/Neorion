@@ -1,0 +1,4 @@
+[project]
+name = "dependency-cache-fixture"
+requires-python = ">=3.12"
+dependencies = ["fastapi==0.129.0"]

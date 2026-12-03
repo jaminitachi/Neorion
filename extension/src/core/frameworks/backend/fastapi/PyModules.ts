@@ -57,6 +57,12 @@ export class PyModules {
           const right = field(assign, 'right');
           if (left?.type === 'identifier') bind(left.text, !conditional && right && right.type !== 'assignment' ? ref(scope, right) : null);
           if (left?.type === 'subscript') mutate(field(left, 'value'));
+        } else if (node.type === 'type_alias_statement') {
+          // `type X = ...` (PEP 695) binds X to a TypeAliasType: the statement itself stands for that value, so
+          // readers can tell it from a plain assignment of the aliased expression.
+          const left = unwrap(field(node, 'left'));
+          const name = left?.type === 'generic_type' ? children(left).find(child => child.type === 'identifier') : left;
+          if (name?.type === 'identifier') bind(name.text, conditional ? null : ref(scope, node));
         } else if (/^import_(?:from_)?statement$/.test(node.type)) {
           const from = field(node, 'module_name');
           for (const entry of children(node).filter(entry => !from || entry.id !== from.id)) {
