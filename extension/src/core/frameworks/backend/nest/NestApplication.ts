@@ -840,8 +840,14 @@ export function nestApplication(projectRoot: string, files: SourceFile[], model:
         const defaults = helper.getParameters().find(param => param.getDescendantsOfKind(SyntaxKind.CallExpression).length);
         if (defaults) model.issue('setup helper parameter default unresolved', defaults);
         // Registrations inside a conditionally invoked helper are reported as conditional at their sites.
+        // The call itself is reported only when the helper registers something (not a helper that only
+        // builds or serves an API document).
         const cond = outer || conditional(call, boundary);
-        if (!outer && cond) model.issue(`conditional call of setup helper ${label}`, call);
+        const state = () => JSON.stringify([model.layers.length, model.issues.length, mounted.length,
+          Object.values(globals).map(list => list.length), hookEntries.length, fastifyCors.length,
+          prefixSite?.getStart(), versioning?.getStart(), initialized]);
+        const before = state();
+        const issueAt = model.issues.length;
         // Registrations after an early return or throw in the helper run only on some paths.
         const inner = helperBody.getDescendantsOfKind(SyntaxKind.CallExpression);
         const early = afterExit(helperBody, helper, inner);
@@ -870,12 +876,21 @@ export function nestApplication(projectRoot: string, files: SourceFile[], model:
         // The other parameters are bound to this call's arguments (read through the caller's bindings).
         const params = new Map(bound);
         const args = call.getArguments();
+        // A spread argument shifts every later argument by an unknown count: the parameters at and after
+        // it stay unbound (unresolved).
+        const spread = args.findIndex(arg => Node.isSpreadElement(arg));
         for (const [index, param] of helper.getParameters().entries()) {
-          if (index !== positions[0] && args[index] && !Node.isSpreadElement(args[index])) params.set(param, argument(args[index]));
+          if (spread >= 0 && index >= spread) break;
+          if (index !== positions[0] && args[index]) params.set(param, argument(args[index]));
         }
         const nested = new Set(helpers).add(helper);
         walk(inner.filter(entry => !early.includes(entry) && !late.includes(entry)), isParameter, helperBody, cond, nested, params);
         walk(inner.filter(entry => early.includes(entry) || late.includes(entry)), isParameter, helperBody, true, nested, params);
+        if (!outer && cond && state() !== before) {
+          const count = model.issues.length;
+          model.issue(`conditional call of setup helper ${label}`, call);
+          if (model.issues.length > count) model.issues.splice(issueAt, 0, model.issues.pop()!);
+        }
         continue;
       }
       const name = access.getName();
@@ -925,14 +940,17 @@ export function nestApplication(projectRoot: string, files: SourceFile[], model:
         if (fastify) fastifyCors.push({ id: cors, call, direct: boundary === body && !outer, stage: corsHook(args[0], model, call) });
         else mounted.push({ ids: [cors] });
       } else if (name === 'use') {
-        const mount = literal(args[0]);
+        const path = literal(args[0]);
+        // Express mounts '/' (and '' or '/*') at every request path.
+        const atRoot = path !== undefined && ['', '/', '/*'].includes(path);
+        const mount = atRoot ? undefined : path;
         const first = value(args[0]);
         if (Node.isArrayLiteralExpression(first) && first.getElements().some(element => literal(element) !== undefined) ||
             Node.isRegularExpressionLiteral(first) || mount && /[+*?()[\]{}]/.test(mount)) {
           model.issue('app.use path binding unresolved', call);
         } else {
-          const via = ['app.use', ...mount ? [JSON.stringify(mount)] : []];
-          const ids = (mount === undefined ? args : args.slice(1)).flatMap(arg =>
+          const via = ['app.use', ...path ? [JSON.stringify(path)] : []];
+          const ids = (path === undefined ? args : args.slice(1)).flatMap(arg =>
             providerMiddleware(arg, call, via, cond) ?? model.bind([arg], 'middleware', 'app', call, via, { conditional: cond }));
           mounted.push({ path: mount, ids });
         }

@@ -331,6 +331,47 @@ test('Nest keeps unawaited, unresolved and escaping bootstrap helpers partial', 
   assert.match(query('GET /items/:id'), /# partial: application passed to unresolved helper configureApp \(src\/main.ts:\d+\)/);
 });
 
+test('Nest mounts root app.use paths everywhere, unbinds helper parameters after a spread and ignores conditional document helpers', t => {
+  const { edit, query } = project(t, bootstrapHelpers);
+  const target = 'GET /api/items/:id';
+  edit('src/main.ts', content => content
+    .replace("import { configureApp } from './bootstrap';", [
+      "import { configureApp } from './bootstrap';",
+      "import helmet from 'helmet';",
+      "import compression from 'compression';",
+      "import { DocumentBuilder, SwaggerModule } from '@nestjs/swagger';",
+      "const Paths = { Root: '/' } as const;",
+      "const shared = ['/x', '/y'] as const;",
+      'function mountAt(app: NestExpressApplication, a: string, b: string, path: string, other: string) {',
+      '  app.use(path, compression());',
+      '}',
+      'function setupDocs(app: NestExpressApplication) {',
+      "  const document = SwaggerModule.createDocument(app, new DocumentBuilder().setTitle('API').build());",
+      "  SwaggerModule.setup('docs', app, document);",
+      '}'].join('\n'))
+    .replace('  configureApp(app, { renderer: PageRenderer });', [
+      "  app.use('/', helmet());",
+      '  app.use(Paths.Root, compression({ threshold: 0 }));',
+      '  if (process.env.DOCS) setupDocs(app);',
+      "  mountAt(app, '/x', '/y', '/api', '/elsewhere');",
+      '  configureApp(app, { renderer: PageRenderer });'].join('\n')));
+  // Express mounts '/' at every path, written literally or through a folded constant. A helper
+  // called conditionally that only builds and serves an API document registers nothing.
+  const root = query(target);
+  assert.match(root, /^1 src\/main.ts:\d+ middleware helmet\(\) \[app; app.use; "\/"; library helmet\]\n2 src\/main.ts:\d+ middleware compression\(\{ threshold: 0 \}\) \[app; app.use; "\/"; library compression\]\n3 src\/main.ts:\d+ middleware compression\(\) \[app; app.use; "\/api"; /m);
+  assert.doesNotMatch(root, /conditional call of setup helper/);
+  assert.match(root, /# complete:/);
+  // A spread argument shifts the later parameters by an unknown count: the mount path is unresolved.
+  edit('src/main.ts', content => content.replace("  mountAt(app, '/x', '/y', '/api', '/elsewhere');", "  mountAt(app, ...shared, '/api', '/elsewhere');"));
+  const spread = query(target);
+  assert.doesNotMatch(spread, /"\/elsewhere"|# complete:/);
+  assert.match(spread, /# partial: middleware binding unresolved \(src\/main.ts:\d+\)/);
+  // A conditionally called helper that registers a layer stays partial at the call.
+  edit('src/main.ts', content => content.replace("  SwaggerModule.setup('docs', app, document);", "  SwaggerModule.setup('docs', app, document);\n  app.use(helmet());")
+    .replace("  mountAt(app, ...shared, '/api', '/elsewhere');\n", ''));
+  assert.match(query(target), /# partial: conditional call of setup helper setupDocs \(src\/main.ts:\d+\)/);
+});
+
 test('Nest keeps a local decorator factory that returns a route decorator partial', t => {
   const { edit, query } = project(t, unseen);
   // The outer @Get from the factory overwrites the route path, which is not modelled.
