@@ -1403,14 +1403,15 @@ test('FastAPI resolves f-string paths so mounts keep their literal suffix', t =>
   const { query, edit } = wasmProject(t, 'fastapi-fstring-paths');
   const note = '# assumes default config.api_prefix="" (app/main.py:12; env may override)';
   const complete = '# complete: indexed backend chains';
-  // f"{config.api_prefix}/static" is "/static" with the settings default, so the StaticFiles mount registered first
-  // only answers under /static and the routes stay unambiguous.
+  // f"{config.api_prefix}/static" keeps its literal suffix, so the StaticFiles mount registered first only answers
+  // under some .../static and the routes stay unambiguous. Inside an f-string the settings default is not assumed
+  // (an env override would move the whole path): those answers are partial.
   const me = query('GET /users/me');
   assert.equal(chainOf(me), '# route: app/main.py:22 GET /users/me\nhandler app/main.py:23 me\n' + complete);
   assert.match(me, new RegExp('^' + note.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '$', 'm'));
   const css = query('GET /static/x.css');
-  assert.equal(chainOf(css), '# route: app/main.py:17 * /static/:path\nhandler app/main.py:17 mount StaticFiles\n' + complete);
-  assert.match(css, /^# assumes default config\.api_prefix=""/m);
+  assert.equal(chainOf(css), '# route: app/main.py:17 * /<?>/static/:path\nhandler app/main.py:17 mount StaticFiles\n' +
+    '# partial: mount path unresolved (app/main.py:17)');
   // f"/api/{VERSION}" with a module constant.
   assert.equal(chainOf(query('GET /api/v1/items')), '# route: app/main.py:27 GET /api/v1/items\nhandler app/main.py:28 list_items\n' + complete);
   // An unresolved interpolation that forms whole segments keeps the literal suffix: only requests under some

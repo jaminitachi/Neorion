@@ -343,12 +343,14 @@ class Registration {
     return '/<?>';
   }
 
-  // A path string: a literal, a name bound to one, a settings attribute default, or an f-string of those.
+  // A path string: a literal, a name bound to one, a settings attribute default, or an f-string of literals and names.
   private pathText(value: Ref, issues: BackendIssue[], notes: string[], kind: string, nested = false): string | undefined {
     const resolved = this.value(value);
     const literal = stringLiteral(resolved?.node);
     if (literal !== undefined) return literal.includes('\\') ? undefined : literal;
-    if (resolved?.node.type === 'attribute') {
+    // Inside an f-string a settings default is not assumed: an env override would move the whole path while the
+    // override partial stays on the answers indexed under the default.
+    if (resolved?.node.type === 'attribute' && !nested) {
       const member = this.settingsProperty(resolved, field(resolved.node, 'attribute')?.text ?? '', issues);
       const fallback = stringLiteral(member?.node);
       if (member && fallback !== undefined && !fallback.includes('\\')) {
@@ -360,7 +362,7 @@ class Registration {
     if (resolved?.node.type === 'string' && !nested) return this.formattedPath(resolved, issues, notes, kind);
   }
 
-  // f"{settings.api_prefix}/static": literal parts and interpolations in order. An interpolation that cannot be
+  // f"/api/{VERSION}", f"{settings.api_prefix}/static": literal parts and interpolations in order. An interpolation that cannot be
   // resolved stands for unknown whole segments ('<?>') only between slashes; anywhere else the whole path is unknown.
   private formattedPath(string: Ref, issues: BackendIssue[], notes: string[], kind: string) {
     const parts = children(string.node);
