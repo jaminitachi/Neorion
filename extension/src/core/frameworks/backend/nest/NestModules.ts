@@ -56,9 +56,45 @@ function plainData(node: Node | undefined, depth = 0): boolean {
   return false;
 }
 
+const metadataKeys = new Set(['controllers', 'imports', 'providers', 'exports']);
+
+// True when every const a value resolves through (`providers`, `const extra = base`, spreads of an
+// array literal) is only read where `allowed` says. Any other use (`providers.push(...)`,
+// `providers[0] = X`, an alias, a call argument, `Object.assign(mod, ...)`) may change it out of sight.
+function unmutated(node: Node | undefined, allowed: (reference: Node) => boolean, seen = new Set<Node>()): boolean {
+  while (Node.isParenthesizedExpression(node) || Node.isAsExpression(node) || Node.isSatisfiesExpression(node) ||
+         Node.isNonNullExpression(node) || Node.isAwaitExpression(node)) node = node.getExpression();
+  if (Node.isArrayLiteralExpression(node)) {
+    return node.getElements().every(element => !Node.isSpreadElement(element) || unmutated(element.getExpression(), listRead, seen));
+  }
+  const decl = Node.isShorthandPropertyAssignment(node) ? node.getValueSymbol()?.getDeclarations()[0]
+    : Node.isIdentifier(node) ? definition(node) : undefined;
+  if (!Node.isVariableDeclaration(decl) || seen.has(decl)) return true;
+  seen.add(decl);
+  const name = decl.getNameNode();
+  if (!Node.isIdentifier(name)) return false;
+  if (name.findReferencesAsNodes().some(reference => reference !== name && !allowed(reference))) return false;
+  return unmutated(decl.getInitializer(), allowed, seen);
+}
+
+// A metadata list read as an array element spread or as a module metadata field value.
+function listRead(reference: Node) {
+  const parent = reference.getParent();
+  if (Node.isSpreadElement(parent)) return Node.isArrayLiteralExpression(parent.getParent());
+  if (Node.isShorthandPropertyAssignment(parent)) return metadataKeys.has(parent.getName());
+  return Node.isPropertyAssignment(parent) && parent.getInitializer() === reference && metadataKeys.has(parent.getName());
+}
+
+// The unevaluated value of a returned dynamic module's field (`prop` resolves a const to its initializer).
+function field(object: ObjectLiteralExpression, key: string) {
+  const property = object.getProperty(key);
+  return Node.isPropertyAssignment(property) ? property.getInitializer() : Node.isShorthandPropertyAssignment(property) ? property : undefined;
+}
+
 // The object literals a project class's own static method returns as a dynamic module of that class
 // (`static async register() { ... return { module: AuthModule, providers }; }`, or `module: this`).
-// Undefined unless every return statement of the method is such a literal.
+// Undefined unless every return statement of the method is such a literal, and an object built in a
+// variable is only returned.
 function ownDynamicModule(call: Node | undefined) {
   if (!Node.isCallExpression(call)) return;
   const callee = call.getExpression();
@@ -75,6 +111,7 @@ function ownDynamicModule(call: Node | undefined) {
   for (const statement of statements) {
     const result = value(statement.getExpression());
     if (!Node.isObjectLiteralExpression(result) || opaqueObject(result)) return;
+    if (!unmutated(statement.getExpression(), reference => Node.isReturnStatement(reference.getParent()))) return;
     const module = value(prop(result, 'module'));
     if (!Node.isThisExpression(module) && classValue(module) !== type) return;
     returns.push(result);
@@ -258,7 +295,15 @@ export function nestModules(root: Node | undefined, model: NestModel) {
         dynamicImports.push(node);
       }
       for (const result of returns) {
-        if (!enhancerFree(prop(result, 'providers'))) model.issue('dynamic module providers may register global enhancers', result);
+        // A named list is read as its initializer only: one pushed to or aliased anywhere is computed.
+        for (const key of ['controllers', 'imports']) {
+          const node = field(result, key);
+          if (node && !unmutated(node, listRead)) unresolved(node);
+        }
+        const providers = field(result, 'providers');
+        if (!enhancerFree(prop(result, 'providers')) || providers && !unmutated(providers, listRead)) {
+          model.issue('dynamic module providers may register global enhancers', result);
+        }
       }
     }
     modules.push({ type, controllers, ...runtime.size ? { runtime } : {} });

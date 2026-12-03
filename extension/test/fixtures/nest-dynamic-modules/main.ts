@@ -1,4 +1,4 @@
-import { CanActivate, Controller, Get, Injectable, Module, UseGuards } from '@nestjs/common';
+import { CanActivate, Controller, DynamicModule, Get, Injectable, Module, Provider, UseGuards } from '@nestjs/common';
 import { APP_GUARD, NestFactory } from '@nestjs/core';
 
 @Injectable()
@@ -55,6 +55,48 @@ export class HealthModule {}
 export class OtherModule {
   static register() {
     return { module: HealthModule };
+  }
+}
+
+// Registers a global guard.
+@Module({ providers: [{ provide: APP_GUARD, useClass: AuthGuard }] })
+export class GuardModule {}
+
+// Named lists built with push() hold more than their initializer.
+@Module({})
+export class PushModule {
+  static forRoot(enabled: boolean): DynamicModule {
+    const providers: Provider[] = [{ provide: 'PUSH_OPTIONS', useValue: { enabled } }];
+    if (enabled) providers.push({ provide: APP_GUARD, useClass: AuthGuard });
+    return { module: PushModule, providers };
+  }
+}
+
+@Module({})
+export class ImportsModule {
+  static forRoot(enabled: boolean): DynamicModule {
+    const imports: DynamicModule['imports'] = [];
+    if (enabled) imports.push(GuardModule);
+    return { module: ImportsModule, imports };
+  }
+}
+
+// An object built in a variable and changed before it is returned.
+@Module({})
+export class AssignedModule {
+  static forRoot(enabled: boolean): DynamicModule {
+    const mod: DynamicModule = { module: AssignedModule, providers: [TokenService] };
+    if (enabled) Object.assign(mod, { imports: [GuardModule] });
+    return mod;
+  }
+}
+
+// A named list that is only read.
+@Module({})
+export class ListModule {
+  static forRoot(): DynamicModule {
+    const providers: Provider[] = [TokenService, { provide: 'LIST_OPTIONS', useValue: {} }];
+    return { module: ListModule, providers, exports: providers };
   }
 }
 

@@ -355,6 +355,31 @@ test('Nest keeps the static metadata of modules imported through their own regis
   assert.match(query('GET /auth/me'), /# partial: module import unresolved/);
 });
 
+test('Nest keeps dynamic module lists built with push() partial', t => {
+  const { edit, query } = project(t, dynamicModules);
+  const use = module => edit('main.ts', content => content.replace(/OtherModule\.register\(\)\]|\w+Module\.forRoot\(true\)\]|ListModule\.forRoot\(\)\]/, `${module}]`));
+  // A const list that is only read keeps its initializer.
+  use('ListModule.forRoot()');
+  for (const target of ['GET /config', 'GET /app']) assert.match(query(target), /# complete:/, target);
+  // providers.push({ provide: APP_GUARD, ... }) on one branch adds a global guard.
+  use('PushModule.forRoot(true)');
+  for (const target of ['GET /config', 'GET /app']) {
+    const result = query(target);
+    assert.match(result, /# partial: dynamic module providers may register global enhancers \(main.ts:\d+\)/, target);
+    assert.doesNotMatch(result, /# complete:/, target);
+  }
+  // imports.push(GuardModule) imports a module registering a global guard.
+  use('ImportsModule.forRoot(true)');
+  for (const target of ['GET /config', 'GET /app']) {
+    const result = query(target);
+    assert.match(result, /# partial: dynamic module metadata depends on runtime \(main.ts:\d+\)/, target);
+    assert.doesNotMatch(result, /# complete:/, target);
+  }
+  // A returned object changed through Object.assign is not modeled.
+  use('AssignedModule.forRoot(true)');
+  assert.match(query('GET /config'), /# partial: module import unresolved \(main.ts:\d+\)/);
+});
+
 test('Nest keeps nested setup calls and registrations after an early exit partial', t => {
   const { edit, query } = project(t, unseen);
   // JavaScript evaluates register(app) before setupApp runs.
