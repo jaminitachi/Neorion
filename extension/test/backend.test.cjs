@@ -221,6 +221,42 @@ test('Nest inlines bootstrap helpers that receive the application and folds rout
   assert.doesNotMatch(conditional, /# complete:/);
 });
 
+const bootstrapScript = path.join(__dirname, 'fixtures/nest-bootstrap-script');
+
+test('Nest picks the serving application over a script that closes its application after a setup helper', t => {
+  const { edit, query } = project(t, bootstrapScript);
+  // No entry metadata: src/main.ts passes the application to configureApp and listens; src/cli/openapi.ts
+  // passes its own application to the same helper, builds a document and closes it without listening.
+  const show = query('GET /api/items/:id');
+  golden('nest-bootstrap-script', show);
+  assert.doesNotMatch(show, /multiple Nest applications/);
+  assert.match(show, /# complete:/);
+  const page = query('GET /pages/home');
+  golden('nest-bootstrap-script-pages', page);
+  assert.match(query('GET /health'), /^# route: src\/items\/health.controller.ts:\d+ GET \/health$/m);
+  // A close in a finally block runs on every path.
+  edit('src/cli/openapi.ts', content => content.replace("  writeFileSync('openapi.json', JSON.stringify(document));\n  await app.close();",
+    "  try {\n    writeFileSync('openapi.json', JSON.stringify(document));\n  } finally {\n    await app.close();\n  }"));
+  assert.match(query('GET /api/items/:id'), /# complete:/);
+  // An awaited sync helper in the server entry and an awaited one in the script.
+  edit('src/main.ts', content => content.replace('  void configureApp(app,', '  await configureApp(app,'));
+  assert.match(query('GET /api/items/:id'), /# complete:/);
+  // A close that runs only on some paths, or none at all, leaves the script undecided: both
+  // applications stay candidates, as before setup helpers were followed.
+  const twoApps = /# partial: multiple Nest applications \(src\/(?:main|cli\/openapi)\.ts:\d+\)/;
+  edit('src/cli/openapi.ts', content => content.replace('    await app.close();', '    if (process.env.CLOSE) await app.close();'));
+  const conditionalClose = query('GET /api/items/:id');
+  assert.match(conditionalClose, twoApps);
+  assert.doesNotMatch(conditionalClose, /# complete:/);
+  edit('src/cli/openapi.ts', content => content.replace('    if (process.env.CLOSE) await app.close();', '    await app.close();'));
+  assert.match(query('GET /api/items/:id'), /# complete:/);
+  // A helper that may listen on the application it receives is serving evidence it does not rule out.
+  edit('src/bootstrap/security.ts', content => content.replace('  app.enableCors', '  if (process.env.PORT_B) void app.listen(4000);\n  app.enableCors'));
+  const helperListens = query('GET /api/items/:id');
+  assert.match(helperListens, twoApps);
+  assert.doesNotMatch(helperListens, /# complete:/);
+});
+
 test('Nest keeps unawaited, unresolved and escaping bootstrap helpers partial', t => {
   const { edit, query } = project(t, bootstrapHelpers);
   const target = 'GET /api/items/:id';

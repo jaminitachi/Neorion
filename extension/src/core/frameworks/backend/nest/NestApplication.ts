@@ -249,8 +249,9 @@ function afterExit(body: Node, frame: Node | undefined, calls: CallExpression[])
 // factory takes the module and at most a readable options object and every use of the instance is a
 // direct call that cannot serve: get(), select() or resolve() (their results are providers), or
 // init(), close(), useLogger() or enableShutdownHooks() as a statement of its own; undefined (not
-// decided) for anything else. The modules of an idle application are never walked, so an unresolved
-// import in its module tree does not matter.
+// decided) for anything else. An application closed unconditionally in the function that creates it
+// (see the `legacy` note below) is idle too. The modules of an idle application are never walked, so
+// an unresolved import in its module tree does not matter.
 const readsOnly = new Set(['get', 'select', 'resolve']);
 const lifecycleOnly = new Set(['init', 'close', 'useLogger', 'enableShutdownHooks']);
 // Application methods that return the application itself, so `.listen` after them is still the
@@ -284,7 +285,29 @@ function listensThrough(end: Node) {
   return name.findReferencesAsNodes().some(reference => reference !== name &&
     callChain(unwrapUp(reference)).some(({ name: method }) => method === 'listen'));
 }
-function servingRole(factory: CallExpression): 'serving' | 'idle' | undefined {
+// Whether a call the application is passed to may make it listen. A project function
+// (`configureApp(app)`, `await setup(app)`) may when its body calls listen() or passes one of its
+// parameters on to a call that may; SwaggerModule.createDocument only reads the routes; any other
+// function may do anything with it. Passing the application to a helper is never evidence that it serves.
+function helperMayListen(call: CallExpression, seen: ReadonlySet<Node> = new Set()): boolean {
+  const target = call.getExpression();
+  const access = member(target);
+  if (access?.getName() === 'createDocument' && imported(access.getExpression(), '@nestjs/swagger') === 'SwaggerModule') return false;
+  const helper = Node.isIdentifier(target) || Node.isPropertyAccessExpression(target) ? localFunction(target) : undefined;
+  if (!helper) return true;
+  if (seen.has(helper) || seen.size > 8) return true;
+  const path = new Set(seen).add(helper);
+  const params: Node[] = helper.getParameters();
+  return helper.getDescendantsOfKind(SyntaxKind.CallExpression).some(inner => member(inner.getExpression())?.getName() === 'listen' ||
+    inner.getArguments().some(arg => params.includes(definition(value(arg)) as Node)) && helperMayListen(inner, path));
+}
+// `legacy` keeps the selection rules from before setup helpers were followed: any use of the
+// instance as a call argument leaves its role undecided. Otherwise an application closed by an
+// unconditional `close()` statement in the function that creates it, never listening (directly, or
+// in a project helper it is passed to) and never escaping, is idle whatever helpers or documents
+// (SwaggerModule.createDocument) it was passed to: a script that builds an OpenAPI document,
+// seeds data or runs a command.
+function servingRole(factory: CallExpression, legacy = false): 'serving' | 'idle' | undefined {
   let node: Node = factory;
   while (wrapped(node.getParent()) || Node.isAwaitExpression(node.getParent())) node = node.getParent()!;
   const holder = node.getParent();
@@ -295,10 +318,25 @@ function servingRole(factory: CallExpression): 'serving' | 'idle' | undefined {
   if (Node.isVariableDeclaration(holder) && holder.getVariableStatement()?.isExported()) return 'serving';
   const [, second, third] = factory.getArguments();
   const options = second && value(second);
-  let idle = !third && (!second || Node.isObjectLiteralExpression(options) && !opaqueObject(options));
+  const adapterFree = !third && (!second || Node.isObjectLiteralExpression(options) && !opaqueObject(options));
+  let idle = adapterFree;
   let serving = false;
   // A listener reached through a provider or another value obtained from the application.
   let derived = false;
+  // An unconditional close() statement; a use that may listen out of sight (a project helper that
+  // may listen, or any use other than a method call or a call argument).
+  let closed = false;
+  let escaped = false;
+  const scope = factory.getFirstAncestor(parent => functionScope(parent));
+  const scopeBody: Node = (scope as { getBody?: () => Node | undefined } | undefined)?.getBody?.() ?? factory.getSourceFile();
+  // Runs on every path through the creating function: not conditional, or in the finally block of
+  // an unconditional try statement.
+  const always = (call: Node): boolean => {
+    const block = call.getFirstAncestor(parent => parent === scopeBody || Node.isBlock(parent) &&
+      (parent.getParentIfKind(SyntaxKind.TryStatement)?.getFinallyBlock() === parent));
+    if (!block || block === scopeBody) return !conditional(call, scopeBody);
+    return !conditional(call, block) && always(block.getParent()!);
+  };
   for (const reference of name.findReferencesAsNodes()) {
     if (reference === name) continue;
     const use = unwrapUp(reference);
@@ -322,16 +360,23 @@ function servingRole(factory: CallExpression): 'serving' | 'idle' | undefined {
     const methodName = chain[0]?.name;
     if (!first || !methodName) {
       idle = false;
+      const call = use.getParent();
+      if (!Node.isCallExpression(call) || !call.getArguments().includes(use as never) || helperMayListen(call)) escaped = true;
       continue;
     }
     if (readsOnly.has(methodName)) {
       if (listensThrough(chainEnd(chain.at(-1)!.call))) derived = true;
       continue;
     }
-    if (!lifecycleOnly.has(methodName) || !Node.isExpressionStatement(chainEnd(first).getParent())) idle = false;
+    const statement = Node.isExpressionStatement(chainEnd(first).getParent());
+    if (methodName === 'close' && chain.length === 1 && statement && first.getFirstAncestor(parent => functionScope(parent)) === scope &&
+        always(first)) closed = true;
+    if (!lifecycleOnly.has(methodName) || !statement) idle = false;
   }
   if (derived) return;
-  return serving ? 'serving' : idle ? 'idle' : undefined;
+  if (serving) return 'serving';
+  if (idle) return 'idle';
+  return !legacy && adapterFree && closed && !escaped ? 'idle' : undefined;
 }
 
 // The project files that may run in the process started from `entries`: the entry files and every
@@ -359,8 +404,9 @@ function reachableFiles(entries: SourceFile[], files: SourceFile[]) {
 }
 
 // The one application that serves HTTP among several, when the others are idle (see servingRole).
-function servingApplication(list: CallExpression[]) {
-  const roles = new Map(list.map(call => [call, servingRole(call)]));
+// `legacy` selects with the rules from before setup helpers were followed (see servingRole).
+function servingApplication(list: CallExpression[], legacy = false) {
+  const roles = new Map(list.map(call => [call, servingRole(call, legacy)]));
   const live = list.filter(call => roles.get(call) !== 'idle');
   return live.length === 1 && roles.get(live[0]) === 'serving' ? live[0] : undefined;
 }
@@ -404,7 +450,13 @@ export function nestApplication(projectRoot: string, files: SourceFile[], model:
       if (!reach.unsure) candidates = found;
       break;
     }
-    const selected = candidates.length === 1 ? candidates[0] : servingApplication(candidates);
+    let selected = candidates.length === 1 ? candidates[0] : servingApplication(candidates);
+    // Never lose the application the earlier rules picked: when they decide and the current ones do
+    // not, keep their choice and say so.
+    if (!selected && candidates.length > 1) {
+      selected = servingApplication(candidates, true);
+      if (selected) model.issue('serving application chosen by listen evidence only', selected);
+    }
     if (selected) {
       factory = selected;
       alternatives = [];

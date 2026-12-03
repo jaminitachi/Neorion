@@ -1,0 +1,12 @@
+# wrappers GET /pages/home : 6 layers, 5 files (index <timestamp>, fresh)
+# route: src/items/pages.controller.ts:6 GET /pages/home
+# framework: nestjs 10.4.22 (lockfile)
+# not shown: Nest default body parsers
+1 src/bootstrap/setup.ts:14 middleware cookieParser() [app; app.use; library cookie-parser]
+2 src/bootstrap/setup.ts:15 middleware json({ limit: '10mb' }) [app; app.use; library express]
+3 src/bootstrap/security.ts:5 middleware cors({ credentials: true }) [app; enableCors]
+4 src/bootstrap/setup.ts:20 middleware compression() [app; app.use; library compression]
+5 src/bootstrap/setup.ts:21 middleware PageRenderer.middleware() [app; app.use; app.get(PageRenderer); def src/render/page-renderer.service.ts:5]
+6 src/bootstrap/security.ts:6 guard RequestIdGuard(new) [app; useGlobalGuards; def src/common/request-id.guard.ts:3]
+handler src/items/pages.controller.ts:7 PagesController.home
+# complete: indexed backend chains
