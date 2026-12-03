@@ -31,11 +31,13 @@ export function backendWrappers(index: BackendIndex, target: string, expired: ()
     } else if (eligible && matchPath(endpoint.path, path, false, index.framework === 'nestjs')) endpoints.push(endpoint);
   }
   if (!endpoints.length && !wrongMethod) endpoints.push(...redirects);
-  // FastAPI shadow endpoints (see BackendEndpoint.shadow) leave the candidates whenever a resolved one matches; absent
-  // ones always do.
+  // FastAPI shadow endpoints (see BackendEndpoint.shadow) leave the candidates whenever a resolved one of the same app
+  // matches; absent ones always do. Each candidate app (no launch target selects one) is decided on its own.
+  const appOf = (endpoint: BackendIndex['endpoints'][number]) => endpoint.app ? `${endpoint.app.file}:${endpoint.app.line}` : '';
   const shadows = endpoints.filter(endpoint => endpoint.shadow);
-  const resolved = endpoints.filter(endpoint => !endpoint.shadow);
-  endpoints.splice(0, endpoints.length, ...resolved.length ? resolved : shadows.filter(endpoint => !endpoint.shadow!.absent));
+  const answered = new Set(endpoints.filter(endpoint => !endpoint.shadow).map(appOf));
+  endpoints.splice(0, endpoints.length, ...endpoints.filter(endpoint => !endpoint.shadow ||
+    !endpoint.shadow.absent && !answered.has(appOf(endpoint))));
   if (gin && method) endpoints.sort((a, b) => compareGinPaths(a.path, b.path));
   const exact = endpoints.filter(endpoint => gin ? endpoint.path === ginTarget : endpoint.path === path ||
     /[:{}\[\]]/.test(path) && matchPath(path, endpoint.path));

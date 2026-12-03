@@ -30,6 +30,8 @@ type Mount = {
   target?: Router; staticFiles?: boolean; label: string;
   // Registered behind a settings flag that is off at the default config (see gateOf): the mount does not exist there.
   off?: BackendIssue;
+  // The settings attribute whose default is the mount path (`settings.ADMIN_PREFIX`): any env var may set another one.
+  settings?: string;
 };
 // A settings flag condition that is off at the default config, and the registrations it keeps out.
 type Gate = { at: Site; text: string; env: boolean };
@@ -577,6 +579,8 @@ class Registration {
     const raw = path ? this.path(ref(binding.scope, path), issues, notes, 'mount path') : '/<?>';
     const entry: Mount = { index: router.routes.length, path: raw.replace(/\/+$/, ''), binding, conditional, issues, notes,
       label: (app?.text ?? '<?>').replace(/\s+/g, ' ').slice(0, 60) };
+    const assumed = notes.map(note => /^# assumes default (.+?)="/.exec(note)?.[1]).find(Boolean);
+    if (assumed) entry.settings = assumed;
     if (this.gate) {
       const at = site(binding);
       entry.off = { ...this.gate.at, reason: `mount ${entry.label} (${at.file}:${at.line}) behind ${this.gate.text}, off at the default config` +
@@ -1628,11 +1632,20 @@ export async function analyzeFastApi(root: string) {
         (backend.builtins ??= []).push({ ...site(owner.binding), rawPath, methods: ['GET', 'HEAD'], reason: 'FastAPI built-in docs route may answer this path' });
       }
       const earlier: BackendIssue[] = [];
+      // Mounts at a settings default registered earlier, with the path their own mount is under: BaseSettings reads
+      // every field from the environment (any env var, not only an env file), so under another value such a mount
+      // matches any request under that path and takes it from every later entry.
+      const overridable: { under: string; issue: BackendIssue }[] = [];
       for (const entry of served.get(app)!) {
         const { route, mount } = entry;
         const issues = [...apps.length > 1 ? app.issues : [], ...entry.issues];
         for (const issue of earlier) if (!issues.some(other => other.file === issue.file && other.line === issue.line && other.reason === issue.reason)) issues.push(issue);
         for (const issue of entry.issues) if (moved(issue) && !earlier.some(other => other.file === issue.file && other.line === issue.line)) earlier.push(issue);
+        for (const { under, issue } of overridable) if (!under || entry.path.startsWith(under + '/')) issues.push(issue);
+        if (mount?.settings && !route) overridable.push({
+          under: entry.path.slice(0, entry.path.length - '/{path:path}'.length - mount.path.length),
+          issue: { ...site(mount.binding), reason: `mount path from ${mount.settings} may be overridden by environment` }
+        });
         const notes = new Set([...app.notes, ...entry.notes]);
         if (apps.length > 1) issues.push({ ...site(app.binding), reason: 'multiple application registrations' });
         const layers: BackendLayer[] = [];

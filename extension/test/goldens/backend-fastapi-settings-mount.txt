@@ -7,4 +7,4 @@
 1 app/core/server.py:10 middleware CORSMiddleware(allow_origins=settings.CORS_ORIGINS) [app; add_middleware]
 2 app/api/v1/users.py:10 dependency current_user [param; via read_me.user; def app/core/deps.py:1]
 handler app/api/v1/users.py:10 read_me
-# complete: indexed backend chains
+# partial: mount path from settings.METRICS_PATH may be overridden by environment (app/core/server.py:19)
