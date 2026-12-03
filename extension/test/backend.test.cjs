@@ -3592,6 +3592,60 @@ export const handler = async (event: any, context: any) => {
   partial(query('GET /api/v1/items/:id'));
 });
 
+test('Nest does not count a listener reached through a provider as the application listening', t => {
+  const { cwd, edit, query } = project(t, configBootstrap);
+  fs.writeFileSync(path.join(cwd, 'src/ops.ts'), `
+import { CanActivate, Injectable, Module } from '@nestjs/common';
+import { HealthController } from './health.controller';
+
+@Injectable()
+export class OpsGuard implements CanActivate {
+  canActivate() { return true; }
+}
+
+@Injectable()
+export class OpsServer {
+  listen(port: number) { return port; }
+}
+
+@Module({ controllers: [HealthController], providers: [OpsServer] })
+export class OpsModule {}
+`);
+  // Two applications that only initialize; the operations one starts a listener of its own.
+  const variant = body => {
+    edit('src/main.ts', () => `import { NestFactory } from '@nestjs/core';
+import { AppModule } from './app.module';
+import { OpsGuard, OpsModule, OpsServer } from './ops';
+
+async function bootstrap() {
+  const app = await NestFactory.create(AppModule);
+  await app.init();
+  const ops = await NestFactory.create(OpsModule);
+  ops.useGlobalGuards(new OpsGuard());
+  await ops.init();
+${body}
+}
+bootstrap();
+`);
+    return query('GET /health');
+  };
+  const partial = output => {
+    assert.match(output, /# partial: multiple Nest applications/, output);
+    assert.doesNotMatch(output, /# complete:|OpsGuard/, output);
+  };
+  partial(variant('  ops.get(OpsServer).listen(9090);'));
+  partial(variant('  await ops.resolve(OpsServer).then(server => server.listen(9090));'));
+  partial(variant('  ops.select(OpsModule).get(OpsServer).listen(9090);'));
+  partial(variant('  const server = ops.get(OpsServer);\n  server.listen(9090);'));
+  partial(variant('  ops.getHttpAdapter().listen(9090);'));
+  // Listening directly on the application, or through calls that return it, still selects it.
+  for (const body of ['  await ops.listen(9090);', '  await ops.enableShutdownHooks().listen(9090);']) {
+    const output = variant(body);
+    assert.match(output, /guard OpsGuard/, output);
+    assert.doesNotMatch(output, /multiple Nest applications/, output);
+  }
+});
+
 test('Nest ignores a docs emitter application that only initializes, in a branch exclusive with the server', t => {
   const { cwd, edit, query } = project(t, configBootstrap);
   const original = fs.readFileSync(path.join(configBootstrap, 'src/main.ts'), 'utf8');
