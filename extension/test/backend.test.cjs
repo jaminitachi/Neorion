@@ -3509,6 +3509,89 @@ ${body}
   assert.match(query('GET /health'), /# complete:/);
 });
 
+test('Nest keeps an initialized application with an HTTP adapter or a chained listener partial', t => {
+  const { cwd, edit, query } = project(t, configBootstrap);
+  const original = fs.readFileSync(path.join(configBootstrap, 'src/main.ts'), 'utf8');
+  const partial = output => {
+    assert.match(output, /# partial: multiple Nest applications/, output);
+    assert.doesNotMatch(output, /# complete:/);
+  };
+  const second = (imports, body) => {
+    edit('src/main.ts', () => original.replace("import { AppModule } from './app.module';",
+      `import { AppModule } from './app.module';\n${imports}`).replace('  await app.listen(port);\n', `  await app.listen(port);\n${body}\n`));
+    return query('GET /health');
+  };
+  // An operations listener served through its adapter's server (the Nest multiple-servers recipe).
+  partial(second("import * as express from 'express';\nimport { createServer } from 'http';\nimport { ExpressAdapter } from '@nestjs/platform-express';",
+    `  const server = express();
+  const ops = await NestFactory.create(AppModule, new ExpressAdapter(server));
+  await ops.init();
+  createServer(server).listen(9090);`));
+  // A server value or an unreadable options value as the second argument.
+  partial(second("import * as express from 'express';",
+    `  const server = express();
+  const ops = await NestFactory.create(AppModule, server as any);
+  await ops.init();`));
+  partial(second("import { opsOptions } from './ops-options';",
+    `  const ops = await NestFactory.create(AppModule, opsOptions);
+  await ops.init();`));
+  // A listener chained on another application call.
+  partial(second('', `  const ops = await NestFactory.create(AppModule);
+  await ops.enableShutdownHooks().listen(9090);`));
+  // An initialized application whose init() result is chained or awaited elsewhere.
+  partial(second('', `  const ops = await NestFactory.create(AppModule);
+  await ops.init().then(started => started.listen(9090));`));
+  partial(second('', `  const ops = await NestFactory.create(AppModule);
+  await Promise.all([ops.init()]);`));
+  // The Firebase recipe beside a local main.ts that listens, with no Nest CLI entry configured.
+  edit('src/main.ts', () => original);
+  fs.rmSync(path.join(cwd, 'nest-cli.json'));
+  edit('package.json', content => content.replace('"scripts":{"start":"nest start"}', '"main":"lib/index.js","scripts":{"start":"npm run shell"}'));
+  const firebase = body => fs.writeFileSync(path.join(cwd, 'src/index.ts'), `
+import * as express from 'express';
+import * as functions from 'firebase-functions';
+import { NestFactory } from '@nestjs/core';
+import { ExpressAdapter } from '@nestjs/platform-express';
+import { AppModule } from './app.module';
+
+const server = express();
+
+export const createNestServer = async (expressInstance: express.Express) => {
+  const app = await NestFactory.create(AppModule, new ExpressAdapter(expressInstance));
+${body}
+};
+
+createNestServer(server).then(() => console.log('Nest Ready'));
+export const api = functions.https.onRequest(server);
+`);
+  firebase('  return app.init();');
+  partial(query('GET /api/v1/items/:id'));
+  firebase('  await app.init();');
+  partial(query('GET /api/v1/items/:id'));
+  // The same lambda handler with a serverless-express wrapper.
+  fs.rmSync(path.join(cwd, 'src/index.ts'));
+  edit('package.json', content => content.replace('"main":"lib/index.js","scripts":{"start":"npm run shell"}', '"scripts":{"start":"node -r dotenv/config dist/main"}'));
+  fs.writeFileSync(path.join(cwd, 'src/lambda.ts'), `
+import serverlessExpress from '@vendia/serverless-express';
+import * as express from 'express';
+import { NestFactory } from '@nestjs/core';
+import { ExpressAdapter } from '@nestjs/platform-express';
+import { AppModule } from './app.module';
+
+let cached: any;
+export const handler = async (event: any, context: any) => {
+  if (!cached) {
+    const expressApp = express();
+    const app = await NestFactory.create(AppModule, new ExpressAdapter(expressApp));
+    await app.init();
+    cached = serverlessExpress({ app: expressApp });
+  }
+  return cached(event, context);
+};
+`);
+  partial(query('GET /api/v1/items/:id'));
+});
+
 test('Nest ignores a docs emitter application that only initializes, in a branch exclusive with the server', t => {
   const { cwd, edit, query } = project(t, configBootstrap);
   const original = fs.readFileSync(path.join(configBootstrap, 'src/main.ts'), 'utf8');

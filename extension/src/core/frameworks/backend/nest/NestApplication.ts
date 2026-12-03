@@ -242,13 +242,17 @@ function afterExit(body: Node, frame: Node | undefined, calls: CallExpression[])
 
 // Whether the application a NestFactory.create call builds serves HTTP. Only listen() binds a port
 // (core nest-application.js listen); init() wires modules and lifecycle hooks but accepts no
-// requests by itself, so an application that is only initialized, read through inert calls such as
-// get() and possibly closed (a docs or schema emitter, a configuration reader) serves nothing.
-// Serverless wrappers serve an initialized application through its HTTP adapter or by returning or
-// exporting it, which are escapes. 'serving' when it listens or is returned or exported; 'idle' when
-// every use is init(), close() or an inert call; undefined when that cannot be decided (another
-// application call, an argument, an alias or any other escape of the instance). The modules of an
-// idle application are never walked, so an unresolved import in its module tree does not matter.
+// requests by itself. An application created with an HTTP adapter or server instance does serve
+// through that server once initialized (`new ExpressAdapter(server)` with `http.createServer(server)`,
+// serverless-express, `functions.https.onRequest`), so it is never idle. 'serving' when a call chain
+// on the instance reaches listen() or the instance is returned or exported; 'idle' only when the
+// factory takes the module and at most a readable options object and every use of the instance is a
+// direct call that cannot serve: get(), select() or resolve() (their results are providers), or
+// init(), close(), useLogger() or enableShutdownHooks() as a statement of its own; undefined (not
+// decided) for anything else. The modules of an idle application are never walked, so an unresolved
+// import in its module tree does not matter.
+const readsOnly = new Set(['get', 'select', 'resolve']);
+const lifecycleOnly = new Set(['init', 'close', 'useLogger', 'enableShutdownHooks']);
 function servingRole(factory: CallExpression): 'serving' | 'idle' | undefined {
   let node: Node = factory;
   while (wrapped(node.getParent()) || Node.isAwaitExpression(node.getParent())) node = node.getParent()!;
@@ -258,8 +262,15 @@ function servingRole(factory: CallExpression): 'serving' | 'idle' | undefined {
     holder.getVariableStatement()?.getDeclarationKind() === 'const' ? holder.getNameNode() : undefined;
   if (!Node.isIdentifier(name)) return;
   if (Node.isVariableDeclaration(holder) && holder.getVariableStatement()?.isExported()) return 'serving';
+  const [, second, third] = factory.getArguments();
+  const options = second && value(second);
+  let idle = !third && (!second || Node.isObjectLiteralExpression(options) && !opaqueObject(options));
   let serving = false;
-  let idle = true;
+  const up = (start: Node) => {
+    let at = start;
+    while (wrapped(at.getParent()) || Node.isAwaitExpression(at.getParent())) at = at.getParent()!;
+    return at;
+  };
   for (const reference of name.findReferencesAsNodes()) {
     if (reference === name) continue;
     const use = unwrapUp(reference);
@@ -268,11 +279,28 @@ function servingRole(factory: CallExpression): 'serving' | 'idle' | undefined {
       serving = true;
       continue;
     }
-    const call = parent?.getParent();
-    const method = Node.isPropertyAccessExpression(parent) && parent.getExpression() === use && Node.isCallExpression(call) &&
-      call.getExpression() === parent ? parent.getName() : undefined;
-    if (method === 'listen') serving = true;
-    else if (method !== 'close' && method !== 'init' && !(method && inertCalls.has(method))) idle = false;
+    // Follow the call chain rooted at the instance: `app.enableShutdownHooks().listen(9090)` listens.
+    let receiver: Node = use;
+    let first: CallExpression | undefined;
+    let methodName: string | undefined;
+    for (;;) {
+      const access = receiver.getParent();
+      const call = access?.getParent();
+      if (!Node.isPropertyAccessExpression(access) || access.getExpression() !== receiver ||
+          !Node.isCallExpression(call) || call.getExpression() !== access) break;
+      if (access.getName() === 'listen') serving = true;
+      if (!first) {
+        first = call;
+        methodName = access.getName();
+      }
+      receiver = up(call);
+    }
+    if (!first || !methodName) {
+      idle = false;
+      continue;
+    }
+    if (readsOnly.has(methodName)) continue;
+    if (!lifecycleOnly.has(methodName) || !Node.isExpressionStatement(up(first).getParent())) idle = false;
   }
   return serving ? 'serving' : idle ? 'idle' : undefined;
 }
