@@ -3832,6 +3832,65 @@ test('Gin keeps every route the forward search finds when the engine-anchored se
   golden('gin-admin-registry', routes.map(query).join('----\n'));
 });
 
+test('Gin leaves a struct value prefix unknown when a skipped pointer-receiver method or closure may write it', t => {
+  // options.Default() and config.Default() return structs by value; opts.AddFlags(fs) and cfg.LoadEnv() have pointer
+  // receivers and may overwrite PathPrefix / BasePath. Neither can reach Gin, so the engine-anchored search skips them.
+  // Their writes make the prefixes unknown: the admin group's path is not "/api", so GET /api/stats stays ambiguous with
+  // /:section/stats instead of a complete answer through adminAuth().
+  const { query } = wasmProject(t, 'gin-value-config');
+  const stats = query('GET /api/stats');
+  assert.match(stats, /^# ambiguous wrappers GET \/api\/stats : 2 results/m, stats);
+  assert.match(stats, /^route main\.go:27 GET \/:section\/stats$/m, stats);
+  assert.match(stats, /^route main\.go:26 GET \/<\?>\/stats$/m, stats);
+  assert.doesNotMatch(stats, /GET \/api\/stats$|adminAuth|^# complete/m, stats);
+  // The struct is handed on by value to setupRouter, which groups on cfg.BasePath.
+  const items = query('GET /svc/items');
+  assert.match(items, /^# route: main\.go:36 GET \/<\?>\/items$/m, items);
+  assert.match(items, /^# partial: prefix unresolved: cfg\.BasePath/m, items);
+  assert.doesNotMatch(items, /^# complete/m, items);
+  // A skipped closure called as a statement assigns the captured prefix: the two searches disagree on the path.
+  const ping = query('GET /v2/ping');
+  assert.match(ping, /^# partial: Gin engine-anchored and forward searches disagree on this route's path \(main\.go:29\)$/m, ping);
+  assert.doesNotMatch(ping, /^# complete/m, ping);
+  assert.match(query('GET /v1/ping'), /0 results/);
+  // A pointer-receiver method that only reads its receiver (stable.Log()) leaves the value resolved.
+  const health = query('GET /v1/health');
+  assert.match(health, /^# route: main\.go:30 GET \/v1\/health$/m, health);
+  assert.match(health, /^# complete: indexed backend chains$/m, health);
+});
+
+test('Gin merge treats different paths at one registration site as a disagreement, not two routes', () => {
+  const { outputFiles } = require('esbuild').buildSync({
+    entryPoints: [path.join(__dirname, '../src/core/frameworks/backend/gin/GinMerge.ts')],
+    bundle: true, packages: 'external', platform: 'node', write: false
+  });
+  const module = { exports: {} };
+  new Function('module', 'require', outputFiles[0].text)(module, require);
+  const { merge } = module.exports;
+  const layer = { file: 'main.go', line: 5, kind: 'engine-middleware', name: 'gin.Recovery()', scope: 'app' };
+  const auth = { file: 'main.go', line: 9, kind: 'group-middleware', name: 'adminAuth()', scope: 'group' };
+  const endpoint = (id, rawPath, line, chain, handler = 'stats') => ({ id, method: 'GET', path: rawPath, rawPath,
+    handler: { file: 'main.go', line: 30, name: handler }, site: { file: 'main.go', line }, chain });
+  const index = (endpoints, layers) => ({ framework: 'gin', revision: 0, version: {}, layers, endpoints, issues: [], notes: [] });
+  // Same site main.go:10: the anchored search resolved "/api", the forward search left the prefix unknown.
+  const anchored = index([endpoint(0, '/api/stats', 10, [0, 1]), endpoint(1, '/health', 11, [0])], [layer, auth]);
+  const forward = index([endpoint(0, '/<?>/stats', 10, [0, 1]), endpoint(1, '/health', 11, [0])], [layer, auth]);
+  forward.issues.push({ file: 'main.go', line: 9, reason: 'prefix unresolved: opts.PathPrefix', endpoints: [0] });
+  const merged = merge(anchored, forward, []);
+  assert.deepEqual(merged.endpoints.map(e => `${e.rawPath} ${e.site.line}`), ['/<?>/stats 10', '/health 11']);
+  const partials = merged.issues.filter(issue => issue.endpoints?.includes(0)).map(issue => issue.reason);
+  assert.ok(partials.includes('Gin engine-anchored and forward searches disagree on this route\'s path'), partials.join('\n'));
+  assert.ok(partials.includes('prefix unresolved: opts.PathPrefix'), partials.join('\n'));
+  assert.ok(!merged.issues.some(issue => issue.endpoints?.includes(1)), JSON.stringify(merged.issues));
+  // A path only the anchored search has at a site the forward search reached is dropped too.
+  const extra = merge(index([endpoint(0, '/a/x', 10, [0]), endpoint(1, '/b/x', 10, [0])], [layer]),
+    index([endpoint(0, '/a/x', 10, [0])], [layer]), []);
+  assert.deepEqual(extra.endpoints.map(e => e.rawPath), ['/a/x']);
+  assert.ok(extra.issues.some(issue => /disagree on this route's path/.test(issue.reason)));
+  // The same paths at every site, with the same chains: the anchored answer stands alone.
+  assert.equal(merge(anchored, index(anchored.endpoints.map(e => ({ ...e })), [layer, auth]), []), anchored);
+});
+
 test('Gin builds the call graph of several mains sharing an engine constructor with deep recursive chains', t => {
   const { query, cwd } = wasmProject(t, 'gin-multi-main');
   // A 6000-deep chain of helpers ending in a cycle back to its start and into a recursive tree walk, reached from every

@@ -650,6 +650,7 @@ export class GroupFlow {
         const unused = ['expression_statement', 'go_statement', 'defer_statement'].includes(node.parent?.type ?? '');
         if (follow || !frame.idle && !unused) return this.invoke(def, args, target.receiver, { ...frame, via, idle: !follow }, target.closure);
         this.forget([target.receiver, ...args.map(arg => arg.value)], frame);
+        this.forgetWrites(def, target, frame);
         return this.declaredResult(def) ?? { ...target, call: field(node, 'arguments') && text(field(node, 'arguments')!) };
       }
       this.escapeArguments(args, frame, node, callee.text);
@@ -1190,6 +1191,63 @@ export class GroupFlow {
         if (value.pointer) value.members.clear();
       }
     }
+  }
+
+  // A call that was not followed may also write what Go lets it write without a pointer value: a pointer-receiver method
+  // called on an addressable struct value (`opts := Default(); opts.AddFlags(fs)`) takes its address, and a closure writes
+  // the locals it captures. Those become unknown unless the body provably never writes them (see writtenNames).
+  private forgetWrites(def: Declaration, target: Reference, frame: Frame) {
+    const body = field(def.node, 'body');
+    if (!body) return;
+    const clear = (value: Value) => {
+      const object = this.dereference(value);
+      if (typeof object !== 'object' || object.kind !== 'object' || isCommand(object) || isUrfave(object)) return false;
+      this.forget([object], frame);
+      object.members.clear();
+      return true;
+    };
+    const recv = children(field(def.node, 'receiver'))[0];
+    if (recv && this.packages.isPointer(def.file, field(recv, 'type'))) {
+      const names = fields(recv, 'name').map(name => name.text);
+      if (this.writtenNames(body, names, true).size) clear(target.receiver);
+    }
+    const closure = target.closure;
+    if (def.node.type !== 'func_literal' || !closure) return;
+    for (const name of this.writtenNames(body, [...closure.keys()], false)) {
+      const value = closure.get(name);
+      if (clear(value)) continue;
+      if (frame.locals.get(name) === value) frame.locals.set(name, undefined);
+      closure.set(name, undefined);
+    }
+  }
+
+  // The names among `names` that code under `node` may write: assigned or incremented (directly or through a field or
+  // index), taken by address, or the root of a method call (which may have a pointer receiver). A pointer receiver
+  // (`pointer`) is also written by any other bare use: handed on, its pointer can be written elsewhere. Shadowing is
+  // ignored, which only adds names.
+  private writtenNames(node: Node, names: string[], pointer: boolean) {
+    const wanted = new Set(names);
+    const written = new Set<string>();
+    const stack = [node];
+    while (stack.length) {
+      const current = stack.pop()!;
+      if (current.type === 'identifier' && wanted.has(current.text) && !written.has(current.text)) {
+        let path = current;
+        while (path.parent && (['selector_expression', 'index_expression'].includes(path.parent.type) &&
+          field(path.parent, 'operand')?.equals(path) || path.parent.type === 'parenthesized_expression')) path = path.parent;
+        const parent = path.parent;
+        const left = parent?.type === 'expression_list' && parent.parent &&
+          ['assignment_statement', 'short_var_declaration'].includes(parent.parent.type) &&
+          field(parent.parent, 'left')?.equals(parent);
+        const write = left || parent?.type === 'inc_dec_statement' ||
+          parent?.type === 'unary_expression' && goOperator(parent) === '&' ||
+          path !== current && parent?.type === 'call_expression' && field(parent, 'function')?.equals(path) ||
+          pointer && path === current && !(parent?.type === 'selector_expression' && field(parent, 'field')?.equals(current));
+        if (write) written.add(current.text);
+      }
+      append(stack, children(current));
+    }
+    return written;
   }
 
   // The value of a call that was not followed: an unknown value of its first declared result type, when that is a struct
