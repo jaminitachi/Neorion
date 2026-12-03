@@ -2737,3 +2737,65 @@ test('Gin evaluates viper config gates and keeps unreadable viper setups conditi
   assert.doesNotMatch(gatedRoute, /config gate/);
   assert.doesNotMatch(gatedRoute, /^# complete:/m);
 });
+
+test('FastAPI follows dependencies declared through type aliases and keeps unresolved annotations partial', t => {
+  // Checked against fastapi 0.136.0 (Python 3.13) by walking each APIRoute.dependant in solve order with use_cache:
+  //   GET  /api/v1/users/{pk}             JWTAuth, get_db
+  //   GET  /api/v1/users                  JWTAuth, get_db, page_params
+  //   POST /api/v1/users                  JWTAuth, get_db_transaction, audit_log, get_db, get_current_user, require_scopes
+  //   GET  /api/v1/users/search/external  JWTAuth, get_db
+  // FastAPI 0.129.0 analyze_param unpacks a TypeAliasType once (`annotation.__value__`); 0.128.0 does not.
+  const { query, edit } = wasmProject(t, 'fastapi-type-alias');
+  const create = query('POST /api/v1/users');
+  golden('fastapi-type-alias-create', create);
+  const read = chainOf(query('GET /api/v1/users/1'));
+  assert.match(read, /^1 \S+ dependency JWTAuth\(\) \[router;[^\n]*\n2 backend\/database\/db.py:\d+ dependency get_db \[param; via get_user.db;[^\n]*\[yield\]\nhandler /m);
+  assert.doesNotMatch(read, /type alias|unresolved/);
+  const list = chainOf(query('GET /api/v1/users'));
+  assert.match(list, /^2 \S+ dependency get_db \[param; via list_users.db;[^\n]*\n3 \S+ dependency page_params \[param; via list_users.page;/m);
+  const external = query('GET /api/v1/users/search/external');
+  assert.match(external, /^# partial: parameter annotation PageParams unresolved; may carry Depends \(backend\/app\/api\/v1\/user.py:39\)$/m);
+  assert.doesNotMatch(external, /annotation (?:str|CurrentSession)\b/);
+
+  // Before 0.129.0 the type alias parameters are not dependencies: no layer, and the answer says why.
+  edit('pyproject.toml', text => text.replace('fastapi==0.135.0', 'fastapi==0.128.0'));
+  const old = query('POST /api/v1/users');
+  assert.doesNotMatch(old, /dependency (?:get_db|get_db_transaction|require_scopes|get_current_user)\b/);
+  assert.match(old, /dependency audit_log \[route; via route dependencies;/);
+  assert.match(old, /^# partial: parameter annotation CurrentUser is a type alias; FastAPI before 0\.129\.0 does not unpack it/m);
+  assert.match(old, /^# partial: parameter annotation CurrentSessionTransaction is a type alias; FastAPI before 0\.129\.0 does not unpack it/m);
+  // TypeAlias-annotated assignments are the Annotated object itself in every release.
+  const oldList = chainOf(query('GET /api/v1/users'));
+  assert.match(oldList, /dependency get_db \[param; via list_users.db;/);
+  assert.doesNotMatch(oldList, /page_params/);
+  assert.match(oldList, /^# partial: parameter annotation PageQuery is a type alias; FastAPI before 0\.129\.0 does not unpack it/m);
+
+  // A range that admits releases on both sides keeps the layers, marked possible, with a partial.
+  edit('pyproject.toml', text => text.replace('fastapi==0.128.0', 'fastapi>=0.115'));
+  const range = chainOf(query('GET /api/v1/users/1'));
+  assert.match(range, /dependency get_db \[param; via get_user.db;[^\n]*\[yield\] \[possible\]/);
+  assert.match(range, /^# partial: parameter annotation CurrentSession is a type alias; FastAPI unpacks it from 0\.129\.0/m);
+  edit('pyproject.toml', text => text.replace('fastapi>=0.115', 'fastapi>=0.130,<1'));
+  assert.doesNotMatch(query('GET /api/v1/users/1'), /type alias|possible/);
+
+  // A type alias of a type alias is unpacked once: FastAPI sees a TypeAliasType, not Annotated.
+  edit('backend/database/db.py', text => text + 'type SessionAlias = CurrentSession\n');
+  edit('backend/app/api/v1/user.py', text => text
+    .replace('from backend.database import', 'from backend.database.db import SessionAlias\nfrom backend.database import')
+    .replace('async def get_user(db: CurrentSession,', 'async def get_user(db: SessionAlias,'));
+  const twice = query('GET /api/v1/users/1');
+  assert.doesNotMatch(twice, /dependency get_db\b/);
+  assert.match(twice, /^# partial: parameter annotation SessionAlias is a type alias of a type alias; FastAPI unpacks one level/m);
+
+  // Names that cannot be followed are never silent: star imports, TYPE_CHECKING imports, forward references and
+  // Annotated metadata from an unindexed package.
+  edit('backend/app/api/v1/user.py', text => text
+    .replace('from pagination_kit import PageParams', 'from pagination_kit import PageParams, page_dep\nfrom backend.database.db import *')
+    .replace('async def search_users(db: CurrentSession, page: PageParams, q: str = "")',
+      'async def search_users(db: StarSession, page: "PageParams", extra: Annotated[int, page_dep], when: datetime, q: str = "")'));
+  const unresolved = query('GET /api/v1/users/search/external');
+  assert.match(unresolved, /^# partial: parameter annotation StarSession unresolved; may carry Depends/m);
+  assert.match(unresolved, /^# partial: parameter annotation "PageParams" unresolved; may carry Depends/m);
+  assert.match(unresolved, /^# partial: Annotated metadata page_dep unresolved; may carry Depends/m);
+  assert.doesNotMatch(unresolved, /annotation (?:datetime|str)\b|^# complete/m);
+});

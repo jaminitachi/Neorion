@@ -125,6 +125,30 @@ function satisfies(pin: string, specifier: string, poetry: boolean): boolean {
   });
 }
 
+// Whether every fastapi the detected version admits is at least `target`: true when a pin or a range's lower bound
+// reaches it, false when a pin or an upper bound stays below it, undefined otherwise.
+function versionAtLeast(version: BackendIndex['version'], target: number[]): boolean | undefined {
+  if (!version.value) return;
+  let result: boolean | undefined;
+  for (const clause of version.value.split(',').map(part => part.trim())) {
+    const match = /^(===|==|>=|<=|>|<|~=|\^|~)?\s*(\d+(?:\.\d+)*)$/.exec(clause);
+    if (!match) continue;
+    const [, op = '==', text] = match;
+    const bound = text.split('.').map(Number);
+    const order = compare(bound, target);
+    if (op === '==' || op === '===') return order >= 0;
+    if (['>=', '>', '~=', '^', '~'].includes(op) && order >= 0) result = true;
+    if (op === '<' && order <= 0 || op === '<=' && order < 0) result ??= false;
+    if (['~=', '^', '~'].includes(op)) {
+      const segments = op === '~=' ? bound.length - 1 : op === '~' ? (bound.length >= 2 ? 2 : 1) : bound.findIndex(part => part !== 0) + 1 || bound.length;
+      const top = bound.slice(0, Math.max(segments, 1));
+      top[top.length - 1] += 1;
+      if (compare(top, target) <= 0) result ??= false;
+    }
+  }
+  return result;
+}
+
 // Every fastapi requirement the project's own manifests declare, as [specifier, poetry syntax].
 // A mention whose specifier cannot be read yields undefined.
 function constraints(content: string): [string, boolean][] | undefined {
@@ -1536,7 +1560,8 @@ export async function analyzeFastApi(root: string) {
         const layers: BackendLayer[] = [];
         if (route) {
           if (/\{[^}]+:(?:path|(?!(?:int|float|str|uuid)\})\w+)\}/.test(entry.path)) issues.push({ ...site(route.binding), reason: 'path match uncertain' });
-          const depends = new Depends(modules, (reason, at) => issues.push({ ...at, reason }), backend.version.verified);
+          const depends = new Depends(modules, (reason, at) => issues.push({ ...at, reason }),
+            { legacy: backend.version.verified, atLeast: target => versionAtLeast(backend.version, target) });
           for (const dependency of route.dependencies) {
             depends.solve(dependency, [`${dependency.scope} dependencies`], [], new Set());
           }

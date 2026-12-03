@@ -1,0 +1,14 @@
+# wrappers POST /api/v1/users : 6 layers, 4 files (index <timestamp>, fresh)
+# route: backend/app/api/v1/user.py:33 POST /api/v1/users
+# framework: fastapi 0.135.0 (manifest-range)
+# not shown: ServerErrorMiddleware, ExceptionMiddleware, AsyncExitStackMiddleware (FastAPI), exception handlers
+# cached: JWTAuth() (reused at backend/app/api/v1/user.py:33)
+# cached: get_db_transaction (reused at backend/database/db.py:29)
+1 backend/app/router.py:6 dependency JWTAuth() [router; via router dependencies; def backend/common/security/jwt.py:9]
+2 backend/database/db.py:29 dependency get_db_transaction [param; via route dependencies > audit_log.db; def backend/database/db.py:18] [yield]
+3 backend/app/api/v1/user.py:33 dependency audit_log [route; via route dependencies; def backend/app/api/v1/user.py:19]
+4 backend/database/db.py:28 dependency get_db [param; via create_user.user > require_scopes.user > get_current_user.db; scopes ["user:write"]; def backend/database/db.py:12] [yield]
+5 backend/common/security/jwt.py:21 dependency get_current_user [param; via create_user.user > require_scopes.user; scopes ["user:write"]; def backend/common/security/jwt.py:17]
+6 backend/common/security/jwt.py:26 dependency require_scopes [param; via create_user.user; scopes ["user:write"]; def backend/common/security/jwt.py:21]
+handler backend/app/api/v1/user.py:34 create_user
+# partial: semantics not verified for fastapi 0.135.0 (backend/main.py:5)

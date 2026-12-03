@@ -2,8 +2,23 @@ import type { BackendLayer, Site } from '../BackendTypes';
 import { argumentsOf, callee, callText, children, descendants, field, keyword, nameOf, positional, statements, stringLiteral, unwrap, type PyNode } from '../treesitter/PySyntax';
 import { identity, ref, site, type PyModules, type Ref, type Scope } from './PyModules';
 
-export type Dependency = { binding: Ref; scope: BackendLayer['scope']; annotation?: PyNode };
+export type Dependency = { binding: Ref; scope: BackendLayer['scope']; annotation?: PyNode; possible?: boolean };
 export type Diagnostic = (reason: string, at: Site) => void;
+// Whether the project's fastapi is at least a release: true or false when the version pins it (or a range's lower
+// bound reaches it), undefined when it cannot be told.
+export type FastApiVersion = { legacy: boolean; atLeast(release: number[]): boolean | undefined };
+
+// FastAPI 0.129.0 analyze_param unpacks a TypeAliasType annotation (`type X = ...`, typing_extensions.TypeAliasType)
+// once (`annotation = annotation.__value__`); earlier releases read it as a plain type.
+const typeAliasRelease = [0, 129, 0];
+// FastAPI 0.105.0 uses the last FastAPI-specific Annotated entry; earlier releases assert there is only one.
+const lastEntryRelease = [0, 105, 0];
+const typeAliasType = /^typing(?:_extensions)?\.TypeAliasType$/;
+const annotatedType = /^typing(?:_extensions)?\.Annotated$/;
+// Annotations from these modules are plain types: none of them is an Annotated alias carrying Depends.
+const plainModules = /^(?:builtins|typing|typing_extensions|collections|datetime|uuid|decimal|enum|pathlib|ipaddress|fastapi|starlette|pydantic|pydantic_core|annotated_types)(?:\.|$)/;
+const builtinTypes = new Set(['str', 'int', 'float', 'bool', 'bytes', 'bytearray', 'complex', 'dict', 'list', 'set', 'frozenset',
+  'tuple', 'object', 'type', 'memoryview']);
 
 const framework = (name: string) => /^(?:fastapi|starlette)\./.test(name);
 const marker = (name: string | undefined) => /^(?:fastapi\.(?:(?:param_functions|params)\.)?Depends|fastapi\.(?:(?:param_functions|params)\.)?Security)$/.test(name ?? '');
@@ -122,24 +137,120 @@ export class Depends {
   readonly layers: BackendLayer[] = [];
   readonly notes = new Map<string, string>();
 
-  constructor(private readonly module: PyModules, private readonly issue: Diagnostic, private readonly legacySemantics: boolean) {}
+  constructor(private readonly module: PyModules, private readonly issue: Diagnostic, private readonly version: FastApiVersion) {}
 
-  private annotated(annotation: Ref | undefined) {
-    const value = this.module.local(annotation);
+  // A `type X = ...` statement or a `TypeAliasType("X", value)` call: the aliased expression.
+  private typeAlias(value: Ref): Ref | undefined {
+    if (value.node.type === 'type_alias_statement') {
+      const right = field(value.node, 'right');
+      return right && ref(value.scope, right);
+    }
+    if (value.node.type === 'call' && typeAliasType.test(this.module.constructorName(value) ?? '')) {
+      const aliased = keyword(value.node, 'value') ?? positional(value.node, 1);
+      return aliased && ref(value.scope, aliased);
+    }
+  }
+
+  private isAnnotated(value: Ref | undefined) {
+    const name = value && ['generic_type', 'subscript'].includes(value.node.type) ? children(value.node)[0] : undefined;
+    return !!name && annotatedType.test(this.module.external(ref(value!.scope, name)) ?? '');
+  }
+
+  // Annotated[T, *metadata] with a nested Annotated (directly or through a plain alias) flattened as typing does:
+  // inner entries first. An inner TypeAliasType stays a type argument (typing does not flatten it).
+  private metadata(value: Ref, depth = 0): { type?: PyNode; entries: Ref[] } {
+    const [, parameters] = children(value.node);
+    const [type, ...entries] = value.node.type === 'generic_type' ? children(parameters) : children(value.node).slice(1);
+    const own = entries.map(entry => ref(value.scope, entry));
+    const inner = type && this.module.local(ref(value.scope, type));
+    if (inner && depth < 8 && this.isAnnotated(inner)) {
+      const nested = this.metadata(inner, depth + 1);
+      return { type: nested.type, entries: [...nested.entries, ...own] };
+    }
+    return { type, entries: own };
+  }
+
+  // The dependency an annotation declares through Annotated metadata, as FastAPI reads the parameter. A plain or
+  // TypeAlias-annotated assignment is the Annotated object itself; a TypeAliasType is unpacked once by FastAPI 0.129+.
+  private annotated(annotation: Ref, label: string): Dependency | undefined {
+    let value = this.module.local(annotation);
     if (!value) return;
-    const [name, parameters] = children(value.node);
-    if (
-      !['generic_type', 'subscript'].includes(value.node.type) || !name ||
-      !/^typing(?:_extensions)?\.Annotated$/.test(this.module.external(ref(value.scope, name)) ?? '')
-    ) return;
-    const [type, ...metadata] = value.node.type === 'generic_type' ? children(parameters) : children(value.node).slice(1);
-    for (const entry of metadata) {
-      const expression = unwrap(entry);
-      const fn = expression && callee(expression);
-      if (expression && fn && marker(this.module.external(ref(value.scope, fn)))) {
-        return { binding: ref(value.scope, expression), annotation: type };
+    const at = site(annotation);
+    const aliased = this.typeAlias(value);
+    let possible = false;
+    if (aliased) {
+      value = this.module.local(aliased);
+      if (!value) return;
+      const inner = this.typeAlias(value);
+      if (inner && this.isAnnotated(this.module.local(inner))) {
+        this.issue(`parameter annotation ${label} is a type alias of a type alias; FastAPI unpacks one level`, at);
+        return;
+      }
+      if (!this.isAnnotated(value)) return;
+      const supported = this.version.atLeast(typeAliasRelease);
+      if (supported === false) {
+        this.issue(`parameter annotation ${label} is a type alias; FastAPI before 0.129.0 does not unpack it`, at);
+        return;
+      }
+      if (supported === undefined) {
+        this.issue(`parameter annotation ${label} is a type alias; FastAPI unpacks it from 0.129.0`, at);
+        possible = true;
       }
     }
+    if (!this.isAnnotated(value)) return;
+    const { type, entries } = this.metadata(value);
+    const specific = entries.flatMap(entry => {
+      const expression = unwrap(entry.node);
+      if (!expression || literalDefault.has(expression.type)) return [];
+      const resolved = this.module.resolve(ref(entry.scope, expression));
+      const local = resolved && 'node' in resolved ? resolved : undefined;
+      const name = local?.node.type === 'call' ? this.module.constructorName(local) : undefined;
+      if (name && marker(name)) return [{ dependency: local }];
+      if (name && parameterHelper.test(name)) return [{ dependency: undefined }];
+      // Metadata FastAPI ignores: a framework or typing object, a project class or an instance of one.
+      const target = local?.node.type === 'call' ? this.module.resolve(ref(local.scope, callee(local.node)!)) : resolved;
+      if (name ? plainModules.test(name) : target && ('external' in target ? plainModules.test(target.external) :
+        'node' in target && target.node.type === 'class_definition')) return [];
+      this.issue(`Annotated metadata ${expression.text.slice(0, 60)} unresolved; may carry Depends`, site(ref(entry.scope, expression)));
+      return [];
+    });
+    const last = specific[specific.length - 1];
+    if (specific.length > 1 && this.version.atLeast(lastEntryRelease) !== true) {
+      this.issue(`parameter annotation ${label} has several FastAPI Annotated entries; FastAPI 0.105.0+ uses the last`, at);
+    }
+    return last?.dependency && { binding: last.dependency, annotation: type, scope: 'param', possible };
+  }
+
+  // Whether an annotation is known not to declare a dependency: a builtin, a class, a typing generic or union, or a
+  // name from the standard typing and web framework modules. Anything else (an unresolved or imported alias) may
+  // be an Annotated alias carrying Depends.
+  private plain(value: Ref, depth = 0): boolean {
+    const node = unwrap(value.node);
+    if (!node || depth > 8) return false;
+    // A union (`X | None`) is not Annotated at the top level, whatever its members are.
+    if (['none', 'binary_operator'].includes(node.type)) return true;
+    if (['generic_type', 'subscript'].includes(node.type)) {
+      // A subscripted type alias (`Alias[int]`) is a generic alias FastAPI does not unpack; its meaning is not modelled.
+      const base = ref(value.scope, children(node)[0] ?? node);
+      const target = this.module.local(base);
+      return !(target && this.typeAlias(target)) && this.plain(base, depth + 1);
+    }
+    if (!['identifier', 'attribute'].includes(node.type)) return false;
+    const resolved = this.module.resolve(ref(value.scope, node));
+    if (!resolved) return node.type === 'identifier' && builtinTypes.has(node.text) && !this.bound(value.scope, node.text);
+    if ('module' in resolved) return false;
+    if ('external' in resolved) return plainModules.test(resolved.external);
+    if (resolved.node.type === 'class_definition') return true;
+    const aliased = this.typeAlias(resolved);
+    if (aliased) return this.plain(aliased, depth + 1);
+    if (resolved.node.type === 'call') return plainModules.test(this.module.constructorName(resolved) ?? '');
+    return resolved.node !== node && ['identifier', 'attribute', 'generic_type', 'subscript', 'none', 'binary_operator'].includes(resolved.node.type) &&
+      this.plain(resolved, depth + 1);
+  }
+
+  private bound(scope: Scope | undefined, name: string): boolean {
+    for (; scope; scope = scope.parent) if (scope.locals.has(name) || scope.imports.has(name) || scope.args?.has(name)) return true;
+    return false;
   }
 
   signature(fn: Ref, via: string[], scopes: string[], active: Set<string>) {
@@ -150,14 +261,21 @@ export class Depends {
       const annotation = field(parameter, 'type');
       const binding = defaultValue && this.module.local(ref(fn.scope, defaultValue));
       const calleeName = binding?.node.type === 'call' ? this.module.constructorName(binding) : undefined;
-      const dependency = binding && marker(calleeName) ? { binding, annotation } :
-        this.annotated(annotation && ref(fn.scope, annotation));
-      if (dependency && !marker(calleeName) && this.legacySemantics) {
+      const text = annotation?.text.replace(/\s+/g, ' ') ?? '';
+      const label = text.length > 60 ? text.slice(0, 57) + '...' : text;
+      const dependency = binding && marker(calleeName) ? { binding, annotation, scope: 'param' as const } :
+        annotation && this.annotated(ref(fn.scope, annotation), label);
+      if (dependency && !marker(calleeName) && this.version.legacy) {
         this.issue('Annotated dependency semantics not supported by FastAPI 0.79', site(ref(fn.scope, annotation ?? parameter)));
       }
-      if (dependency) this.solve({ ...dependency, scope: 'param' }, [...via, `${nameOf(fn.node)}.${name}`], scopes, active);
-      else if (defaultValue && !literalDefault.has(binding?.node.type ?? '') && !parameterHelper.test(calleeName ?? '')) {
-        this.issue('parameter dependency default unresolved', site(ref(fn.scope, defaultValue)));
+      if (dependency) this.solve(dependency, [...via, `${nameOf(fn.node)}.${name}`], scopes, active);
+      else {
+        if (defaultValue && !literalDefault.has(binding?.node.type ?? '') && !parameterHelper.test(calleeName ?? '')) {
+          this.issue('parameter dependency default unresolved', site(ref(fn.scope, defaultValue)));
+        }
+        if (annotation && !this.plain(ref(fn.scope, annotation))) {
+          this.issue(`parameter annotation ${label} unresolved; may carry Depends`, site(ref(fn.scope, annotation)));
+        }
       }
     }
   }
@@ -217,7 +335,7 @@ export class Depends {
     let fn: Ref | undefined;
     let key: string;
     let def: Ref | undefined;
-    let possible = typeof useCache !== 'boolean';
+    let possible = typeof useCache !== 'boolean' || !!dependency.possible;
     if ('external' in resolved) {
       key = resolved.external;
       if (!framework(resolved.external)) this.issue('external dependency sub-dependencies not indexed', at);
@@ -274,7 +392,7 @@ export class Depends {
     }
     const effectiveScopes = [...new Set(scopes)].sort();
     // FastAPI 0.79 builds the key before it assigns dependant.security_scopes.
-    const cacheKey = JSON.stringify([key, this.legacySemantics ? [] : effectiveScopes]);
+    const cacheKey = JSON.stringify([key, this.version.legacy ? [] : effectiveScopes]);
     if (active.has(key) || active.size >= 24) {
       this.issue('dependency nesting unresolved', at);
       return;
