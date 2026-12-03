@@ -19,6 +19,8 @@ export class GoPackages {
   readonly types = new Map<string, GoType>();
   // Named types mentioned by each declared type, including slice, map, function and interface members.
   readonly typeRefs = new Map<string, string[]>();
+  // The type expression of each declared type, such as `func(*gin.RouterGroup)` for `type Route func(*gin.RouterGroup)`.
+  readonly typeNodes = new Map<string, Declaration>();
   private readonly byPackage = new Map<string, GoFile[]>();
   private readonly aliases = new Map<string, string>();
   private readonly pointerAliases = new Set<string>();
@@ -50,6 +52,12 @@ export class GoPackages {
         const tree = parser.parse(readFileSync(absolute, 'utf8'));
         if (!tree) {
           incomplete(path, 'Go source could not be parsed');
+          continue;
+        }
+        // A file built only with the ignore tag is a standalone program (`go run file.go`), never part of its directory's
+        // package: keeping it would let its main or package name replace the real ones.
+        if (ignored(tree)) {
+          tree.delete();
           continue;
         }
         const packageName = children(children(tree.rootNode).find(node => node.type === 'package_clause'))[0]?.text ?? '';
@@ -113,10 +121,10 @@ export class GoPackages {
     const name = field(node, 'name')?.text;
     if (node.type === 'function_declaration' && name) {
       if (name === 'init') this.initializers.push({ file, node });
-      else this.functions.set(`${file.pkg}#${name}`, { file, node });
+      else this.declare(`${file.pkg}#${name}`, { file, node });
     } else if (node.type === 'method_declaration' && name) {
       const receiver = children(field(node, 'receiver'))[0];
-      this.functions.set(`${this.typeKey(file, field(receiver, 'type'))}.${name}`, { file, node });
+      this.declare(`${this.typeKey(file, field(receiver, 'type'))}.${name}`, { file, node });
     } else if (node.type === 'type_declaration') {
       for (const spec of children(node)) {
         const type = field(spec, 'type');
@@ -130,6 +138,7 @@ export class GoPackages {
             else stack.push(...children(current));
           }
           this.typeRefs.set(key, refs);
+          this.typeNodes.set(key, { file, node: type });
         }
         if (spec.type === 'type_alias') {
           this.aliases.set(key, this.typeKey(file, type));
@@ -158,6 +167,14 @@ export class GoPackages {
     }
   }
 
+  // A function declared again in a file with build constraints (a platform variant) never replaces the declaration
+  // from a file every build includes.
+  private declare(key: string, declaration: Declaration) {
+    const previous = this.functions.get(key);
+    if (previous && !constrained(previous.file) && constrained(declaration.file)) return;
+    this.functions.set(key, declaration);
+  }
+
   sourcePackages(pkg: string) {
     return this.byPackage.get(pkg) ?? [];
   }
@@ -172,12 +189,26 @@ const goarch = '386 amd64 amd64p32 arm armbe arm64 arm64be loong64 mips mipsle m
   'ppc64 ppc64le riscv riscv64 s390 s390x sparc sparc64 wasm';
 const platform = new Set([...goos.split(' '), ...goarch.split(' ')]);
 
+const buildHeader = (root: Node) => root.text.slice(0, children(root).find(node => node.type === 'package_clause')?.startIndex ?? 0);
+
+// `//go:build ignore` or `// +build ignore`: the conventional marker of a file excluded from every normal build.
+function ignored(tree: Tree) {
+  return /^\s*\/\/\s*(?:go:build\s+ignore|\+build\s+ignore)\s*$/m.test(buildHeader(tree.rootNode));
+}
+
 // A //go:build or // +build line before the package clause, or a GOOS/GOARCH file name suffix.
-function constrained(file: GoFile) {
-  const root = file.tree.rootNode;
-  const header = root.text.slice(0, children(root).find(node => node.type === 'package_clause')?.startIndex ?? 0);
+export function constrained(file: GoFile) {
+  const header = buildHeader(file.tree.rootNode);
   return /^\s*\/\/\s*(?:go:build|\+build)\s/m.test(header) ||
     basename(file.path, '.go').split('_').slice(1).some(part => platform.has(part));
+}
+
+// The build constraint of a constrained file, as shown to the user: its first build line, else its file name suffix.
+export function constraintOf(file: GoFile) {
+  const line = buildHeader(file.tree.rootNode).match(/^\s*\/\/\s*((?:go:build|\+build)\s.*?)\s*$/m)?.[1];
+  if (line) return `//${line}`;
+  const suffix = basename(file.path, '.go').split('_').slice(1).filter(part => platform.has(part));
+  return suffix.length ? `_${suffix.join('_')}.go file name` : undefined;
 }
 
 export const declarationName = ({ file, node }: Declaration) => {

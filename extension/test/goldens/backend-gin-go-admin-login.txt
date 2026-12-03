@@ -1,0 +1,18 @@
+# wrappers POST /api/v1/login : 11 layers, 5 files (index <timestamp>, fresh)
+# route: app/admin/router/init_router.go:20 POST /api/v1/login
+# framework: gin v1.10.0 (lockfile)
+# not shown: Gin router internals, static files, and 404/405 handlers
+# registered via: cmd.Execute() at main.go:6 > rootCmd.Execute() at cmd/cobra.go:51 > cobra "server" RunE > run() at cmd/api/server.go:38 > f() at cmd/api/server.go:67 > initRouter(r, authMiddleware) at app/admin/router/router.go:36
+1 cmd/api/server.go:112 engine-middleware handler.TlsHandler() [app; r.Use; def common/middleware/handler/ping.go:6] [cond]
+2 cmd/api/server.go:114 engine-middleware middleware.Sentinel() [app; r.Use; def common/middleware/mw.go:7]
+3 cmd/api/server.go:114 engine-middleware middleware.RequestId(pkg.TrafficKey) [app; r.Use(common.Sentinel()).Use; def common/middleware/mw.go:8]
+4 cmd/api/server.go:114 engine-middleware api.SetRequestLogger [app; r.Use(common.Sentinel()).Use(common.RequestId(pkg.TrafficKey)).Use]
+5 common/middleware/init.go:18 engine-middleware middleware.DemoEvn() [app; r.Use; def common/middleware/mw.go:9]
+6 common/middleware/init.go:19 engine-middleware middleware.WithContextDb [app; r.Use; def common/middleware/mw.go:10]
+7 common/middleware/init.go:20 engine-middleware middleware.LoggerToFile() [app; r.Use; def common/middleware/mw.go:11]
+8 common/middleware/init.go:21 engine-middleware middleware.CustomError [app; r.Use; def common/middleware/mw.go:12]
+9 common/middleware/init.go:22 engine-middleware middleware.NoCache [app; r.Use; def common/middleware/mw.go:13]
+10 common/middleware/init.go:23 engine-middleware middleware.Options [app; r.Use; def common/middleware/mw.go:14]
+11 common/middleware/init.go:24 engine-middleware middleware.Secure [app; r.Use; def common/middleware/mw.go:15]
+handler app/admin/router/init_router.go:20 authMiddleware.LoginHandler
+# partial: conditional registration (cmd/api/server.go:112)

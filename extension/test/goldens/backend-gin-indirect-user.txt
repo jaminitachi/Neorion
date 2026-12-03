@@ -1,0 +1,12 @@
+# wrappers GET /api/v1/sys-user/:id : 5 layers, 5 files (index <timestamp>, fresh)
+# route: router/sys_user.go:19 GET /api/v1/sys-user/:id
+# framework: gin v1.10.0 (lockfile)
+# not shown: Gin router internals, static files, and 404/405 handlers
+# registered via: cmd.Execute() at main.go:6 > rootCmd.Execute() at cmd/cobra.go:26 > cobra "server" RunE > run() at cmd/api/server.go:22 > f() at cmd/api/server.go:57 > f(v1, authMiddleware) at router/router.go:38
+1 cmd/api/server.go:50 engine-middleware common.RequestId() [app; r.Use; def common/middleware.go:8]
+2 common/middleware.go:14 engine-middleware common.Cors() [app; r.Use; def common/middleware.go:9]
+3 router/sysAudit.go:13 group-middleware common.Audit() [group; v1.Use; copied into /api/v1/sys-user at router/sys_user.go:17; def common/middleware.go:10]
+4 router/sys_user.go:17 group-middleware GinJWTMiddleware.MiddlewareFunc() [group; v1.Group("/sys-user").Use; def jwt/jwt.go:12]
+5 router/sys_user.go:17 group-middleware common.AuthCheckRole() [group; v1.Group("/sys-user").Use(authMiddleware.MiddlewareFunc()).Use; def common/middleware.go:11]
+handler router/sys_user.go:14 router.GetUser
+# complete: indexed backend chains

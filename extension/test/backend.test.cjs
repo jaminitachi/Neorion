@@ -2184,9 +2184,12 @@ test('FastAPI imports package submodules named in the package initializer', t =>
 test('Gin marks only branch registrations conditional and skips unreachable depth reports', t => {
   const { query, edit } = wasmProject(t, 'gin-cond');
   for (const route of ['health', 'extra', 'after']) golden(`gin-cond-${route}`, query(`GET /${route}`));
+  // The chain continues past the depth limit (12 calls) at the end of the file, so the golden lines do not move.
   edit('main.go', source => source.replace('func l8(s string) string { return strings.ToUpper(s) }',
-    'func l8(s string) string { gin.New().GET("/deep", Endpoint); return strings.ToUpper(s) }'));
-  assert.match(query('GET /health'), /# partial: Gin registration call depth exceeded \(main.go:71\)/);
+    'func l8(s string) string { return l9(s) }') + 'func l9(s string) string { return l10(s) }\n' +
+    'func l10(s string) string { return l11(s) }\nfunc l11(s string) string { return l12(s) }\n' +
+    'func l12(s string) string { gin.New().GET("/deep", Endpoint); return strings.ToUpper(s) }\n');
+  assert.match(query('GET /health'), /# partial: Gin registration call depth exceeded \(main.go:\d+\)/);
 });
 
 test('FastAPI treats code after a helper early return as conditional and follows helper chains', t => {
@@ -2238,9 +2241,8 @@ test('Gin keeps early returns, short-circuit operands, captured engines and buil
   conditional(short, 'Other');
   assert.doesNotMatch(short, /Auth/);
   // A closure capturing the engine reaches Gin even when no argument is a router.
-  const depth = write('func f1(cb func()) { f2(cb) }\nfunc f2(cb func()) { f3(cb) }\nfunc f3(cb func()) { f4(cb) }\n' +
-    'func f4(cb func()) { f5(cb) }\nfunc f5(cb func()) { f6(cb) }\nfunc f6(cb func()) { f7(cb) }\nfunc f7(cb func()) { f8(cb) }\n' +
-    'func f8(cb func()) { cb() }\nfunc main() { g := gin.New(); f1(func() { g.Use(Auth) }); g.GET("/x", Endpoint) }\n');
+  const depth = write(Array.from({ length: 11 }, (_, i) => `func f${i + 1}(cb func()) { f${i + 2}(cb) }\n`).join('') +
+    'func f12(cb func()) { cb() }\nfunc main() { g := gin.New(); f1(func() { g.Use(Auth) }); g.GET("/x", Endpoint) }\n');
   assert.match(depth, /# partial: Gin registration call depth exceeded/);
   // A constant that differs between build-tagged files is not decided.
   conditional(write('func main() { r := gin.New(); if debug { r.Use(Auth) }; r.GET("/x", Endpoint); r.Run() }\n', {
@@ -2289,14 +2291,14 @@ test('Gin decides only unshadowed literal booleans and single unconstrained cons
   assert.match(decided, /^# complete:/m, decided);
   // A plain function passed as a callback past the depth limit may reach Gin.
   const depth = write('var g *gin.Engine\nfunc reg() { g.Use(Auth) }\n' +
-    Array.from({ length: 8 }, (_, i) => `func f${i + 1}(cb func()) { f${i + 2}(cb) }\n`).join('') +
-    'func f9(cb func()) { cb() }\nfunc main() { g = gin.New(); f1(reg); g.GET("/x", Endpoint); g.Run() }\n');
+    Array.from({ length: 12 }, (_, i) => `func f${i + 1}(cb func()) { f${i + 2}(cb) }\n`).join('') +
+    'func f13(cb func()) { cb() }\nfunc main() { g = gin.New(); f1(reg); g.GET("/x", Endpoint); g.Run() }\n');
   assert.match(depth, /# partial: Gin registration call depth exceeded/, depth);
   assert.doesNotMatch(depth, /^# complete:/m, depth);
   // An opaque call result is not a function value: a deep non-Gin chain carrying one stays complete.
   const opaque = write('import "fmt"\ntype T struct { s string }\n' +
-    Array.from({ length: 8 }, (_, i) => `func f${i + 1}(t *T) { f${i + 2}(t) }\n`).join('') +
-    'func f9(t *T) { _ = t.s }\nfunc main() { g := gin.New(); f1(&T{s: fmt.Sprintf("%d", 1)}); g.GET("/x", Endpoint); g.Run() }\n');
+    Array.from({ length: 12 }, (_, i) => `func f${i + 1}(t *T) { f${i + 2}(t) }\n`).join('') +
+    'func f13(t *T) { _ = t.s }\nfunc main() { g := gin.New(); f1(&T{s: fmt.Sprintf("%d", 1)}); g.GET("/x", Endpoint); g.Run() }\n');
   assert.doesNotMatch(opaque, /depth exceeded/, opaque);
   assert.match(opaque, /^# complete:/m, opaque);
 });
@@ -2379,4 +2381,237 @@ test('FastAPI searches a helper once per call binding and keeps splat-called glo
   const splat = query('GET /x');
   assert.match(splat, /# partial: FastAPI registration helper arguments unresolved \(main.py:\d+\)/, splat);
   assert.doesNotMatch(splat, /^# complete:/m, splat);
+});
+
+test('Gin follows cobra command hooks, init-filled router slices and a library engine registry', t => {
+  const { query } = wasmProject(t, 'gin-indirect');
+  // Verified against gin v1.10.0 and cobra v1.8.1 with httptest (main_test.go):
+  // GET /api/v1/sys-api/list: RequestId > Cors > Audit > handler ListApi
+  // GET /api/v1/sys-user/7: RequestId > Cors > Audit > JWT > AuthCheckRole > handler GetUser
+  const api = query('GET /api/v1/sys-api/list');
+  golden('gin-indirect-api', api);
+  // sysAudit.go precedes sys_api.go in byte order ('A' < '_'), so its init registers Audit on v1 first.
+  assert.match(api, /^3 router\/sysAudit.go:\d+ group-middleware common.Audit\(\)/m);
+  const user = query('GET /api/v1/sys-user/7');
+  golden('gin-indirect-user', user);
+  for (const output of [api, user]) {
+    assert.match(output, /cobra "server" RunE/);
+    assert.doesNotMatch(output, /Late/);
+  }
+});
+
+test('Gin follows a go-admin style server: root command in another package, library engine registry, router slices', t => {
+  const { query } = wasmProject(t, 'gin-go-admin');
+  // Registration-time snapshot: initRouter() adds the engine middleware before the AppRouters loop registers routes.
+  const user = query('GET /api/v1/sys-user');
+  golden('gin-go-admin-user', user);
+  const names = [...user.matchAll(/^\d+ \S+ [a-z-]+ (\S+)/gm)].map(match => match[1]);
+  assert.deepEqual(names, ['handler.TlsHandler()', 'middleware.Sentinel()', 'middleware.RequestId(pkg.TrafficKey)', 'api.SetRequestLogger',
+    'middleware.DemoEvn()', 'middleware.WithContextDb', 'middleware.LoggerToFile()', 'middleware.CustomError', 'middleware.NoCache',
+    'middleware.Options', 'middleware.Secure', 'authMiddleware.MiddlewareFunc()', 'middleware.AuthCheckRole()', 'actions.PermissionAction()']);
+  assert.match(user, /^handler app\/admin\/apis\/sys_user.go:\d+ SysUser.GetPage$/m);
+  const login = query('POST /api/v1/login');
+  golden('gin-go-admin-login', login);
+  assert.match(login, /^handler app\/admin\/router\/init_router.go:\d+ authMiddleware.LoginHandler$/m);
+  assert.doesNotMatch(login, /group-middleware/);
+  for (const output of [user, login]) {
+    assert.match(output, /cobra "server" RunE/);
+    // The TLS middleware depends on configuration. Nothing else is partial: the go:build ignore generator in the module
+    // root and the tool programs neither replace the server's main nor leave partials.
+    assert.deepEqual(output.match(/^# partial: .*/gm), ['# partial: conditional registration (cmd/api/server.go:112)']);
+  }
+});
+
+test('Gin never reports a silent 0 results when a cobra selection, registry or helper chain is unresolved', t => {
+  const { query, edit, cwd } = wasmProject(t, 'gin-go-admin');
+  const original = file => fs.readFileSync(path.join(__dirname, 'fixtures/gin-go-admin', file), 'utf8');
+  const restore = file => fs.writeFileSync(path.join(cwd, file), original(file));
+  const missing = (reason, file) => {
+    const output = query('GET /api/v1/sys-user');
+    assert.match(output, /: 0 results/, output);
+    // The specific reason is listed first.
+    assert.match(output.match(/^# partial: .*/m)?.[0] ?? '', reason, output);
+    restore(file);
+  };
+  // The root command comes from a library wrapper: Execute is not a resolved cobra.Command.
+  edit('cmd/cobra.go', source => source.replace('var rootCmd = &cobra.Command{', 'var rootCmd = cli.Root(&cobra.Command{')
+    .replace('\t},\n}\n\nfunc tip', '\t},\n})\n\nfunc tip').replace('import (', 'import (\n\t"github.com/acme/cli"'));
+  missing(/# partial: cobra command selection unresolved: rootCmd.Execute is not a resolved cobra.Command \(cmd\/cobra.go:\d+\)/, 'cmd/cobra.go');
+  // Execute runs through a library: no root command Execute call is reached from main.
+  edit('cmd/cobra.go', source => source.replace('if err := rootCmd.Execute(); err != nil {', 'if err := cli.Run(rootCmd.Execute); err != nil {')
+    .replace('import (', 'import (\n\t"github.com/acme/cli"'));
+  missing(/# partial: cobra command selection unresolved: no root command Execute call reached \(main.go:5\)/, 'cmd/cobra.go');
+  // No command's hooks reach Gin (the server starts inside a library).
+  edit('cmd/api/server.go', source => source.replace('return run()', 'return lib.Start()').replace('import (', 'import (\n\t"github.com/acme/lib"'));
+  missing(/# partial: cobra command selection unresolved: no command of rootCmd.Execute reaches Gin \(cmd\/cobra.go:\d+\)/, 'cmd/api/server.go');
+  // The registration function is handed to a library callback.
+  edit('cmd/api/server.go', source => source.replace('return run()', 'return lib.Serve(run)').replace('import (', 'import (\n\t"github.com/acme/lib"'));
+  missing(/# partial: Gin registration function api.run passed to lib.Serve unresolved \(cmd\/api\/server.go:\d+\)/, 'cmd/api/server.go');
+  // The router slice runs before the engine is stored in the library registry.
+  edit('cmd/api/server.go', source => source.replace('\tinitRouter()\n\n\tfor _, f := range AppRouters {\n\t\tf()\n\t}',
+    '\tfor _, f := range AppRouters {\n\t\tf()\n\t}\n\tinitRouter()'));
+  missing(/# partial: Gin engine registry unresolved: h.\(\*gin.Engine\) before an engine was set \(app\/other\/router\/router.go:\d+\)/,
+    'cmd/api/server.go');
+  // A helper chain past the depth limit names the cut-off call even though other routes of the engine were found.
+  edit('app/admin/router/router.go', source => source.replace('\tinitRouter(r, authMiddleware)', '\tw1(r, authMiddleware)\n}\n' +
+    Array.from({ length: 5 }, (_, i) => `func w${i + 1}(r *gin.Engine, a *jwt.GinJWTMiddleware) { ${i < 4 ? `w${i + 2}` : 'initRouter'}(r, a) }`)
+      .join('\n') + '\nfunc unused() {').replace('import (', 'import (\n\tjwt "github.com/go-admin-team/go-admin-core/sdk/pkg/jwtauth"'));
+  missing(/# partial: Gin registration call depth exceeded \(app\/admin\/router\/init_router.go:\d+\)/, 'app/admin/router/router.go');
+});
+
+test('Gin keeps unmodeled cobra selections, router slices and engine registries partial', t => {
+  const { query, edit, cwd } = wasmProject(t, 'gin-indirect');
+  const partial = (reason, target = 'GET /api/v1/sys-api/list') => {
+    const output = query(target);
+    assert.match(output, reason, output);
+    assert.doesNotMatch(output, /^# complete:/m, output);
+  };
+  const original = file => fs.readFileSync(path.join(__dirname, 'fixtures/gin-indirect', file), 'utf8');
+  const restore = file => fs.writeFileSync(path.join(cwd, file), original(file));
+
+  // A slice appended outside init() (here at request time) may hold more registrations than init order shows.
+  edit('router/sys_api.go', source => source + '\nfunc Extend(c *gin.Context) { routerNoCheckRole = append(routerNoCheckRole, registerSysApiRouter) }\n');
+  partial(/# partial: router function slice routerNoCheckRole unresolved \(router\/router.go:\d+\)/);
+  restore('router/sys_api.go');
+  // A conditional append inside init() is not unrolled either.
+  edit('router/sysAudit.go', source => source.replace(
+    'routerNoCheckRole = append(routerNoCheckRole, registerAuditRouter)',
+    'if len(os.Args) > 1 { routerNoCheckRole = append(routerNoCheckRole, registerAuditRouter) }').replace('import (', 'import (\n\t"os"'));
+  partial(/# partial: router function slice routerNoCheckRole unresolved/);
+  restore('router/sysAudit.go');
+
+  // Two subcommands that may register routes: the one that runs depends on os.Args.
+  edit('cmd/version/version.go', source => source.replace('"fmt"', '"fmt"\n\t"github.com/gin-gonic/gin"')
+    .replace('fmt.Println("v1.0.0")', 'fmt.Println("v1.0.0")\n\t\tgin.New().GET("/version", nil)'));
+  partial(/# partial: cobra command selection unresolved: 2 commands may register routes \(cmd\/cobra.go:\d+\)/);
+  restore('cmd/version/version.go');
+  // A command escaping to an unknown call may get other hooks or children.
+  edit('cmd/cobra.go', source => source.replace('rootCmd.AddCommand(version.StartCmd)',
+    'rootCmd.AddCommand(version.StartCmd)\n\tplugins.Configure(rootCmd)').replace('import (', 'import (\n\t"example.org/plugins"'));
+  partial(/# partial: cobra command selection unresolved: command tree or hooks unresolved/);
+  restore('cmd/cobra.go');
+
+  // A setter that may not run, or runs twice, leaves the registry unresolved.
+  edit('cmd/api/server.go', source => source.replace('if h == nil {', 'if h == nil || len(log.Prefix()) > 0 {'));
+  partial(/# partial: Gin engine registry unresolved \(cmd\/api\/server.go:\d+\)/);
+  restore('cmd/api/server.go');
+  edit('cmd/api/server.go', source => source.replace('r.Use(common.RequestId())', 'r.Use(common.RequestId())\n\tsdk.Runtime.SetEngine(gin.New())'));
+  partial(/# partial: Gin engine registry unresolved/);
+  restore('cmd/api/server.go');
+  // Unrelated accessors on the same registry do not affect the engine.
+  edit('cmd/api/server.go', source => source.replace('func setup() {',
+    'func setup() {\n\tif db := sdk.Runtime.GetDb(); db == nil {\n\t\tsdk.Runtime.SetDb("memory")\n\t}'));
+  const accessors = query('GET /api/v1/sys-api/list');
+  assert.match(accessors, /# complete: indexed backend chains/, accessors);
+  restore('cmd/api/server.go');
+  // A getter read before the setter without the nil check that guards it.
+  edit('cmd/api/server.go', source => source.replace('func setup() {', 'func setup() {\n\tcommon.InitMiddleware(sdk.Runtime.GetEngine().(*gin.Engine))'));
+  partial(/# partial: Gin engine registry unresolved/);
+  restore('cmd/api/server.go');
+  // A type switch whose first case is not *gin.Engine is not decided.
+  edit('router/router.go', source => source.replace('case *gin.Engine:', 'case nil:\n\t\tos.Exit(-1)\n\tcase *gin.Engine:'));
+  partial(/# partial: conditional assignment of Gin router/);
+});
+
+function goProject(t, main, files = {}) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'neorion-go-inline-'));
+  const cwd = path.join(root, 'app');
+  fs.mkdirSync(cwd);
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  fs.writeFileSync(path.join(cwd, 'go.mod'), 'module example.com/app\n\ngo 1.22\n\nrequire (\n\tgithub.com/gin-gonic/gin v1.10.0\n' +
+    '\tgithub.com/spf13/cobra v1.8.1\n)\n');
+  fs.writeFileSync(path.join(cwd, 'main.go'), main);
+  for (const [file, source] of Object.entries(files)) fs.writeFileSync(path.join(cwd, file), source);
+  const env = { ...process.env, XDG_CACHE_HOME: path.join(root, 'cache') };
+  return target => execFileSync(process.execPath, [cli, 'query', 'wrappers', target], { cwd, env, encoding: 'utf8' });
+}
+
+test('Gin keeps a nil fallback partial when the factory may return nil on another path', t => {
+  // Reviewer repro: customRouter returns nil unless APP_CUSTOM_ROUTER is set, and main falls back to gin.Default().
+  // The engine on one return path does not prove the factory never returns nil.
+  const header = 'package main\n\nimport (\n\t"os"\n\n\t"github.com/gin-gonic/gin"\n)\n\n' +
+    'func customRouter() *gin.Engine { if os.Getenv("APP_CUSTOM_ROUTER") == "" { return nil }; r := gin.New(); ' +
+    'r.Use(gin.Recovery()); return r }\n';
+  const main = 'func main() { r := customRouter(); if r == nil { r = gin.Default() }; r.GET("/health", health); _ = r.Run() }\n' +
+    'func health(c *gin.Context) { c.Status(204) }\n';
+  const factory = goProject(t, header + main)('GET /health');
+  assert.match(factory, /^# partial: conditional reassignment of Gin router/m, factory);
+  assert.doesNotMatch(factory, /^# complete/m, factory);
+  // A wrapper that forwards such a factory may return nil too.
+  const wrapped = goProject(t, header + 'func router() *gin.Engine { return customRouter() }\n' +
+    main.replace('customRouter()', 'router()'))('GET /health');
+  assert.match(wrapped, /^# partial: conditional reassignment of Gin router/m, wrapped);
+  assert.doesNotMatch(wrapped, /^# complete/m, wrapped);
+});
+
+test('Gin keeps a matched route partial when a build-constrained file registers on its path', t => {
+  const main = 'package main\n\nimport "github.com/gin-gonic/gin"\n\nvar r = gin.New()\n\n' +
+    'func health(c *gin.Context) { c.Status(204) }\nfunc main() { r.GET("/health", health); _ = r.Run() }\n';
+  const init = 'package main\n\nimport "github.com/gin-gonic/gin"\n\nfunc init() { r.Use(gin.Recovery()) }\n';
+  // An init() in a GOOS file name suffix file adds middleware only on that platform.
+  const suffix = goProject(t, main, { 'init_windows.go': init })('GET /health');
+  assert.match(suffix, /^# partial: Gin registration from build-constrained file init_windows.go \(_windows.go file name\)/m, suffix);
+  assert.doesNotMatch(suffix, /^# complete/m, suffix);
+  // A //go:build constraint other than ignore.
+  const tagged = goProject(t, main, { 'init_debug.go': '//go:build debug\n\n' + init })('GET /health');
+  assert.match(tagged, /^# partial: Gin registration from build-constrained file init_debug.go \(\/\/go:build debug\)/m, tagged);
+  assert.doesNotMatch(tagged, /^# complete/m, tagged);
+  // A middleware declared only in a constrained file.
+  const declared = goProject(t, main.replace('r.GET', 'r.Use(Auth); r.GET'),
+    { 'auth_darwin_arm64.go': 'package main\n\nimport "github.com/gin-gonic/gin"\n\nfunc Auth(c *gin.Context) { c.Next() }\n' })('GET /health');
+  assert.match(declared, /^# partial: Gin registration from build-constrained file auth_darwin_arm64.go \(_darwin_arm64.go file name\)/m, declared);
+  assert.doesNotMatch(declared, /^# complete/m, declared);
+  // The ignore tag excludes the file: nothing is added and the answer stays complete.
+  const ignored = goProject(t, main, { 'gen.go': '//go:build ignore\n\n' + init })('GET /health');
+  assert.doesNotMatch(ignored, /Recovery/, ignored);
+  assert.match(ignored, /^# complete/m, ignored);
+});
+
+test('Gin keeps a matched route partial when a callback that may add middleware is handed to unanalyzed code', t => {
+  const header = 'package main\n\nimport (\n\t"sync"\n\n\t"github.com/gin-gonic/gin"\n\t"github.com/spf13/cobra"\n)\n\n' +
+    'var once sync.Once\nvar router = gin.New()\n\n' +
+    'func setupRouter() *gin.Engine { once.Do(func() { router.Use(gin.Recovery()) }); return router }\n' +
+    'func health(c *gin.Context) { c.Status(204) }\n';
+  // Reviewer repro: gin.Recovery() is added inside sync.Once.Do, which the analysis does not run. The route matches, so the
+  // answer must not claim a complete chain without Recovery.
+  const cobra = goProject(t, header + 'func main() {\n\troot := &cobra.Command{Use: "app"}\n' +
+    '\troot.AddCommand(&cobra.Command{Use: "serve", RunE: func(_ *cobra.Command, _ []string) error { r := setupRouter(); ' +
+    'r.GET("/health", health); return r.Run() }})\n\t_ = root.Execute()\n}\n')('GET /health');
+  assert.match(cobra, /cobra "serve" RunE/, cobra);
+  assert.match(cobra, /^# partial: Gin registration function func literal at main.go:13 passed to once.Do unresolved \(main.go:13\)$/m, cobra);
+  assert.doesNotMatch(cobra, /^# complete/m, cobra);
+  // The same shape without cobra.
+  const plain = goProject(t, header.replace('\t"github.com/spf13/cobra"\n', '') +
+    'func main() {\n\tr := setupRouter()\n\tr.GET("/health", health)\n\t_ = r.Run()\n}\n')('GET /health');
+  assert.match(plain, /^# partial: Gin registration function func literal at main.go:12 passed to once.Do unresolved/m, plain);
+  assert.doesNotMatch(plain, /^# complete/m, plain);
+  // A captured local engine and a declared function value are covered too.
+  const local = goProject(t, 'package main\n\nimport (\n\t"sync"\n\n\t"github.com/gin-gonic/gin"\n)\n\n' +
+    'func health(c *gin.Context) { c.Status(204) }\nfunc main() {\n\tvar once sync.Once\n\tr := gin.New()\n' +
+    '\tonce.Do(func() { r.Use(gin.Recovery()) })\n\tsetup := func() { r.Use(gin.Logger()) }\n\tonce.Do(setup)\n' +
+    '\tr.GET("/health", health)\n\t_ = r.Run()\n}\n')('GET /health');
+  assert.equal(local.match(/^# partial: Gin registration function .* passed to once.Do unresolved/gm)?.length, 2, local);
+  // Callbacks that only serve the engine, or never touch one, add nothing.
+  const serving = goProject(t, 'package main\n\nimport (\n\t"log"\n\t"net/http"\n\t"sync"\n\n\t"github.com/gin-gonic/gin"\n' +
+    '\t"golang.org/x/sync/errgroup"\n)\n\nfunc health(c *gin.Context) { c.Status(204) }\nfunc main() {\n\tvar g errgroup.Group\n' +
+    '\tvar once sync.Once\n\tr := gin.New()\n\tonce.Do(func() { log.Println("start") })\n\tr.GET("/health", health)\n' +
+    '\tsrv := &http.Server{Addr: ":8080", Handler: r}\n\tg.Go(func() error { return srv.ListenAndServe() })\n' +
+    '\tg.Go(func() error { return r.Run(":9090") })\n\t_ = g.Wait()\n}\n')('GET /health');
+  assert.match(serving, /^# complete: indexed backend chains$/m, serving);
+});
+
+test('Gin reports an unresolved router function slice only when its elements can register routes', t => {
+  const slice = (declared, element) => goProject(t, 'package main\n\nimport (\n\t"os"\n\n\t"github.com/gin-gonic/gin"\n)\n\n' +
+    'type check struct {\n\tname string\n\tfn   func() error\n}\n\nvar r = gin.New()\nvar items ' + declared + '\n\n' +
+    'func ping() error { return nil }\nfunc grp(g *gin.RouterGroup) { g.Use(gin.Recovery()) }\n' +
+    'func health(c *gin.Context) { c.Status(204) }\n\nfunc init() { items = append(items, ' + element + ') }\n\n' +
+    // The early return keeps the loop from being unrolled, and Extend appends outside init().
+    'func main() {\n\tfor _, it := range items {\n\t\tif len(os.Args) > 5 {\n\t\t\treturn\n\t\t}\n\t\t_ = it\n\t}\n' +
+    '\tr.GET("/health", health)\n\t_ = r.Run()\n}\n\nfunc Extend() { items = append(items, ' + element + ') }\n')('GET /health');
+  for (const [declared, element] of [['[]string', '"a"'], ['[]check', 'check{"db", ping}'], ['[]func() error', 'ping']]) {
+    const output = slice(declared, element);
+    assert.match(output, /^# complete: indexed backend chains$/m, `${declared}\n${output}`);
+  }
+  const router = slice('[]func(*gin.RouterGroup)', 'grp');
+  assert.match(router, /^# partial: router function slice items unresolved \(main.go:\d+\)$/m, router);
 });
