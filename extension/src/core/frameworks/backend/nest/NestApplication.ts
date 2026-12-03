@@ -240,6 +240,47 @@ function afterExit(body: Node, frame: Node | undefined, calls: CallExpression[])
   return calls.filter(call => exits.some(statement => statement.getEnd() <= call.getStart()));
 }
 
+// Whether the application a NestFactory.create call builds serves HTTP. Nest serves only from an
+// application whose listen() or init() ran (core nest-application.js init/listen); one that is only
+// read through inert calls such as get() and then closed, or never started, serves nothing.
+// 'serving' when it listens, initializes or is returned or exported (for a listen or serverless
+// wrapper); 'idle' when every use is an inert call or close(); undefined when that cannot be decided
+// (another application call, an argument, an alias or any other escape of the instance).
+function servingRole(factory: CallExpression): 'serving' | 'idle' | undefined {
+  let node: Node = factory;
+  while (wrapped(node.getParent()) || Node.isAwaitExpression(node.getParent())) node = node.getParent()!;
+  const holder = node.getParent();
+  if (Node.isReturnStatement(holder)) return 'serving';
+  const name = Node.isVariableDeclaration(holder) && holder.getInitializer() === node &&
+    holder.getVariableStatement()?.getDeclarationKind() === 'const' ? holder.getNameNode() : undefined;
+  if (!Node.isIdentifier(name)) return;
+  if (Node.isVariableDeclaration(holder) && holder.getVariableStatement()?.isExported()) return 'serving';
+  let serving = false;
+  let idle = true;
+  for (const reference of name.findReferencesAsNodes()) {
+    if (reference === name) continue;
+    const use = unwrapUp(reference);
+    const parent = use.getParent();
+    if (Node.isReturnStatement(parent) || Node.isExportAssignment(parent) || Node.isExportSpecifier(parent)) {
+      serving = true;
+      continue;
+    }
+    const call = parent?.getParent();
+    const method = Node.isPropertyAccessExpression(parent) && parent.getExpression() === use && Node.isCallExpression(call) &&
+      call.getExpression() === parent ? parent.getName() : undefined;
+    if (method === 'listen' || method === 'init') serving = true;
+    else if (method !== 'close' && !(method && inertCalls.has(method))) idle = false;
+  }
+  return serving ? 'serving' : idle ? 'idle' : undefined;
+}
+
+// The one application that serves HTTP among several, when the others are idle (see servingRole).
+function servingApplication(list: CallExpression[]) {
+  const roles = new Map(list.map(call => [call, servingRole(call)]));
+  const live = list.filter(call => roles.get(call) !== 'idle');
+  return live.length === 1 && roles.get(live[0]) === 'serving' ? live[0] : undefined;
+}
+
 export function nestApplication(projectRoot: string, files: SourceFile[], model: NestModel) {
   const calls = files.flatMap(file => file.getDescendantsOfKind(SyntaxKind.CallExpression));
   const factories = calls.filter(call => {
@@ -262,15 +303,21 @@ export function nestApplication(projectRoot: string, files: SourceFile[], model:
   let factory = factories[0];
   let alternatives = factories.slice(1);
   if (alternatives.length) {
+    // The startup metadata names the entry file; within it (or among all applications when no
+    // entry file holds one) a single serving application wins over idle ones, such as an
+    // application created only to read configuration and closed before the real one listens.
+    let candidates = factories;
     for (const entries of applicationEntryPoints(projectRoot)) {
-      const candidates = factories.filter(call => entries.includes(
+      const found = factories.filter(call => entries.includes(
         normalizeEntry(relative(projectRoot, call.getSourceFile().getFilePath()))));
-      if (!candidates.length) continue;
-      if (candidates.length === 1) {
-        factory = candidates[0];
-        alternatives = [];
-      }
+      if (!found.length) continue;
+      candidates = found;
       break;
+    }
+    const selected = candidates.length === 1 ? candidates[0] : servingApplication(candidates);
+    if (selected) {
+      factory = selected;
+      alternatives = [];
     }
   }
   if (!factory) {

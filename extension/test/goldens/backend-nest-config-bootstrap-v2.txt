@@ -1,0 +1,8 @@
+# wrappers POST /api/v2/items : 2 layers, 3 files (index <timestamp>, fresh)
+# route: src/items.controller.ts:9 POST /api/v2/items
+# framework: nestjs 10.4.22 (lockfile)
+# not shown: Nest default body parsers
+1 src/main.ts:18 middleware requestId [app; app.use; def src/request-id.middleware.ts:1]
+2 src/main.ts:17 pipe ValidationPipe(new { whitelist: true }) [app; useGlobalPipes; library @nestjs/common]
+handler src/items.controller.ts:10 ItemsController.create
+# complete: indexed backend chains

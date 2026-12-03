@@ -145,7 +145,11 @@ test('Nest prefers the application selected by startup metadata', t => {
     import { Module } from '@nestjs/common';
     import { NestFactory } from '@nestjs/core';
     @Module({}) class Admin {}
-    const app = NestFactory.create(Admin);
+    async function serve() {
+      const app = await NestFactory.create(Admin);
+      await app.listen(3001);
+    }
+    serve();
   `);
   const target = 'GET /api/records/member/read';
   assert.match(query(target), /multiple Nest applications/);
@@ -3421,4 +3425,44 @@ test('Nest adds no tsconfig partial for newer option values when no config decla
     '"module": "node20", "moduleResolution": "node16", "baseUrl": "./", "strict": true, "erasableSyntaxOnly": true }, "include": ["*.ts"] }');
   fs.writeFileSync(path.join(cwd, 'tsconfig.build.json'), '{ "extends": "./tsconfig.json", "compilerOptions": { "module": "preserve", "target": "ES2023" } }');
   assert.equal(strip(query(target)), expected);
+});
+
+const configBootstrap = path.join(__dirname, 'fixtures/nest-config-bootstrap');
+
+test('Nest serves from the application that listens when a config application is closed first', t => {
+  const { query } = project(t, configBootstrap);
+  golden('nest-config-bootstrap', query('GET /api/v1/items/:id'));
+  golden('nest-config-bootstrap-v2', query('POST /api/v2/items'));
+  // VERSION_NEUTRAL with a prefix exclusion, controller version lists and a method @Version.
+  assert.match(query('GET /health'), /handler src\/health.controller.ts:\d+ HealthController.check\n# complete:/);
+  assert.match(query('GET /api/v1/reports'), /# complete:/);
+  assert.match(query('GET /api/v2/reports'), /# complete:/);
+  assert.match(query('GET /api/v3/reports/latest'), /# complete:/);
+  assert.match(query('GET /api/v1/reports/latest'), /0 results/);
+  assert.match(query('GET /api/items/:id'), /0 results/);
+});
+
+test('Nest keeps several applications partial unless exactly one may serve', t => {
+  const { edit, query } = project(t, configBootstrap);
+  const target = 'GET /api/v1/items/:id';
+  const original = fs.readFileSync(path.join(configBootstrap, 'src/main.ts'), 'utf8');
+  const variant = (from, to) => {
+    edit('src/main.ts', () => original.replace(from, to));
+    return query(target);
+  };
+  const partial = output => {
+    assert.match(output, /# partial: multiple Nest applications \(src\/main.ts:\d+\)/, output);
+    assert.doesNotMatch(output, /# complete:/);
+  };
+  // Two listening applications.
+  partial(variant('await bootApp.close();', 'await bootApp.listen(3001);'));
+  // The config application passed to an unknown function before close.
+  partial(variant('await bootApp.close();', 'inspect(bootApp);\n  await bootApp.close();'));
+  // A closed application whose instance escapes.
+  partial(variant('await bootApp.close();', '(globalThis as any).boot = bootApp;\n  await bootApp.close();'));
+  // Listening in a branch may serve as well.
+  partial(variant('await bootApp.close();', 'if (process.env.BOOT) await bootApp.listen(3001);\n  await bootApp.close();'));
+  // An application context is not an HTTP application; a never-started application serves nothing.
+  assert.match(variant('await NestFactory.create(AppModule);', 'await NestFactory.createApplicationContext(AppModule);'), /# complete:/);
+  assert.match(variant('await bootApp.close();', ''), /# complete:/);
 });

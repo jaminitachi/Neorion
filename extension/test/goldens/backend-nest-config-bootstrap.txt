@@ -1,0 +1,8 @@
+# wrappers GET /api/v1/items/:id : 2 layers, 3 files (index <timestamp>, fresh)
+# route: src/items.controller.ts:5 GET /api/v1/items/:id
+# framework: nestjs 10.4.22 (lockfile)
+# not shown: Nest default body parsers
+1 src/main.ts:18 middleware requestId [app; app.use; def src/request-id.middleware.ts:1]
+2 src/main.ts:17 pipe ValidationPipe(new { whitelist: true }) [app; useGlobalPipes; library @nestjs/common]
+handler src/items.controller.ts:6 ItemsController.findOne
+# complete: indexed backend chains
