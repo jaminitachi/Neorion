@@ -307,6 +307,54 @@ test('Nest computed imports stay partial when a list they read is changed or ali
   assert.match(query('GET /shared/ping'), /# complete:/);
 });
 
+const dynamicModules = path.join(__dirname, 'fixtures/nest-dynamic-modules');
+
+test('Nest keeps the static metadata of modules imported through their own register()', t => {
+  const { edit, query } = project(t, dynamicModules);
+  // OtherModule.register() returns a dynamic module of another class: not modeled.
+  assert.match(query('GET /auth/me'), /# partial: module import unresolved \(main.ts:\d+\)/);
+  assert.match(query('GET /health'), /# partial: target unresolved/);
+  edit('main.ts', content => content.replace(', OtherModule.register()]', ']'));
+  // Async register() with an early return and a sync forRoot() returning { module: this } with
+  // plain providers keep the class's controllers and add no global enhancer.
+  for (const target of ['GET /auth/me', 'GET /config', 'GET /app']) {
+    const result = query(target);
+    assert.match(result, /# complete:/, target);
+    assert.doesNotMatch(result, /# partial/, target);
+  }
+  assert.match(query('GET /auth/me'), /handler main.ts:\d+ AuthController.me/);
+  // A computed or APP_GUARD provider list in a returned module may add global guards.
+  edit('main.ts', content => content.replace('providers: [TokenService, { provide: AUTH_OPTIONS',
+    'providers: [{ provide: APP_GUARD, useClass: AuthGuard }, { provide: AUTH_OPTIONS'));
+  for (const target of ['GET /auth/me', 'GET /app']) {
+    const guarded = query(target);
+    assert.match(guarded, /# partial: dynamic module providers may register global enhancers \(main.ts:\d+\)/);
+    assert.doesNotMatch(guarded, /# complete:/);
+  }
+  edit('main.ts', content => content.replace('providers: [{ provide: APP_GUARD, useClass: AuthGuard }, {', 'providers: [...extra(), {')
+    + '\nfunction extra() { return [TokenService]; }\n');
+  assert.match(query('GET /config'), /# partial: dynamic module providers may register global enhancers/);
+  edit('main.ts', content => content.replace('providers: [...extra(), {', 'providers: [{'));
+  assert.match(query('GET /config'), /# complete:/);
+  // A controller only one branch returns is registered only on that branch.
+  edit('main.ts', content => content.replace('return { module: AuthModule };', 'return { module: AuthModule, controllers: [HealthController] };'));
+  const branch = query('GET /health');
+  assert.match(branch, /# partial: dynamic module metadata depends on runtime \(HealthController\) \(main.ts:\d+\)/);
+  assert.doesNotMatch(branch, /# complete:/);
+  assert.match(query('GET /config'), /# complete:/);
+  // Imports one branch adds can carry global enhancers for every route.
+  edit('main.ts', content => content.replace('controllers: [HealthController] };', 'imports: [HealthModule] };'));
+  assert.match(query('GET /config'), /# partial: dynamic module metadata depends on runtime \(main.ts:\d+\)/);
+  assert.match(query('GET /health'), /handler main.ts:\d+ HealthController.check/);
+  edit('main.ts', content => content.replace('return { module: AuthModule, imports: [HealthModule] };', 'return { module: AuthModule };'));
+  // The class and its dynamic module are separate instances, each registering the controllers.
+  edit('main.ts', content => content.replace('SettingsModule.forRoot()]', 'SettingsModule.forRoot(), AuthModule]'));
+  assert.match(query('GET /auth/me'), /# partial: module imported as more than one module instance \(main.ts:\d+\)/);
+  edit('main.ts', content => content.replace(', AuthModule]', ']')
+    .replace("if (process.env.AUTH_DISABLED) {\n      return { module: AuthModule };", "if (process.env.AUTH_DISABLED) {\n      return AuthModule;"));
+  assert.match(query('GET /auth/me'), /# partial: module import unresolved/);
+});
+
 test('Nest keeps nested setup calls and registrations after an early exit partial', t => {
   const { edit, query } = project(t, unseen);
   // JavaScript evaluates register(app) before setupApp runs.
@@ -795,7 +843,8 @@ test('Nest workspace packages shipping TypeScript source are not inert', t => {
         'export declare class AuthModule {\n  static forRoot(): DynamicModule;\n}\n');
     }
     const output = query(target);
-    assert.match(output, /^# partial: module (?:import|metadata) unresolved \(main\.ts:\d+\)$/m, label);
+    // Analyzed as project source, forRoot()'s APP_GUARD provider keeps the answer partial.
+    assert.match(output, /^# partial: (?:module (?:import|metadata) unresolved \(main\.ts:\d+\)|dynamic module providers may register global enhancers \(workspace\/auth\/src\/auth\.module\.ts:\d+\))$/m, label);
     assert.doesNotMatch(output, /^# complete:/m, label);
   }
 });
@@ -820,7 +869,7 @@ test('Nest local modules behind a tsconfig baseUrl alias are not judged as the s
     original.replace(/imports: \[InertModule, [^\n]*\] \}\)\nclass Inert/,
       'imports: [InertModule, InertModule.register({}), Feature, TypedModule, AppConfigModule.forRoot()] })\nclass Inert'));
   const output = query(target);
-  assert.match(output, /^# partial: module import unresolved \(main\.ts:\d+\)$/m);
+  assert.match(output, /^# partial: dynamic module providers may register global enhancers \(config\/app-config\.module\.ts:\d+\)$/m);
   assert.doesNotMatch(output, /^# complete:/m);
 });
 

@@ -104,7 +104,7 @@ export function analyzeNest(root: string, project: Project): BackendIndex {
     });
   };
 
-  for (const { type, controllers } of modules.modules) {
+  for (const { type, controllers, runtime } of modules.modules) {
     for (const controller of controllers) {
       const deco = controller.getDecorators().find(d => common(d.getCallExpression()?.getExpression()) === 'Controller');
       if (!deco) {
@@ -115,6 +115,9 @@ export function analyzeNest(root: string, project: Project): BackendIndex {
       const options = value(deco.getArguments()[0]);
       const meta = Node.isObjectLiteralExpression(options) ? options : undefined;
       const controllerPaths = paths(meta ? prop(meta, 'path') : options, '', []);
+      // A controller only some branches of a dynamic module's factory return may not be registered.
+      const runtimeSite = runtime?.get(controller);
+      if (runtimeSite) model.issue(`dynamic module metadata depends on runtime (${controller.getName() ?? 'controller'})`, runtimeSite, []);
       const controllerIssues = model.issues.filter(issue => issue.endpoints?.length === 0);
       const controllerVersion = prop(meta, 'version');
       if (controllerVersion && !app.versioning && !nest7) model.issue('controller versioning unresolved', controllerVersion);
