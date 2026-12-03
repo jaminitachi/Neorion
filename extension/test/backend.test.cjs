@@ -309,6 +309,25 @@ test('Nest computed imports stay partial when a list they read is changed or ali
 
 const dynamicModules = path.join(__dirname, 'fixtures/nest-dynamic-modules');
 
+test('Nest treats each call of a module\'s own register() as a separate module instance', t => {
+  // Nest 11.1.29 (by-reference module keys): AuditModule.register() imported from two feature modules ran its
+  // APP_INTERCEPTOR twice per request. One shared binding of the call is one instance.
+  const { edit, query } = project(t, dynamicModules);
+  edit('main.ts', content => content.replace(', OtherModule.register()]', ']')
+    .replace('@Module({ controllers: [HealthController] })', '@Module({ imports: [SettingsModule.forRoot()], controllers: [HealthController] })')
+    .replace('imports: [AuthModule.register(), SettingsModule.forRoot()]', 'imports: [AuthModule.register(), SettingsModule.forRoot(), HealthModule]'));
+  for (const target of ['GET /config', 'GET /health', 'GET /app']) {
+    const result = query(target);
+    assert.match(result, /# partial: module imported as more than one module instance \(main.ts:\d+\)/, target);
+    assert.doesNotMatch(result, /# complete:/, target);
+  }
+  edit('main.ts', content => content
+    .replace('@Module({ imports: [SettingsModule.forRoot()], controllers: [HealthController] })', 'const Settings = SettingsModule.forRoot();\n\n@Module({ imports: [Settings], controllers: [HealthController] })')
+    .replace('imports: [AuthModule.register(), SettingsModule.forRoot(), HealthModule]', 'imports: [AuthModule.register(), Settings, HealthModule]'));
+  assert.doesNotMatch(query('GET /config'), /more than one module instance/);
+  assert.match(query('GET /config'), /# complete:/);
+});
+
 test('Nest keeps the static metadata of modules imported through their own register()', t => {
   const { edit, query } = project(t, dynamicModules);
   // OtherModule.register() returns a dynamic module of another class: not modeled.

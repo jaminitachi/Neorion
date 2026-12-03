@@ -242,7 +242,10 @@ export function nestModules(root: Node | undefined, model: NestModel) {
         }
       }
       const dynamic = ownDynamicModule(resolved);
-      if (dynamic) return visitModule(dynamic.type, entry, resolved!.getText(), dynamic.returns);
+      // Each evaluated call returns a fresh object, and Nest 11's default by-reference module key gives each its own
+      // instance (injector/opaque-key-factory/by-reference-module-opaque-key-factory, 11.1.29), so two calls with the
+      // same text are still two instances; a call reached through one shared binding is one.
+      if (dynamic) return visitModule(dynamic.type, entry, `${resolved!.getSourceFile().getFilePath()}:${resolved!.getStart()}`, dynamic.returns);
       if (installedInert(resolved)) return;
       model.issue('module import unresolved', entry);
       return;
