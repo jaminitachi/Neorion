@@ -2,7 +2,8 @@ import type { BackendLayer, Site } from '../BackendTypes';
 import { argumentsOf, callee, callText, children, descendants, field, keyword, nameOf, positional, statements, stringLiteral, unwrap, type PyNode } from '../treesitter/PySyntax';
 import { identity, ref, site, type PyModules, type Ref, type Scope } from './PyModules';
 
-export type Dependency = { binding: Ref; scope: BackendLayer['scope']; annotation?: PyNode; possible?: boolean };
+// annotation: the parameter type a `Depends()` without a callable falls back to, in the scope it was written in.
+export type Dependency = { binding: Ref; scope: BackendLayer['scope']; annotation?: Ref; possible?: boolean };
 export type Diagnostic = (reason: string, at: Site) => void;
 // Whether the project's fastapi is at least a release: true or false when the version pins it (or a range's lower
 // bound reaches it), undefined when it cannot be told.
@@ -131,13 +132,89 @@ export function dependencyList(module: PyModules, value: Ref | undefined, scope:
   });
 }
 
+// How a release keys its per-request dependency cache (fastapi/dependencies/models.py and utils.py, read release by
+// release):
+// - 0.79 builds the key before it assigns security_scopes: (call, ()).
+// - 0.80.0 to 0.120.x key (call, sorted scopes) when the Dependant is built, before its sub-dependencies. The scopes
+//   list of a scoped parent is shared with its sub-dependencies and extended in place by a Security sub-dependency.
+// - 0.121.0 adds the computed Depends(scope=...) ("request" for a generator without one) and reads the key lazily, once
+//   the whole tree is built.
+// - 0.122.1 stops extending the shared list.
+// - 0.123.0 counts the scopes only when the dependant uses them: own Security scopes, a SecurityScopes parameter, or a
+//   sub-dependency that does. 0.123.9 also counts a SecurityBase instance (OAuth2PasswordBearer(...)) as using them.
+type Era = { from?: number[]; to?: number[]; mutate: boolean; lazy: boolean; computed: boolean; scopes: 'never' | 'always' | 'own' | 'scheme' };
+const legacyEra: Era = { mutate: true, lazy: false, computed: false, scopes: 'never' };
+const eras: Era[] = [
+  { to: [0, 121, 0], mutate: true, lazy: false, computed: false, scopes: 'always' },
+  { from: [0, 121, 0], to: [0, 122, 1], mutate: true, lazy: true, computed: true, scopes: 'always' },
+  { from: [0, 122, 1], to: [0, 123, 0], mutate: false, lazy: false, computed: true, scopes: 'always' },
+  { from: [0, 123, 0], to: [0, 123, 9], mutate: false, lazy: false, computed: true, scopes: 'own' },
+  { from: [0, 123, 9], mutate: false, lazy: false, computed: true, scopes: 'scheme' },
+];
+const securityScopes = /^fastapi\.security(?:\.oauth2)?\.SecurityScopes$/;
+const securityScheme = /^fastapi\.security(?:\.\w+)?\.(?:SecurityBase|APIKeyBase|APIKeyHeader|APIKeyQuery|APIKeyCookie|HTTPBase|HTTPBasic|HTTPBearer|HTTPDigest|OAuth2|OAuth2PasswordBearer|OAuth2AuthorizationCodeBearer|OpenIdConnect)$/;
+
+// Whether a dependant uses its OAuth scopes for the cache key: `own` by the 0.123.0 rule, `scheme` by the 0.123.9 one;
+// undefined when it cannot be told.
+type Uses = { own: boolean | undefined; scheme: boolean | undefined };
+const unknownUses: Uses = { own: undefined, scheme: undefined };
+const noUses: Uses = { own: false, scheme: false };
+const either = (a: boolean | undefined, b: boolean | undefined) => a === true || b === true ? true : a === undefined || b === undefined ? undefined : false;
+const combine = (a: Uses, b: Uses): Uses => ({ own: either(a.own, b.own), scheme: either(a.scheme, b.scheme) });
+
+// A solved dependency awaiting its cache decision: one key per candidate era (undefined when unknown).
+type Pending = { at: Site; label: string; layer: BackendLayer; useCache: unknown; keys: (() => string | undefined)[] };
+
 export class Depends {
-  private readonly cache = new Set<string>();
   private remaining = 2048;
+  private readonly eras: Era[];
+  private readonly pending: Pending[] = [];
   readonly layers: BackendLayer[] = [];
   readonly notes = new Map<string, string>();
 
-  constructor(private readonly module: PyModules, private readonly issue: Diagnostic, private readonly version: FastApiVersion) {}
+  constructor(private readonly module: PyModules, private readonly issue: Diagnostic, private readonly version: FastApiVersion) {
+    const admitted = eras.filter(era => (!era.from || version.atLeast(era.from) !== false) && (!era.to || version.atLeast(era.to) !== true));
+    this.eras = version.legacy ? [legacyEra] : admitted.length ? admitted : [eras[eras.length - 1]];
+  }
+
+  // Decides the cache hits in solve order once every key is final (0.121 reads keys lazily), for each era the
+  // project's fastapi may be in. Where the eras disagree, the layer is kept as possible, with a partial.
+  finish() {
+    const caches = this.eras.map(() => new Set<string>());
+    for (const { at, label, layer, useCache, keys } of this.pending.splice(0)) {
+      const values = keys.map(key => key());
+      const hits = values.map((key, index) => {
+        const hit = useCache === true ? (key === undefined ? undefined : caches[index].has(key)) : false;
+        if (key !== undefined) caches[index].add(key);
+        return hit;
+      });
+      if (hits.every(hit => hit === true)) {
+        const id = values[0] ?? label;
+        if (!this.notes.has(id)) this.notes.set(id, `# cached: ${label} (reused at ${at.file}:${at.line})`);
+        continue;
+      }
+      if (!hits.every(hit => hit === false)) {
+        this.issue('dependency caching may differ across the admitted fastapi versions', at);
+        if (!layer.flags?.includes('possible')) layer.flags = [...layer.flags ?? [], 'possible'];
+      }
+      this.layers.push(layer);
+    }
+    return this;
+  }
+
+  // Whether instances of a class are FastAPI security schemes (SecurityBase subclasses).
+  private schemeClass(cls: Ref, depth = 0): boolean | undefined {
+    let result: boolean | undefined = false;
+    for (const base of children(field(cls.node, 'superclasses'))) {
+      if (base.type === 'keyword_argument') continue;
+      const local = this.module.local(ref(cls.scope, base));
+      const external = this.module.external(ref(cls.scope, base));
+      const value = local?.node.type === 'class_definition' ? (depth < 8 ? this.schemeClass(local, depth + 1) : undefined) :
+        external ? (securityScheme.test(external) ? true : framework(external) || plainModules.test(external) ? false : undefined) : undefined;
+      result = either(result, value);
+    }
+    return result;
+  }
 
   // A `type X = ...` statement or a `TypeAliasType("X", value)` call: the aliased expression.
   private typeAlias(value: Ref): Ref | undefined {
@@ -158,7 +235,7 @@ export class Depends {
 
   // Annotated[T, *metadata] with a nested Annotated (directly or through a plain alias) flattened as typing does:
   // inner entries first. An inner TypeAliasType stays a type argument (typing does not flatten it).
-  private metadata(value: Ref, depth = 0): { type?: PyNode; entries: Ref[] } {
+  private metadata(value: Ref, depth = 0): { type?: Ref; entries: Ref[] } {
     const [, parameters] = children(value.node);
     const [type, ...entries] = value.node.type === 'generic_type' ? children(parameters) : children(value.node).slice(1);
     const own = entries.map(entry => ref(value.scope, entry));
@@ -167,7 +244,7 @@ export class Depends {
       const nested = this.metadata(inner, depth + 1);
       return { type: nested.type, entries: [...nested.entries, ...own] };
     }
-    return { type, entries: own };
+    return { type: type && ref(value.scope, type), entries: own };
   }
 
   // The dependency an annotation declares through Annotated metadata, as FastAPI reads the parameter. A plain or
@@ -253,7 +330,8 @@ export class Depends {
     return false;
   }
 
-  signature(fn: Ref, via: string[], scopes: string[], active: Set<string>) {
+  signature(fn: Ref, via: string[], scopes: string[][], active: Set<string>): Uses {
+    let uses = noUses;
     for (const parameter of children(field(fn.node, 'parameters'))) {
       const name = parameterName(parameter);
       if (!name) continue;
@@ -263,13 +341,14 @@ export class Depends {
       const calleeName = binding?.node.type === 'call' ? this.module.constructorName(binding) : undefined;
       const text = annotation?.text.replace(/\s+/g, ' ') ?? '';
       const label = text.length > 60 ? text.slice(0, 57) + '...' : text;
-      const dependency = binding && marker(calleeName) ? { binding, annotation, scope: 'param' as const } :
+      const dependency = binding && marker(calleeName) ? { binding, annotation: annotation && ref(fn.scope, annotation), scope: 'param' as const } :
         annotation && this.annotated(ref(fn.scope, annotation), label);
       if (dependency && !marker(calleeName) && this.version.legacy) {
         this.issue('Annotated dependency semantics not supported by FastAPI 0.79', site(ref(fn.scope, annotation ?? parameter)));
       }
-      if (dependency) this.solve(dependency, [...via, `${nameOf(fn.node)}.${name}`], scopes, active);
+      if (dependency) uses = combine(uses, this.solve(dependency, [...via, `${nameOf(fn.node)}.${name}`], scopes, active));
       else {
+        if (annotation && securityScopes.test(this.module.external(ref(fn.scope, annotation)) ?? '')) uses = combine(uses, { own: true, scheme: true });
         if (defaultValue && !literalDefault.has(binding?.node.type ?? '') && !parameterHelper.test(calleeName ?? '')) {
           this.issue('parameter dependency default unresolved', site(ref(fn.scope, defaultValue)));
         }
@@ -278,6 +357,7 @@ export class Depends {
         }
       }
     }
+    return uses;
   }
 
   private classSignature(cls: Ref, at: Site) {
@@ -290,45 +370,64 @@ export class Depends {
     return init;
   }
 
-  solve(dependency: Dependency, via: string[], inherited: string[], active: Set<string>) {
+  // Walks a dependency and its sub-dependencies in FastAPI's solve order. The cache decision is left to finish().
+  // inherited holds the parent's scopes list for each candidate era (empty at the top level).
+  solve(dependency: Dependency, via: string[], inherited: string[][], active: Set<string>): Uses {
     const at = site(dependency.binding);
     if (this.remaining-- <= 0) {
       if (this.remaining === -1) this.issue('dependency analysis limit reached', at);
-      return;
+      return unknownUses;
     }
     const binding = this.module.local(dependency.binding);
     if (binding?.node.type !== 'call' || !marker(this.module.constructorName(binding))) {
       this.issue('dependency binding unresolved', at);
-      return;
+      return unknownUses;
     }
     const { node, scope } = binding;
     const explicit = positional(node) ?? keyword(node, 'dependency');
-    const expression = explicit && explicit.type !== 'none' ? explicit : dependency.annotation;
     if (argumentsOf(node).some(arg => arg.type.endsWith('_splat'))) this.issue('dependency arguments unresolved', at);
-    const raw = expression && ref(scope, expression);
+    const raw = explicit && explicit.type !== 'none' ? ref(scope, explicit) : dependency.annotation;
     const resolved = this.module.resolve(raw);
     if (!raw || !resolved || 'module' in resolved) {
       this.issue('dependency callable unresolved', at);
-      return;
+      return unknownUses;
     }
 
-    // FastAPI 0.79 extends the shared list in place when inherited scopes are nonempty.
-    const scopes = inherited.length ? inherited : [];
+    const own: string[] = [];
+    let ownKnown = true;
     const scopeList = keyword(node, 'scopes');
     if (scopeList) {
       const values = this.module.local(ref(scope, scopeList));
       if (values?.node.type !== 'none') {
-        if (!values || !['tuple', 'list'].includes(values.node.type)) this.issue('security scopes unresolved', at);
-        else for (const item of children(values.node)) {
+        if (!values || !['tuple', 'list'].includes(values.node.type)) {
+          this.issue('security scopes unresolved', at);
+          ownKnown = false;
+        } else for (const item of children(values.node)) {
           const value = terminal(item, this.module, values.scope);
-          if (typeof value === 'string') scopes.push(value);
-          else this.issue('security scopes unresolved', at);
+          if (typeof value === 'string') own.push(value);
+          else {
+            this.issue('security scopes unresolved', at);
+            ownKnown = false;
+          }
         }
       }
     }
+    // Before 0.122.1 a scoped parent's list is shared and extended in place; later releases build a new list.
+    const lists = this.eras.map((era, index) => {
+      const parent = inherited[index] ?? [];
+      if (!era.mutate) return [...parent, ...own];
+      const list = parent.length ? parent : [];
+      list.push(...own);
+      return list;
+    });
+    // 0.80 to 0.120 key a dependant when it is built, before its sub-dependencies extend the shared list.
+    const snapshots = lists.map(list => [...new Set(list)].sort());
     const cacheOption = keyword(node, 'use_cache');
     const useCache = cacheOption ? terminal(cacheOption, this.module, scope) : true;
     if (typeof useCache !== 'boolean') this.issue('dependency use_cache unresolved', at);
+    const scopeOption = keyword(node, 'scope');
+    const declared = scopeOption ? terminal(scopeOption, this.module, scope) : null;
+    if (declared !== null && typeof declared !== 'string' && this.eras.some(era => era.computed)) this.issue('dependency scope unresolved', at);
 
     let name = raw.node.text.trim();
     let call: string | undefined;
@@ -336,18 +435,33 @@ export class Depends {
     let key: string;
     let def: Ref | undefined;
     let possible = typeof useCache !== 'boolean' || !!dependency.possible;
+    // Whether the callable is a generator (undefined: unknown), whether it is a security scheme instance, and the
+    // scope use of its sub-dependencies when it has no signature to walk.
+    let generator: boolean | undefined;
+    let classCall = false;
+    let scheme: boolean | undefined = false;
+    let bare: Uses = unknownUses;
     if ('external' in resolved) {
       key = resolved.external;
-      if (!framework(resolved.external)) this.issue('external dependency sub-dependencies not indexed', at);
+      if (!framework(resolved.external)) {
+        this.issue('external dependency sub-dependencies not indexed', at);
+        scheme = undefined;
+      } else {
+        generator = false;
+        bare = noUses;
+      }
     } else {
       def = resolved;
       key = identity(resolved);
       if (resolved.node.type === 'function_definition') fn = resolved;
-      else if (resolved.node.type === 'class_definition') fn = this.classSignature(resolved, at);
-      else if (resolved.node.type === 'lambda') this.issue('lambda dependency signature unresolved', at);
+      else if (resolved.node.type === 'class_definition') {
+        classCall = true;
+        fn = this.classSignature(resolved, at);
+        if (!fn && !children(field(resolved.node, 'superclasses')).length) bare = noUses;
+      } else if (resolved.node.type === 'lambda') this.issue('lambda dependency signature unresolved', at);
       else if (resolved.node.type === 'call') {
         const functionNode = callee(resolved.node);
-        if (!functionNode) return;
+        if (!functionNode) return unknownUses;
         const target = this.module.resolve(ref(resolved.scope, functionNode));
         name = functionNode.text;
         call = callText(resolved.node);
@@ -363,57 +477,85 @@ export class Depends {
           if (value && 'node' in value && ['function_definition', 'class_definition'].includes(value.node.type)) {
             def = value;
             key = identity(value);
-            fn = value.node.type === 'function_definition' ? value : this.classSignature(value, at);
+            classCall = value.node.type === 'class_definition';
+            fn = classCall ? this.classSignature(value, at) : value;
+            if (classCall && !fn && !children(field(value.node, 'superclasses')).length) bare = noUses;
             call += ' -> ' + nameOf(value.node);
           } else if (value && 'external' in value && framework(value.external)) {
             key = value.external;
             call += ' -> ' + value.external;
+            generator = false;
+            bare = noUses;
           } else {
             this.issue('dependency factory not resolved', at);
             def = target;
             possible = true;
+            scheme = undefined;
           }
         } else if (target && 'node' in target && target.node.type === 'class_definition') {
           def = target;
+          scheme = this.schemeClass(target);
           fn = classMember(this.module, target, '__call__');
           if (!fn) {
             const builtinBase = children(field(target.node, 'superclasses')).some(base =>
               framework(this.module.external(ref(target.scope, base)) ?? ''));
             if (!builtinBase) this.issue('callable instance signature unresolved', at);
           }
-        } else if (!(target && 'external' in target && framework(target.external))) {
+        } else if (target && 'external' in target && framework(target.external)) {
+          scheme = securityScheme.test(target.external);
+          generator = false;
+          bare = noUses;
+        } else {
           this.issue('dependency factory not resolved', at);
           possible = true;
+          scheme = undefined;
         }
       } else {
         this.issue('dependency callable unresolved', at);
-        return;
+        return unknownUses;
       }
     }
-    const effectiveScopes = [...new Set(scopes)].sort();
-    // FastAPI 0.79 builds the key before it assigns dependant.security_scopes.
-    const cacheKey = JSON.stringify([key, this.version.legacy ? [] : effectiveScopes]);
     if (active.has(key) || active.size >= 24) {
       this.issue('dependency nesting unresolved', at);
-      return;
+      return unknownUses;
     }
     const label = name + (call ?? '');
-    if (fn) this.signature(fn, via, scopes, new Set(active).add(key));
-    if (useCache === true && this.cache.has(cacheKey)) {
-      if (!this.notes.has(cacheKey)) this.notes.set(cacheKey, `# cached: ${label} (reused at ${at.file}:${at.line})`);
-      return;
-    }
-    this.cache.add(cacheKey);
-    const definition = def && site(def);
+    const sub = fn ? this.signature(fn, via, lists, new Set(active).add(key)) : bare;
     const body = fn && field(fn.node, 'body');
     const yields = !!body && [...descendants(body)].some(node => node.type === 'yield');
+    if (fn) generator = classCall ? false : yields;
+    // A class is never a generator callable; neither is an instance whose __call__ is not one.
+    if (classCall) generator = false;
+    const computed = typeof declared === 'string' && declared ? declared :
+      declared === null || declared === '' ? generator === undefined ? undefined : generator ? 'request' : '' : undefined;
+    const ownUses = own.length ? true : ownKnown ? false : undefined;
+    const usesOwn = either(ownUses, sub.own);
+    const uses: Uses = { own: usesOwn, scheme: either(usesOwn, either(scheme, sub.scheme)) };
+    const keys = this.eras.map((era, index) => {
+      const build = () => {
+        const sorted = era.lazy ? [...new Set(lists[index])].sort() : snapshots[index];
+        const used = era.scopes === 'own' ? uses.own : era.scopes === 'scheme' ? uses.scheme : era.scopes === 'always';
+        const scopes = !sorted.length ? [] : used === undefined ? undefined : used ? sorted : [];
+        const part = era.computed ? computed : '';
+        return scopes === undefined || part === undefined ? undefined : JSON.stringify([key, scopes, part]);
+      };
+      if (era.lazy) return build;
+      const value = build();
+      return () => value;
+    });
+
+    const definition = def && site(def);
     const trail = via.length <= 3 ? via : [...via.slice(0, 1), '…', ...via.slice(-2)];
     const flags: NonNullable<BackendLayer['flags']> = [...yields ? ['yield'] as const : [], ...possible ? ['possible'] as const : []];
-    this.layers.push({
-      ...at, kind: 'dependency', scope: dependency.scope, name, call,
-      def: definition && [definition.file, definition.line],
-      via: [...trail.length ? ['via ' + trail.join(' > ')] : [], ...effectiveScopes.length ? ['scopes ' + JSON.stringify(effectiveScopes)] : []],
-      flags: flags.length ? flags : undefined
+    const effectiveScopes = snapshots[snapshots.length - 1];
+    this.pending.push({
+      at, label, useCache, keys, layer: {
+        ...at, kind: 'dependency', scope: dependency.scope, name, call,
+        def: definition && [definition.file, definition.line],
+        via: [...trail.length ? ['via ' + trail.join(' > ')] : [], ...effectiveScopes.length ? ['scopes ' + JSON.stringify(effectiveScopes)] : []],
+        flags: flags.length ? flags : undefined
+      }
     });
+    return uses;
   }
 }

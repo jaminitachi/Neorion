@@ -2799,3 +2799,50 @@ test('FastAPI follows dependencies declared through type aliases and keeps unres
   assert.match(unresolved, /^# partial: Annotated metadata page_dep unresolved; may carry Depends/m);
   assert.doesNotMatch(unresolved, /annotation (?:datetime|str)\b|^# complete/m);
 });
+
+test('FastAPI dependency cache keys follow the detected release: scopes in use, Depends(scope=...) and shared lists', t => {
+  // Checked by calling each route with TestClient and recording the call order:
+  //   fastapi 0.129.0  /items  get_db > get_current_user > audit > get_db (user is db; export_db is separate)
+  //                    /plain  get_db > load_user                  /token  bearer > token_user > bearer
+  //   fastapi 0.123.0  /plain  get_db > load_user                  /token  bearer > token_user
+  //   fastapi 0.122.0 and 0.120.4  /plain  get_db > load_user > get_db   /token  bearer > token_user > bearer
+  //   every release    /scoped scoped_check > require_admin > scoped_check (SecurityScopes makes the scopes count)
+  //   fastapi 0.129.0  /pager  Pager (Depends() from app/markers.py, the callable taken from the Annotated type)
+  const { query, edit } = wasmProject(t, 'fastapi-dependency-cache');
+  const route = (target, ...lines) => assert.equal(chainOf(query(target)).split('\n').filter(line => /^\d+ /.test(line))
+    .map(line => line.replace(/^\d+ app\/main\.py:\d+ dependency /, '').replace(/ \[param; via ([^;\]]+)(?:;[^\n]*?)?\](?=(?: \[\w+\])*$)/, ' $1')).join('\n'), lines.join('\n'));
+  const items = query('GET /items');
+  route('GET /items', 'get_db read_items.user > get_current_user.db [yield]', 'get_current_user read_items.user',
+    'audit read_items._audit', 'get_db read_items.export_db [yield]');
+  assert.match(items, /^# cached: get_db \(reused at app\/main\.py:21\)$/m);
+  assert.doesNotMatch(items, /caching may differ|possible/);
+  route('GET /plain', 'get_db read_plain.user > load_user.db [yield]', 'load_user read_plain.user');
+  const scoped = ['scoped_check read_scoped._admin > require_admin._check', 'require_admin read_scoped._admin', 'scoped_check read_scoped._check'];
+  route('GET /scoped', ...scoped);
+  const bearer = 'Bearer(tokenUrl="token")';
+  route('GET /token', `${bearer} read_token._user > token_user.token`, 'token_user read_token._user', `${bearer} read_token.token`);
+  // A Depends() without a callable stored in another module takes the Annotated type from the parameter's module.
+  assert.match(query('GET /pager'), /^1 app\/markers\.py:4 dependency Pager \[param; via read_pager\.pager; def app\/main\.py:\d+\]$/m);
+
+  // 0.123.0 to 0.123.8 do not count a security scheme instance as using scopes.
+  edit('pyproject.toml', text => text.replace('fastapi==0.129.0', 'fastapi==0.123.0'));
+  route('GET /plain', 'get_db read_plain.user > load_user.db [yield]', 'load_user read_plain.user');
+  route('GET /token', `${bearer} read_token._user > token_user.token`, 'token_user read_token._user');
+  // Before 0.123.0 inherited scopes are always part of the key.
+  for (const pin of ['fastapi==0.122.0', 'fastapi==0.120.4']) {
+    edit('pyproject.toml', text => text.replace(/fastapi==[\d.]+/, pin));
+    route('GET /plain', 'get_db read_plain.user > load_user.db [yield]', 'load_user read_plain.user', 'get_db read_plain.db [yield]');
+    route('GET /scoped', ...scoped);
+    route('GET /token', `${bearer} read_token._user > token_user.token`, 'token_user read_token._user', `${bearer} read_token.token`);
+  }
+  // A range spanning both keeps the order, with the layer that may be cached marked possible and a partial.
+  edit('pyproject.toml', text => text.replace(/fastapi==[\d.]+/, 'fastapi>=0.115'));
+  const range = query('GET /plain');
+  route('GET /plain', 'get_db read_plain.user > load_user.db [yield]', 'load_user read_plain.user', 'get_db read_plain.db [yield] [possible]');
+  assert.match(range, /^# partial: dependency caching may differ across the admitted fastapi versions \(app\/main\.py:22\)$/m);
+  route('GET /scoped', ...scoped);
+  assert.doesNotMatch(query('GET /scoped'), /caching may differ/);
+  edit('pyproject.toml', text => text.replace('fastapi>=0.115', 'fastapi>=0.124,<1'));
+  route('GET /plain', 'get_db read_plain.user > load_user.db [yield]', 'load_user read_plain.user');
+  assert.doesNotMatch(query('GET /token'), /caching may differ|possible/);
+});

@@ -1566,6 +1566,7 @@ export async function analyzeFastApi(root: string) {
             depends.solve(dependency, [`${dependency.scope} dependencies`], [], new Set());
           }
           if (route.inject && !route.opaqueHandler) depends.signature(route.handler, [], [], new Set());
+          depends.finish();
           for (const note of depends.notes.values()) notes.add(note);
           layers.push(...depends.layers);
         }
