@@ -3508,3 +3508,71 @@ ${body}
   edit('src/main.ts', content => content.replace("import { startOps } from './ops';", '').replace('  await startOps();\n', ''));
   assert.match(query('GET /health'), /# complete:/);
 });
+
+test('Nest ignores a docs emitter application that only initializes, in a branch exclusive with the server', t => {
+  const { cwd, edit, query } = project(t, configBootstrap);
+  const original = fs.readFileSync(path.join(configBootstrap, 'src/main.ts'), 'utf8');
+  fs.mkdirSync(path.join(cwd, 'src/tools'));
+  // The docs module imports a library module the index does not resolve.
+  const emitter = body => fs.writeFileSync(path.join(cwd, 'src/tools/emit-docs.ts'), `
+import * as fs from 'fs';
+import { Injectable, Module } from '@nestjs/common';
+import { NestFactory } from '@nestjs/core';
+import { DocsKitModule } from '@acme/docs-kit';
+
+@Injectable()
+export class DocsService {
+  build() { return '{}'; }
+}
+
+@Module({ imports: [DocsKitModule], providers: [DocsService] })
+export class DocsModule {}
+
+export async function emitDocs() {
+  try {
+    const app = await NestFactory.create(DocsModule);
+${body}
+  } catch (error) {
+    console.error(error);
+  }
+}
+`);
+  const main = branches => edit('src/main.ts', () => original
+    .replace("import { requestId } from './request-id.middleware';",
+      "import { requestId } from './request-id.middleware';\nimport { emitDocs } from './tools/emit-docs';")
+    .replace(/\nbootstrap\(\);\n$/, `\n${branches}\n`));
+  const answered = () => {
+    for (const [target, handler] of [['GET /health', 'HealthController.check'], ['GET /api/v1/items/:id', 'ItemsController.findOne']]) {
+      const output = query(target);
+      assert.match(output, new RegExp(`src/main.ts:\\d+ middleware requestId [^\\n]*\\n(?:.*\\n)*handler src/[\\w.]+:\\d+ ${handler}\\n`), output);
+      assert.doesNotMatch(output, /0 results|multiple Nest applications|emit-docs/, output);
+    }
+  };
+  emitter(`    await app.init();
+    const doc = app.get(DocsService).build();
+    fs.writeFileSync('openapi.json', doc);`);
+  main('if (process.env.EMIT_DOCS) {\n  emitDocs();\n} else {\n  bootstrap();\n}');
+  answered();
+  main('if (!process.env.EMIT_DOCS) {\n  bootstrap();\n} else {\n  emitDocs();\n}');
+  answered();
+  // Closed after reading, or never closed: still not serving.
+  emitter(`    await app.init();
+    fs.writeFileSync('openapi.json', app.get(DocsService).build());
+    await app.close();`);
+  answered();
+  const partial = () => {
+    const output = query('GET /health');
+    assert.match(output, /# partial: multiple Nest applications/, output);
+    assert.doesNotMatch(output, /# complete:/);
+  };
+  // An emitter that also listens, or hands its instance to an unknown function, may serve.
+  emitter(`    await app.init();
+    await app.listen(8081);`);
+  partial();
+  emitter(`    await app.init();
+    publish(app);`);
+  partial();
+  emitter(`    await app.init();
+    fs.writeFileSync('openapi.json', JSON.stringify(app.getHttpAdapter().getInstance()));`);
+  partial();
+});

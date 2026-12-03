@@ -240,12 +240,15 @@ function afterExit(body: Node, frame: Node | undefined, calls: CallExpression[])
   return calls.filter(call => exits.some(statement => statement.getEnd() <= call.getStart()));
 }
 
-// Whether the application a NestFactory.create call builds serves HTTP. Nest serves only from an
-// application whose listen() or init() ran (core nest-application.js init/listen); one that is only
-// read through inert calls such as get() and then closed, or never started, serves nothing.
-// 'serving' when it listens, initializes or is returned or exported (for a listen or serverless
-// wrapper); 'idle' when every use is an inert call or close(); undefined when that cannot be decided
-// (another application call, an argument, an alias or any other escape of the instance).
+// Whether the application a NestFactory.create call builds serves HTTP. Only listen() binds a port
+// (core nest-application.js listen); init() wires modules and lifecycle hooks but accepts no
+// requests by itself, so an application that is only initialized, read through inert calls such as
+// get() and possibly closed (a docs or schema emitter, a configuration reader) serves nothing.
+// Serverless wrappers serve an initialized application through its HTTP adapter or by returning or
+// exporting it, which are escapes. 'serving' when it listens or is returned or exported; 'idle' when
+// every use is init(), close() or an inert call; undefined when that cannot be decided (another
+// application call, an argument, an alias or any other escape of the instance). The modules of an
+// idle application are never walked, so an unresolved import in its module tree does not matter.
 function servingRole(factory: CallExpression): 'serving' | 'idle' | undefined {
   let node: Node = factory;
   while (wrapped(node.getParent()) || Node.isAwaitExpression(node.getParent())) node = node.getParent()!;
@@ -268,8 +271,8 @@ function servingRole(factory: CallExpression): 'serving' | 'idle' | undefined {
     const call = parent?.getParent();
     const method = Node.isPropertyAccessExpression(parent) && parent.getExpression() === use && Node.isCallExpression(call) &&
       call.getExpression() === parent ? parent.getName() : undefined;
-    if (method === 'listen' || method === 'init') serving = true;
-    else if (method !== 'close' && !(method && inertCalls.has(method))) idle = false;
+    if (method === 'listen') serving = true;
+    else if (method !== 'close' && method !== 'init' && !(method && inertCalls.has(method))) idle = false;
   }
   return serving ? 'serving' : idle ? 'idle' : undefined;
 }
