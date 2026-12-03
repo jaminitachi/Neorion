@@ -1381,16 +1381,22 @@ export async function analyzeFastApi(root: string) {
     // elsewhere; an APIRouter mount carried by included routes still does.
     const coverage = /^(?:included router unresolved|router passed to an unresolved call|mounted sub-application not indexed)$/;
     const served = new Map(apps.map(app => [app, [...entries(app)]]));
+    // A path built from a settings default moves when the env file sets that value: the route may then answer a
+    // request that matched a later route, or one that matched nothing.
+    const moved = (issue: BackendIssue) => issue.reason === 'settings prefix may be overridden by env file';
     const hidden = new Set(apps.flatMap(app => served.get(app)!.flatMap(entry => entry.route ? entry.issues : []))
-      .filter(issue => coverage.test(issue.reason) && !apps.some(app => app.issues.includes(issue))));
+      .filter(issue => (coverage.test(issue.reason) || moved(issue)) && !apps.some(app => app.issues.includes(issue))));
     for (const issue of hidden) backend.issues.push({ ...issue, endpoints: [] });
     for (const app of apps) {
       for (const [rawPath, owner] of docsRoutes(app)) {
         (backend.builtins ??= []).push({ ...site(owner.binding), rawPath, methods: ['GET', 'HEAD'], reason: 'FastAPI built-in docs route may answer this path' });
       }
+      const earlier: BackendIssue[] = [];
       for (const entry of served.get(app)!) {
         const { route, mount } = entry;
         const issues = [...apps.length > 1 ? app.issues : [], ...entry.issues];
+        for (const issue of earlier) if (!issues.some(other => other.file === issue.file && other.line === issue.line && other.reason === issue.reason)) issues.push(issue);
+        for (const issue of entry.issues) if (moved(issue) && !earlier.some(other => other.file === issue.file && other.line === issue.line)) earlier.push(issue);
         const notes = new Set([...app.notes, ...entry.notes]);
         if (apps.length > 1) issues.push({ ...site(app.binding), reason: 'multiple application registrations' });
         const layers: BackendLayer[] = [];
