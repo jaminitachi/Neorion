@@ -38,16 +38,12 @@ export async function analyzeGin(root: string) {
 }
 
 // The engine-anchored search (GroupFlow with GinReach) only skips calls that cannot register routes; it never replaces
-// the forward search from main that follows every call (legacy mode). Both run. The anchored answer stands alone when it
-// has every route the forward search found, with the same chain and handler, and the forward search resolved no Gin
-// receiver or engine the anchored search left unresolved. Otherwise the answers are merged:
-// - routes found by both keep the anchored answer when it is the same; when the chains or handlers differ, the forward
-//   one (it follows every call) is kept and the route is partial;
-// - a registration site (method and file:line) both searches reached with different paths keeps only the forward routes
-//   there, each partial: the anchored path alone is never complete when the forward search saw the site differently;
-// - routes only one search found are kept (union), with that search's issues;
-// - receiver and engine hints the forward search resolved are dropped;
-// - the anchored command selection partials are added to every route taken from the forward search.
+// the forward search from main that follows every call (legacy mode). Both run, and the forward answer is the reference
+// (GinMerge): at each registration site (method and file:line) the forward search reached, the anchored routes are used
+// only when they are exactly the forward ones there, with every forward partial; otherwise the forward routes stand,
+// partial when the anchored search saw the site differently. Partials not tied to a route are dropped only when every
+// site agrees. Sites only the anchored search reached are kept, partial, only where the forward search left them
+// unresolved or stopped at its budget. Past its own budget the anchored answer is not used.
 // A stack overflow of either search (a very large module) leaves the other's answer, with a partial naming it.
 function anchoredOrForward(packages: GoPackages, backend: BackendIndex) {
   const before = backend.issues.slice();

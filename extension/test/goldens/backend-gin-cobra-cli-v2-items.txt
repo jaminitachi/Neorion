@@ -3,6 +3,10 @@
 # framework: gin v1.10.0 (lockfile)
 # not shown: Gin router internals, static files, and 404/405 handlers
 # registered via: cmd.Execute() at main.go:6 > rootCmd.Execute() at cmd/root.go:23 > cobra "web" RunE > srv.Start() at cmd/web.go:14 > s.router() at internal/httpapi/server.go:28
+# partial: Gin registration function func literal at cmd/worker.go:33 passed to time.AfterFunc unresolved (cmd/worker.go:33)
+# partial: Gin registration function func literal at cmd/worker.go:35 passed to g.Go unresolved (cmd/worker.go:35)
+# partial: Gin registration function func literal at cmd/worker.go:36 passed to g.Go unresolved (cmd/worker.go:36)
+# partial: Gin engine-anchored and forward searches disagree on this route's chain (internal/httpapi/router.go:17)
 1 internal/httpapi/router.go:11 engine-middleware gin.Logger [app; gin.Default()]
 2 internal/httpapi/router.go:11 engine-middleware gin.Recovery [app; gin.Default()]
 3 internal/httpapi/router.go:12 engine-middleware cors.New(cors.Config{AllowOrigins: s.cfg.CORSOrigins}) [app; r.Use]
@@ -10,4 +14,4 @@
 5 internal/httpapi/router.go:17 route-middleware middleware.RateLimit(100) [route; r.GET; def internal/httpapi/middleware/middleware.go:39]
 6 internal/httpapi/router.go:17 route-middleware middleware.Audit [route; r.GET; def internal/httpapi/middleware/middleware.go:43]
 handler internal/httpapi/handlers/handlers.go:22 Handler.ListItemsV2
-# complete: indexed backend chains
+# partial: cobra command selection unresolved: 4 commands may register routes (cmd/root.go:23)
