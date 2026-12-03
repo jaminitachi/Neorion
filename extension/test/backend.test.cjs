@@ -3288,3 +3288,93 @@ test('FastAPI dependency cache keys follow the detected release: scopes in use, 
   route('GET /plain', 'get_db read_plain.user > load_user.db [yield]', 'load_user read_plain.user');
   assert.doesNotMatch(query('GET /token'), /caching may differ|possible/);
 });
+
+const tsconfigPaths = path.join(__dirname, 'fixtures/nest-tsconfig-paths');
+
+test('Nest resolves tsconfig path aliases declared through the entry config extends chain', t => {
+  const { query } = project(t, tsconfigPaths);
+  // apps/api/tsconfig.app.json -> tsconfig.json -> ../../tsconfig.base.json (JSONC, paths + baseUrl).
+  golden('nest-tsconfig-paths', query('GET /api/v1/users/:id'));
+  golden('nest-tsconfig-paths-v2', query('GET /api/v2/users'));
+  assert.match(query('GET /api/v1/health'), /# complete:/);
+  assert.match(query('GET /api/v1/users'), /0 results/);
+});
+
+test('Nest keeps an alias missing from tsconfig paths partial', t => {
+  const { edit, query } = project(t, tsconfigPaths);
+  edit('tsconfig.base.json', content => content.replace(/\s*"@acme\/common\/\*": \[[^\]]*\],[^\n]*/, ''));
+  const output = query('GET /api/v1/users/:id');
+  assert.match(output, /^# partial: /m, output);
+  assert.doesNotMatch(output, /# complete:/);
+  assert.doesNotMatch(output, /def libs\/common/);
+});
+
+test('Nest follows tsc semantics for tsconfig paths, baseUrl and extends', t => {
+  const { cwd, edit, query } = project(t, tsconfigPaths);
+  const target = 'GET /api/v1/users/:id';
+  const complete = output => {
+    assert.match(output, /guard ThrottleGuard .*\n.*guard AuthGuard .*\n.*guard RolesGuard /, output);
+    assert.match(output, /# complete:/, output);
+  };
+  // Without baseUrl, paths targets are relative to the config that declares them.
+  edit('tsconfig.base.json', content => content.replace('"baseUrl": ".",', '').replace(/"(apps|libs)\//g, '"./$1/'));
+  complete(query(target));
+  // baseUrl is relative to its own config, and paths targets to that baseUrl.
+  edit('tsconfig.base.json', content => content.replace('"paths"', '"baseUrl": "apps",\n    "paths"')
+    .replace('"./apps/api/src/*"', '"api/src/*"').replace('"./libs/common/src/lib/*"', '"../libs/common/src/lib/*"'));
+  complete(query(target));
+  // Multiple targets are tried in order and a longer prefix wins.
+  edit('tsconfig.base.json', content => content.replace('"@acme/common/*": [', '"@acme/*": ["missing/*"],\n      "@acme/common/*": ["missing/*", '));
+  complete(query(target));
+  // A child's paths replace the inherited map rather than merging with it.
+  edit('apps/api/tsconfig.json', content => content.replace('"esModuleInterop": true',
+    '"esModuleInterop": true, "baseUrl": ".", "paths": { "@acme/api/*": ["src/*"] }'));
+  let output = query(target);
+  assert.doesNotMatch(output, /# complete:/);
+  assert.doesNotMatch(output, /def libs\/common/);
+  edit('apps/api/tsconfig.json', content => content.replace(', "baseUrl": ".", "paths": { "@acme/api/*": ["src/*"] }', ''));
+  // Array extends (TS 5), with the later config overriding the earlier one.
+  fs.writeFileSync(path.join(cwd, 'tsconfig.empty.json'), '{ "compilerOptions": { "paths": {} } }');
+  edit('apps/api/tsconfig.json', content => content.replace('"extends": "../../tsconfig.base.json"',
+    '"extends": ["../../tsconfig.empty.json", "../../tsconfig.base.json"]'));
+  complete(query(target));
+  edit('apps/api/tsconfig.json', content => content.replace('["../../tsconfig.empty.json", "../../tsconfig.base.json"]',
+    '["../../tsconfig.base.json", "../../tsconfig.empty.json"]'));
+  assert.doesNotMatch(query(target), /# complete:/);
+  // A package specifier resolves from node_modules.
+  fs.mkdirSync(path.join(cwd, 'node_modules/@acme/tsconfig'), { recursive: true });
+  fs.renameSync(path.join(cwd, 'tsconfig.base.json'), path.join(cwd, 'node_modules/@acme/tsconfig/base.json'));
+  edit('node_modules/@acme/tsconfig/base.json', content => content.replace('"baseUrl": "apps"', '"baseUrl": "../../../apps"'));
+  edit('apps/api/tsconfig.json', content => content.replace('["../../tsconfig.base.json", "../../tsconfig.empty.json"]',
+    '"@acme/tsconfig/base.json"'));
+  complete(query(target));
+  // An edit to the inherited config outside the project sources refreshes the index.
+  edit('node_modules/@acme/tsconfig/base.json', content => content.replace('"@acme/common/*"', '"@acme/shared/*"'));
+  assert.doesNotMatch(query(target), /# complete:/);
+});
+
+test('Nest reports a missing extends target and disagreeing project configs as partial', t => {
+  const { cwd, edit, query } = project(t, tsconfigPaths);
+  const target = 'GET /api/v1/users/:id';
+  edit('apps/api/tsconfig.json', content => content.replace('../../tsconfig.base.json', '../../tsconfig.missing.json'));
+  let output = query(target);
+  assert.match(output, /^# partial: tsconfig extends unresolved \(apps\/api\/tsconfig\.json:2\)$/m, output);
+  assert.doesNotMatch(output, /# complete:/);
+  edit('apps/api/tsconfig.json', content => content.replace('../../tsconfig.missing.json', '../../tsconfig.base.json'));
+  // The build config named by nest-cli.json and the nearest config map the aliases differently.
+  fs.writeFileSync(path.join(cwd, 'tsconfig.build.json'), `{
+    "extends": "./tsconfig.base.json",
+    "compilerOptions": { "paths": { "@acme/api/*": ["apps/api/src/*"], "@acme/common/*": ["libs/other/*"] } },
+    "include": ["apps/**/*.ts", "libs/**/*.ts"]
+  }`);
+  edit('nest-cli.json', content => content.replace(/"tsConfigPath": "apps\/api\/tsconfig.app.json"/g, '"tsConfigPath": "tsconfig.build.json"'));
+  output = query(target);
+  assert.match(output, /^# partial: tsconfig paths differ between configs for the entry file \(tsconfig.build.json:1\)$/m, output);
+  assert.doesNotMatch(output, /# complete:/);
+  // An Nx-style project.json naming the nearest config, without nest-cli.json.
+  fs.unlinkSync(path.join(cwd, 'nest-cli.json'));
+  fs.unlinkSync(path.join(cwd, 'tsconfig.build.json'));
+  fs.writeFileSync(path.join(cwd, 'apps/api/project.json'),
+    '{ "name": "api", "targets": { "build": { "options": { "main": "apps/api/src/main.ts", "tsConfig": "apps/api/tsconfig.app.json" } } } }');
+  assert.match(query(target), /# complete:/);
+});

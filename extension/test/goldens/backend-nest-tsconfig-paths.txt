@@ -1,0 +1,9 @@
+# wrappers GET /api/v1/users/:id : 3 layers, 5 files (index <timestamp>, fresh)
+# route: apps/api/src/app/users/users.controller.ts:8 GET /api/v1/users/:id
+# framework: nestjs 10.4.22 (lockfile)
+# not shown: Nest default body parsers
+1 apps/api/src/app/app.module.ts:9 guard ThrottleGuard [module; APP_GUARD; def libs/common/src/lib/throttle.guard.ts:3]
+2 apps/api/src/app/users/users.controller.ts:6 guard AuthGuard [controller; @UseGuards; def libs/common/src/lib/auth.guard.ts:3]
+3 apps/api/src/app/users/users.controller.ts:9 guard RolesGuard [method; @UseGuards; def libs/common/src/lib/roles.guard.ts:3]
+handler apps/api/src/app/users/users.controller.ts:10 UsersController.findOne
+# complete: indexed backend chains

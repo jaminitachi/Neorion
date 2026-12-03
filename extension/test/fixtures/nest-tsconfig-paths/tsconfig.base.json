@@ -1,0 +1,18 @@
+{
+  // Shared compiler options for every project in the workspace.
+  "compileOnSave": false,
+  "compilerOptions": {
+    "rootDir": ".",
+    "sourceMap": true,
+    "experimentalDecorators": true,
+    "emitDecoratorMetadata": true,
+    "target": "es2021",
+    "module": "esnext",
+    "baseUrl": ".",
+    "paths": {
+      "@acme/api/*": ["apps/api/src/*"],
+      "@acme/common/*": ["libs/common/src/lib/*"], // trailing comma below
+    },
+  },
+  "exclude": ["node_modules", "tmp"]
+}

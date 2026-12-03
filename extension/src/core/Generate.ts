@@ -49,6 +49,9 @@ function analyzeGraph(projectPath: string, options: GenerateOptions): CodebaseGr
     const workspace = new WorkspaceBindings(projectPath, rootWorkspaceApp);
     const workspaceSources = options.markdown ? workspace.snapshot() : undefined;
     const project = openProject(projectPath, workspace);
+    // Before any analysis builds a program: imports of the backend resolve through the config compiling its entry file.
+    const entryConfig = backend === 'nestjs' ? (require('./frameworks/backend/nest/NestTsconfig') as
+        typeof import('./frameworks/backend/nest/NestTsconfig')).applyEntryConfig(projectPath, project, projectConfig(projectPath)) : undefined;
     const routerDependencies = framework && options.markdown ? routerDependencySnapshot(projectPath) : undefined;
     if (framework && !project.getCompilerOptions().moduleResolution) {
         // Framework projects are bundled, including source-only checkouts
@@ -84,7 +87,7 @@ function analyzeGraph(projectPath: string, options: GenerateOptions): CodebaseGr
         analysis.index.projectSnapshot = snapshot;
         if (backend === 'nestjs') {
             analysis.index.backend = (require('./frameworks/backend/nest/NestAdapter') as typeof import('./frameworks/backend/nest/NestAdapter'))
-                .analyzeNest(projectPath, project);
+                .analyzeNest(projectPath, project, entryConfig);
             analysis.index.backend.dependencies = backendDependencySnapshot(projectPath, undefined,
                 analysis.index.backend.packageInputs);
         }

@@ -8,6 +8,7 @@ import { NestModel, type Enhancer } from './NestModel';
 import { nestModules } from './NestModules';
 import { nestMiddleware, routeInfo, type RouteMeta } from './NestMiddleware';
 import { nestCompanionIssues, nestVersion } from './NestVersion';
+import type { EntryConfig } from './NestTsconfig';
 import { bindArguments, common, definition, elements, imported, literal, localFunction, opaqueObject, prop, returned, substitute,
   value } from './NestSyntax';
 
@@ -51,7 +52,7 @@ function parameterTarget(decorator: Decorator) {
 
 const complexPath = (path: string) => /[()+?*{}\[\]]/.test(path);
 
-export function analyzeNest(root: string, project: Project): BackendIndex {
+export function analyzeNest(root: string, project: Project, config?: EntryConfig): BackendIndex {
   const files = project.getSourceFiles().filter(file => {
     const name = relative(root, file.getFilePath());
     return !file.isDeclarationFile() && !name.startsWith('..') && !/(?:^|[\\/])node_modules[\\/]|\.(?:spec|test)\.[cm]?tsx?$/.test(name);
@@ -66,6 +67,8 @@ export function analyzeNest(root: string, project: Project): BackendIndex {
     : '@nestjs/core version unknown', packageSite);
   if (!verified && !version.value) model.issue('HTTP adapter semantics unresolved', packageSite);
   for (const reason of nestCompanionIssues(root, version)) model.issue(reason, packageSite);
+  for (const { reason, ...site } of config?.issues ?? []) model.issue(reason, site);
+  for (const file of config?.inputs ?? []) model.packageInputs.add(file);
   const app = nestApplication(root, files, model);
   model.versioned = !!app.versioning;
   const modules = nestModules(app.root, model);
