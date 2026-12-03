@@ -58,14 +58,39 @@ const site = (frame: Frame, node: Node): Site => ({ file: frame.file.path, line:
 const isGroup = (value: Value): value is Group => typeof value === 'object' && value.kind === 'group';
 const goOperator = (node: Node) => field(node, 'operator')?.text ?? node.text[0];
 const copyGroup = (group: Group): Group => ({ ...group, layers: [...group.layers], issues: [...group.issues], byValue: true });
-const text = (node: Node) => node.text.replace(/\s*\r?\n[ \t]*/g, ' ');
+// Source text on one line. A method chain continued on the next line (`r.Use(a).\n\tUse(b)`) keeps its dots tight.
+const text = (node: Node) => node.text.replace(/\.\s*\r?\n\s*/g, '.').replace(/\s*\r?\n[ \t]*/g, ' ');
 const literal = (node: Node) => node.type === 'interpreted_string_literal' && node.text.includes('\\') ? undefined : goString(node.text);
 const callName = (value: Value) => typeof value === 'object' && value.kind === 'reference' ? value.name : undefined;
 const cobraModule = 'github.com/spf13/cobra';
 const cobraCommand = `${cobraModule}#Command`;
 const isCommand = (value: Value) => typeof value === 'object' && value.kind === 'object' && value.type === cobraCommand;
 // Statements that leave a loop body or a switch case early.
+// Registration helpers followed per call chain. A cobra hook adds two frames (Execute and the hook literal) to the usual
+// main > setup > router > group-helper > slice-element chain of layered apps.
+const maxDepth = 12;
 const exits = new Set(['break_statement', 'continue_statement', 'goto_statement', 'return_statement', 'labeled_statement']);
+
+// Query rows are capped at 400 bytes. A long call chain (cobra hooks, slice elements) first elides call arguments,
+// then directories of call sites, then folds middle hops, so the note keeps its first and last hops intact.
+function viaNote(via: string[]) {
+  const note = (hops: string[]) => `# registered via: ${hops.join(' > ')}`;
+  let hops = [...via];
+  const fits = () => Buffer.byteLength(note(hops)) <= 400;
+  const steps: [RegExp, string][] = [[/\((.+)\) at /, '(...) at '], [/ at (?:[^ >]*\/)([^/ >]+:\d+)$/, ' at $1']];
+  for (const [pattern, replacement] of steps) {
+    for (let index = 0; index < hops.length && !fits(); index++) hops[index] = hops[index].replace(pattern, replacement);
+  }
+  const kept = [...hops];
+  let folded = 0;
+  while (!fits() && kept.length > 2) {
+    const middle = Math.floor(kept.length / 2);
+    kept.splice(middle, 1);
+    folded++;
+    hops = [...kept.slice(0, middle), `... ${folded} calls`, ...kept.slice(middle)];
+  }
+  return note(hops);
+}
 
 function joinGin(base: string, relative: string) {
   if (!relative) return base;
@@ -100,6 +125,11 @@ export class GroupFlow {
   private readonly cobraParents = new Map<ObjectValue, ObjectValue>();
   // Whether every use of a package-level slice is an append in an init() of its package or a range over it.
   private readonly sliceSafety = new Map<string, boolean>();
+  // Issues recorded on routers. Those no endpoint carries explain missing routes instead.
+  private readonly routerIssues: BackendIssue[] = [];
+  private cobraExecuted = false;
+  // Router issues that reached at least one endpoint.
+  private readonly reported = new Set<BackendIssue>();
 
   constructor(private readonly packages: GoPackages, private readonly index: BackendIndex) {}
 
@@ -142,7 +172,25 @@ export class GroupFlow {
         this.invoke(def, [], undefined, { ...this.frame(def.file), conditional: true });
       }
     }
-    this.index.issues.push(...this.unmatched);
+    // A router issue no endpoint carries (a cut-off helper, an escaped group) may explain a missing route.
+    for (const issue of this.routerIssues) {
+      if (!this.reported.has(issue)) this.unmatched.push({ ...issue, endpoints: [] });
+    }
+    if (!this.index.endpoints.length && !this.cobraExecuted && entries.length &&
+      this.packages.files.some(file => [...file.imports.values()].includes(cobraModule))) {
+      const [, entry] = entries.find(([, def]) => def.file.path === 'main.go') ?? entries[0];
+      this.hint(this.frame(entry.file), entry.node, 'cobra command selection unresolved: no root command Execute call reached');
+    }
+    const seen = new Set<string>();
+    // Specific reasons for missing routes come before generic ones.
+    const specific = (issue: BackendIssue) => /^(?:cobra|Gin engine registry|router function slice|Gin registration)/.test(issue.reason);
+    this.unmatched.sort((a, b) => Number(specific(b)) - Number(specific(a)));
+    this.index.issues.push(...this.unmatched.filter(issue => {
+      const key = `${issue.file}:${issue.line}:${issue.reason}:${issue.endpoints ? 'missing' : ''}`;
+      if (seen.has(key)) return false;
+      seen.add(key);
+      return true;
+    }));
     for (const routes of this.registries) this.checkPaths(routes);
   }
 
@@ -189,8 +237,16 @@ export class GroupFlow {
 
   private issue(frame: Frame, node: Node, reason: string, group?: Group) {
     const issue = { ...site(frame, node), reason };
-    if (group) this.mutable(group, frame);
+    if (group) {
+      this.mutable(group, frame);
+      this.routerIssues.push(issue);
+    }
     (group?.issues ?? this.unmatched).push(issue);
+  }
+
+  // Explains why routes may be missing. Shown only for queries that match no route.
+  private hint(frame: Frame, node: Node, reason: string) {
+    this.unmatched.push({ ...site(frame, node), reason, endpoints: [] });
   }
 
   private globalValue(key: string): Value {
@@ -329,6 +385,8 @@ export class GroupFlow {
         if (typeof base === 'object') {
           if (base.kind === 'package') return this.symbol(base.path, name, `${base.name}.${name}`);
           if (base.kind === 'object') return this.member(base, name);
+          // A field or method value of a library value, such as `authMiddleware.LoginHandler`.
+          if (base.kind === 'reference' && base.external) return { kind: 'reference', name: text(node), external: `${base.external}.${name}` };
         }
         return;
       }
@@ -360,8 +418,14 @@ export class GroupFlow {
       case 'type_assertion_expression': {
         const value = this.evaluate(field(node, 'operand')!, frame);
         // Only an engine held as itself passes an assertion to *gin.Engine. Any other assertion stays opaque.
-        return isGroup(value) && value.engine && !value.byValue && this.enginePointer(frame.file, field(node, 'type')) ?
-          value : undefined;
+        const engine = this.enginePointer(frame.file, field(node, 'type'));
+        if (isGroup(value) && value.engine && !value.byValue && engine) return value;
+        if (engine) {
+          const registry = typeof value === 'object' && (value.kind === 'unset' || value.kind === 'reference' && value.external);
+          this.hint(frame, node, registry ? `Gin engine registry unresolved: ${text(node)} before an engine was set` :
+            `Gin engine unresolved for ${text(node)}`);
+        }
+        return undefined;
       }
     }
   }
@@ -404,6 +468,10 @@ export class GroupFlow {
         this.cobraHooks[method === 'OnInitialize' ? 'initializers' : 'finalizers'].push(...args.map(arg => arg.value));
         return;
       }
+      if (/^Execute(?:Context)?C?$/.test(method) && !isCommand(receiver) &&
+        [...frame.file.imports.values()].includes(cobraModule)) {
+        this.hint(frame, node, `cobra command selection unresolved: ${text(callee)} is not a resolved cobra.Command`);
+      }
       const accessor = /^(Get|Set)([A-Z]\w*)$/.exec(method);
       if (accessor && typeof receiver === 'object' && receiver.kind === 'reference' && receiver.external &&
         !receiver.def && receiver.call === undefined && !args.some(arg => arg.spread)) {
@@ -430,6 +498,9 @@ export class GroupFlow {
         target = this.symbol(receiver.path, method, callee.text);
       } else if (typeof receiver === 'object' && receiver.kind === 'object') {
         target = this.member(receiver, method);
+      } else if (typeof receiver === 'object' && receiver.kind === 'reference' && receiver.external) {
+        // A method of a library value, such as `authMiddleware.MiddlewareFunc()`: its result is opaque but named.
+        target = { kind: 'reference', name: text(callee), external: `${receiver.external}.${method}` };
       }
     } else {
       target = this.evaluate(callee, frame);
@@ -489,6 +560,7 @@ export class GroupFlow {
   // nearest PersistentPreRun(E), PreRun(E), RunE or Run, PostRun(E), the nearest PersistentPostRun(E), then
   // finalizers (deferred). Each E variant takes precedence over the plain hook of the same stage.
   private executeCommand(start: ObjectValue, node: Node, frame: Frame): Value {
+    this.cobraExecuted = true;
     let root = start;
     while (this.cobraParents.has(root)) root = this.cobraParents.get(root)!;
     const tree: ObjectValue[] = [];
@@ -528,7 +600,10 @@ export class GroupFlow {
     const runnable = tree.filter(command => command.members.has('Run') || command.members.has('RunE'));
     const selected = runnable.filter(command => chain(command).some(entry => reaches(entry.value)));
     if (selected.length > 1) return unresolved(`${selected.length} commands may register routes`);
-    if (!selected.length) return undefined;
+    if (!selected.length) {
+      this.hint(frame, node, `cobra command selection unresolved: no command of ${text(field(node, 'function')!)} reaches Gin`);
+      return undefined;
+    }
     const command = selected[0];
     const use = command.members.get('Use');
     for (const { label, value } of chain(command)) {
@@ -641,6 +716,57 @@ export class GroupFlow {
     return safe;
   }
 
+  // Whether a package-level slice may hold a function that reaches Gin. Every value it is declared with or appended
+  // anywhere must be a declared function or closure that cannot reach Gin; any other use of the slice may store one.
+  private sliceReaches(key: string): boolean {
+    const [pkg, name] = [key.slice(0, key.indexOf('#')), key.slice(key.indexOf('#') + 1)];
+    const binding = this.packages.globals.get(key);
+    if (!binding) return true;
+    const reaches = (file: GoFile, node: Node): boolean => {
+      if (node.type === 'func_literal') return this.reachesGin({ file, node });
+      let def: Declaration | undefined;
+      if (node.type === 'identifier') def = this.packages.functions.get(`${file.pkg}#${node.text}`);
+      else if (node.type === 'selector_expression' && field(node, 'operand')?.type === 'identifier') {
+        const imported = file.imports.get(field(node, 'operand')!.text);
+        def = imported ? this.packages.functions.get(`${imported}#${field(node, 'field')?.text}`) : undefined;
+      }
+      return !def || this.reachesGin(def);
+    };
+    const value = binding.value;
+    if (value?.type === 'composite_literal') {
+      if (children(field(value, 'body')).some(element => element.type === 'keyed_element' ||
+        reaches(binding.file, children(element)[0] ?? element))) return true;
+    } else if (value && !(value.type === 'call_expression' && field(value, 'function')?.text === 'make')) return true;
+    for (const file of this.packages.files) {
+      const stack = [file.tree.rootNode];
+      while (stack.length) {
+        const node = stack.pop()!;
+        stack.push(...children(node));
+        let mention = false;
+        if (file.pkg === pkg) mention = node.type === 'identifier' && node.text === name && !binding.node.equals(node.parent!);
+        else if (node.type === 'selector_expression' && field(node, 'field')?.text === name) {
+          const operand = field(node, 'operand');
+          mention = operand?.type === 'identifier' && file.imports.get(operand.text) === pkg;
+        }
+        if (!mention || node.parent?.type === 'range_clause' && field(node.parent, 'right')?.equals(node)) continue;
+        const list = node.parent;
+        const call = list?.type === 'argument_list' ? list.parent : undefined;
+        if (call?.type === 'call_expression' && field(call, 'function')?.text === 'append' && children(list!)[0]?.equals(node)) {
+          if (children(list!).slice(1).some(arg => arg.type === 'variadic_argument' || reaches(file, arg))) return true;
+          continue;
+        }
+        // The target of `X = append(X, ...)`: the appended values are checked at the append.
+        const statement = list?.parent;
+        const right = statement?.type === 'assignment_statement' ? children(field(statement, 'right')) : [];
+        if (list?.type === 'expression_list' && field(statement!, 'left')?.equals(list) && right.length === 1 &&
+          right[0].type === 'call_expression' && field(right[0], 'function')?.text === 'append' &&
+          children(field(right[0], 'arguments'))[0]?.text === node.text) continue;
+        return true;
+      }
+    }
+    return false;
+  }
+
   private initAppend(node: Node, init: Node, file: GoFile) {
     if (init.type !== 'function_declaration' || field(init, 'name')?.text !== 'init' || constrained(file)) return false;
     // The mention is either the assignment target or the first append argument of the same statement.
@@ -666,6 +792,10 @@ export class GroupFlow {
         this.issue(frame, node, `unresolved registration call ${callee}`, value);
       } else if (isCommand(value)) {
         (value as ObjectValue).opaque = true;
+      } else if (value.kind === 'reference' && value.def && value.call === undefined && !value.external &&
+        this.reachesGin(value.def)) {
+        // A function that may register routes, handed to code outside the analysis (`lib.Serve(run)`).
+        this.hint(frame, node, `Gin registration function ${value.name} passed to ${callee} unresolved`);
       } else if (value.kind === 'address') {
         escape(this.evaluate(value.target, value.frame));
         this.assign(value.target, undefined, { ...value.frame, conditional: frame.conditional }, false);
@@ -715,7 +845,7 @@ export class GroupFlow {
 
   private invoke(def: Declaration, args: Argument[], receiver: Value, caller: Frame, closure?: Map<string, Value>): Value {
     const groups = args.map(arg => arg.value).filter(isGroup);
-    if (caller.calls.length >= 8 || caller.calls.includes(def)) {
+    if (caller.calls.length >= maxDepth || caller.calls.includes(def)) {
       const reason = caller.calls.includes(def) ? 'recursive Gin registration call' : 'Gin registration call depth exceeded';
       if (groups.length) for (const group of groups) this.issue(caller, args.find(arg => arg.value === group)!.node, reason, group);
       // Function values (references, closures, method values) and values carrying engines reach Gin through calls
@@ -869,8 +999,9 @@ export class GroupFlow {
     if (!elements || !resolved || !this.sliceSafe(key) || exiting || !body || left.length > 2 ||
       !declared) {
       // The slice holds functions that may register routes, but its contents or the loop are not modeled.
-      const reach = !elements || !resolved || elements.some(element => typeof element === 'object' && element.kind === 'reference' &&
-        element.def && this.reachesGin(element.def)) || (body && this.reachesGin({ file: frame.file, node: body }));
+      const reach = (!elements || !resolved ? this.sliceReaches(key) : elements.some(element => typeof element === 'object' &&
+        element.kind === 'reference' && element.def && this.reachesGin(element.def))) ||
+        (body && this.reachesGin({ file: frame.file, node: body }));
       if (reach) this.issue(frame, node, `router function slice ${right.text} unresolved`);
       return;
     }
@@ -1179,7 +1310,7 @@ export class GroupFlow {
   }
 
   private groupCall(group: Group, method: string, args: Argument[], node: Node, frame: Frame): Value {
-    const callee = field(node, 'function')!.text;
+    const callee = text(field(node, 'function')!);
     if (method === 'Use') {
       this.mutable(group, frame);
       this.addLayers(group, this.expanded(args, frame, group), node, frame, group.engine ? 'app' : 'group', callee);
@@ -1237,11 +1368,12 @@ export class GroupFlow {
         path, rawPath: path, site: binding, chain,
         handler: { name: name ? name + (typeof value === 'object' && value.kind === 'reference' ? value.call ?? '' : '') : '<?>',
           file: def?.file.path ?? binding.file, line: def ? def.node.startPosition.row + 1 : binding.line },
-        notes: frame.via.length ? [`# registered via: ${frame.via.join(' > ')}`] : undefined,
+        notes: frame.via.length ? [viaNote(frame.via)] : undefined,
         flags: routeGuards.size ? ['cond'] : undefined
       };
       this.index.endpoints.push(endpoint);
       group.routes.push(endpoint);
+      for (const issue of current.issues) this.reported.add(issue);
       for (const issue of [...current.issues, ...conditions]) this.index.issues.push({ ...issue, endpoints: [id] });
     }
     return group;
