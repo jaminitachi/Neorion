@@ -1,0 +1,12 @@
+# wrappers GET /items : 2 layers, 1 files (index <timestamp>, fresh)
+# route: internal/router/router.go:33 GET /items
+# framework: gin v1.10.0 (lockfile)
+# not shown: Gin router internals, static files, and 404/405 handlers
+# registered via: router.New(cfg) at main.go:18
+# partial: config gate Features.Metrics off in config/settings.yml (internal/router/router.go:19)
+# partial: config gate Features.Audit on in config/settings.yml (internal/router/router.go:22)
+# partial: config gate Server.Https off in config/settings.yml (internal/router/router.go:25)
+1 internal/router/router.go:18 engine-middleware router.Logger [app; r.Use; def internal/router/router.go:13]
+2 internal/router/router.go:23 engine-middleware router.Audit [app; r.Use; def internal/router/router.go:11]
+handler internal/router/router.go:14 router.Items
+# partial: unresolved registration call pprof.Register (internal/router/router.go:31)

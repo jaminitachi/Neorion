@@ -3,13 +3,17 @@ import type { Node } from 'web-tree-sitter';
 import type { BackendEndpoint, BackendIndex, BackendIssue, BackendLayer, Site } from '../BackendTypes';
 import { ginModule } from '../../BackendProbe';
 import { children, field, fields, goString } from '../treesitter/GoSyntax';
+import { ConfigGates } from './ConfigGates';
 import { constrained, constraintOf, declarationName, type Binding, type Declaration, type GoFile, type GoPackages } from './GoPackages';
 
 // A guard marks code that may not run: a branch body, or the rest of an invocation after a possible early return.
 // A return guard records the engines its early return may hand back to callers (returned or stored where tracked).
 // A return guard created after any call that may serve an engine never exempts later registrations: the served engine
 // already lacks them on that path.
-type Guard = { id: number; kind: 'branch' | 'return'; call: number; leaks?: Set<Origin>; served?: boolean };
+// A gate guard comes from a configuration value read at the app's default configuration (see ConfigGates): `runs` says
+// whether the guarded code runs there. It only decides middleware layers; routes under it stay conditional.
+type Guard = { id: number; kind: 'branch' | 'return'; call: number; leaks?: Set<Origin>; served?: boolean; gate?: Gate };
+type Gate = { runs: boolean; issue: BackendIssue };
 // Guards active where an engine was created, and the invocations enclosing it. They cannot separate its routes.
 type Origin = { guards: Set<number>; calls: Set<number> };
 type RawLayer = { layer: BackendLayer; guards: Guard[] };
@@ -136,8 +140,11 @@ export class GroupFlow {
   private readonly maybeNil = new Set<Group>();
   // Router issues that reached at least one endpoint.
   private readonly reported = new Set<BackendIssue>();
+  private readonly gates: ConfigGates;
 
-  constructor(private readonly packages: GoPackages, private readonly index: BackendIndex) {}
+  constructor(private readonly packages: GoPackages, private readonly index: BackendIndex) {
+    this.gates = new ConfigGates(packages);
+  }
 
   run() {
     const completed = new Set<string>();
@@ -1268,11 +1275,16 @@ export class GroupFlow {
     const alternatives = new Map<Group, GroupState[]>();
     let mayReturn = false;
     const leaks = new Set<Origin>();
+    // A boolean configuration field this if statement reads, at the app's default configuration file.
+    const gate = node.type === 'if_statement' && condition ? this.gates.evaluate(condition, frame.file) : undefined;
+    const gateIssue: BackendIssue | undefined = gate && { ...site(frame, condition!), reason: gate.reason };
+    const consequence = field(node, 'consequence');
     for (const child of children(node)) {
       if (initializer?.equals(child) || condition?.equals(child)) continue;
+      const runs = gate && (consequence?.equals(child) ? gate.taken : !gate.taken);
       const branch: Frame = {
         ...outer, locals: new Map(outer.locals), declared: new Set(), conditional: true, mutations: new Map(),
-        guards: [...outer.guards, this.guard('branch', outer)]
+        guards: [...outer.guards, { ...this.guard('branch', outer), gate: gate && { runs: runs!, issue: gateIssue! } }]
       };
       const result = this.statements(child, branch);
       // A nested conditional that may return leaves its return guard on the branch.
@@ -1450,13 +1462,23 @@ export class GroupFlow {
     this.addLayers(current, handlers, node, frame, 'route', callee);
     const binding = site(frame, node);
     // A layer is conditional for this route only when a guard can skip it while the route is still registered.
+    // A configuration gate on the layer alone is decided at the default configuration: a layer it skips there is left
+    // out, one it runs is kept unflagged, and either way the gate stays a partial (flags and environment variables can
+    // change it). Gates on the route itself are ordinary conditional registration.
     const routeGuards = new Set(this.relevant(frame.guards, current).map(guard => guard.id));
     const conditions: BackendIssue[] = routeGuards.size ? [{ ...binding, reason: 'conditional registration' }] : [];
-    const chain = current.layers.map(id => {
+    const chain = current.layers.flatMap(id => {
       const { layer, guards } = this.raw[id];
-      if (!this.relevant(guards, current).some(guard => !routeGuards.has(guard.id))) return this.intern(layer);
+      const own = this.relevant(guards, current).filter(guard => !routeGuards.has(guard.id));
+      const off = own.find(guard => guard.gate && !guard.gate.runs);
+      if (off) {
+        conditions.push(off.gate!.issue);
+        return [];
+      }
+      conditions.push(...own.flatMap(guard => guard.gate ? [guard.gate.issue] : []));
+      if (!own.some(guard => !guard.gate)) return [this.intern(layer)];
       conditions.push({ file: layer.file, line: layer.line, reason: 'conditional registration' });
-      return this.intern({ ...layer, flags: ['cond'] });
+      return [this.intern({ ...layer, flags: ['cond'] })];
     });
     const value = handler?.value;
     const def = typeof value === 'object' && value.kind === 'reference' ? value.def : undefined;

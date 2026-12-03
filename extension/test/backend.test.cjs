@@ -2615,3 +2615,125 @@ test('Gin reports an unresolved router function slice only when its elements can
   const router = slice('[]func(*gin.RouterGroup)', 'grp');
   assert.match(router, /^# partial: router function slice items unresolved \(main.go:\d+\)$/m, router);
 });
+
+test('Gin evaluates boolean config gates at the default config file and keeps them partial', t => {
+  const { query, edit, cwd } = wasmProject(t, 'gin-config');
+  const original = file => fs.readFileSync(path.join(__dirname, 'fixtures/gin-config', file), 'utf8');
+  const restore = file => fs.writeFileSync(path.join(cwd, file), original(file));
+  const names = output => [...output.matchAll(/^\d+ \S+ [a-z-]+ (\S+)/gm)].map(match => match[1]);
+  // cobra --config default configs/app.yaml, read by a library-style Setup into package-level sections (app.https,
+  // app.cors, app.pprof). https.enabled is absent (off), cors.enabled is true (on), pprof.enabled is false (off).
+  const products = query('GET /api/products');
+  golden('gin-config-products', products);
+  assert.deepEqual(names(products), ['gin.Recovery()', 'middleware.Cors()', 'middleware.DebugLog', 'middleware.Trace', 'middleware.RequestID()']);
+  assert.match(products, /^# partial: config gate HttpsConfig.Enabled off in configs\/app.yaml \(internal\/server\/server.go:17\)$/m);
+  assert.match(products, /^# partial: config gate CorsConfig.Enabled on in configs\/app.yaml \(internal\/server\/server.go:20\)$/m);
+  assert.match(products, /^\d+ \S+ engine-middleware middleware.Cors\(\) \[[^\]]*\]$/m);
+  // gin.Mode() and gin.IsDebugging() checks are not configuration gates: they stay conditional.
+  assert.match(products, /^\d+ \S+ engine-middleware middleware.DebugLog .*\[cond\]$/m);
+  assert.match(products, /^\d+ \S+ engine-middleware middleware.Trace .*\[cond\]$/m);
+  assert.doesNotMatch(products, /^# complete:/m);
+  // Gates decide middleware layers only: a route registered behind a gate that is off stays a conditional route.
+  const vars = query('GET /debug/vars');
+  assert.match(vars, /^handler internal\/handlers\/products.go:\d+ handlers.Vars \[cond\]$/m, vars);
+  assert.match(vars, /^# partial: conditional registration \(internal\/server\/server.go:35\)$/m);
+  assert.doesNotMatch(vars, /config gate PprofConfig/);
+  assert.doesNotMatch(vars, /^# complete:/m);
+  // Config files are not index inputs: rewriting a source file refreshes the index after the config edit below.
+  restore('internal/server/server.go');
+  // A literal true runs the layer: no [cond], same partial.
+  edit('configs/app.yaml', source => source.replace('    # enabled: true   # turn on behind a TLS terminator', '    enabled: true'));
+  const on = query('GET /api/products');
+  assert.deepEqual(names(on).slice(0, 3), ['gin.Recovery()', 'middleware.ForceHTTPS()', 'middleware.Cors()']);
+  assert.match(on, /^# partial: config gate HttpsConfig.Enabled on in configs\/app.yaml \(internal\/server\/server.go:17\)$/m);
+  assert.doesNotMatch(on, /ForceHTTPS\(\) .*\[cond\]/);
+  restore('configs/app.yaml');
+  // Whenever the default value cannot be read, the gate keeps today's conditional layer.
+  const unresolved = (file, change, why) => {
+    edit(file, change);
+    const output = query('GET /api/products');
+    assert.match(output, /^\d+ \S+ engine-middleware middleware.ForceHTTPS\(\) .*\[cond\]$/m, `${why}\n${output}`);
+    assert.match(output, /^# partial: conditional registration \(internal\/server\/server.go:18\)$/m, `${why}\n${output}`);
+    assert.doesNotMatch(output, /config gate HttpsConfig/, why);
+    assert.doesNotMatch(output, /^# complete:/m, why);
+    restore(file);
+  };
+  unresolved('cmd/root.go', source => source.replace('"configs/app.yaml"', '""'), 'no default file');
+  unresolved('cmd/root.go', source => source.replace('"configs/app.yaml"', '"configs/missing.yaml"'), 'default file missing');
+  unresolved('cmd/root.go', source => source.replace('"configs/app.yaml"', 'os.Getenv("SHOP_CONFIG")'), 'env-only path');
+  unresolved('cmd/root.go', source => source.replace('\t\treturn server.Run()', '\t\t_ = config.Setup("configs/prod.yaml")\n\t\treturn server.Run()'),
+    'several loader calls');
+  unresolved('cmd/root.go', source => source.replace('func Execute() {', 'func init() { configYml = os.Getenv("SHOP_CONFIG") }\n\nfunc Execute() {'),
+    'path assigned in code');
+  unresolved('configs/app.yaml', source => source.replace('    port: 8443', '    enabled: "true"\n    port: 8443'), 'quoted value');
+  unresolved('configs/app.yaml', source => source.replace('    port: 8443', '    enabled: yes\n    port: 8443'), 'non-literal bool');
+  unresolved('configs/app.yaml', source => source.replace('  https:\n', '  https: &tls\n'), 'anchor');
+  unresolved('pkg/config/config.go', source => source.replace('\tApplicationConfig.Name = s.App.Name',
+    '\tHttpsConfig.Enabled = os.Getenv("HTTPS") == "1"\n\tApplicationConfig.Name = s.App.Name'), 'field written in code');
+  unresolved('pkg/config/config.go', source => source.replace('\tHttpsConfig       = new(Https)', '\tHttpsConfig       = &Https{Enabled: true}'),
+    'non-zero initial value for an absent key');
+});
+
+test('Gin evaluates viper config gates and keeps unreadable viper setups conditional', t => {
+  const { query, edit, cwd } = wasmProject(t, 'gin-config-viper');
+  const original = file => fs.readFileSync(path.join(__dirname, 'fixtures/gin-config-viper', file), 'utf8');
+  const restore = file => fs.writeFileSync(path.join(cwd, file), original(file));
+  // flag.String default config/settings.yml, viper.New().SetConfigFile, Unmarshal into a local Config returned to main.
+  // features.metrics false (off), features.audit absent with a literal SetDefault true (on), server.https absent and
+  // negated (the else branch is off), server.enable_pprof true (pprof.Register runs: its partial stays).
+  const items = query('GET /items');
+  golden('gin-config-viper-items', items);
+  assert.match(items, /^1 \S+ engine-middleware router.Logger \[[^\]]*\]\n2 \S+ engine-middleware router.Audit \[[^\]]*\]\nhandler /m, items);
+  assert.match(items, /^# partial: config gate Features.Metrics off in config\/settings.yml \(internal\/router\/router.go:19\)$/m);
+  assert.match(items, /^# partial: config gate Features.Audit on in config\/settings.yml \(internal\/router\/router.go:22\)$/m);
+  assert.match(items, /^# partial: config gate Server.Https off in config\/settings.yml \(internal\/router\/router.go:25\)$/m);
+  assert.match(items, /^# partial: unresolved registration call pprof.Register/m);
+  assert.doesNotMatch(items, /^# complete:/m);
+  const conditional = (file, change, why, layer = 'Metrics') => {
+    edit(file, change);
+    const output = query('GET /items');
+    assert.match(output, new RegExp(`^\\d+ \\S+ engine-middleware router.${layer} .*\\[cond\\]$`, 'm'), `${why}\n${output}`);
+    assert.doesNotMatch(output, /^# complete:/m, why);
+    restore(file);
+  };
+  const config = 'internal/config/config.go';
+  conditional(config, source => source.replace('\tv.AutomaticEnv()', '\tv.AutomaticEnv()\n\t_ = v.BindEnv("features.metrics", "METRICS")'),
+    'env binding of the key');
+  conditional(config, source => source.replace('\tv.AutomaticEnv()', '\tv.AutomaticEnv()\n\tv.SetDefault(strings.ToLower("FEATURES.METRICS"), true)'),
+    'computed default key');
+  conditional(config, source => source.replace('\tv.SetDefault("features.audit", true)', '\tv.SetDefault("features.audit", os.Getenv("AUDIT") != "")')
+    .replace('import (', 'import (\n\t"os"'), 'computed default value', 'Audit');
+  conditional(config, source => source.replace('\tif err := v.ReadInConfig(); err != nil {',
+    '\tif err := v.MergeInConfig(); err != nil {\n\t\treturn nil, err\n\t}\n\tif err := v.ReadInConfig(); err != nil {'), 'merged config');
+  conditional('main.go', source => source.replace('flag.String("config", "config/settings.yml"', 'flag.String("config", os.Getenv("CONFIG")')
+    .replace('"log"', '"log"\n\t"os"'), 'env-only path');
+  conditional('internal/router/router.go', source => source.replace('func New(cfg *config.Config) *gin.Engine {',
+    'func Test() *gin.Engine { return New(&config.Config{}) }\n\nfunc New(cfg *config.Config) *gin.Engine {'), 'another Config value');
+  // One existing settings file next to the config name resolves like SetConfigFile.
+  fs.writeFileSync(path.join(cwd, 'config/settings.json'), '{"features": {"metrics": true}}');
+  conditional(config, source => source.replace('\tv.SetConfigFile(path)', '\tv.AddConfigPath("config")\n\tv.SetConfigName("settings")'),
+    'two candidate files');
+  fs.rmSync(path.join(cwd, 'config/settings.json'));
+  edit(config, source => source.replace('\tv.SetConfigFile(path)', '\tv.AddConfigPath("config")\n\tv.SetConfigName("settings")'));
+  assert.match(query('GET /items'), /^# partial: config gate Features.Metrics off in config\/settings.yml/m);
+  restore(config);
+  // A pointer section missing from the file stays nil: never read as false.
+  edit(config, source => source.replace('\tServer   ServerConfig `mapstructure:"server"`', '\tServer   *ServerConfig `mapstructure:"server"`'));
+  edit('config/settings.yml', source => source.replace(/^server:\n(?:  .*\n)+/m, ''));
+  const nil = query('GET /items');
+  assert.match(nil, /^\d+ \S+ engine-middleware router.ForceHTTPS .*\[cond\]$/m, nil);
+  assert.doesNotMatch(nil, /config gate Server.Https/);
+  restore(config);
+  restore('config/settings.yml');
+  // A route behind a gate that is off at the default config is still registered conditionally, so a route whose
+  // path only overlaps it through a literal-prefix parameter never hides it.
+  edit('internal/router/router.go', source => source.replace(/func New\(cfg \*config.Config\) \*gin.Engine \{[^]*?\n\}\n/,
+    'func New(cfg *config.Config) *gin.Engine {\n\tr := gin.New()\n\tr.Use(Logger)\n\tif cfg.Features.Metrics {\n' +
+    '\t\tr.GET("/api/v1/items", Metrics, Items)\n\t}\n\tr.GET("/api/v:version/items", Audit, Items)\n\treturn r\n}\n'));
+  const gatedRoute = query('GET /api/v1/items');
+  assert.match(gatedRoute, /^# route: internal\/router\/router.go:\d+ GET \/api\/v1\/items$/m, gatedRoute);
+  assert.match(gatedRoute, /^1 \S+ engine-middleware router.Logger \[[^\]]*\]\n2 \S+ route-middleware router.Metrics \[[^\]]*\]\nhandler \S+ router.Items \[cond\]$/m, gatedRoute);
+  assert.match(gatedRoute, /^# partial: conditional registration \(internal\/router\/router.go:\d+\)$/m);
+  assert.doesNotMatch(gatedRoute, /config gate/);
+  assert.doesNotMatch(gatedRoute, /^# complete:/m);
+});

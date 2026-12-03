@@ -1,0 +1,15 @@
+# wrappers GET /api/products : 5 layers, 3 files (index <timestamp>, fresh)
+# route: internal/server/server.go:32 GET /api/products
+# framework: gin v1.10.0 (lockfile)
+# not shown: Gin router internals, static files, and 404/405 handlers
+# registered via: cmd.Execute() at main.go:6 > rootCmd.Execute() at cmd/root.go:31 > cobra "shop" RunE > server.Run() at cmd/root.go:22 > NewRouter() at internal/server/server.go:41
+# partial: config gate CorsConfig.Enabled on in configs/app.yaml (internal/server/server.go:20)
+# partial: conditional registration (internal/server/server.go:24)
+# partial: conditional registration (internal/server/server.go:27)
+1 internal/server/server.go:16 engine-middleware gin.Recovery() [app; r.Use]
+2 internal/server/server.go:21 engine-middleware middleware.Cors() [app; r.Use; def internal/middleware/middleware.go:6]
+3 internal/server/server.go:24 engine-middleware middleware.DebugLog [app; r.Use; def internal/middleware/middleware.go:8] [cond]
+4 internal/server/server.go:27 engine-middleware middleware.Trace [app; r.Use; def internal/middleware/middleware.go:9] [cond]
+5 internal/server/server.go:29 engine-middleware middleware.RequestID() [app; r.Use; def internal/middleware/middleware.go:7]
+handler internal/handlers/products.go:5 handlers.ListProducts
+# partial: config gate HttpsConfig.Enabled off in configs/app.yaml (internal/server/server.go:17)
