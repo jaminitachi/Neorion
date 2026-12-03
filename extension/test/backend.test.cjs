@@ -2560,9 +2560,11 @@ test('Gin follows a go-admin style server: root command in another package, libr
   assert.doesNotMatch(login, /group-middleware/);
   for (const output of [user, login]) {
     assert.match(output, /cobra "server" RunE/);
-    // The TLS middleware depends on configuration. Nothing else is partial: the go:build ignore generator in the module
-    // root and the tool programs neither replace the server's main nor leave partials.
-    assert.deepEqual(output.match(/^# partial: .*/gm), ['# partial: conditional registration (cmd/api/server.go:112)']);
+    // The TLS middleware depends on configuration, and the root command's Args callback is not followed. Nothing else is
+    // partial: the go:build ignore generator in the module root and the tool programs neither replace the server's main
+    // nor leave partials.
+    assert.deepEqual(output.match(/^# partial: .*/gm), ['# partial: CLI command Args not followed; it may register middleware or routes (cmd/cobra.go:23)',
+      '# partial: conditional registration (cmd/api/server.go:112)']);
   }
 });
 
@@ -2874,8 +2876,10 @@ test('Gin keeps answers partial when a CLI callback that is not followed may rea
   assert.match(logged, /^1 main.go:\d+ engine-middleware gin.Recovery\(\)/m, logged);
   assert.match(logged, /^# partial: CLI command Flags not followed; it may register middleware or routes \(main.go:17\)$/m, logged);
   assert.doesNotMatch(logged, /^# complete/m, logged);
-  // A flag callback that cannot reach Gin keeps the answer complete.
-  assert.match(goProject(t, urfave('os.Setenv("ACCESS_LOG", "1")'), gomod)('GET /health'), /^# complete/m);
+  // A flag callback is not followed even when it does not seem to reach Gin: the answer stays partial.
+  const setenv = goProject(t, urfave('os.Setenv("ACCESS_LOG", "1")'), gomod)('GET /health');
+  assert.match(setenv, /^# partial: CLI command Flags not followed; it may register middleware or routes \(main.go:17\)$/m, setenv);
+  assert.doesNotMatch(setenv, /^# complete/m, setenv);
   // The same holds for a field set by assignment and for cobra fields that are not run hooks (Args).
   const assigned = goProject(t, urfave('os.Setenv("ACCESS_LOG", "1")').replace('\tif err := app.Run',
     '\tapp.OnUsageError = func(ctx context.Context, c *cli.Command, err error, sub bool) error { r.Use(gin.Logger()); return err }\n\tif err := app.Run'),
@@ -2957,6 +2961,23 @@ test('Gin keeps a CLI answer partial when a v2 Subcommands action is not followe
     '\t\t\t\tAction: func(c *cli.Context) error { return dev.Run() },\n\t\t\t}},\n\t\t}},\n\t}\n' +
     '\tif err := app.Run(os.Args); err != nil {\n\t\tpanic(err)\n\t}\n}\n', gomod)('GET /healthz');
   assert.match(output, /^# partial: CLI command Subcommands not followed; it may register middleware or routes/m, output);
+  assert.doesNotMatch(output, /^# complete/m, output);
+});
+
+test('Gin keeps a CLI answer partial when a v2 Subcommands action runs a local value', t => {
+  // Reviewer repro, verbatim: the Subcommands action calls Run on a local dev value whose middleware installs
+  // gin.Logger() before gin.Recovery(). Subcommands are not followed, so the root Action's answer must not be complete.
+  const gomod = { 'go.mod': 'module example.com/app\n\ngo 1.22\n\nrequire (\n\tgithub.com/gin-gonic/gin v1.10.0\n' +
+    '\tgithub.com/urfave/cli/v2 v2.27.7\n)\n' };
+  const output = goProject(t, 'package main\n\nimport (\n "os"\n "github.com/gin-gonic/gin"\n "github.com/urfave/cli/v2"\n)\n\n' +
+    'func health(c *gin.Context) { c.Status(200) }\n\n' +
+    'func serve(addr string, middleware ...gin.HandlerFunc) error {\n r := gin.New()\n r.Use(middleware...)\n r.GET("/healthz", health)\n return r.Run(addr)\n}\n\n' +
+    'type Server struct { middleware []gin.HandlerFunc }\nfunc (s Server) Run() error { return serve(":8080", s.middleware...) }\n\n' +
+    'func main() {\n dev := Server{middleware: []gin.HandlerFunc{gin.Logger(), gin.Recovery()}}\n app := &cli.App{\n  Name: "server",\n' +
+    '  Action: func(*cli.Context) error { return serve(":8080", gin.Recovery()) },\n  Commands: []*cli.Command{\n   &cli.Command{\n' +
+    '    Name: "server",\n    Subcommands: []*cli.Command{\n     &cli.Command{Name: "dev", Action: func(*cli.Context) error { return dev.Run() }},\n' +
+    '    },\n   },\n  },\n }\n _ = app.Run(os.Args)\n}\n', gomod)('GET /healthz');
+  assert.match(output, /^# partial: CLI command Subcommands not followed; it may register middleware or routes \(main.go:29\)$/m, output);
   assert.doesNotMatch(output, /^# complete/m, output);
 });
 

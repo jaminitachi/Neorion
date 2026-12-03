@@ -3,6 +3,7 @@
 # framework: gin v1.10.0 (lockfile)
 # not shown: Gin router internals, static files, and 404/405 handlers
 # registered via: cmd.Execute() at main.go:6 > rootCmd.Execute() at cmd/cobra.go:51 > cobra "server" RunE > run() at cmd/api/server.go:38 > f() at cmd/api/server.go:67 > initRouter(r, authMiddleware) at app/admin/router/router.go:36 > examplesCheckRoleRouter(r, authMiddleware) at app/admin/router/init_router.go:26 > f(v1, authMiddleware) at app/admin/router/init_router.go:43
+# partial: CLI command Args not followed; it may register middleware or routes (cmd/cobra.go:23)
 1 cmd/api/server.go:112 engine-middleware handler.TlsHandler() [app; r.Use; def common/middleware/handler/ping.go:6] [cond]
 2 cmd/api/server.go:114 engine-middleware middleware.Sentinel() [app; r.Use; def common/middleware/mw.go:7]
 3 cmd/api/server.go:114 engine-middleware middleware.RequestId(pkg.TrafficKey) [app; r.Use(common.Sentinel()).Use; def common/middleware/mw.go:8]
