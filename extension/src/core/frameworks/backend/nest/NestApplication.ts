@@ -253,6 +253,37 @@ function afterExit(body: Node, frame: Node | undefined, calls: CallExpression[])
 // import in its module tree does not matter.
 const readsOnly = new Set(['get', 'select', 'resolve']);
 const lifecycleOnly = new Set(['init', 'close', 'useLogger', 'enableShutdownHooks']);
+// Application methods that return the application itself, so `.listen` after them is still the
+// application listening. Any other result (a provider from get/resolve/select, the HTTP adapter or
+// server, a value derived from those) may be a separate server that never dispatches to Nest.
+const listenReceivers = new Set([...fluentCalls, 'enableCors', 'useWebSocketAdapter', 'useStaticAssets', 'useBodyParser']);
+const chainEnd = (start: Node) => {
+  let at = start;
+  while (wrapped(at.getParent()) || Node.isAwaitExpression(at.getParent())) at = at.getParent()!;
+  return at;
+};
+// The calls of the property-access call chain rooted at `use`, with their method names.
+function callChain(use: Node) {
+  const chain: { call: CallExpression; name: string }[] = [];
+  let receiver = use;
+  for (;;) {
+    const access = receiver.getParent();
+    const call = access?.getParent();
+    if (!Node.isPropertyAccessExpression(access) || access.getExpression() !== receiver ||
+        !Node.isCallExpression(call) || call.getExpression() !== access) break;
+    chain.push({ call, name: access.getName() });
+    receiver = chainEnd(call);
+  }
+  return chain;
+}
+// Whether a `const` holding a value read from the application has `.listen` called on it.
+function listensThrough(end: Node) {
+  const holder = end.getParent();
+  const name = Node.isVariableDeclaration(holder) && holder.getInitializer() === end ? holder.getNameNode() : undefined;
+  if (!Node.isIdentifier(name)) return false;
+  return name.findReferencesAsNodes().some(reference => reference !== name &&
+    callChain(unwrapUp(reference)).some(({ name: method }) => method === 'listen'));
+}
 function servingRole(factory: CallExpression): 'serving' | 'idle' | undefined {
   let node: Node = factory;
   while (wrapped(node.getParent()) || Node.isAwaitExpression(node.getParent())) node = node.getParent()!;
@@ -266,11 +297,8 @@ function servingRole(factory: CallExpression): 'serving' | 'idle' | undefined {
   const options = second && value(second);
   let idle = !third && (!second || Node.isObjectLiteralExpression(options) && !opaqueObject(options));
   let serving = false;
-  const up = (start: Node) => {
-    let at = start;
-    while (wrapped(at.getParent()) || Node.isAwaitExpression(at.getParent())) at = at.getParent()!;
-    return at;
-  };
+  // A listener reached through a provider or another value obtained from the application.
+  let derived = false;
   for (const reference of name.findReferencesAsNodes()) {
     if (reference === name) continue;
     const use = unwrapUp(reference);
@@ -279,29 +307,30 @@ function servingRole(factory: CallExpression): 'serving' | 'idle' | undefined {
       serving = true;
       continue;
     }
-    // Follow the call chain rooted at the instance: `app.enableShutdownHooks().listen(9090)` listens.
-    let receiver: Node = use;
-    let first: CallExpression | undefined;
-    let methodName: string | undefined;
-    for (;;) {
-      const access = receiver.getParent();
-      const call = access?.getParent();
-      if (!Node.isPropertyAccessExpression(access) || access.getExpression() !== receiver ||
-          !Node.isCallExpression(call) || call.getExpression() !== access) break;
-      if (access.getName() === 'listen') serving = true;
-      if (!first) {
-        first = call;
-        methodName = access.getName();
+    // Follow the call chain rooted at the instance: `app.enableShutdownHooks().listen(9090)` listens,
+    // `app.get(OpsServer).listen(9090)` is another server listening.
+    const chain = callChain(use);
+    let onApp = true;
+    for (const { name: method } of chain) {
+      if (method === 'listen') {
+        if (onApp) serving = true;
+        else derived = true;
       }
-      receiver = up(call);
+      onApp &&= listenReceivers.has(method);
     }
+    const first = chain[0]?.call;
+    const methodName = chain[0]?.name;
     if (!first || !methodName) {
       idle = false;
       continue;
     }
-    if (readsOnly.has(methodName)) continue;
-    if (!lifecycleOnly.has(methodName) || !Node.isExpressionStatement(up(first).getParent())) idle = false;
+    if (readsOnly.has(methodName)) {
+      if (listensThrough(chainEnd(chain.at(-1)!.call))) derived = true;
+      continue;
+    }
+    if (!lifecycleOnly.has(methodName) || !Node.isExpressionStatement(chainEnd(first).getParent())) idle = false;
   }
+  if (derived) return;
   return serving ? 'serving' : idle ? 'idle' : undefined;
 }
 
