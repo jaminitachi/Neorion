@@ -115,7 +115,9 @@ export function classMember(module: PyModules, cls: Ref, name: string, seen = ne
   }
 }
 
-export function dependencyList(module: PyModules, value: Ref | undefined, scope: Dependency['scope'], issue: Diagnostic): Dependency[] {
+// With `spreads`, a `*name` or `*(name or [])` entry whose name is bound to a list literal or None adds that list's
+// entries in place (an APIRouter subclass concatenating its own dependencies with the ones its caller passes).
+export function dependencyList(module: PyModules, value: Ref | undefined, scope: Dependency['scope'], issue: Diagnostic, spreads = false, depth = 0): Dependency[] {
   if (!value) return [];
   const list = module.local(value);
   if (list?.node.type === 'none') return [];
@@ -125,6 +127,13 @@ export function dependencyList(module: PyModules, value: Ref | undefined, scope:
   }
   return children(list.node).flatMap(node => {
     if (node.type.endsWith('_splat')) {
+      let inner = unwrap(children(node)[0]);
+      const empty = (part: PyNode | undefined) => !!part && ['list', 'tuple'].includes(part.type) && !children(part).length;
+      if (inner?.type === 'boolean_operator' && field(inner, 'operator')?.type === 'or' && empty(unwrap(field(inner, 'right')))) {
+        inner = unwrap(field(inner, 'left'));
+      }
+      const spread = spreads && depth < 4 && node.type === 'list_splat' && inner?.type === 'identifier' ? module.local(ref(list.scope, inner)) : undefined;
+      if (spread && ['none', 'list', 'tuple'].includes(spread.node.type)) return dependencyList(module, spread, scope, issue, true, depth + 1);
       issue('dependencies spread unresolved', site(ref(list.scope, node)));
       return [];
     }

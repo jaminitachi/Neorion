@@ -1918,6 +1918,85 @@ test('FastAPI loads dotted module imports before copying routers at include site
   assert.match(query('POST /api/v1/inner/records/users'), /^handler service\/endpoints.py:\d+ create$/m);
 });
 
+test('FastAPI follows router factories, APIRouter subclasses and route classes', t => {
+  // Checked against fastapi 0.79.1 / starlette 0.19.1: app.routes after import lists each factory call as its own
+  // TimedRoute routes with the guard passed at that call, and StaffRouter routes as AuditedRoute with require_staff
+  // before the route dependencies; a recorded request runs the middleware, then the route class get_route_handler
+  // wrappers (most derived first), then the app, include, router and route dependencies, then the endpoint.
+  const { query, edit } = wasmProject(t, 'fastapi-router-factories');
+  golden('fastapi-router-factories-items', query('GET /api/v1/items/7'));
+  golden('fastapi-router-factories-staff', query('GET /api/v1/staff/reports'));
+  const suppliers = query('POST /api/v1/suppliers/');
+  assert.match(suppliers, /^3 app\/routers\/crud\.py:10 dependency guard \[router; via router dependencies; def app\/deps\.py:16\]$/m);
+  assert.match(suppliers, /^handler app\/routers\/crud\.py:21 create_item$/m);
+  assert.match(suppliers, /# complete: indexed backend chains/);
+  // A factory called behind a flag that is off at the default config.
+  const legacy = query('GET /legacy/3');
+  golden('fastapi-router-factories-legacy', legacy);
+  assert.doesNotMatch(legacy, /# complete/);
+
+  // A factory chosen by a conditional expression: neither router is followed, and every answer is partial.
+  edit('app/main.py', text => text.replace('app.include_router(staff.router',
+    'app.include_router(build_crud_router("a", require_user, "/a") if settings.ENABLE_LEGACY else build_crud_router("b", require_user, "/b"))\n' +
+    'app.include_router(staff.router'));
+  assert.match(query('GET /b/1'), /^# partial: included router unresolved \(app\/main\.py:14\)$/m);
+  assert.match(query('GET /api/v1/items/7'), /^# partial: included router unresolved \(app\/main\.py:14\)$/m);
+  edit('app/main.py', text => text.replace(/^app\.include_router\(build_crud_router\("a".*\n/m, ''));
+  assert.match(query('GET /api/v1/items/7'), /# complete: indexed backend chains/);
+
+  // A factory whose body returns on some paths only is not followed.
+  edit('app/routers/crud.py', text => text.replace('    return router\n', '    if resource == "none":\n        return None\n    return router\n'));
+  assert.match(query('GET /api/v1/items/7'), /^# partial: included router unresolved \(app\/main\.py:12\)$/m);
+  edit('app/routers/crud.py', text => text.replace('    if resource == "none":\n        return None\n', ''));
+
+  // A caller keyword the subclass already passes to APIRouter.__init__ is a TypeError: nothing about the router is assumed.
+  edit('app/routers/staff.py', text => text.replace('tags=["staff"])', 'tags=["staff"], dependencies=[])'));
+  const duplicate = query('GET /api/v1/staff/reports');
+  assert.match(duplicate, /# partial: APIRouter subclass StaffRouter\.__init__ not resolved \(app\/routing\.py:39\)/);
+  assert.doesNotMatch(duplicate, /# complete|route-middleware/);
+  edit('app/routers/staff.py', text => text.replace(', dependencies=[])', ')'));
+
+  // Class attributes APIRouter.__init__ assigns on the instance are never read; an __init__ with defaults the caller overrides.
+  edit('app/routing.py', text => text.replace(/    def __init__\(self, \*\*kwargs\):\n.*\n/,
+    '    route_class = TimedRoute\n\n    def __init__(self, *, prefix: str = "/staff", **kwargs):\n' +
+    '        super().__init__(prefix=prefix, dependencies=[Depends(require_staff)], **kwargs)\n'));
+  edit('app/routers/staff.py', text => text.replace('StaffRouter(prefix="/staff", ', 'StaffRouter('));
+  const attribute = query('GET /api/v1/staff/reports');
+  assert.match(attribute, /^# not shown: class attribute StaffRouter\.route_class \(app\/routing\.py:39\), replaced by APIRouter\.__init__$/m);
+  assert.doesNotMatch(attribute, /route-middleware/);
+  assert.match(attribute, /^1 app\/main\.py:10 middleware GZipMiddleware\(minimum_size=1000\) .*\n2 app\/routing\.py:42 dependency require_staff .*\n3 app\/routers\/staff\.py:9 dependency rate_limit /m);
+  assert.match(attribute, /# complete: indexed backend chains/);
+
+  // Dependencies the caller passes are appended after the subclass's own: APIRouter keeps the list order.
+  edit('app/routing.py', text => text.replace('prefix: str = "/staff", **kwargs):', 'prefix: str = "/staff", dependencies=None, **kwargs):')
+    .replace('dependencies=[Depends(require_staff)], **kwargs)', 'dependencies=[Depends(require_staff), *(dependencies or [])], **kwargs)'));
+  edit('app/routers/staff.py', text => text.replace('from ..deps import rate_limit', 'from ..deps import rate_limit, require_user')
+    .replace('StaffRouter(', 'StaffRouter(dependencies=[Depends(require_user)], '));
+  const concatenated = query('GET /api/v1/staff/reports');
+  assert.match(concatenated, /^2 app\/routing\.py:42 dependency require_staff .*\n3 app\/routers\/staff\.py:6 dependency require_user .*\n4 app\/routers\/staff\.py:9 dependency rate_limit /m);
+  assert.match(concatenated, /# complete: indexed backend chains/);
+  // Anything else spread into the list is not assumed.
+  edit('app/routing.py', text => text.replace('*(dependencies or [])', '*extra_dependencies()'));
+  assert.match(query('GET /api/v1/staff/reports'), /^# partial: dependencies spread unresolved \(app\/routing\.py:42\)$/m);
+  edit('app/routing.py', text => text.replace('*extra_dependencies()', '*(dependencies or [])'));
+
+  // Members that change how routes are registered or served are partial, also for requests no indexed route matches.
+  edit('app/routing.py', text => text.replace('    route_class = TimedRoute\n',
+    '    def add_api_route(self, path, endpoint, **kwargs):\n        super().add_api_route(path.rstrip("/"), endpoint, **kwargs)\n'));
+  assert.match(query('GET /api/v1/staff/reports'), /^# partial: APIRouter subclass member StaffRouter\.add_api_route not resolved \(app\/routing\.py:39\)$/m);
+  assert.match(query('GET /api/v1/staff/other'), /^# partial: APIRouter subclass member StaffRouter\.add_api_route not resolved \(app\/routing\.py:39\)$/m);
+
+  // A route class that overrides more than get_route_handler, or one from another package, is not shown as a layer.
+  edit('app/routing.py', text => text.replace('class AuditedRoute(TimedRoute):\n',
+    'class AuditedRoute(TimedRoute):\n    def matches(self, scope):\n        return super().matches(scope)\n\n'));
+  const odd = query('GET /api/v1/items/7');
+  assert.match(odd, /# complete: indexed backend chains/);
+  edit('app/routers/crud.py', text => text.replace('route_class=TimedRoute)', 'route_class=AuditedRoute)').replace('import TimedRoute', 'import AuditedRoute'));
+  const unresolved = query('GET /api/v1/items/7');
+  assert.match(unresolved, /^# partial: custom route class unresolved \(app\/routers\/crud\.py:10\)$/m);
+  assert.doesNotMatch(unresolved, /route-middleware|# complete/);
+});
+
 test('workspace discovery includes Python apps without a package.json', t => {
   const { cwd, run } = wasmProject(t);
   const apps = path.join(cwd, 'apps');
