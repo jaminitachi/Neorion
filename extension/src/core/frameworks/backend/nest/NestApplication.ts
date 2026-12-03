@@ -3,7 +3,7 @@ import { join, relative } from 'node:path';
 import { Node, SyntaxKind, type CallExpression, type SourceFile } from 'ts-morph';
 import { array, common, conditional, core, definition, functionScope, imported, literal, localFunction, member, opaqueObject, prop,
   value } from './NestSyntax';
-import { NestModel, type Enhancer } from './NestModel';
+import { classValue, NestModel, type Enhancer } from './NestModel';
 
 const globalKinds: Record<string, Enhancer> = { useGlobalGuards: 'guard', useGlobalInterceptors: 'interceptor', useGlobalPipes: 'pipe' };
 const inertCalls = new Set(['get', 'select', 'getUrl', 'useLogger',
@@ -458,10 +458,47 @@ export function nestApplication(projectRoot: string, files: SourceFile[], model:
 
   const onApp = (expression: Node) => !!variable && value(expression) === factory;
   let initialized = false;
-  // Walks application calls in source order. A local setup helper that receives the
-  // application (`setupApp(app)`, sync or awaited) is walked in place with its parameter
-  // standing for the application; `outer` marks a helper invoked conditionally.
-  const walk = (list: CallExpression[], isApp: (node: Node) => boolean, boundary: Node, outer: boolean, helpers: Set<Node>) => {
+  // Walks application calls in source order. A project setup helper that receives the
+  // application (`setupApp(app)`, `await setupApp(app)`, `void setupApp(app, opts)`, imported,
+  // re-exported or through a namespace import) is walked in place with its parameter standing for
+  // the application; `outer` marks a helper invoked conditionally. `bound` maps the parameters of
+  // the helpers being walked to the arguments of their calls (`opts` to `{ renderer: PageRenderer }`).
+  const walk = (list: CallExpression[], isApp: (node: Node) => boolean, boundary: Node, outer: boolean, helpers: Set<Node>,
+                bound: Map<Node, Node> = new Map()) => {
+    // The value an expression has through the helper parameters it reads: `opts.renderer` with
+    // `opts` bound to `{ renderer: PageRenderer }` is `PageRenderer`, as is a destructured
+    // `{ renderer }` parameter. Undefined when it reads a parameter that is not bound to a readable
+    // value; the expression's own value when it reads none.
+    const through = (node: Node | undefined, depth = 0): Node | undefined => {
+      const resolved = value(node);
+      if (!resolved || depth > 16 || !bound.size) return resolved;
+      const decl = Node.isIdentifier(resolved) ? definition(resolved) : undefined;
+      if (decl && bound.has(decl)) return through(bound.get(decl), depth + 1);
+      if (Node.isBindingElement(decl) && !decl.getDotDotDotToken() && Node.isObjectBindingPattern(decl.getParent())) {
+        const param = decl.getParent()!.getParent();
+        if (param && bound.has(param)) {
+          const key = decl.getPropertyNameNode()?.getText() ?? decl.getName();
+          const object = through(bound.get(param), depth + 1);
+          return Node.isObjectLiteralExpression(object) && !opaqueObject(object) ? through(prop(object, key), depth + 1) : undefined;
+        }
+      }
+      if (Node.isPropertyAccessExpression(resolved)) {
+        const receiver = value(resolved.getExpression());
+        const target = Node.isIdentifier(receiver) ? definition(receiver) : undefined;
+        if (receiver !== resolved.getExpression() || target && (bound.has(target) || Node.isBindingElement(target))) {
+          const object = through(resolved.getExpression(), depth + 1);
+          if (object === receiver) return resolved;
+          return Node.isObjectLiteralExpression(object) && !opaqueObject(object) ? through(prop(object, resolved.getName()), depth + 1) : undefined;
+        }
+      }
+      return resolved;
+    };
+    // A call argument with helper parameters replaced by the values bound to them.
+    const argument = (node: Node) => {
+      if (!bound.size || Node.isSpreadElement(node)) return node;
+      const resolved = through(node);
+      return resolved && resolved !== value(node) ? resolved : node;
+    };
     // The application is followed through method calls, call arguments (helpers) and const
     // aliases only. Any other use (`{ app }`, `[app]`, assignment, return) may register layers
     // out of sight.
@@ -541,6 +578,36 @@ export function nestApplication(projectRoot: string, files: SourceFile[], model:
       };
       follow(getInstance, new Set());
     };
+    // `app.use(app.get(PageRenderer).middleware())`: the middleware a provider's method returns.
+    // One layer named after the provider class and method; partial unless the method is a project
+    // method that returns a function expression.
+    const providerMiddleware = (node: Node, site: CallExpression, via: string[], cond: boolean): number[] | undefined => {
+      const resolved = value(node);
+      const method = Node.isCallExpression(resolved) ? member(resolved.getExpression()) : undefined;
+      const getter = method && value(method.getExpression());
+      const getAccess = Node.isCallExpression(getter) ? member(getter.getExpression()) : undefined;
+      if (!method || !getAccess || getAccess.getName() !== 'get' || !appLike(getAccess.getExpression())) return;
+      const [tokenNode] = (getter as CallExpression).getArguments();
+      const token = tokenNode && through(tokenNode);
+      const provider = token && classValue(token);
+      const local = provider && !provider.getSourceFile().isDeclarationFile() &&
+        !/[\\/]node_modules[\\/]/.test(provider.getSourceFile().getFilePath()) ? provider : undefined;
+      const decl = local?.getInstanceMethod(method.getName());
+      const body = decl?.getBody();
+      const returns = Node.isBlock(body) ? body.getDescendantsOfKind(SyntaxKind.ReturnStatement)
+        .filter(statement => statement.getFirstAncestor(parent => functionScope(parent)) === decl) : [];
+      const fn = (expression: Node | undefined) => Node.isArrowFunction(value(expression)) || Node.isFunctionExpression(value(expression));
+      const ok = !!decl && !decl.isAsync() && returns.length > 0 && returns.every(statement => fn(statement.getExpression()));
+      const named = (entry: Node | undefined) => Node.isIdentifier(entry) || Node.isPropertyAccessExpression(entry) ? entry.getText() : undefined;
+      const tokenName = local?.getName() ?? named(token) ?? named(tokenNode) ?? '?';
+      const defSite = decl ? model.site(decl) : undefined;
+      const args = (resolved as CallExpression).getArguments().map(arg => arg.getText()).join(', ');
+      const id = model.add({ ...model.site(site), kind: 'middleware', scope: 'app', name: `${tokenName}.${method.getName()}`,
+        call: `(${args})`, def: defSite && [defSite.file, defSite.line], via: [...via, `app.get(${tokenName})`],
+        flags: cond ? ['cond'] : undefined });
+      if (!ok) model.issue(decl ? 'middleware factory result unresolved' : 'middleware provider unresolved', resolved!);
+      return [id];
+    };
     const involves = (call: CallExpression) => {
       const access = member(call.getExpression());
       return access && appLike(access.getExpression()) ? !inertCalls.has(access.getName()) : call.getArguments().some(arg => appLike(arg));
@@ -590,15 +657,23 @@ export function nestApplication(projectRoot: string, files: SourceFile[], model:
         const callee = member(call.getExpression());
         if (callee && ['createDocument', 'setup'].includes(callee.getName()) &&
             imported(callee.getExpression(), '@nestjs/swagger') === 'SwaggerModule') continue;
-        const helper = Node.isIdentifier(call.getExpression()) ? localFunction(call.getExpression()) : undefined;
+        const target = call.getExpression();
+        const label = Node.isIdentifier(target) || Node.isPropertyAccessExpression(target) ? target.getText() : 'call';
+        // A function of the project, named directly or through a namespace import (`setup.configureApp(app)`).
+        const namespaced = Node.isPropertyAccessExpression(target) &&
+          Node.isNamespaceImport(target.getExpression().getSymbol()?.getDeclarations()[0]);
+        const helper = Node.isIdentifier(target) || namespaced ? localFunction(target) : undefined;
         const helperBody = helper?.getBody();
         const parameter = helper?.getParameters()[positions[0]];
-        // An async helper only finishes its registrations before the caller continues when awaited.
-        const awaited = Node.isAwaitExpression(call.getParent());
+        // An async helper runs synchronously up to its first await; the caller continues from there
+        // unless it awaits the helper, so later registrations may follow listen().
+        const awaited = Node.isAwaitExpression(unwrapUp(call).getParent());
         if (!helper || !Node.isBlock(helperBody) || positions.length > 1 || !parameter || helpers.has(helper) || helpers.size > 8 ||
             !Node.isIdentifier(parameter.getNameNode()) || parameter.isRestParameter() ||
-            helper.isAsync() && !awaited || !Node.isArrowFunction(helper) && helper.isGenerator()) {
-          model.issue('application passed to unresolved call', call);
+            !Node.isArrowFunction(helper) && helper.isGenerator() ||
+            helper.getParameters().slice(0, positions[0]).some(param => param.isRestParameter()) ||
+            call.getArguments().slice(0, positions[0]).some(arg => Node.isSpreadElement(arg))) {
+          model.issue(`application passed to unresolved helper ${label}`, call);
           continue;
         }
         // Default parameter values run when the helper is called and are not walked.
@@ -606,16 +681,29 @@ export function nestApplication(projectRoot: string, files: SourceFile[], model:
         if (defaults) model.issue('setup helper parameter default unresolved', defaults);
         // Registrations inside a conditionally invoked helper are reported as conditional at their sites.
         const cond = outer || conditional(call, boundary);
+        if (!outer && cond) model.issue(`conditional call of setup helper ${label}`, call);
         // Registrations after an early return or throw in the helper run only on some paths.
         const inner = helperBody.getDescendantsOfKind(SyntaxKind.CallExpression);
         const early = afterExit(helperBody, helper, inner);
+        const firstAwait = helper.isAsync() && !awaited ? helperBody.getDescendants().find(node =>
+          (Node.isAwaitExpression(node) || Node.isForOfStatement(node) && node.isAwaited()) &&
+          node.getFirstAncestor(parent => functionScope(parent)) === helper) : undefined;
+        const late = firstAwait ? inner.filter(entry => entry.getStart() >= firstAwait.getStart()) : [];
+        if (late.length) model.issue(`application setup after await in unawaited async helper ${label}`, firstAwait!);
         const isParameter = (node: Node) => definition(value(node)) === parameter;
-        walk(inner.filter(entry => !early.includes(entry)), isParameter, helperBody, cond, new Set(helpers).add(helper));
-        walk(early, isParameter, helperBody, true, new Set(helpers).add(helper));
+        // The other parameters are bound to this call's arguments (read through the caller's bindings).
+        const params = new Map(bound);
+        const args = call.getArguments();
+        for (const [index, param] of helper.getParameters().entries()) {
+          if (index !== positions[0] && args[index] && !Node.isSpreadElement(args[index])) params.set(param, argument(args[index]));
+        }
+        const nested = new Set(helpers).add(helper);
+        walk(inner.filter(entry => !early.includes(entry) && !late.includes(entry)), isParameter, helperBody, cond, nested, params);
+        walk(inner.filter(entry => early.includes(entry) || late.includes(entry)), isParameter, helperBody, true, nested, params);
         continue;
       }
       const name = access.getName();
-      const args = call.getArguments();
+      const args = call.getArguments().map(argument);
       if (inertCalls.has(name)) continue;
       if (name === 'listen' || name === 'init') {
         if (outer || conditional(call, boundary)) model.issue('conditional application initialization', call);
@@ -665,8 +753,10 @@ export function nestApplication(projectRoot: string, files: SourceFile[], model:
             Node.isRegularExpressionLiteral(first) || mount && /[+*?()[\]{}]/.test(mount)) {
           model.issue('app.use path binding unresolved', call);
         } else {
-          mounted.push({ path: mount, ids: model.bind(mount === undefined ? args : args.slice(1), 'middleware', 'app', call,
-            ['app.use', ...mount ? [JSON.stringify(mount)] : []], { conditional: cond }) });
+          const via = ['app.use', ...mount ? [JSON.stringify(mount)] : []];
+          const ids = (mount === undefined ? args : args.slice(1)).flatMap(arg =>
+            providerMiddleware(arg, call, via, cond) ?? model.bind([arg], 'middleware', 'app', call, via, { conditional: cond }));
+          mounted.push({ path: mount, ids });
         }
       } else if (globalKinds[name]) {
         const kind = globalKinds[name];

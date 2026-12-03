@@ -54,9 +54,62 @@ export function opaqueObject(node: Node) {
       Node.isComputedPropertyName(field.getNameNode()));
 }
 
-export function literal(node: Node | undefined): string | undefined {
+export function literal(node: Node | undefined, depth = 0): string | undefined {
   const resolved = value(node);
   if (Node.isStringLiteral(resolved) || Node.isNoSubstitutionTemplateLiteral(resolved)) return resolved.getLiteralText();
+  if (depth > 16) return;
+  // `${Section.Items}/:id`: every substitution must fold to a string.
+  if (Node.isTemplateExpression(resolved)) {
+    let text = resolved.getHead().getLiteralText();
+    for (const span of resolved.getTemplateSpans()) {
+      const part = literal(span.getExpression(), depth + 1);
+      if (part === undefined) return;
+      text += part + span.getLiteral().getLiteralText();
+    }
+    return text;
+  }
+  if (Node.isPropertyAccessExpression(resolved) || Node.isElementAccessExpression(resolved)) {
+    return literal(readonlyMember(resolved), depth + 1);
+  }
+}
+
+// The initializer of a string enum (or const enum) member, or of a property of an object literal
+// frozen by `as const` held in a const (`const Paths = { byId: ':id' } as const`, nested objects
+// included). Both are read-only, so the initializer is the value at runtime.
+function readonlyMember(access: import('ts-morph').PropertyAccessExpression | import('ts-morph').ElementAccessExpression) {
+  if (Node.isElementAccessExpression(access) && !Node.isStringLiteral(access.getArgumentExpression())) return;
+  const symbol = access.getSymbol();
+  const declarations = symbol?.getDeclarations() ?? [];
+  if (declarations.length !== 1) return;
+  const decl = declarations[0];
+  if (decl.getSourceFile().isDeclarationFile()) return;
+  if (Node.isEnumMember(decl)) return decl.getInitializer();
+  if (!Node.isPropertyAssignment(decl) && !Node.isShorthandPropertyAssignment(decl)) return;
+  // Climb through enclosing object literals to the `as const` assertion.
+  let object: Node | undefined = decl.getParent();
+  while (Node.isObjectLiteralExpression(object)) {
+    let up = object.getParent();
+    while (Node.isParenthesizedExpression(up) || Node.isSatisfiesExpression(up)) up = up.getParent();
+    if (Node.isAsExpression(up)) {
+      const holder = unwrapConst(up);
+      const constant = up.getTypeNode()?.getText() === 'const' && Node.isVariableDeclaration(holder) &&
+        holder.getVariableStatement()?.getDeclarationKind() === 'const';
+      if (!constant) return;
+      if (Node.isShorthandPropertyAssignment(decl)) {
+        const target = decl.getValueSymbol()?.getDeclarations()[0];
+        return Node.isVariableDeclaration(target) && target.getVariableStatement()?.getDeclarationKind() === 'const' ?
+          target.getInitializer() : undefined;
+      }
+      return decl.getInitializer();
+    }
+    object = Node.isPropertyAssignment(up) ? up.getParent() : undefined;
+  }
+}
+
+function unwrapConst(node: Node) {
+  let up = node.getParent();
+  while (Node.isParenthesizedExpression(up) || Node.isSatisfiesExpression(up)) up = up.getParent();
+  return up;
 }
 
 export function elements(nodes: readonly Node[], unknown: (node: Node) => void, flatten = false): Node[] {

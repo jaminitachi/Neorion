@@ -191,6 +191,64 @@ test('Nest expands composite decorators, factory parameter decorators, provider 
   assert.match(query('GET /prod/ping'), /0 results/);
 });
 
+const bootstrapHelpers = path.join(__dirname, 'fixtures/nest-bootstrap-helpers');
+
+test('Nest inlines bootstrap helpers that receive the application and folds route enums', t => {
+  const { edit, query } = project(t, bootstrapHelpers);
+  // configureApp (re-exported) and registerSecurity (const arrow) run in call order at the helper
+  // call; `app.get(opts.renderer)` is bound to PageRenderer; enum and `as const` paths fold.
+  const show = query('GET /api/items/:id');
+  golden('nest-bootstrap-helpers', show);
+  assert.match(show, /# complete:/);
+  const page = query('GET /pages/home');
+  golden('nest-bootstrap-helpers-pages', page);
+  assert.match(query('GET /health'), /^# route: src\/items\/health.controller.ts:\d+ GET \/health$/m);
+  assert.match(query('POST /api/items'), /# complete:/);
+  // Statements around the helper call keep their position; a namespace import names the helper.
+  edit('src/main.ts', content => content
+    .replace("import { configureApp } from './bootstrap';",
+      "import * as setup from './bootstrap/setup';\nimport helmet from 'helmet';\nimport { RequestIdGuard } from './common/request-id.guard';")
+    .replace('  configureApp(app, { renderer: PageRenderer });',
+      '  app.use(helmet());\n  setup.configureApp(app, { renderer: PageRenderer });\n  app.useGlobalGuards(new RequestIdGuard());'));
+  const around = query('GET /api/items/:id');
+  assert.match(around, /^1 src\/main.ts:\d+ middleware helmet\(\) .*\n2 src\/bootstrap\/setup.ts:\d+ middleware cookieParser\(\) /m);
+  assert.match(around, /^7 src\/bootstrap\/security.ts:\d+ guard RequestIdGuard\(new\) .*\n8 src\/main.ts:\d+ guard RequestIdGuard\(new\) /m);
+  assert.match(around, /# complete:/);
+  // A conditional helper call keeps every registration it makes conditional.
+  edit('src/main.ts', content => content.replace('  setup.configureApp(app,', '  if (process.env.SSR) setup.configureApp(app,'));
+  const conditional = query('GET /<?>/items/:id');
+  golden('nest-bootstrap-helpers-conditional', conditional);
+  assert.doesNotMatch(conditional, /# complete:/);
+});
+
+test('Nest keeps unawaited, unresolved and escaping bootstrap helpers partial', t => {
+  const { edit, query } = project(t, bootstrapHelpers);
+  const target = 'GET /api/items/:id';
+  // An async helper the caller does not await runs synchronously up to its first await only.
+  edit('src/main.ts', content => content.replace('  configureApp(app,', '  void configureApp(app,'));
+  edit('src/bootstrap/setup.ts', content => content.replace('export function configureApp', 'export async function configureApp'));
+  assert.match(query(target), /# complete:/);
+  edit('src/bootstrap/setup.ts', content => content.replace('  app.use(compression());', '  await Promise.resolve();\n  app.use(compression());'));
+  const unawaited = query(target);
+  assert.match(unawaited, /# partial: application setup after await in unawaited async helper configureApp \(src\/bootstrap\/setup.ts:\d+\)/);
+  assert.match(unawaited, /middleware cors\(\{ credentials: true \}\) \[app; enableCors\]\n.* middleware compression\(\) .*\[cond\]/);
+  assert.doesNotMatch(unawaited, /# complete:/);
+  edit('src/main.ts', content => content.replace('  void configureApp(app,', '  await configureApp(app,'));
+  assert.match(query(target), /# complete:/);
+  // A provider token that is not bound to a class still shows the named layer, partial.
+  edit('src/main.ts', content => content.replace('{ renderer: PageRenderer }', 'loadOptions()')
+    .replace('void bootstrap();', 'void bootstrap();\nfunction loadOptions(): any {\n  return {};\n}'));
+  const unbound = query(target);
+  assert.match(unbound, /middleware opts\.renderer\.middleware\(\) \[app; app.use; app.get\(opts\.renderer\)\]/);
+  assert.match(unbound, /# partial: middleware provider unresolved \(src\/bootstrap\/setup.ts:\d+\)/);
+  assert.doesNotMatch(unbound, /# complete:/);
+  // The application escaping into unknown code, or passed to a package helper.
+  edit('src/bootstrap/security.ts', content => content.replace('  app.enableCors', '  (globalThis as any).app = app;\n  app.enableCors'));
+  assert.match(query(target), /# partial: application reference unresolved \(src\/bootstrap\/security.ts:5\)/);
+  edit('src/main.ts', content => content.replace("from './bootstrap';", "from '@acme/nest-setup';"));
+  assert.match(query('GET /items/:id'), /# partial: application passed to unresolved helper configureApp \(src\/main.ts:\d+\)/);
+});
+
 test('Nest keeps a local decorator factory that returns a route decorator partial', t => {
   const { edit, query } = project(t, unseen);
   // The outer @Get from the factory overwrites the route path, which is not modelled.
@@ -479,8 +537,8 @@ test('Nest keeps unresolvable composite, factory and helper sites partial', t =>
   assert.match(show, /# partial: conditional registration \(setup.ts:9\)/);
   assert.match(show, /middleware helmet\(\) .*\[cond\]/);
   assert.doesNotMatch(show, /# complete:|TimeoutInterceptor|SessionGuard/);
-  edit('main.ts', content => content.replace('if (process.env.SETUP) await setupApp(app);', 'setupApp(app);'));
-  assert.match(query('GET /items/uuid/:uuid'), /# partial: application passed to unresolved call \(main.ts:\d+\)/);
+  edit('main.ts', content => content.replace('if (process.env.SETUP) await setupApp(app);', 'setupApp(app, app);'));
+  assert.match(query('GET /items/uuid/:uuid'), /# partial: application passed to unresolved helper setupApp \(main.ts:\d+\)/);
   edit('modules.ts', content => content.replace('switch (MODE)', 'switch (process.env.APP_MODE)'));
   const dynamic = query('GET /shared/ping');
   assert.match(dynamic, /# partial: module imports unresolved \(main.ts:\d+\)/);

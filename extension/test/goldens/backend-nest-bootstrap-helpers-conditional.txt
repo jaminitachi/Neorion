@@ -1,0 +1,24 @@
+# wrappers GET /<?>/items/:id : 9 layers, 6 files (index <timestamp>, fresh)
+# route: src/items/items.controller.ts:9 GET /<?>/items/:id
+# framework: nestjs 10.4.22 (lockfile)
+# not shown: Nest default body parsers
+# partial: conditional registration (src/bootstrap/setup.ts:14)
+# partial: conditional registration (src/bootstrap/setup.ts:15)
+# partial: conditional registration (src/bootstrap/setup.ts:16)
+# partial: prefix unresolved (src/bootstrap/setup.ts:16)
+# partial: conditional registration (src/bootstrap/security.ts:5)
+# partial: conditional registration (src/bootstrap/security.ts:6)
+# partial: conditional registration (src/bootstrap/setup.ts:20)
+# partial: conditional registration (src/bootstrap/setup.ts:21)
+# partial: conditional registration (src/bootstrap/setup.ts:22)
+1 src/main.ts:11 middleware helmet() [app; app.use; library helmet]
+2 src/bootstrap/setup.ts:14 middleware cookieParser() [app; app.use; library cookie-parser] [cond]
+3 src/bootstrap/setup.ts:15 middleware json({ limit: '10mb' }) [app; app.use; library express] [cond]
+4 src/bootstrap/security.ts:5 middleware cors({ credentials: true }) [app; enableCors] [cond]
+5 src/bootstrap/setup.ts:20 middleware compression() [app; app.use; library compression] [cond]
+6 src/bootstrap/setup.ts:21 middleware PageRenderer.middleware() [app; app.use; app.get(PageRenderer); def src/render/page-renderer.service.ts:5] [cond]
+7 src/bootstrap/security.ts:6 guard RequestIdGuard(new) [app; useGlobalGuards; def src/common/request-id.guard.ts:3] [cond]
+8 src/main.ts:13 guard RequestIdGuard(new) [app; useGlobalGuards; def src/common/request-id.guard.ts:3]
+9 src/bootstrap/setup.ts:22 pipe ValidationPipe(new { whitelist: true }) [app; useGlobalPipes; library @nestjs/common] [cond]
+handler src/items/items.controller.ts:10 ItemsController.show
+# partial: conditional call of setup helper setup.configureApp (src/main.ts:12)
