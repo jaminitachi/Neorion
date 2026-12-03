@@ -325,9 +325,17 @@ class Registration {
 
   private path(value: Ref | undefined, issues: BackendIssue[], notes: string[], kind: string) {
     if (!value) return '';
+    const text = this.pathText(value, issues, notes, kind);
+    if (text !== undefined) return text;
+    this.issue(issues, kind + ' unresolved', value);
+    return '/<?>';
+  }
+
+  // A path string: a literal, a name bound to one, a settings attribute default, or an f-string of those.
+  private pathText(value: Ref, issues: BackendIssue[], notes: string[], kind: string, nested = false): string | undefined {
     const resolved = this.value(value);
     const literal = stringLiteral(resolved?.node);
-    if (literal !== undefined && !literal.includes('\\')) return literal;
+    if (literal !== undefined) return literal.includes('\\') ? undefined : literal;
     if (resolved?.node.type === 'attribute') {
       const member = this.settingsProperty(resolved, field(resolved.node, 'attribute')?.text ?? '', issues);
       const fallback = stringLiteral(member?.node);
@@ -337,8 +345,39 @@ class Registration {
         return fallback;
       }
     }
-    this.issue(issues, kind + ' unresolved', value);
-    return '/<?>';
+    if (resolved?.node.type === 'string' && !nested) return this.formattedPath(resolved, issues, notes, kind);
+  }
+
+  // f"{settings.api_prefix}/static": literal parts and interpolations in order. An interpolation that cannot be
+  // resolved stands for unknown whole segments ('<?>') only between slashes; anywhere else the whole path is unknown.
+  private formattedPath(string: Ref, issues: BackendIssue[], notes: string[], kind: string) {
+    const parts = children(string.node);
+    if (!/^[fF]['"]{1,3}$/.test(parts[0]?.text ?? '') || parts.at(-1)?.type !== 'string_end') return;
+    const found: string[] = [];
+    const unresolved: BackendIssue[] = [];
+    let text = '';
+    for (let i = 1; i < parts.length - 1; i++) {
+      const part = parts[i];
+      if (part.type === 'string_content' && !part.namedChildCount) {
+        text += part.text;
+        continue;
+      }
+      if (part.type !== 'interpolation' || part.childCount !== 3 || part.namedChildCount !== 1) return;
+      const expression = children(part)[0];
+      const resolved = this.pathText(ref(string.scope, expression), issues, found, kind, true);
+      if (resolved !== undefined) {
+        text += resolved;
+        continue;
+      }
+      const next = parts[i + 1];
+      const after = next.type === 'string_end' || next.type === 'string_content' && next.text.startsWith('/');
+      if (!after || text && !text.endsWith('/')) return;
+      text += text ? '<?>' : '/<?>';
+      this.issue(unresolved, kind + ' unresolved', ref(string.scope, expression));
+    }
+    notes.push(...found);
+    issues.push(...unresolved);
+    return text;
   }
 
   private dependencies(call: Ref, scope: Dependency['scope'], issues: BackendIssue[]) {

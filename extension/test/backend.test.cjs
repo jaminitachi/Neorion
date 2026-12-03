@@ -1399,6 +1399,34 @@ test('FastAPI keeps conditional, wrapped and unresolved mounts partial under the
   assert.match(me, /^# partial: mount path unresolved \(app\/main.py:\d+\)$/m, me);
 });
 
+test('FastAPI resolves f-string paths so mounts keep their literal suffix', t => {
+  const { query, edit } = wasmProject(t, 'fastapi-fstring-paths');
+  const note = '# assumes default config.api_prefix="" (app/main.py:12; env may override)';
+  const complete = '# complete: indexed backend chains';
+  // f"{config.api_prefix}/static" is "/static" with the settings default, so the StaticFiles mount registered first
+  // only answers under /static and the routes stay unambiguous.
+  const me = query('GET /users/me');
+  assert.equal(chainOf(me), '# route: app/main.py:22 GET /users/me\nhandler app/main.py:23 me\n' + complete);
+  assert.match(me, new RegExp('^' + note.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '$', 'm'));
+  const css = query('GET /static/x.css');
+  assert.equal(chainOf(css), '# route: app/main.py:17 * /static/:path\nhandler app/main.py:17 mount StaticFiles\n' + complete);
+  assert.match(css, /^# assumes default config\.api_prefix=""/m);
+  // f"/api/{VERSION}" with a module constant.
+  assert.equal(chainOf(query('GET /api/v1/items')), '# route: app/main.py:27 GET /api/v1/items\nhandler app/main.py:28 list_items\n' + complete);
+  // An unresolved interpolation that forms whole segments keeps the literal suffix: only requests under some
+  // .../static are the mount's, and those answers stay partial.
+  edit('app/main.py', text => text.replace('f"{config.api_prefix}/static"', 'f"{os.environ[\'P\']}/static"'));
+  for (const target of ['GET /static/x.css', 'GET /assets/static/x.css']) {
+    assert.equal(chainOf(query(target)), '# route: app/main.py:17 * /<?>/static/:path\nhandler app/main.py:17 mount StaticFiles\n' +
+      '# partial: mount path unresolved (app/main.py:17)', target);
+  }
+  assert.equal(chainOf(query('GET /users/me')), '# route: app/main.py:22 GET /users/me\nhandler app/main.py:23 me\n' + complete);
+  // Inside a segment the unknown value may change any path: the whole mount path stays unknown, as before.
+  edit('app/main.py', text => text.replace('f"{os.environ[\'P\']}/static"', 'f"/api{os.environ[\'P\']}"'));
+  assert.equal(chainOf(query('GET /users/me')), '# route: app/main.py:17 * /<?>/:path\nhandler app/main.py:17 mount StaticFiles\n' +
+    '# partial: mount path unresolved (app/main.py:17)');
+});
+
 test('FastAPI built-in docs routes keep requests to their paths partial', t => {
   // Checked against fastapi 0.79.1 / starlette 0.19.1 by calling the ASGI app: FastAPI.__init__ adds the docs routes
   // (setup()) before any decorated route, so GET /portal/docs, /api-docs and /redoc are answered by the docs pages
