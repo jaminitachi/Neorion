@@ -2633,15 +2633,13 @@ test('Gin evaluates boolean config gates at the default config file and keeps th
   assert.match(products, /^\d+ \S+ engine-middleware middleware.DebugLog .*\[cond\]$/m);
   assert.match(products, /^\d+ \S+ engine-middleware middleware.Trace .*\[cond\]$/m);
   assert.doesNotMatch(products, /^# complete:/m);
-  // Routes registered only behind a gate that is off are left out, and the gate explains the missing route.
+  // Gates decide middleware layers only: a route registered behind a gate that is off stays a conditional route.
   const vars = query('GET /debug/vars');
-  assert.match(vars, /: 0 results/, vars);
-  assert.match(vars, /^# partial: config gate PprofConfig.Enabled off in configs\/app.yaml \(internal\/server\/server.go:33\)$/m);
-  // A route that can answer the same requests as a gated-off route keeps the gate as a partial.
-  edit('internal/server/server.go', source => source.replace('\treturn r\n}', '\tr.GET("/debug/:name", handlers.Vars)\n\treturn r\n}'));
-  const param = query('GET /debug/vars');
-  assert.match(param, /^# route: internal\/server\/server.go:\d+ GET \/debug\/:name$/m, param);
-  assert.match(param, /^# partial: config gate PprofConfig.Enabled off/m);
+  assert.match(vars, /^handler internal\/handlers\/products.go:\d+ handlers.Vars \[cond\]$/m, vars);
+  assert.match(vars, /^# partial: conditional registration \(internal\/server\/server.go:35\)$/m);
+  assert.doesNotMatch(vars, /config gate PprofConfig/);
+  assert.doesNotMatch(vars, /^# complete:/m);
+  // Config files are not index inputs: rewriting a source file refreshes the index after the config edit below.
   restore('internal/server/server.go');
   // A literal true runs the layer: no [cond], same partial.
   edit('configs/app.yaml', source => source.replace('    # enabled: true   # turn on behind a TLS terminator', '    enabled: true'));
@@ -2725,4 +2723,17 @@ test('Gin evaluates viper config gates and keeps unreadable viper setups conditi
   const nil = query('GET /items');
   assert.match(nil, /^\d+ \S+ engine-middleware router.ForceHTTPS .*\[cond\]$/m, nil);
   assert.doesNotMatch(nil, /config gate Server.Https/);
+  restore(config);
+  restore('config/settings.yml');
+  // A route behind a gate that is off at the default config is still registered conditionally, so a route whose
+  // path only overlaps it through a literal-prefix parameter never hides it.
+  edit('internal/router/router.go', source => source.replace(/func New\(cfg \*config.Config\) \*gin.Engine \{[^]*?\n\}\n/,
+    'func New(cfg *config.Config) *gin.Engine {\n\tr := gin.New()\n\tr.Use(Logger)\n\tif cfg.Features.Metrics {\n' +
+    '\t\tr.GET("/api/v1/items", Metrics, Items)\n\t}\n\tr.GET("/api/v:version/items", Audit, Items)\n\treturn r\n}\n'));
+  const gatedRoute = query('GET /api/v1/items');
+  assert.match(gatedRoute, /^# route: internal\/router\/router.go:\d+ GET \/api\/v1\/items$/m, gatedRoute);
+  assert.match(gatedRoute, /^1 \S+ engine-middleware router.Logger \[[^\]]*\]\n2 \S+ route-middleware router.Metrics \[[^\]]*\]\nhandler \S+ router.Items \[cond\]$/m, gatedRoute);
+  assert.match(gatedRoute, /^# partial: conditional registration \(internal\/router\/router.go:\d+\)$/m);
+  assert.doesNotMatch(gatedRoute, /config gate/);
+  assert.doesNotMatch(gatedRoute, /^# complete:/m);
 });
