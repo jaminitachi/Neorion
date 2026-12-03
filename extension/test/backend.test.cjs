@@ -3378,3 +3378,47 @@ test('Nest reports a missing extends target and disagreeing project configs as p
     '{ "name": "api", "targets": { "build": { "options": { "main": "apps/api/src/main.ts", "tsConfig": "apps/api/tsconfig.app.json" } } } }');
   assert.match(query(target), /# complete:/);
 });
+
+test('Nest applies tsconfig paths despite option values newer than the bundled compiler', t => {
+  const { edit, query } = project(t, tsconfigPaths);
+  const target = 'GET /api/v1/users/:id';
+  const expected = query(target);
+  assert.match(expected, /guard ThrottleGuard .*\n.*guard AuthGuard .*\n.*guard RolesGuard /, expected);
+  // Values a newer tsc accepts and the bundled one rejects, in the inherited config and the entry config.
+  edit('tsconfig.base.json', content => content.replace('"target": "es2021"', '"target": "ES2024", "lib": ["es2024", "esnext.disposable"]')
+    .replace('"module": "esnext"', '"module": "preserve", "moduleResolution": "bundler", "erasableSyntaxOnly": true'));
+  const app = 'apps/api/tsconfig.app.json';
+  let current = '"module": "commonjs"';
+  for (const [module, version] of [['node20', 'ES2023'], ['node18', 'ES2024'], ['nodenext', 'ESNext'], ['preserve', 'es2024'], ['ESNext', 'ES2023']]) {
+    const next = `"module": "${module}", "moduleResolution": "${/^node\d|nodenext/.test(module) ? 'nodenext' : 'bundler'}", "target": "${version}"`;
+    edit(app, content => content.replace(current, next).replace('"target": "es2021"', '"noUncheckedSideEffectImports": true'));
+    current = next;
+    const output = query(target);
+    assert.equal(output.replace(/\(index [^)]*\)/, ''), expected.replace(/\(index [^)]*\)/, ''), `${module}/${version}\n${output}`);
+    assert.doesNotMatch(output, /# partial: tsconfig/);
+  }
+  // An option value that decides how an alias resolves and is not understood is reported, and the aliases still apply.
+  edit(app, content => content.replace(current, '"moduleResolution": "node22"'));
+  const output = query(target);
+  assert.match(output, /^# partial: tsconfig moduleResolution value not understood \(apps\/api\/tsconfig\.app\.json:5\)$/m, output);
+  assert.match(output, /guard ThrottleGuard .*\n.*guard AuthGuard .*\n.*guard RolesGuard /, output);
+});
+
+test('Nest reports an unparseable tsconfig as partial', t => {
+  const { edit, query } = project(t, tsconfigPaths);
+  edit('tsconfig.base.json', content => content.replace('"baseUrl": ".",', '"baseUrl" ".",'));
+  const output = query('GET /api/v1/users/:id');
+  assert.match(output, /^# partial: tsconfig unreadable \(tsconfig\.base\.json:\d+\)$/m, output);
+  assert.doesNotMatch(output, /# complete:/);
+});
+
+test('Nest adds no tsconfig partial for newer option values when no config declares paths', t => {
+  const { cwd, edit, query } = project(t);
+  const target = 'GET /api/records/member/read';
+  const strip = output => output.replace(/\(index [^)]*\)/, '');
+  const expected = strip(query(target));
+  edit('tsconfig.json', () => '{ "compilerOptions": { "experimentalDecorators": true, "target": "ES2024", "lib": ["ES2024"], ' +
+    '"module": "node20", "moduleResolution": "node16", "baseUrl": "./", "strict": true, "erasableSyntaxOnly": true }, "include": ["*.ts"] }');
+  fs.writeFileSync(path.join(cwd, 'tsconfig.build.json'), '{ "extends": "./tsconfig.json", "compilerOptions": { "module": "preserve", "target": "ES2023" } }');
+  assert.equal(strip(query(target)), expected);
+});

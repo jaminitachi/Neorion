@@ -117,6 +117,67 @@ function extendsSite(config: Parsed, error: ts.Diagnostic): Site {
   return { file: relative(root, config.file).split(sep).join('/'), line: 1 };
 }
 
+// Options whose value decides where a `paths`/`baseUrl` import resolves to. A diagnostic on any other option
+// (`target`, `lib`, `jsx`, strictness, an option newer than the bundled compiler, ...) cannot change that.
+const resolutionOptions = new Set(['baseUrl', 'paths', 'module', 'moduleResolution', 'rootDirs', 'customConditions', 'moduleSuffixes',
+  'resolvePackageJsonExports', 'resolvePackageJsonImports', 'allowJs', 'allowArbitraryExtensions', 'allowImportingTsExtensions']);
+// Values newer compilers accept whose module resolution is one the bundled compiler already implements
+// (`preserve` resolves like `bundler`, `node18`/`node20` like `nodenext`), so rejecting them changes nothing here.
+const knownValues: Record<string, Set<string>> = {
+  module: new Set(['none', 'commonjs', 'amd', 'system', 'umd', 'es6', 'es2015', 'es2020', 'es2022', 'esnext', 'node16', 'node18', 'node20',
+    'nodenext', 'preserve']),
+  moduleResolution: new Set(['classic', 'node', 'node10', 'node16', 'nodenext', 'bundler'])
+};
+
+// The chain of property names enclosing a diagnostic in the JSON source it was reported in, and the value there.
+function diagnosticPath(error: ts.Diagnostic): { names: string[]; value?: unknown } | undefined {
+  const file = error.file;
+  const start = error.start;
+  if (!file || start === undefined) return undefined;
+  const names: string[] = [];
+  let value: unknown;
+  const visit = (node: ts.Node): void => {
+    if (ts.isPropertyAssignment(node)) {
+      names.push(ts.isStringLiteral(node.name) || ts.isIdentifier(node.name) ? node.name.text : node.name.getText(file));
+      const init = node.initializer;
+      value = ts.isStringLiteral(init) ? init.text : undefined;
+    }
+    const child = ts.forEachChild(node, child => child.pos <= start && start < child.end ? child : undefined);
+    if (child) visit(child);
+  };
+  visit(file);
+  return { names, value };
+}
+
+// What a config diagnostic means for alias resolution: a config that cannot be read, an `extends` that cannot be
+// followed, or a value of an option deciding how an alias resolves; everything else is the bundled compiler
+// being older than the project's and is ignored.
+function configIssue(config: Parsed, error: ts.Diagnostic, display: (file: string) => string): (Site & { reason: string }) | undefined {
+  if (error.code === 6053 || error.code === 5083) return { ...extendsSite(config, error), reason: 'tsconfig extends unresolved' };
+  const located = diagnosticPath(error);
+  const site = (): Site => error.file && error.start !== undefined
+    ? { file: display(error.file.fileName), line: error.file.getLineAndCharacterOfPosition(error.start).line + 1 }
+    : { file: display(config.file), line: 1 };
+  // Syntax errors (1xxx) and anything about the document as a whole leave the config unreadable.
+  if (error.code < 2000 || !located?.names.length) {
+    const option = !located && /'(?:--)?(\w+)'/.exec(ts.flattenDiagnosticMessageText(error.messageText, '\n'))?.[1];
+    if (error.code >= 2000 && option && [5023, 5024, 5025, 6046].includes(error.code)) {
+      return resolutionOptions.has(option) ? { ...site(), reason: `tsconfig ${option} value not understood` } : undefined;
+    }
+    return { ...site(), reason: 'tsconfig unreadable' };
+  }
+  const [scope, option] = located.names;
+  if (scope === 'extends') return { ...site(), reason: 'tsconfig extends unresolved' };
+  if (scope !== 'compilerOptions' || !option || !resolutionOptions.has(option)) return undefined;
+  if (option !== 'baseUrl' && option !== 'paths') {
+    const known = knownValues[option];
+    if (known && typeof located.value === 'string' && known.has(located.value.toLowerCase())) return undefined;
+    // Without an alias in effect there is nothing the value could change.
+    if (!config.options.baseUrl && !Object.keys(config.options.paths ?? {}).length) return undefined;
+  }
+  return { ...site(), reason: `tsconfig ${option} value not understood` };
+}
+
 // Applies the `baseUrl`/`paths` of the config that compiles the application entry file to the project's module
 // resolution. Configs that disagree, or a config whose `extends` chain cannot be read, are reported instead.
 export function applyEntryConfig(root: string, project: Project, rootConfig: string | undefined): EntryConfig {
@@ -137,14 +198,18 @@ export function applyEntryConfig(root: string, project: Project, rootConfig: str
   }
   const configs = [...new Map(owners.map(config => [config.file, config])).values()];
   if (!configs.length) return result;
+  const seen = new Set<string>();
   for (const config of configs) {
     for (const file of [config.file, ...config.extended]) {
       if (!inside(root, file) || /[\\/]node_modules[\\/]/.test(file.slice(root.length))) result.inputs.push(normal(file));
     }
     for (const error of config.errors) {
-      const missing = error.code === 6053 || error.code === 5083;
-      result.issues.push({ ...missing ? extendsSite(config, error) : { file: display(config.file), line: 1 },
-        reason: missing ? 'tsconfig extends unresolved' : 'tsconfig unreadable' });
+      const issue = configIssue(config, error, display);
+      const key = issue && `${issue.file}\0${issue.line}\0${issue.reason}`;
+      if (issue && !seen.has(key!)) {
+        seen.add(key!);
+        result.issues.push(issue);
+      }
     }
   }
   const keys = new Set(configs.map(config => aliasKey(config.options)));
@@ -179,13 +244,15 @@ function declaredPackage(directory: string, name: string): boolean {
   return result;
 }
 
-// True when a non-relative import does not resolve under the project's compiler options and either matches a
-// `paths` pattern or names no declared or installed package.
+// True when `paths` are in effect and a non-relative import does not resolve under the project's compiler options
+// and either matches a `paths` pattern or names no declared or installed package.
 export function unresolvedImport(node: ImportDeclaration): boolean {
   const specifier = node.getModuleSpecifierValue();
   if (/^[./]/.test(specifier)) return false;
   const file = node.getSourceFile();
   const options = file.getProject().getCompilerOptions();
+  // Without a `paths` map in effect no import can be an alias, and an unresolved package stays a library as before.
+  if (!Object.keys(options.paths ?? {}).length) return false;
   if (node.getModuleSpecifierSourceFile()) return false;
   if (ts.resolveModuleName(specifier, file.getFilePath(), options, ts.sys).resolvedModule) return false;
   const aliased = Object.keys(options.paths ?? {}).some(pattern => {
