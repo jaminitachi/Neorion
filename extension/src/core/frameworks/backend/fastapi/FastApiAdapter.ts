@@ -28,7 +28,11 @@ type Route = {
 type Mount = {
   index: number; path: string; binding: Ref; conditional: boolean; issues: BackendIssue[]; notes: string[];
   target?: Router; staticFiles?: boolean; label: string;
+  // Registered behind a settings flag that is off at the default config (see gateOf): the mount does not exist there.
+  off?: BackendIssue;
 };
+// A settings flag condition that is off at the default config, and the registrations it keeps out.
+type Gate = { at: Site; text: string; env: boolean };
 type Router = {
   app: boolean; starlette: boolean; binding: Ref; prefix: string; dependencies: Dependency[];
   routes: Route[]; mounts: Mount[]; middleware: BackendLayer[]; issues: BackendIssue[]; notes: string[];
@@ -258,6 +262,9 @@ class Registration {
   private readonly factoryCalls = new Map<string, Set<Router>>();
   // App factories the project calls anywhere, with or without arguments.
   private readonly calledFactories = new Set<string>();
+  // The innermost-first settings gate that is off at the default config around the statements being scanned, carried
+  // into the helpers they call (a helper body runs only when its call does). Factory and module bodies start without.
+  private gate?: Gate;
   // applications() selected the served app from launch targets that all agree.
   launchResolved = false;
   // Launch sites whose targets are unresolved or disagree, reported when no single route answers.
@@ -344,6 +351,36 @@ class Registration {
     return classMember(this.modules, cls, name);
   }
 
+  // The default a settings field declares: its value, or the default of `Field(default)` / `Field(default=...)`
+  // (pydantic). `Field(...)` (required) and `default_factory=` have no literal default.
+  private settingsDefault(member: Ref): Ref | undefined {
+    if (member.node.type !== 'call') return member;
+    if (!/^pydantic(?:\.fields)?\.Field$/.test(this.modules.constructorName(member) ?? '') || keyword(member.node, 'default_factory') ||
+        argumentsOf(member.node).some(arg => arg.type.endsWith('_splat'))) return;
+    const value = positional(member.node) ?? keyword(member.node, 'default');
+    return value && value.type !== 'ellipsis' ? ref(member.scope, value) : undefined;
+  }
+
+  // The value at the default config of a condition on a boolean settings field (`settings.METRICS_ENABLE`,
+  // `not get_settings().DEBUG`): the class attribute or Field default, read as for settings paths. The value of
+  // anything else is unknown.
+  private condition(scope: Scope, node: PyNode | undefined): { value: boolean; flag: string; negate: boolean; env: boolean } | undefined {
+    let value = unwrap(node);
+    let negate = false;
+    while (value?.type === 'not_operator') {
+      negate = !negate;
+      value = unwrap(field(value, 'argument'));
+    }
+    if (value?.type !== 'attribute') return;
+    const resolved = this.value(ref(scope, value));
+    if (resolved?.node.type !== 'attribute') return;
+    const issues: BackendIssue[] = [];
+    const member = this.settingsProperty(resolved, field(resolved.node, 'attribute')?.text ?? '', issues);
+    const fallback = member && this.settingsDefault(member)?.node;
+    if (!fallback || !['true', 'false'].includes(fallback.type)) return;
+    return { value: (fallback.type === 'true') !== negate, flag: value.text, negate, env: issues.length > 0 };
+  }
+
   private path(value: Ref | undefined, issues: BackendIssue[], notes: string[], kind: string) {
     if (!value) return '';
     const text = this.pathText(value, issues, notes, kind);
@@ -361,7 +398,7 @@ class Registration {
     // override partial stays on the answers indexed under the default.
     if (resolved?.node.type === 'attribute' && !nested) {
       const member = this.settingsProperty(resolved, field(resolved.node, 'attribute')?.text ?? '', issues);
-      const fallback = stringLiteral(member?.node);
+      const fallback = stringLiteral(member && this.settingsDefault(member)?.node);
       if (member && fallback !== undefined && !fallback.includes('\\')) {
         const at = site(member);
         notes.push(`# assumes default ${resolved.node.text}=${JSON.stringify(fallback)} (${at.file}:${at.line}; env may override)`);
@@ -540,6 +577,11 @@ class Registration {
     const raw = path ? this.path(ref(binding.scope, path), issues, notes, 'mount path') : '/<?>';
     const entry: Mount = { index: router.routes.length, path: raw.replace(/\/+$/, ''), binding, conditional, issues, notes,
       label: (app?.text ?? '<?>').replace(/\s+/g, ' ').slice(0, 60) };
+    if (this.gate) {
+      const at = site(binding);
+      entry.off = { ...this.gate.at, reason: `mount ${entry.label} (${at.file}:${at.line}) behind ${this.gate.text}, off at the default config` +
+        (this.gate.env ? '; env may override' : '') };
+    }
     const argument = app && ref(binding.scope, app);
     const value = this.value(argument);
     if (value?.node.type === 'call' && /^(?:starlette|fastapi)\.staticfiles\.StaticFiles$/.test(this.modules.constructorName(value) ?? '')) {
@@ -790,7 +832,13 @@ class Registration {
           this.evaluatedCalls.add(key);
           this.factoryScopes.add(local);
           for (const dependency of this.modules.importsOf(local)) this.module(dependency);
-          this.scan(local, bodyNode, false);
+          const gate = this.gate;
+          this.gate = undefined;
+          try {
+            this.scan(local, bodyNode, false);
+          } finally {
+            this.gate = gate;
+          }
         }
         const app = returnedValue && this.servedApp(returnedValue);
         if (branches.length) {
@@ -827,7 +875,14 @@ class Registration {
     const router: Router = { app, starlette: name.startsWith('starlette.'), binding: resolved, prefix,
       dependencies: this.dependencies(resolved, app ? 'app' : 'router', issues), routes: [], mounts: [], middleware: [], issues, notes, docs: [] };
     this.routers.set(key, router);
-    this.constructorOptions(router);
+    // The constructor's own routes belong to the router wherever it is first read, not to the caller's gate.
+    const gate = this.gate;
+    this.gate = undefined;
+    try {
+      this.constructorOptions(router);
+    } finally {
+      this.gate = gate;
+    }
     return router;
   }
 
@@ -940,6 +995,24 @@ class Registration {
   }
 
   private scan(scope: Scope, container: PyNode, conditional: boolean, main = false) {
+    const outer = this.gate;
+    try {
+      this.scanStatements(scope, container, conditional, main);
+    } finally {
+      this.gate = outer;
+    }
+  }
+
+  // A settings flag condition that holds the statements of a branch out at the default config.
+  private gateOf(scope: Scope, condition: PyNode | undefined, taken: boolean): Gate | undefined {
+    const evaluated = this.condition(scope, condition);
+    if (!evaluated || evaluated.value !== taken) return;
+    // The condition the gated statements need, which is false at the default config.
+    const text = (evaluated.negate !== taken ? 'not ' : '') + evaluated.flag;
+    return { at: site(ref(scope, condition!)), text, env: evaluated.env };
+  }
+
+  private scanStatements(scope: Scope, container: PyNode, conditional: boolean, main: boolean) {
     let returned = false;
     for (const entry of statements(container)) {
       // Statements after one that may return (an early return in a helper or factory) run only on some paths.
@@ -996,9 +1069,24 @@ class Registration {
         const mainGuard = entry.type === 'if_statement' &&
           /^(?:__name__\s*==\s*['"]__main__['"]|['"]__main__['"]\s*==\s*__name__)$/.test(field(entry, 'condition')?.text ?? '');
         const primary = field(entry, 'consequence');
+        const gated = entry.type === 'if_statement' && !mainGuard;
+        // `if <flag>:` whose flag is off at the default config: its body does not run there.
+        const off = gated ? this.gateOf(scope, field(entry, 'condition'), false) : undefined;
         for (const child of children(entry)) {
-          if (child.type === 'block') this.scan(scope, child, true, mainGuard && child.id === primary?.id);
-          else for (const block of children(child).filter(node => node.type === 'block')) this.scan(scope, block, true);
+          if (child.type === 'block') {
+            const outer = this.gate;
+            if (child.id === primary?.id && off) this.gate ??= off;
+            try {
+              this.scan(scope, child, true, mainGuard && child.id === primary?.id);
+            } finally {
+              this.gate = outer;
+            }
+          } else for (const block of children(child).filter(node => node.type === 'block')) this.scan(scope, block, true);
+        }
+        // `if not <flag>: return` whose flag is off at the default config: what follows does not run there.
+        const body = primary ? statements(primary) : [];
+        if (gated && body.length === 1 && body[0].type === 'return_statement' && !children(entry).some(child => /^(?:elif|else)_clause$/.test(child.type))) {
+          this.gate ??= this.gateOf(scope, field(entry, 'condition'), true);
         }
       }
     }
@@ -1379,13 +1467,20 @@ class Registration {
   module(scope: Scope) {
     if (this.visited.has(scope)) return;
     this.visited.add(scope);
-    for (const dependency of this.modules.importsOf(scope)) this.module(dependency);
-    this.scan(scope, scope.module.tree.rootNode, false);
+    const gate = this.gate;
+    this.gate = undefined;
+    try {
+      for (const dependency of this.modules.importsOf(scope)) this.module(dependency);
+      this.scan(scope, scope.module.tree.rootNode, false);
+    } finally {
+      this.gate = gate;
+    }
   }
 }
 
 type Entry = {
   route?: Route; mount?: Mount; path: string; middleware: BackendLayer[]; issues: BackendIssue[]; notes: string[]; conditional: boolean;
+  shadow?: BackendEndpoint['shadow'];
 };
 
 // What an app answers, in the order its router tries it, with each mounted app's entries in place of its mount (at
@@ -1394,8 +1489,12 @@ type Entry = {
 // route, not an APIRoute). The mounted app sees the remaining path (Mount.matches child scope `path`, or `root_path`
 // and get_route_path in newer Starlette), so its route paths follow the mount path. After them, the mount itself
 // answers every other request under its path: Starlette does not fall back to routes registered after a full match.
+//
+// A mount whose path is not fully resolved, or that is off at the default config, and everything reached through it, is
+// a shadow entry: Starlette's Mount matches only under its own prefix, so it never takes a request from a resolved
+// route; it only adds a partial to the answers it may precede (see backendWrappers).
 function* entries(router: Router, prefix = '', middleware = router.middleware, issues: BackendIssue[] = [], notes: string[] = [],
-  conditional = false, path = new Set([router])): Generator<Entry> {
+  conditional = false, path = new Set([router]), shadow?: Entry['shadow']): Generator<Entry> {
   let next = 0;
   for (let index = 0; index <= router.routes.length; index++) {
     for (; next < router.mounts.length && router.mounts[next].index === index; next++) {
@@ -1405,6 +1504,9 @@ function* entries(router: Router, prefix = '', middleware = router.middleware, i
       const seen = [...notes, ...mount.notes];
       const cond = conditional || mount.conditional;
       const { target } = mount;
+      const mountSite = site(mount.binding);
+      const hidden = shadow ?? (mount.off ? { ...mount.off, absent: true } : at.includes('<?>') ?
+        { ...mountSite, reason: `mount ${mount.label} with unresolved path ${at.replace(/\{(\w+)(?::\w+)?\}/g, ':$1')} registered earlier may match` } : undefined);
       let chain = middleware;
       let reason: string | undefined;
       if (target && (path.has(target) || path.size > 4)) reason = 'mounted sub-application depth exceeded';
@@ -1412,15 +1514,15 @@ function* entries(router: Router, prefix = '', middleware = router.middleware, i
         chain = [...middleware, ...target.middleware];
         inherited.push(...target.issues);
         seen.push(...target.notes);
-        yield* entries(target, at, chain, inherited, seen, cond, new Set(path).add(target));
+        yield* entries(target, at, chain, inherited, seen, cond, new Set(path).add(target), hidden);
         reason = 'no indexed route of the mounted application matches';
       }
-      yield { mount, path: at + '/{path:path}', middleware: chain, conditional: cond, notes: seen,
+      yield { mount, path: at + '/{path:path}', middleware: chain, conditional: cond, notes: seen, shadow: hidden,
         issues: reason ? [...inherited, { ...site(mount.binding), reason }] : inherited };
     }
     const route = router.routes[index];
     if (route) yield { route, path: prefix + route.path, middleware, issues: [...issues, ...route.issues], notes: [...notes, ...route.notes],
-      conditional: conditional || route.conditional };
+      conditional: conditional || route.conditional, shadow };
   }
 }
 
@@ -1551,7 +1653,8 @@ export async function analyzeFastApi(root: string) {
           const endpoint: BackendEndpoint = {
             id: backend.endpoints.length, path: entry.path.replace(/\{(\w+)(?::\w+)?\}/g, ':$1') || '/',
             rawPath: entry.path, method, handler, site: site(route?.binding ?? mount!.binding), chain,
-            flags: entry.conditional ? ['cond'] : undefined, notes: [...notes], app: apps.length > 1 ? site(app.binding) : undefined
+            flags: entry.conditional ? ['cond'] : undefined, notes: [...notes], app: apps.length > 1 ? site(app.binding) : undefined,
+            shadow: entry.shadow
           };
           backend.endpoints.push(endpoint);
           for (const issue of issues) backend.issues.push({ ...issue, endpoints: [endpoint.id] });

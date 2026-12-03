@@ -1482,14 +1482,18 @@ test('FastAPI keeps conditional, wrapped and unresolved mounts partial under the
   assert.match(dashboard, /^# partial: mounted sub-application not indexed \(app\/main.py:\d+\)$/m);
   // Outside every mount path the parent routes stay complete.
   assert.match(query('GET /health'), /^# complete: indexed backend chains$/m);
-  // A mount path that cannot be read covers every request no earlier route matched: /health, registered before it,
-  // still answers; /me, behind it, is not complete.
+  // A mount path that cannot be read only matches under its own unknown prefix: /health, registered before it, still
+  // answers completely; /me, a resolved route behind it, still answers but is partial, naming the mount, and so does
+  // the resolved root mount for /late.
   edit('app/main.py', text => text.replace('app.mount("/legacy", LegacyASGI())', 'app.mount(os.environ["LEGACY"], LegacyASGI())'));
   assert.match(query('GET /health'), /^# complete: indexed backend chains$/m);
   const me = query('GET /me');
-  assert.doesNotMatch(me, /^# complete/m, me);
-  assert.match(me, /^handler app\/main.py:\d+ mount LegacyASGI\(\)$/m, me);
-  assert.match(me, /^# partial: mount path unresolved \(app\/main.py:\d+\)$/m, me);
+  assert.doesNotMatch(me, /^# complete|ambiguous/m, me);
+  assert.match(me, /^handler app\/auth.py:11 me$/m, me);
+  assert.match(me, /^# partial: mount LegacyASGI\(\) with unresolved path \/<\?> registered earlier may match \(app\/main.py:\d+\)$/m, me);
+  const late = query('GET /late');
+  assert.match(late, /^handler app\/main.py:\d+ mount auth_app$/m, late);
+  assert.match(late, /^# partial: mount LegacyASGI\(\) with unresolved path \/<\?> registered earlier may match \(app\/main.py:\d+\)$/m, late);
 });
 
 test('FastAPI resolves f-string paths so mounts keep their literal suffix', t => {
@@ -1515,10 +1519,73 @@ test('FastAPI resolves f-string paths so mounts keep their literal suffix', t =>
       '# partial: mount path unresolved (app/main.py:17)', target);
   }
   assert.equal(chainOf(query('GET /users/me')), '# route: app/main.py:22 GET /users/me\nhandler app/main.py:23 me\n' + complete);
-  // Inside a segment the unknown value may change any path: the whole mount path stays unknown, as before.
+  // Inside a segment the unknown value may change any path: the whole mount path stays unknown, as before. It never
+  // beats a resolved route, which answers partial, naming the earlier mount.
   edit('app/main.py', text => text.replace('f"{os.environ[\'P\']}/static"', 'f"/api{os.environ[\'P\']}"'));
-  assert.equal(chainOf(query('GET /users/me')), '# route: app/main.py:17 * /<?>/:path\nhandler app/main.py:17 mount StaticFiles\n' +
+  assert.equal(chainOf(query('GET /users/me')), '# route: app/main.py:22 GET /users/me\nhandler app/main.py:23 me\n' +
+    '# partial: mount StaticFiles with unresolved path /<?> registered earlier may match (app/main.py:17)');
+  assert.equal(chainOf(query('GET /nothing')), '# route: app/main.py:17 * /<?>/:path\nhandler app/main.py:17 mount StaticFiles\n' +
     '# partial: mount path unresolved (app/main.py:17)');
+});
+
+test('FastAPI keeps settings-gated and unresolved mounts from shadowing resolved routes', t => {
+  // A create_app-style factory: register_metrics(app) mounts an ASGI app at settings.METRICS_PATH and is only called
+  // under `if settings.METRICS_ENABLE:` (False by default). Starlette's Mount matches only under its own prefix and
+  // routes are tried in registration order (starlette routing.py Router.__call__ / Mount.matches).
+  const { cwd, query, edit } = wasmProject(t, 'fastapi-settings-mount');
+  const complete = /^# complete: indexed backend chains$/m;
+  const gate = '# partial: mount metrics_app (app/core/server.py:19) behind settings.METRICS_ENABLE, off at the default config (app/core/server.py:25)';
+  // Field(default=...) defaults resolve router prefixes: /users/me is registered before /users/{pk}, so it answers.
+  const me = query('GET /api/v1/users/me');
+  golden('fastapi-settings-mount', me);
+  assert.match(me, complete);
+  assert.match(me, /^# assumes default settings\.USERS_PREFIX="\/users" \(app\/core\/config\.py:10; env may override\)$/m);
+  assert.match(query('GET /api/v1/users/3'), /^handler app\/api\/v1\/users\.py:15 read_user$/m);
+  // The gated mount does not exist at the default config: nothing answers under it, and the gate is named.
+  const metrics = query('GET /metrics/');
+  assert.match(metrics, /: 0 results/);
+  assert.ok(metrics.split('\n').includes(gate), metrics);
+  assert.doesNotMatch(metrics, complete);
+  // Registered first in app.routes order, an unresolved mount path never beats or ties a resolved route: the route
+  // answers, partial, naming the mount. Requests no resolved route matches still go to the mount.
+  edit('app/core/server.py', text => text.replace('from fastapi import FastAPI', 'import os\n\nfrom fastapi import FastAPI')
+    .replace('app.mount(settings.METRICS_PATH, metrics_app)', 'app.mount(os.environ["METRICS_PATH"], metrics_app)')
+    .replace('    if settings.METRICS_ENABLE:\n        register_metrics(app)\n', '    register_metrics(app)\n'));
+  const shadowed = query('GET /api/v1/users/me');
+  assert.equal(chainOf(shadowed), '# route: app/api/v1/users.py:9 GET /api/v1/users/me\n' +
+    '1 app/core/server.py:12 middleware CORSMiddleware(allow_origins=settings.CORS_ORIGINS) [app; add_middleware]\n' +
+    '2 app/api/v1/users.py:10 dependency current_user [param; via read_me.user; def app/core/deps.py:1]\n' +
+    'handler app/api/v1/users.py:10 read_me\n' +
+    '# partial: mount metrics_app with unresolved path /<?> registered earlier may match (app/core/server.py:21)');
+  assert.doesNotMatch(shadowed, /ambiguous/);
+  assert.match(query('GET /nope'), /^handler app\/core\/server\.py:21 mount metrics_app$/m);
+  // Registered after the routes, it cannot take their requests.
+  edit('app/core/server.py', text => text.replace('    register_metrics(app)\n    register_router(app)\n',
+    '    register_router(app)\n    register_metrics(app)\n'));
+  assert.match(query('GET /api/v1/users/me'), complete);
+  // `if not settings.METRICS_ENABLE: return` inside the helper is the same gate.
+  edit('app/core/server.py', text => text.replace('app.mount(os.environ["METRICS_PATH"], metrics_app)', 'app.mount(settings.METRICS_PATH, metrics_app)')
+    .replace('    metrics_app = make_asgi_app()\n', '    if not settings.METRICS_ENABLE:\n        return\n    metrics_app = make_asgi_app()\n'));
+  const early = query('GET /metrics/x');
+  assert.match(early, /: 0 results/);
+  assert.match(early, /^# partial: mount metrics_app \(app\/core\/server\.py:\d+\) behind settings\.METRICS_ENABLE, off at the default config \(app\/core\/server\.py:20\)$/m);
+  // An env file may turn the flag on.
+  fs.writeFileSync(path.join(cwd, '.env'), 'METRICS_ENABLE=true\n');
+  assert.match(query('GET /metrics/x'), /off at the default config; env may override \(app\/core\/server\.py:20\)$/m);
+  fs.rmSync(path.join(cwd, '.env'));
+  // On by default (Field(default=True)), or a flag without a default: the mount answers under its path, conditional.
+  for (const declared of ['METRICS_ENABLE: bool = Field(default=True)', 'METRICS_ENABLE: bool']) {
+    edit('app/core/config.py', text => text.replace(/METRICS_ENABLE: bool.*/, declared));
+    const on = query('GET /metrics/x');
+    assert.match(on, /^# route: app\/core\/server\.py:\d+ \* \/metrics\/:path$/m, declared);
+    assert.match(on, /^handler app\/core\/server\.py:\d+ mount metrics_app \[cond\]$/m, declared);
+    assert.match(query('GET /api/v1/items'), complete);
+  }
+  // Same router, /users/{pk} registered before /users/me: Starlette takes the first match.
+  edit('app/api/v1/users.py', text => text.replace('@router.get("/me")', '@router.get("/{pk}")\ndef read_user_first(pk: int):\n    return {"id": pk}\n\n\n@router.get("/me")'));
+  const first = query('GET /api/v1/users/me');
+  assert.match(first, /^handler app\/api\/v1\/users\.py:10 read_user_first$/m);
+  assert.doesNotMatch(first, /ambiguous/);
 });
 
 test('FastAPI does not assume a settings default that the settings constructor overrides', t => {

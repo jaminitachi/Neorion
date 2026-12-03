@@ -22,6 +22,10 @@ export type BackendEndpoint = {
   flags?: ('cond')[];
   // FastAPI: the application serving this endpoint, when several are candidates (no launch target selects one).
   app?: Site;
+  // FastAPI: reached through a mount whose path is not fully resolved, or that is off at the default config (absent).
+  // Such an endpoint never answers a request a resolved route matches, and an absent one answers none; when it matches
+  // and comes earlier in its app's route order, `reason` is a partial of the answer.
+  shadow?: Site & { reason: string; absent?: boolean };
   // Nest: the chain for a HEAD request to a GET handler, when it differs.
   // Issues for that request list `head.id` in their endpoints.
   head?: { id: number; chain: number[] };

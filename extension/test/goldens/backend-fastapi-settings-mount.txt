@@ -1,0 +1,10 @@
+# wrappers GET /api/v1/users/me : 2 layers, 3 files (index <timestamp>, fresh)
+# route: app/api/v1/users.py:9 GET /api/v1/users/me
+# framework: fastapi 0.79.1 (manifest-range)
+# not shown: ServerErrorMiddleware, ExceptionMiddleware, AsyncExitStackMiddleware (FastAPI), exception handlers
+# assumes default settings.API_V1_STR="/api/v1" (app/core/config.py:9; env may override)
+# assumes default settings.USERS_PREFIX="/users" (app/core/config.py:10; env may override)
+1 app/core/server.py:10 middleware CORSMiddleware(allow_origins=settings.CORS_ORIGINS) [app; add_middleware]
+2 app/api/v1/users.py:10 dependency current_user [param; via read_me.user; def app/core/deps.py:1]
+handler app/api/v1/users.py:10 read_me
+# complete: indexed backend chains
