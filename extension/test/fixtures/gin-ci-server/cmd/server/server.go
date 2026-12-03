@@ -5,7 +5,7 @@ import (
 	"net/http"
 	"time"
 
-	"github.com/urfave/cli/v3"
+	"github.com/spf13/cobra"
 
 	"example.com/ciserver/server"
 	"example.com/ciserver/server/router"
@@ -14,11 +14,11 @@ import (
 	"example.com/ciserver/server/web"
 )
 
-func run(ctx context.Context, c *cli.Command) error {
-	if err := setupGlobals(c); err != nil {
+func run(cmd *cobra.Command, args []string) error {
+	if err := setupGlobals(); err != nil {
 		return err
 	}
-	_store, err := store.New(c.String("datasource"))
+	_store, err := store.New(datasource)
 	if err != nil {
 		return err
 	}
@@ -30,10 +30,10 @@ func run(ctx context.Context, c *cli.Command) error {
 		ui.ServeHTTP,
 		middleware.Logger(time.RFC3339, true),
 		middleware.Version,
-		middleware.Config(c),
+		middleware.Config(cmd),
 		middleware.Store(_store),
 	)
-	return serve(ctx, c.String("server-addr"), handler)
+	return serve(cmd.Context(), server.Config.Server.Addr, handler)
 }
 
 func serve(ctx context.Context, addr string, handler http.Handler) error {
@@ -45,9 +45,7 @@ func serve(ctx context.Context, addr string, handler http.Handler) error {
 	return srv.ListenAndServe()
 }
 
-func setupGlobals(c *cli.Command) error {
-	server.Config.Server.Addr = c.String("server-addr")
-	server.Config.Server.RootPath = c.String("root-path")
-	server.Config.Server.Open = c.Bool("open")
+func setupGlobals() error {
+	server.Config.Server.Open = open
 	return nil
 }

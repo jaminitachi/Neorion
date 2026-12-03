@@ -192,7 +192,7 @@ const goarch = '386 amd64 amd64p32 arm armbe arm64 arm64be loong64 mips mipsle m
 const platform = new Set([...goos.split(' '), ...goarch.split(' ')]);
 
 // The package name an unaliased import of a module outside the analyzed source binds: its last path element without a
-// major version suffix (`github.com/urfave/cli/v3` is cli, `gopkg.in/yaml.v3` is yaml).
+// major version suffix (`github.com/go-chi/chi/v5` is chi, `gopkg.in/yaml.v3` is yaml).
 function importName(path: string) {
   const parts = path.split('/');
   if (parts.length > 1 && /^v\d+$/.test(parts.at(-1)!)) parts.pop();

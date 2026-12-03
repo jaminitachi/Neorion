@@ -2,12 +2,12 @@
 # route: server/router/api.go:30 DELETE /api/repos/:repo_id/pipelines/:number
 # framework: gin v1.10.0 (lockfile)
 # not shown: Gin router internals, static files, and 404/405 handlers
-# registered via: app.Run(context.Background(), os.Args) at cmd/server/main.go:20 > cli root Action > router.Load( ui.ServeHTTP, middleware.Logger(time.RFC3339, true), middleware.Version, middleware.Config(c), middleware.Store(_store), ) at cmd/server/server.go:29 > apiRoutes(base) at server/router/router.go:38
+# registered via: app.Execute() at cmd/server/main.go:17 > cobra "ci-server" RunE > router.Load( ui.ServeHTTP, middleware.Logger(time.RFC3339, true), middleware.Version, middleware.Config(cmd), middleware.Store(_store), ) at cmd/server/server.go:29 > apiRoutes(base) at server/router/router.go:38
 1 server/router/router.go:19 engine-middleware gin.Recovery() [app; e.Use]
 2 server/router/router.go:21 engine-middleware func literal at server/router/router.go:21 [app; e.Use; def server/router/router.go:21]
 3 server/router/router.go:25 engine-middleware middleware.Logger(time.RFC3339, true) [app; e.Use; def server/router/middleware/middleware.go:10]
 4 server/router/router.go:25 engine-middleware middleware.Version [app; e.Use; def server/router/middleware/middleware.go:14]
-5 server/router/router.go:25 engine-middleware middleware.Config(c) [app; e.Use; def server/router/middleware/middleware.go:19]
+5 server/router/router.go:25 engine-middleware middleware.Config(cmd) [app; e.Use; def server/router/middleware/middleware.go:19]
 6 server/router/router.go:25 engine-middleware middleware.Store(_store) [app; e.Use; def server/router/middleware/middleware.go:23]
 7 server/router/router.go:26 engine-middleware session.SetUser() [app; e.Use; def server/router/middleware/session/session.go:5]
 8 server/router/router.go:27 engine-middleware token.Refresh [app; e.Use; def server/router/middleware/token/token.go:5]

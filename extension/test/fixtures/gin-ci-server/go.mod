@@ -4,5 +4,5 @@ go 1.22
 
 require (
 	github.com/gin-gonic/gin v1.10.0
-	github.com/urfave/cli/v3 v3.0.0-beta1
+	github.com/spf13/cobra v1.8.1
 )

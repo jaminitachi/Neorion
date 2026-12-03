@@ -1,23 +1,20 @@
 package main
 
 import (
-	"context"
 	"os"
 
-	"github.com/urfave/cli/v3"
+	"github.com/spf13/cobra"
 )
 
 func main() {
-	app := &cli.Command{
-		Name:   "ci-server",
-		Usage:  "continuous integration server",
-		Action: run,
-		Flags:  flags,
-		Commands: []*cli.Command{
-			pingCommand,
-		},
+	app := &cobra.Command{
+		Use:   "ci-server",
+		Short: "continuous integration server",
+		RunE:  run,
 	}
-	if err := app.Run(context.Background(), os.Args); err != nil {
+	setupFlags(app)
+	app.AddCommand(pingCommand)
+	if err := app.Execute(); err != nil {
 		os.Exit(1)
 	}
 }

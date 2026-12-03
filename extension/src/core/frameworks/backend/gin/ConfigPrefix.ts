@@ -12,7 +12,6 @@ import type { GoFile, GoPackages } from './GoPackages';
 export type ConfigField = { display: string; empty: boolean; global: boolean };
 
 const functions = new Set(['function_declaration', 'method_declaration', 'func_literal']);
-const urfaveModule = /^github\.com\/urfave\/cli(?:\/v[23])?$/;
 const trims = new Set(['TrimSuffix', 'TrimPrefix', 'TrimSpace', 'TrimRight', 'TrimLeft', 'Trim', 'ToLower', 'ToUpper']);
 
 const unwrap = (node: Node | undefined | null): Node | undefined =>
@@ -28,7 +27,6 @@ function walk(root: Node, visit: (node: Node) => void) {
 }
 
 export class ConfigPrefix {
-  private flags?: Map<string, (Node | 'absent')[]>;
   private readonly cache = new Map<string, boolean>();
 
   constructor(private readonly packages: GoPackages) {}
@@ -183,15 +181,6 @@ export class ConfigPrefix {
     const imported = operand?.type === 'identifier' ? file.imports.get(operand.text) : undefined;
     if (imported === 'os' && method === 'Getenv') return true;
     if (imported === 'strings' && trims.has(method)) return this.emptyDefault(args[0], file, depth + 1);
-    // urfave/cli: c.String("name") on the parsed command line, for a StringFlag declared once with no or an empty Value.
-    if (!imported && method === 'String' && args.length === 1 && [...file.imports.values()].some(path => urfaveModule.test(path))) {
-      const name = unwrap(args[0]);
-      if (!name || !/string_literal$/.test(name.type)) return false;
-      const declared = this.flagDefaults().get(goString(name.text) ?? '');
-      if (declared?.length !== 1) return false;
-      const fallback = declared[0];
-      return fallback === 'absent' || /string_literal$/.test(fallback.type) && goString(fallback.text) === '';
-    }
     return false;
   }
 
@@ -217,34 +206,6 @@ export class ConfigPrefix {
     const left = children(field(writes[0], 'left'));
     const right = children(field(writes[0], 'right'));
     return left.length === 1 && right.length === 1 && this.emptyDefault(right[0], file, depth + 1);
-  }
-
-  // Name → Value of every urfave/cli StringFlag literal ('absent' when it sets none). A comma list names aliases (v1).
-  private flagDefaults() {
-    if (this.flags) return this.flags;
-    const flags = new Map<string, (Node | 'absent')[]>();
-    for (const file of this.packages.files) {
-      walk(file.tree.rootNode, node => {
-        if (node.type !== 'composite_literal') return;
-        const type = field(node, 'type');
-        if (type?.type !== 'qualified_type' || field(type, 'name')?.text !== 'StringFlag' ||
-          !urfaveModule.test(file.imports.get(field(type, 'package')?.text ?? '') ?? '')) return;
-        let name: string | undefined;
-        let fallback: Node | 'absent' = 'absent';
-        for (const element of children(field(node, 'body'))) {
-          if (element.type !== 'keyed_element') continue;
-          const key = children(field(element, 'key'))[0]?.text ?? field(element, 'key')?.text;
-          const value = unwrap(children(field(element, 'value'))[0] ?? field(element, 'value'));
-          if (key === 'Name' && value && /string_literal$/.test(value.type)) name = goString(value.text);
-          if (key === 'Value' && value) fallback = value;
-        }
-        for (const alias of name?.split(',').map(part => part.trim()).filter(Boolean) ?? []) {
-          flags.set(alias, [...flags.get(alias) ?? [], fallback]);
-        }
-      });
-    }
-    this.flags = flags;
-    return flags;
   }
 
   // Whether a path of fields from a type expression ends at a string field.

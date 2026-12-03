@@ -2,7 +2,7 @@ package middleware
 
 import (
 	"github.com/gin-gonic/gin"
-	"github.com/urfave/cli/v3"
+	"github.com/spf13/cobra"
 
 	"example.com/ciserver/server/store"
 )
@@ -16,7 +16,7 @@ func Version(c *gin.Context) {
 	c.Next()
 }
 
-func Config(cmd *cli.Command) gin.HandlerFunc {
+func Config(cmd *cobra.Command) gin.HandlerFunc {
 	return func(c *gin.Context) { c.Next() }
 }
 

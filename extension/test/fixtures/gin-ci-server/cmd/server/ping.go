@@ -1,21 +1,22 @@
 package main
 
 import (
-	"context"
 	"fmt"
 	"net/http"
 
-	"github.com/urfave/cli/v3"
+	"github.com/spf13/cobra"
+
+	"example.com/ciserver/server"
 )
 
-var pingCommand = &cli.Command{
-	Name:   "ping",
-	Usage:  "check that a running server answers",
-	Action: ping,
+var pingCommand = &cobra.Command{
+	Use:   "ping",
+	Short: "check that a running server answers",
+	RunE:  ping,
 }
 
-func ping(ctx context.Context, c *cli.Command) error {
-	resp, err := http.Get("http://localhost" + c.String("server-addr") + "/healthz")
+func ping(cmd *cobra.Command, args []string) error {
+	resp, err := http.Get("http://localhost" + server.Config.Server.Addr + "/healthz")
 	if err != nil {
 		return err
 	}

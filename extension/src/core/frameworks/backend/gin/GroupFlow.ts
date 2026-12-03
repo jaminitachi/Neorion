@@ -82,13 +82,11 @@ const cobraModule = 'github.com/spf13/cobra';
 const cobraCommand = `${cobraModule}#Command`;
 const isCommand = (value: Value) => typeof value === 'object' && value.kind === 'object' && value.type === cobraCommand;
 const wireModule = /^github\.com\/google\/wire(?:\/|$)/;
-// urfave/cli v1, v2 and v3. An App (v1, v2) or Command literal keeps Action, Before, After and Commands as members.
+// urfave/cli v1, v2 and v3 command trees are not followed: an app using it is always partial.
 const urfaveModule = /^github\.com\/urfave\/cli(?:\/v[23])?$/;
-const isUrfave = (value: Value) => typeof value === 'object' && value.kind === 'object' &&
-  urfaveModule.test(value.type.slice(0, value.type.indexOf('#'))) && /#(?:App|Command)$/.test(value.type);
-// Command fields whose callbacks are followed when the command runs. Any other field (a urfave flag Action, cobra Args or
-// ValidArgsFunction, OnUsageError) holds callbacks the CLI may run that are not followed.
-const followedFields = new Set(['Action', 'Before', 'After', 'Commands',
+// cobra Command fields whose callbacks are followed when the command runs. Any other field (Args, ValidArgsFunction)
+// holds callbacks cobra may run that are not followed.
+const followedFields = new Set([
   ...['PersistentPreRun', 'PreRun', 'Run', 'PostRun', 'PersistentPostRun'].flatMap(name => [name, name + 'E'])]);
 // Command names conventionally used for the command that starts the server. Only used to prefer one engine when routes
 // of several commands match a request; the answer stays partial.
@@ -232,6 +230,16 @@ export class GroupFlow {
       this.packages.files.some(file => [...file.imports.values()].includes(cobraModule))) {
       const [, entry] = entries.find(([, def]) => def.file.path === 'main.go') ?? entries[0];
       this.hint(this.frame(entry.file), entry.node, 'cobra command selection unresolved: no root command Execute call reached');
+    }
+    // urfave/cli runs Actions, Before/After hooks, subcommands and flag callbacks chosen by os.Args. None are followed, so
+    // routes or middleware they add are missing from every answer.
+    for (const file of this.packages.files) {
+      const spec = children(file.tree.rootNode).filter(node => node.type === 'import_declaration')
+        .flatMap(node => children(node).flatMap(inner => inner.type === 'import_spec_list' ? children(inner) : [inner]))
+        .find(node => node.type === 'import_spec' && urfaveModule.test(goString(field(node, 'path')?.text ?? '') ?? ''));
+      if (!spec) continue;
+      this.index.issues.push({ file: file.path, line: spec.startPosition.row + 1, reason: 'urfave/cli command tree not followed' });
+      break;
     }
     const seen = new Set<string>();
     // Specific reasons for missing routes come before generic ones.
@@ -456,10 +464,6 @@ export class GroupFlow {
           }
         }
         if (this.packages.typeKey(frame.file, type) === cobraCommand) return this.command(members, frame);
-        const typeKey = this.packages.typeKey(frame.file, type);
-        if (urfaveModule.test(typeKey.slice(0, typeKey.indexOf('#'))) && /#(?:App|Command)$/.test(typeKey)) {
-          return { ...this.command(members, frame), type: typeKey };
-        }
         const object = this.object(this.packages.typeKey(frame.file, type));
         if (!object) return;
         const keys = [...this.packages.types.get(object.type)!.fields.keys()];
@@ -522,14 +526,6 @@ export class GroupFlow {
       method = field(callee, 'field')!.text;
       if (isGroup(receiver)) return this.groupCall(receiver, method, args, node, frame);
       if (isCommand(receiver)) return this.commandCall(receiver as ObjectValue, method, args, node, frame);
-      if (isUrfave(receiver)) {
-        if (/^Run(?:Context)?$/.test(method)) return this.executeUrfave(receiver as ObjectValue, node, frame);
-        // Flag getters (c.String("addr")) and other accessors read the parsed command line: opaque values.
-        if (/^(?:String|Bool|Int|Int64|Uint|Float64|Duration|StringSlice|Value|IsSet|Args|NArg)$/.test(method)) return;
-        this.escapeArguments(args, frame, node, callee.text);
-        (receiver as ObjectValue).opaque = true;
-        return;
-      }
       if (typeof receiver === 'object' && receiver.kind === 'package' && receiver.path === cobraModule &&
         (method === 'OnInitialize' || method === 'OnFinalize')) {
         if (args.some(arg => arg.spread) || frame.guards.some(guard => guard.kind === 'branch')) this.cobraHooks.opaque = true;
@@ -568,8 +564,6 @@ export class GroupFlow {
         // Wire provider sets and injector templates (wire.NewSet, wire.Build, wire.Struct) only declare providers for the
         // code generator. They never call them: the generated injector (wire_gen.go) does.
         return;
-      } else if (typeof receiver === 'object' && receiver.kind === 'package' && urfaveModule.test(receiver.path) && method === 'NewApp') {
-        return { kind: 'object', type: `${receiver.path}#App`, members: new Map(), commands: [], pointer: true };
       } else if (typeof receiver === 'object' && receiver.kind === 'package') {
         target = this.symbol(receiver.path, method, callee.text);
       } else if (typeof receiver === 'object' && receiver.kind === 'object') {
@@ -681,74 +675,35 @@ export class GroupFlow {
       command, name: use(command), root: command === root,
       hooks: chain(command).map(({ label, value }) => ({ label, value, via: `cobra ${use(command) ? `"${use(command)}" ` : ''}${label}` })),
       args: (label: string) => label.startsWith('cobra.') ? [] : [{ value: command, node }, { value: undefined, node }]
-    })), 'cobra', node, frame, this.declaresFlags());
+    })), node, frame, this.declaresFlags());
   }
 
-  // urfave/cli: Run parses os.Args and runs one command. Without arguments the root Action runs; a subcommand runs the
-  // Before hooks from the root down, its Action, then the After hooks back up (cli v2 command.go, v3 command_run.go).
-  private executeUrfave(root: ObjectValue, node: Node, frame: Frame): Value {
-    this.cobraExecuted = true;
-    const entries: { path: ObjectValue[] }[] = [];
-    let opaque = !!root.opaque;
-    const visit = (command: ObjectValue, path: ObjectValue[]) => {
-      if (path.includes(command)) return;
-      const current = [...path, command];
-      entries.push({ path: current });
-      const children = command.members.get('Commands');
-      if (children === undefined && !command.members.has('Commands')) return;
-      const values = typeof children === 'object' && children.kind === 'sequence' ? children.values : [undefined];
-      for (const child of values.map(value => this.dereference(value))) {
-        if (!isUrfave(child) || (child as ObjectValue).opaque) opaque = true;
-        else visit(child as ObjectValue, current);
-      }
-    };
-    visit(root, []);
-    if (opaque) {
-      this.issue(frame, node, `CLI command selection unresolved: ${text(field(node, 'function')!)} command tree unresolved`);
-      return undefined;
-    }
-    const name = (command: ObjectValue) => {
-      const value = command.members.get('Name');
-      return typeof value === 'string' ? value : undefined;
-    };
-    return this.runCommands(entries.filter(({ path }) => path.at(-1)!.members.has('Action')).map(({ path }) => {
-      const command = path.at(-1)!;
-      const label = command === root ? 'root' : `"${name(command) ?? '?'}"`;
-      const hooks = [
-        ...path.filter(entry => entry.members.has('Before')).map(entry => ({ label: 'Before', value: entry.members.get('Before') })),
-        { label: 'Action', value: command.members.get('Action') },
-        ...[...path].reverse().filter(entry => entry.members.has('After')).map(entry => ({ label: 'After', value: entry.members.get('After') }))
-      ].map(hook => ({ ...hook, via: `cli ${label} ${hook.label}` }));
-      return { command, name: command === root ? undefined : name(command), root: command === root, hooks, args: () => [] };
-    }), 'CLI', node, frame, entries.some(({ path }) => path.at(-1)!.members.has('Flags')) || this.declaresFlags());
-  }
-
-  // Whether the analyzed source may declare command-line flags: the flag or pflag package, a cobra Flags() or
-  // PersistentFlags() call, or a Flags field. Over-approximates; a match only keeps CLI route paths unresolved.
+  // Whether the analyzed source may declare command-line flags: the flag or pflag package, or a cobra Flags() or
+  // PersistentFlags() call. Over-approximates; a match only keeps CLI route paths unresolved.
   private flagsDeclared?: boolean;
   private declaresFlags() {
     this.flagsDeclared ??= this.packages.files.some(file =>
       [...file.imports.values()].some(path => path === 'flag' || path === 'github.com/spf13/pflag') ||
-      /\.(?:Persistent)?Flags\(\)|\bFlags\s*:/.test(file.tree.rootNode.text));
+      /\.(?:Persistent)?Flags\(\)/.test(file.tree.rootNode.text));
     return this.flagsDeclared;
   }
 
-  // Runs the hooks of the CLI command that registers routes. Only the commands whose hooks may reach Gin count. When
+  // Runs the hooks of the cobra command that registers routes. Only the commands whose hooks may reach Gin count. When
   // several do, the one that runs depends on os.Args: each runs on its own state, its routes carry the command, and
   // the default command (a runnable root) or else the only one named like a server command is preferred.
-  private runCommands(commands: CliCommand[], kind: 'cobra' | 'CLI', node: Node, frame: Frame, flagged: boolean): Value {
+  private runCommands(commands: CliCommand[], node: Node, frame: Frame, flagged: boolean): Value {
     const reaches = (value: Value) => typeof value !== 'object' || value.kind !== 'reference' || !value.def ||
       value.receiver !== undefined || this.carries([...value.closure?.values() ?? []]) || this.reachesGin(value.def);
     const selected = commands.filter(command => command.hooks.some(hook => reaches(hook.value)));
     const callee = text(field(node, 'function')!);
     if (!selected.length) {
-      this.hint(frame, node, `${kind} command selection unresolved: no command of ${callee} reaches Gin`);
+      this.hint(frame, node, `cobra command selection unresolved: no command of ${callee} reaches Gin`);
       return undefined;
     }
     const run = (command: CliCommand) => {
       for (const { label, value, via: hop } of command.hooks) {
         if (typeof value !== 'object' || value.kind !== 'reference' || !value.def || !field(value.def.node, 'body')) {
-          this.issue(frame, node, `${kind} ${label} hook unresolved`);
+          this.issue(frame, node, `cobra ${label} hook unresolved`);
           continue;
         }
         const via = [...frame.via, `${text(node)} at ${frame.file.path}:${site(frame, node).line}`, hop];
@@ -762,7 +717,7 @@ export class GroupFlow {
     const roots = selected.filter(command => command.root);
     const named = selected.filter(command => command.name && serverCommands.has(command.name));
     const preferred = roots.length === 1 ? roots[0] : named.length === 1 ? named[0] : undefined;
-    const reason = `${kind} command selection unresolved: ${selected.length} commands may register routes`;
+    const reason = `cobra command selection unresolved: ${selected.length} commands may register routes`;
     const issue = { ...site(frame, node), reason };
     // Engines and package-level values that exist before the commands run; each command starts from them.
     const globals = new Map(this.global);
@@ -785,7 +740,7 @@ export class GroupFlow {
       // Only engines are restored between commands. Groups of an engine built before the commands are shared, so
       // middleware one command adds to them may show for another.
       if (ids.length && engines.length) this.index.issues.push({ ...issue, endpoints: ids,
-        reason: `${kind} commands share a Gin router built before them; middleware of another command may show` });
+        reason: `cobra commands share a Gin router built before them; middleware of another command may show` });
     }
     this.hint(frame, node, reason);
     return undefined;
@@ -1008,7 +963,7 @@ export class GroupFlow {
       seen.add(value);
       if (isGroup(value)) {
         this.issue(frame, node, `unresolved registration call ${callee}`, value);
-      } else if (isCommand(value) || isUrfave(value)) {
+      } else if (isCommand(value)) {
         (value as ObjectValue).opaque = true;
       } else if (value.kind === 'reference' && value.def && value.call === undefined && !value.external && callee !== 'append' &&
         this.mayRegister(value)) {
@@ -1063,8 +1018,12 @@ export class GroupFlow {
         if (inner) stack.push(inner);
         continue;
       }
-      if (node.type === 'selector_expression' && serving.test(field(node, 'field')?.text ?? '') &&
-        field(node, 'operand')?.type === 'identifier' && call?.type === 'call_expression' && field(call, 'function')?.equals(node)) {
+      // A serve call on a captured router adds nothing. On any other value (`dev.Run()` on a package-level or local
+      // value) it is skipped only when no method of that name is declared in the analyzed source: a user Run may build
+      // a router.
+      const operand = node.type === 'selector_expression' ? field(node, 'operand') : undefined;
+      if (operand?.type === 'identifier' && serving.test(field(node, 'field')!.text) && call?.type === 'call_expression' &&
+        field(call, 'function')?.equals(node) && (isGroup(closure?.get(operand.text)) || !this.methods(field(node, 'field')!.text).length)) {
         continue;
       }
       if (node.type === 'identifier' && closure?.has(node.text)) {
@@ -1195,7 +1154,7 @@ export class GroupFlow {
           const right = children(field(node, 'right'))[index];
           if (left.type !== 'selector_expression' || !right) return;
           const base = this.dereference(this.evaluate(field(left, 'operand')!, frame));
-          if (isCommand(base) || isUrfave(base)) this.unfollowedField(field(left, 'field')!.text, right, frame);
+          if (isCommand(base)) this.unfollowedField(field(left, 'field')!.text, right, frame);
         });
         children(field(node, 'left')).forEach((left, index) => this.assign(left, values[index], frame, node.type === 'short_var_declaration'));
         return;
@@ -1755,21 +1714,26 @@ export class GroupFlow {
     return typeof value === 'string' && !value.includes('<?>') ? { path: value, fields: [] } : undefined;
   }
 
+  // Methods declared in the analyzed source with the given name.
+  private methods(name: string): Declaration[] {
+    if (!this.methodsByName) {
+      this.methodsByName = new Map();
+      for (const [key, declaration] of this.packages.functions) {
+        const member = key.slice(key.indexOf('#') + 1);
+        if (!member.includes('.')) continue;
+        const method = member.slice(member.lastIndexOf('.') + 1);
+        this.methodsByName.set(method, [...this.methodsByName.get(method) ?? [], declaration]);
+      }
+    }
+    return this.methodsByName.get(name) ?? [];
+  }
+
   // Over-approximates whether a call can reach Gin registration: it, or anything it may call or read by name, names a
   // router type, creates an engine, or takes a type that holds one. Unknown or very large reach counts as reachable.
   private reachesGin(start: Declaration): boolean {
     const key = (declaration: Declaration) => `${declaration.file.path}:${declaration.node.startIndex}`;
     const known = this.ginReach.get(key(start));
     if (known !== undefined) return known;
-    if (!this.methodsByName) {
-      this.methodsByName = new Map();
-      for (const [name, declaration] of this.packages.functions) {
-        const member = name.slice(name.indexOf('#') + 1);
-        if (!member.includes('.')) continue;
-        const method = member.slice(member.lastIndexOf('.') + 1);
-        this.methodsByName.set(method, [...this.methodsByName.get(method) ?? [], declaration]);
-      }
-    }
     const seen = new Map<string, Declaration>([[key(start), start]]);
     const queue = [start];
     const visit = (declaration: Declaration | undefined) => {
@@ -1811,7 +1775,7 @@ export class GroupFlow {
           else if (imported) {
             visit(this.packages.functions.get(`${imported}#${name}`));
             visit(this.packages.globals.get(`${imported}#${name}`));
-          } else for (const method of this.methodsByName.get(name) ?? []) visit(method);
+          } else for (const method of this.methods(name)) visit(method);
         } else if (current.type === 'identifier') {
           visit(this.packages.functions.get(`${file.pkg}#${current.text}`));
           visit(this.packages.globals.get(`${file.pkg}#${current.text}`));

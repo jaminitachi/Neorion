@@ -2657,15 +2657,15 @@ test('Gin keeps unmodeled cobra selections, router slices and engine registries 
   partial(/# partial: conditional assignment of Gin router/);
 });
 
-test('Gin follows a urfave-cli server: spread loader middleware, an engine served as http.Handler, a config-field prefix', t => {
+test('Gin follows a cobra CLI server: spread loader middleware, an engine served as http.Handler, a config-field prefix', t => {
   const { query } = wasmProject(t, 'gin-ci-server');
   const repos = query('GET /api/user/repos');
   golden('gin-ci-server-repos', repos);
   // The loader's own layers, then the spread middleware arguments in call order, then the layers after the spread.
   const names = output => [...output.matchAll(/^\d+ \S+ [a-z-]+ (\S+)/gm)].map(match => match[1]);
   assert.deepEqual(names(repos), ['gin.Recovery()', 'func', 'middleware.Logger(time.RFC3339,', 'middleware.Version',
-    'middleware.Config(c)', 'middleware.Store(_store)', 'session.SetUser()', 'token.Refresh', 'session.MustUser()']);
-  assert.match(repos, /cli root Action > router\.Load\(/);
+    'middleware.Config(cmd)', 'middleware.Store(_store)', 'session.SetUser()', 'token.Refresh', 'session.MustUser()']);
+  assert.match(repos, /cobra "ci-server" RunE > router\.Load\(/);
   const pipelines = query('DELETE /api/repos/7/pipelines/3');
   golden('gin-ci-server-pipelines', pipelines);
   assert.match(pipelines, /^\d+ \S+ route-middleware session\.MustRepoAdmin\(\) /m);
@@ -2674,7 +2674,7 @@ test('Gin follows a urfave-cli server: spread loader middleware, an engine serve
     assert.deepEqual(output.match(/^# partial: .*/gm),
       ['# partial: config prefix server.Config.Server.RootPath matched at its default "" (flags or environment can set it) (server/router/router.go:31)']);
   }
-  // The ping command reaches no Gin code; only the root action is followed.
+  // The ping command reaches no Gin code; only the root command is followed.
   assert.doesNotMatch(repos, /ping/);
 });
 
@@ -2701,20 +2701,21 @@ test('Gin keeps a config-field prefix optional unless its default is provably em
     restore(file);
   };
   // A flag default, a value derived from another flag, a decoded file, a literal, or a method on the config struct.
-  optional('cmd/server/flags.go', source => source.replace('Usage:   "serve the UI and API under this path",',
-    'Usage:   "serve the UI and API under this path",\n\t\tValue:   "/ci",'));
-  optional('cmd/server/server.go', source => source.replace('server.Config.Server.RootPath = c.String("root-path")',
-    'rootPath := c.String("root-path")\n\tif !c.IsSet("root-path") {\n\t\trootPath = c.String("server-host")\n\t}\n\tserver.Config.Server.RootPath = rootPath'));
+  optional('cmd/server/flags.go', source => source.replace('"root-path", ""', '"root-path", "/ci"'));
+  optional('cmd/server/server.go', source => source.replace('server.Config.Server.Open = open',
+    'if server.Config.Server.RootPath == "" {\n\t\tserver.Config.Server.RootPath = datasource\n\t}\n\tserver.Config.Server.Open = open'));
   optional('cmd/server/server.go', source => source.replace('return nil\n}\n', 'return json.Unmarshal([]byte(os.Getenv("CI_CONFIG")), &server.Config)\n}\n')
     .replace('import (', 'import (\n\t"encoding/json"\n\t"os"'));
-  optional('cmd/server/server.go', source => source.replace('c.String("root-path")', '"/ci"'));
+  optional('cmd/server/server.go', source => source.replace('server.Config.Server.Open = open',
+    'server.Config.Server.RootPath = "/ci"\n\tserver.Config.Server.Open = open'));
   optional('server/config.go', source => source.replace('}{}', '}{}\n\nfunc init() { Config.Server = defaults() }\n\n' +
     'func defaults() struct {\n\tAddr     string\n\tRootPath string\n\tOpen     bool\n} {\n\treturn Config.Server\n}'));
-  // An environment variable, a trimmed flag, and a local holding the flag are "" by default.
-  empty('cmd/server/server.go', source => source.replace('c.String("root-path")', 'os.Getenv("CI_ROOT_PATH")')
-    .replace('import (', 'import (\n\t"os"'));
-  empty('cmd/server/server.go', source => source.replace('server.Config.Server.RootPath = c.String("root-path")',
-    'rootPath := strings.TrimSuffix(c.String("root-path"), "/")\n\tserver.Config.Server.RootPath = rootPath').replace('import (', 'import (\n\t"strings"'));
+  // An environment variable, a trimmed one, and a local holding one are "" by default, as is the flag bound with "".
+  empty('cmd/server/server.go', source => source.replace('server.Config.Server.Open = open',
+    'server.Config.Server.RootPath = os.Getenv("CI_ROOT_PATH")\n\tserver.Config.Server.Open = open').replace('import (', 'import (\n\t"os"'));
+  empty('cmd/server/server.go', source => source.replace('server.Config.Server.Open = open',
+    'rootPath := strings.TrimSuffix(os.Getenv("CI_ROOT_PATH"), "/")\n\tserver.Config.Server.RootPath = rootPath\n\tserver.Config.Server.Open = open')
+    .replace('import (', 'import (\n\t"os"\n\t"strings"'));
   // A prefix concatenated with constants keeps the constant segments.
   edit('server/router/router.go', source => source.replace('e.Group(server.Config.Server.RootPath)', 'e.Group(server.Config.Server.RootPath + "/v2")'));
   assert.match(query('GET /v2/api/user/repos'), /^# route: server\/router\/api.go:17 GET \/v2\/api\/user\/repos$/m);
@@ -2727,7 +2728,7 @@ test('Gin keeps a config-field prefix optional unless its default is provably em
   assert.match(unknown, /^# partial: prefix unresolved \(server\/router\/router.go:\d+\)$/m, unknown);
 });
 
-test('Gin names why a urfave-cli app registers no route, and prefers the default command between engines', t => {
+test('Gin names why a cobra CLI app registers no route, and prefers the default command between engines', t => {
   const { query, edit, cwd } = wasmProject(t, 'gin-ci-server');
   const original = file => fs.readFileSync(path.join(__dirname, 'fixtures/gin-ci-server', file), 'utf8');
   const restore = file => fs.writeFileSync(path.join(cwd, file), original(file));
@@ -2741,21 +2742,21 @@ test('Gin names why a urfave-cli app registers no route, and prefers the default
     restore(file);
   };
   // The command tree escapes to a library call that may add commands.
-  edit('cmd/server/main.go', source => source.replace('\tif err := app.Run', '\tplugins.Register(app)\n\tif err := app.Run')
+  edit('cmd/server/main.go', source => source.replace('\tif err := app.Execute', '\tplugins.Register(app)\n\tif err := app.Execute')
     .replace('import (', 'import (\n\t"example.org/plugins"'));
-  missing(/# partial: CLI command selection unresolved: app.Run command tree unresolved \(cmd\/server\/main.go:\d+\)/, 'cmd/server/main.go');
+  missing(/# partial: cobra command selection unresolved: command tree or hooks unresolved \(cmd\/server\/main.go:\d+\)/, 'cmd/server/main.go');
 
   // A subcommand serving its own engine: the root action runs without arguments and is preferred.
-  edit('cmd/server/ping.go', source => source.replace('func ping(ctx context.Context, c *cli.Command) error {',
-    'func ping(ctx context.Context, c *cli.Command) error {\n\tr := gin.New()\n\tr.GET("/healthz", func(*gin.Context) {})\n\tgo r.Run(":9000")')
+  edit('cmd/server/ping.go', source => source.replace('func ping(cmd *cobra.Command, args []string) error {',
+    'func ping(cmd *cobra.Command, args []string) error {\n\tr := gin.New()\n\tr.GET("/healthz", func(*gin.Context) {})\n\tgo r.Run(":9000")')
     .replace('import (', 'import (\n\t"github.com/gin-gonic/gin"'));
   const health = query('GET /healthz');
   assert.match(health, /^# route: server\/router\/router.go:35 GET \/healthz$/m, health);
-  assert.match(health, /^# partial: routes of 2 CLI commands match; shown for the default command \("ping" not shown\) \(cmd\/server\/main.go:20\)$/m, health);
-  assert.match(health, /^# partial: CLI command selection unresolved: 2 commands may register routes \(cmd\/server\/main.go:20\)$/m, health);
+  assert.match(health, /^# partial: routes of 2 CLI commands match; shown for the default command \("ping" not shown\) \(cmd\/server\/main.go:17\)$/m, health);
+  assert.match(health, /^# partial: cobra command selection unresolved: 2 commands may register routes \(cmd\/server\/main.go:17\)$/m, health);
   assert.doesNotMatch(health, /^# complete/m);
   // Routes only one command registers are still partial: which command runs depends on os.Args.
-  assert.match(query('GET /api/user/repos'), /^# partial: CLI command selection unresolved: 2 commands may register routes/m);
+  assert.match(query('GET /api/user/repos'), /^# partial: cobra command selection unresolved: 2 commands may register routes/m);
 });
 
 test('Gin follows routers injected by a generated wire injector and prefers the server command between engines', t => {
@@ -2858,87 +2859,112 @@ function goProject(t, main, files = {}) {
   return target => execFileSync(process.execPath, [cli, 'query', 'wrappers', target], { cwd, env, encoding: 'utf8' });
 }
 
-test('Gin keeps answers partial when a CLI callback that is not followed may reach the engine', t => {
-  // Reviewer repro: a urfave-cli v3 flag Action adds gin.Logger() to the engine when --access-log is set. Flag
-  // callbacks are not followed, so the Recovery-only chain is not the whole runtime chain.
-  const gomod = { 'go.mod': 'module example.com/app\n\ngo 1.22\n\nrequire (\n\tgithub.com/gin-gonic/gin v1.10.0\n' +
-    '\tgithub.com/urfave/cli/v3 v3.0.0-beta1\n\tgithub.com/spf13/cobra v1.8.1\n)\n' };
-  const urfave = flagAction => 'package main\n\nimport (\n\t"context"\n\t"os"\n\n\t"github.com/gin-gonic/gin"\n\t"github.com/urfave/cli/v3"\n)\n\n' +
-    'func health(c *gin.Context) { c.Status(204) }\n\nfunc main() {\n\tr := gin.New()\n\tapp := &cli.Command{\n\t\tName: "server",\n' +
-    '\t\tFlags: []cli.Flag{\n\t\t\t&cli.BoolFlag{\n\t\t\t\tName: "access-log",\n' +
-    `\t\t\t\tAction: func(ctx context.Context, c *cli.Command, v bool) error {\n\t\t\t\t\tif v {\n\t\t\t\t\t\t${flagAction}\n\t\t\t\t\t}\n\t\t\t\t\treturn nil\n\t\t\t\t},\n` +
-    '\t\t\t},\n\t\t},\n\t\tAction: func(ctx context.Context, c *cli.Command) error {\n\t\t\tr.Use(gin.Recovery())\n' +
-    '\t\t\tr.GET("/health", health)\n\t\t\treturn r.Run(":8080")\n\t\t},\n\t}\n' +
-    '\tif err := app.Run(context.Background(), os.Args); err != nil {\n\t\tos.Exit(1)\n\t}\n}\n';
-  const logged = goProject(t, urfave('r.Use(gin.Logger())'), gomod)('GET /health');
-  assert.match(logged, /^1 main.go:\d+ engine-middleware gin.Recovery\(\)/m, logged);
-  assert.match(logged, /^# partial: CLI callback unresolved: Flags of a command is not followed and may reach Gin \(main.go:17\)$/m, logged);
-  assert.doesNotMatch(logged, /^# complete/m, logged);
-  // A flag callback that cannot reach Gin keeps the answer complete.
-  assert.match(goProject(t, urfave('os.Setenv("ACCESS_LOG", "1")'), gomod)('GET /health'), /^# complete/m);
-  // The same holds for a field set by assignment and for cobra fields that are not run hooks (Args).
-  const assigned = goProject(t, urfave('os.Setenv("ACCESS_LOG", "1")').replace('\tif err := app.Run',
-    '\tapp.OnUsageError = func(ctx context.Context, c *cli.Command, err error, sub bool) error { r.Use(gin.Logger()); return err }\n\tif err := app.Run'),
-  gomod)('GET /health');
-  assert.match(assigned, /^# partial: CLI callback unresolved: OnUsageError of a command is not followed and may reach Gin/m, assigned);
-  const cobra = goProject(t, 'package main\n\nimport (\n\t"github.com/gin-gonic/gin"\n\t"github.com/spf13/cobra"\n)\n\n' +
+test('Gin keeps answers partial when a cobra callback that is not followed may reach the engine', t => {
+  // cobra runs Args before the Run hooks; it is not followed. When it may reach the engine, the chain is partial.
+  const main = args => 'package main\n\nimport (\n\t"os"\n\n\t"github.com/gin-gonic/gin"\n\t"github.com/spf13/cobra"\n)\n\n' +
     'func health(c *gin.Context) { c.Status(204) }\n\nfunc main() {\n\tr := gin.New()\n\troot := &cobra.Command{\n\t\tUse: "server",\n' +
-    '\t\tArgs: func(cmd *cobra.Command, args []string) error { r.Use(gin.Logger()); return nil },\n' +
-    '\t\tRun: func(cmd *cobra.Command, args []string) { r.Use(gin.Recovery()); r.GET("/health", health); r.Run() },\n\t}\n\troot.Execute()\n}\n',
-  gomod)('GET /health');
-  assert.match(cobra, /^# partial: CLI callback unresolved: Args of a command is not followed and may reach Gin/m, cobra);
+    `\t\tArgs: func(cmd *cobra.Command, args []string) error { ${args}; return nil },\n` +
+    '\t\tRun: func(cmd *cobra.Command, args []string) { r.Use(gin.Recovery()); r.GET("/health", health); r.Run() },\n\t}\n\troot.Execute()\n}\n';
+  const logged = goProject(t, main('r.Use(gin.Logger())'))('GET /health');
+  assert.match(logged, /^1 main.go:\d+ engine-middleware gin.Recovery\(\)/m, logged);
+  assert.match(logged, /^# partial: CLI callback unresolved: Args of a command is not followed and may reach Gin/m, logged);
+  assert.doesNotMatch(logged, /^# complete/m, logged);
+  // A callback that cannot reach Gin keeps the answer complete.
+  assert.match(goProject(t, main('os.Setenv("ACCESS_LOG", "1")'))('GET /health'), /^# complete/m);
+  // The same holds for a field set by assignment.
+  const assigned = goProject(t, main('os.Setenv("ACCESS_LOG", "1")').replace('\troot.Execute()',
+    '\troot.ValidArgsFunction = func(cmd *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) { r.Use(gin.Logger()); return nil, 0 }\n\troot.Execute()'))('GET /health');
+  assert.match(assigned, /^# partial: CLI callback unresolved: ValidArgsFunction of a command is not followed and may reach Gin/m, assigned);
   // Sibling commands sharing a group built before them: one command's middleware may show for another.
-  const shared = goProject(t, urfave('os.Setenv("ACCESS_LOG", "1")').replace(/\tapp := [\s\S]*\n\tif err/,
-    '\tapi := r.Group("/api")\n\tapp := &cli.Command{Name: "app", Commands: []*cli.Command{\n' +
-    '\t\t&cli.Command{Name: "admin", Action: func(ctx context.Context, c *cli.Command) error { api.Use(gin.Logger()); api.GET("/admin", health); return r.Run() }},\n' +
-    '\t\t&cli.Command{Name: "serve", Action: func(ctx context.Context, c *cli.Command) error { api.GET("/health", health); return r.Run() }},\n' +
-    '\t}}\n\tif err'), gomod)('GET /api/health');
-  assert.match(shared, /^# partial: CLI commands share a Gin router built before them; middleware of another command may show/m, shared);
+  const shared = goProject(t, 'package main\n\nimport (\n\t"github.com/gin-gonic/gin"\n\t"github.com/spf13/cobra"\n)\n\n' +
+    'func health(c *gin.Context) { c.Status(204) }\n\nfunc main() {\n\tr := gin.New()\n\tapi := r.Group("/api")\n\troot := &cobra.Command{Use: "app"}\n' +
+    '\troot.AddCommand(&cobra.Command{Use: "admin", Run: func(*cobra.Command, []string) { api.Use(gin.Logger()); api.GET("/admin", health); r.Run() }})\n' +
+    '\troot.AddCommand(&cobra.Command{Use: "serve", Run: func(*cobra.Command, []string) { api.GET("/health", health); r.Run() }})\n' +
+    '\troot.Execute()\n}\n')('GET /api/health');
+  assert.match(shared, /^# partial: cobra commands share a Gin router built before them; middleware of another command may show/m, shared);
   assert.doesNotMatch(shared, /^# complete/m, shared);
 });
 
-test('Gin keeps a prefix read from a variable unresolved inside a followed hook of a CLI with flags', t => {
-  // Reviewer repros: --admin-prefix defaults to /internal and writes adminPrefix through Destination before the Action
-  // runs, so GET /api/items reaches the tenant route at runtime. However the variable is bound to the flag (directly,
-  // through a pointer variable, a helper, or reassigned after the flag literal), its value in the Action is unknown.
-  const gomod = { 'go.mod': 'module example.com/app\n\ngo 1.22\n\nrequire (\n\tgithub.com/gin-gonic/gin v1.10.0\n' +
-    '\tgithub.com/urfave/cli/v2 v2.27.7\n)\n' };
-  const app = (setup, flags, extra = '') => 'package main\n\nimport (\n\t"net/http"\n\t"os"\n\n\t"github.com/gin-gonic/gin"\n\t"github.com/urfave/cli/v2"\n)\n\n' +
+test('Gin keeps a prefix read from a variable unresolved inside a followed hook of a cobra CLI with flags', t => {
+  // --admin-prefix defaults to /internal and writes adminPrefix before the Run hook runs, so GET /api/items reaches the
+  // tenant route at runtime. However the variable is bound to the flag (directly, through a pointer variable, a helper,
+  // or reassigned after the flag is declared), its value in the hook is unknown.
+  const app = (setup, bind, extra = '') => 'package main\n\nimport (\n\t"net/http"\n\n\t"github.com/gin-gonic/gin"\n\t"github.com/spf13/cobra"\n)\n\n' +
     'func tenantAudit(c *gin.Context) { c.Next() }\nfunc adminAudit(c *gin.Context) { c.Next() }\n' +
     'func items(c *gin.Context) { c.Status(200) }\nfunc adminItems(c *gin.Context) { c.Status(200) }\n' + extra + '\n' +
-    'func main() {\n\tr := gin.New()\n\tr.GET("/:tenant/items", tenantAudit, items)\n' + setup +
-    `\tapp := &cli.App{Flags: ${flags},\n` +
-    '\t\tAction: func(_ *cli.Context) error { r.Group(adminPrefix, adminAudit).GET("/items", adminItems); return http.ListenAndServe(":8080", r) }}\n' +
-    '\t_ = app.Run(os.Args)\n}\n';
-  const flag = target => `[]cli.Flag{&cli.StringFlag{Name: "admin-prefix", Value: "/internal", Destination: ${target}}}`;
+    'func main() {\n\tr := gin.New()\n\tr.GET("/:tenant/items", tenantAudit, items)\n\troot := &cobra.Command{Use: "app",\n' +
+    '\t\tRun: func(*cobra.Command, []string) { r.Group(adminPrefix, adminAudit).GET("/items", adminItems); http.ListenAndServe(":8080", r) }}\n' +
+    setup + bind + '\troot.Execute()\n}\n';
+  const flag = target => `\troot.Flags().StringVar(${target}, "admin-prefix", "/internal", "admin path prefix")\n`;
   const cases = {
     direct: app('\tadminPrefix := "/api"\n', flag('&adminPrefix')),
     pointer: app('\tadminPrefix := "/api"\n\tp := &adminPrefix\n', flag('p')),
-    reassigned: app(`\tvar adminPrefix string\n\tflags := ${flag('&adminPrefix')}\n\tadminPrefix = "/api"\n`, 'flags'),
-    helper: app('\tadminPrefix := "/api"\n', 'flags(&adminPrefix)',
-      `func flags(p *string) []cli.Flag { return ${flag('p')} }\n`)
+    reassigned: app('\tvar adminPrefix string\n', flag('&adminPrefix') + '\tadminPrefix = "/api"\n'),
+    helper: app('\tadminPrefix := "/api"\n', '\tflags(root, &adminPrefix)\n',
+      `func flags(root *cobra.Command, p *string) {\n${flag('p')}}\n`)
   };
   for (const [name, source] of Object.entries(cases)) {
-    const output = goProject(t, source, gomod)('GET /api/items');
+    const output = goProject(t, source)('GET /api/items');
     assert.doesNotMatch(output, /^# complete/m, `${name}\n${output}`);
     assert.match(output, /^route main\.go:\d+ GET \/<\?>\/items$/m, `${name}\n${output}`);
     assert.doesNotMatch(output, /GET \/api\/items$/m, `${name}\n${output}`);
-    assert.doesNotMatch(output, /adminAudit[\s\S]*^# complete/m, `${name}\n${output}`);
   }
   // A literal prefix stays resolved.
-  const literal = goProject(t, cases.direct.replace('r.Group(adminPrefix,', 'r.Group("/admin",'), gomod)('GET /admin/items');
+  const literal = goProject(t, cases.direct.replace('r.Group(adminPrefix,', 'r.Group("/admin",'))('GET /admin/items');
   assert.match(literal, /adminAudit/, literal);
+});
+
+test('Gin does not follow urfave/cli command trees and never calls such an app complete', t => {
+  const gomod = version => ({ 'go.mod': 'module example.com/app\n\ngo 1.22\n\nrequire (\n\tgithub.com/gin-gonic/gin v1.10.0\n' +
+    `\tgithub.com/urfave/cli/${version}\n)\n` });
+  const notFollowed = /^# partial: urfave\/cli command tree not followed \(main.go:\d+\)$/m;
+  // Reviewer repro, verbatim: a v2 Subcommands action calls Run on a local dev value whose middleware installs
+  // gin.Logger() before gin.Recovery().
+  const serve = 'func health(c *gin.Context) { c.Status(200) }\n\n' +
+    'func serve(addr string, middleware ...gin.HandlerFunc) error {\n r := gin.New()\n r.Use(middleware...)\n r.GET("/healthz", health)\n return r.Run(addr)\n}\n\n';
+  const subcommands = goProject(t, 'package main\n\nimport (\n "os"\n "github.com/gin-gonic/gin"\n "github.com/urfave/cli/v2"\n)\n\n' + serve +
+    'type Server struct { middleware []gin.HandlerFunc }\nfunc (s Server) Run() error { return serve(":8080", s.middleware...) }\n\n' +
+    'func main() {\n dev := Server{middleware: []gin.HandlerFunc{gin.Logger(), gin.Recovery()}}\n app := &cli.App{\n  Name: "server",\n' +
+    '  Action: func(*cli.Context) error { return serve(":8080", gin.Recovery()) },\n  Commands: []*cli.Command{\n   &cli.Command{\n' +
+    '    Name: "server",\n    Subcommands: []*cli.Command{\n     &cli.Command{Name: "dev", Action: func(*cli.Context) error { return dev.Run() }},\n' +
+    '    },\n   },\n  },\n }\n _ = app.Run(os.Args)\n}\n', gomod('v2 v2.27.7'))('GET /healthz');
+  assert.match(subcommands, notFollowed, subcommands);
+  assert.doesNotMatch(subcommands, /^# complete/m, subcommands);
+  // A v3 flag Action adding gin.Logger(), and an app whose routes main registers before Run: still partial.
+  const v3 = goProject(t, 'package main\n\nimport (\n\t"context"\n\t"os"\n\n\t"github.com/gin-gonic/gin"\n\t"github.com/urfave/cli/v3"\n)\n\n' +
+    'func health(c *gin.Context) { c.Status(204) }\n\nfunc main() {\n\tr := gin.New()\n\tr.Use(gin.Recovery())\n\tr.GET("/health", health)\n' +
+    '\tapp := &cli.Command{\n\t\tName: "server",\n\t\tFlags: []cli.Flag{&cli.BoolFlag{Name: "access-log",\n' +
+    '\t\t\tAction: func(ctx context.Context, c *cli.Command, v bool) error { r.Use(gin.Logger()); return nil }}},\n' +
+    '\t\tAction: func(ctx context.Context, c *cli.Command) error { return r.Run(":8080") },\n\t}\n' +
+    '\tif err := app.Run(context.Background(), os.Args); err != nil {\n\t\tos.Exit(1)\n\t}\n}\n', gomod('v3 v3.0.0-beta1'))('GET /health');
+  assert.match(v3, /^# route: main.go:\d+ GET \/health$/m, v3);
+  assert.match(v3, notFollowed, v3);
+  assert.doesNotMatch(v3, /^# complete/m, v3);
+  // Reviewer repro without urfave: time.AfterFunc runs a func literal calling a user Run method that builds a router.
+  // Whether the value is package-level or local, the literal may register routes.
+  const afterFunc = goProject(t, 'package main\n\nimport (\n "time"\n "github.com/gin-gonic/gin"\n)\n\n' + serve +
+    'type Server struct{}\nvar dev Server\nfunc (s Server) Run() error { return serve(":8081", gin.Logger(), gin.Recovery()) }\n' +
+    'func main() {\n time.AfterFunc(time.Second, func() { _ = dev.Run() })\n _ = serve(":8080", gin.Recovery())\n}\n')('GET /healthz');
+  assert.match(afterFunc, /^# partial: Gin registration function func literal at main.go:\d+ passed to time.AfterFunc unresolved/m, afterFunc);
+  assert.doesNotMatch(afterFunc, /^# complete/m, afterFunc);
+  const local = goProject(t, 'package main\n\nimport (\n "time"\n "github.com/gin-gonic/gin"\n)\n\n' + serve +
+    'type Server struct{ addr string }\nfunc (s Server) Run() error { return serve(s.addr, gin.Logger(), gin.Recovery()) }\n' +
+    'func main() {\n dev := Server{addr: ":8081"}\n time.AfterFunc(time.Second, func() { _ = dev.Run() })\n _ = serve(":8080", gin.Recovery())\n}\n')('GET /healthz');
+  assert.match(local, /^# partial: Gin registration function func literal at main.go:\d+ passed to time.AfterFunc unresolved/m, local);
+  assert.doesNotMatch(local, /^# complete/m, local);
+  // A captured engine that is only served adds nothing.
+  const served = goProject(t, 'package main\n\nimport (\n "time"\n "github.com/gin-gonic/gin"\n)\n\nfunc health(c *gin.Context) { c.Status(200) }\n\n' +
+    'type Server struct{}\nfunc (Server) Run() error { return nil }\n' +
+    'func main() {\n r := gin.New()\n r.GET("/healthz", health)\n time.AfterFunc(time.Second, func() { _ = r.Run() })\n select {}\n}\n')('GET /healthz');
+  assert.match(served, /^# complete/m, served);
 });
 
 test('Gin evaluates a call inside a flag literal once', t => {
   // Reviewer repro: setup(r) runs once in Go; its middleware is listed once.
-  const gomod = { 'go.mod': 'module example.com/app\n\ngo 1.22\n\nrequire (\n\tgithub.com/gin-gonic/gin v1.10.0\n' +
-    '\tgithub.com/urfave/cli/v2 v2.27.7\n)\n' };
-  const output = goProject(t, 'package main\n\nimport (\n\t"github.com/gin-gonic/gin"\n\t"github.com/urfave/cli/v2"\n)\n\n' +
+  const output = goProject(t, 'package main\n\nimport (\n\t"github.com/gin-gonic/gin"\n\t"example.org/flagset"\n)\n\n' +
     'type config struct{ Prefix string }\n\nfunc audit(c *gin.Context) { c.Next() }\nfunc items(c *gin.Context) { c.Status(200) }\n' +
     'func setup(r *gin.Engine) *config {\n\tr.Use(audit)\n\treturn &config{Prefix: "/api"}\n}\n\n' +
-    'func main() {\n\tr := gin.New()\n\t_ = &cli.StringFlag{Name: "prefix", Destination: &setup(r).Prefix}\n\tr.GET("/items", items)\n\tr.Run()\n}\n',
-  gomod)('GET /items');
+    'func main() {\n\tr := gin.New()\n\t_ = &flagset.StringFlag{Name: "prefix", Destination: &setup(r).Prefix}\n\tr.GET("/items", items)\n\tr.Run()\n}\n')('GET /items');
   assert.ok((output.match(/engine-middleware audit/g) ?? []).length <= 1, output);
 });
 
