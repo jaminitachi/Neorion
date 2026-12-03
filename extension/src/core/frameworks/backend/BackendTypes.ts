@@ -22,6 +22,9 @@ export type BackendEndpoint = {
   flags?: ('cond')[];
   // FastAPI: the application serving this endpoint, when several are candidates (no launch target selects one).
   app?: Site;
+  // Gin: the CLI command whose hooks registered this endpoint, when several commands may register routes. `preferred`
+  // marks the default command (a runnable root) or the only one named like a server command.
+  command?: { name: string; site: Site; preferred?: boolean };
   // FastAPI: reached through a mount whose path is not fully resolved, or that is off at the default config (absent).
   // Such an endpoint never answers a request a resolved route matches, and an absent one answers none; when it matches
   // and comes earlier in its app's route order, `reason` is a partial of the answer.

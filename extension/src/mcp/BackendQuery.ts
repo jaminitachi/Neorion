@@ -39,6 +39,21 @@ export function backendWrappers(index: BackendIndex, target: string, expired: ()
   endpoints.splice(0, endpoints.length, ...endpoints.filter(endpoint => !endpoint.shadow ||
     !endpoint.shadow.absent && !answered.has(appOf(endpoint))));
   if (gin && method) endpoints.sort((a, b) => compareGinPaths(a.path, b.path));
+  // Gin: routes registered by different CLI commands live on engines of different processes. The preferred command
+  // (the default one, or the only one named like a server command) answers; with no preference the answer is ambiguous.
+  const commands = new Map(endpoints.flatMap(endpoint => endpoint.command ? [[endpoint.command.name, endpoint.command]] : []));
+  let commandNote: string | undefined;
+  let commandsAmbiguous = false;
+  if (gin && commands.size > 1) {
+    const preferred = [...commands.values()].filter(command => command.preferred);
+    if (preferred.length === 1) {
+      const kept = endpoints.filter(endpoint => !endpoint.command || endpoint.command.preferred);
+      endpoints.splice(0, endpoints.length, ...kept);
+      const name = preferred[0].name;
+      commandNote = `routes of ${commands.size} CLI commands match; shown for ${name === '(default)' ? 'the default command' :
+        `the server command "${name}"`} (${[...commands.keys()].filter(other => other !== name).sort().map(other => `"${other}"`).join(', ')} not shown)`;
+    } else commandsAmbiguous = true;
+  }
   const exact = endpoints.filter(endpoint => gin ? endpoint.path === ginTarget : endpoint.path === path ||
     /[:{}\[\]]/.test(path) && matchPath(path, endpoint.path));
   const matches = method && exact.length ? exact : endpoints;
@@ -52,7 +67,7 @@ export function backendWrappers(index: BackendIndex, target: string, expired: ()
     if (key && !perApp.has(key)) perApp.set(key, endpoint);
   }
   const apps = perApp.size > 1 ? [...perApp.values()] : undefined;
-  const ambiguous = !!apps || matches.length > 1 && (!method || /[:{}\[\]]/.test(path) ||
+  const ambiguous = !!apps || commandsAmbiguous || matches.length > 1 && (!method || /[:{}\[\]]/.test(path) ||
     endpoints.some(endpoint => endpoint.path.includes('<?>')) ||
     gin && compareGinPaths(matches[0].path, matches[1].path) === 0);
   const endpoint = (ambiguous ? undefined : (method && !/[:{}\[\]]/.test(path) ? endpoints : matches)[0]);
@@ -68,6 +83,7 @@ export function backendWrappers(index: BackendIndex, target: string, expired: ()
   const issueRows = [...new Map([...issues, ...before.map(other => other.shadow!)].map(issue => [
     `${issue.reason} (${issue.file}:${issue.line})`, issue.file
   ])).entries()];
+  if (commandNote && endpoint?.command) issueRows.unshift([`${commandNote} (${endpoint.command.site.file}:${endpoint.command.site.line})`, endpoint.command.site.file]);
   // A non-canonical UUID segment matches only on some Starlette versions.
   if (starlette && index.endpoints.some(entry => [path, alternate].some(candidate =>
     candidate && starletteUuidDependent(entry.rawPath, candidate)))) {
@@ -82,7 +98,9 @@ export function backendWrappers(index: BackendIndex, target: string, expired: ()
   ];
   if (!endpoint) return { ambiguous, result: {
     rows: (method && apps || matches).map(match => row(`route ${match.site.file}:${match.site.line} ${label(match.method, match.path)}` +
-      (match.app ? ` (app ${match.app.file}:${match.app.line})` : ''), match.site.file)),
+      (match.app ? ` (app ${match.app.file}:${match.app.line})` : '') +
+      (commandsAmbiguous && match.command ? ` (command ${match.command.name === '(default)' ? 'default' : `"${match.command.name}"`})` : ''),
+    match.site.file)),
     notes, limit: 10
   } satisfies QueryResult };
   if (redirects.includes(endpoint)) notes.push(row(`# route accepts a trailing-slash redirect to ${alternate}`));
