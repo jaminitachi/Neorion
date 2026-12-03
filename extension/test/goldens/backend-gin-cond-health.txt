@@ -1,10 +1,9 @@
-# wrappers GET /health : 3 layers, 1 files (index <timestamp>, fresh)
+# wrappers GET /health : 2 layers, 1 files (index <timestamp>, fresh)
 # route: main.go:55 GET /health
 # framework: gin v1.10.0 (lockfile)
 # not shown: Gin router internals, static files, and 404/405 handlers
 # registered via: Create(conf) at main.go:78
 1 main.go:44 engine-middleware Always [app; g.Use; def main.go:21]
-2 main.go:46 engine-middleware Debug [app; g.Use; def main.go:22] [cond]
-3 main.go:54 engine-middleware Late [app; g.Use; def main.go:24]
+2 main.go:54 engine-middleware Late [app; g.Use; def main.go:24]
 handler main.go:26 Endpoint
-# partial: conditional registration (main.go:46)
+# partial: layer Debug off at default config; enabled when conf.Debug (main.go:45)

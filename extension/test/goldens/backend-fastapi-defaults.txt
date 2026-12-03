@@ -1,0 +1,14 @@
+# wrappers GET /api/orders/ : 3 layers, 3 files (index <timestamp>, fresh)
+# route: app/api/orders.py:6 GET /api/orders/
+# framework: fastapi 0.79.1 (manifest-range)
+# not shown: ServerErrorMiddleware, ExceptionMiddleware, AsyncExitStackMiddleware (FastAPI), exception handlers
+# partial: layer TrustedHostMiddleware off at default config; enabled when settings.is_staging() or settings.is_production (app/main.py:19)
+# partial: layer CORSMiddleware off at default config; enabled when not settings.is_development() (app/main.py:22)
+# partial: layer GZipMiddleware on at default config (settings.ENABLE_GZIP); env or settings may change it (app/main.py:25)
+# partial: layer SentryMiddleware off at default config; enabled when settings.ENABLE_SENTRY and "SENTRY_DSN" in os.environ (app/main.py:28)
+# partial: layer log_requests off at default config; enabled when os.environ.get("REQUEST_LOG", "false").lower() == "true" (app/main.py:31)
+1 app/main.py:26 middleware GZipMiddleware(minimum_size=1000) [app; add_middleware]
+2 app/main.py:17 middleware DebugToolbarMiddleware [app; add_middleware; def app/middleware/timing.py:9]
+3 app/main.py:14 middleware TimingMiddleware [app; add_middleware; def app/middleware/timing.py:4]
+handler app/api/orders.py:7 list_orders
+# partial: layer DebugToolbarMiddleware on at default config (settings.is_development()); env or settings may change it (app/main.py:16)

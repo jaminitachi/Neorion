@@ -40,6 +40,28 @@ type Mount = {
 };
 // A settings flag condition that is off at the default config, and the registrations it keeps out.
 type Gate = { at: Site; text: string; env: boolean };
+// A guard around the statements being scanned, decided at the default config: `runs` says whether they run there,
+// `text` is the condition they need. It decides middleware layers only.
+type Decision = { at: Site; text: string; runs: boolean };
+type PyValue = boolean | number | string | null | { member: string; value: string | number | boolean | null; str: boolean };
+type PyDefault = { value: PyValue; env: boolean };
+type SettingsSelf = { cls: Ref; receiver: Ref; name: string };
+
+const truthy = (value: PyValue): boolean => typeof value === 'object' && value !== null ? true : !!value;
+// Python == on default values: Enum members by identity (a str Enum member also equals its string value).
+function pyEqual(a: PyValue, b: PyValue): boolean | undefined {
+  const member = (value: PyValue) => typeof value === 'object' && value !== null ? value : undefined;
+  const ma = member(a);
+  const mb = member(b);
+  if (ma && mb) return ma.member === mb.member;
+  if (ma || mb) {
+    const enumValue = (ma ?? mb)!;
+    const other = ma ? b : a;
+    return enumValue.str && typeof other === 'string' ? enumValue.value === other : false;
+  }
+  if (typeof a === 'boolean' || typeof b === 'boolean') return typeof a === typeof b ? a === b : undefined;
+  return a === b;
+}
 type Router = {
   app: boolean; starlette: boolean; binding: Ref; prefix: string; override?: Override; dependencies: Dependency[];
   routes: Route[]; mounts: Mount[]; middleware: BackendLayer[]; issues: BackendIssue[]; notes: string[];
@@ -296,6 +318,10 @@ class Registration {
   // The innermost-first settings gate that is off at the default config around the statements being scanned, carried
   // into the helpers they call (a helper body runs only when its call does). Factory and module bodies start without.
   private gate?: Gate;
+  // Guards decided at the default config around the statements being scanned, and whether any other conditional
+  // (an undecided guard, an earlier return) encloses them. Reset with the gate.
+  private decided: Decision[] = [];
+  private undecided = false;
   // applications() selected the served app from launch targets that all agree.
   launchResolved = false;
   // Launch sites whose targets are unresolved or disagree, reported when no single route answers.
@@ -329,6 +355,12 @@ class Registration {
   }
 
   private settingsProperty(value: Ref, name: string, issues?: BackendIssue[]) {
+    const target = this.settingsTarget(value);
+    return target && this.settingsMember(target.cls, target.receiver, name, issues);
+  }
+
+  // The BaseSettings class and the call that builds the instance an attribute (`settings.X`, `get_settings().X`) reads.
+  private settingsTarget(value: Ref): { cls: Ref; receiver: Ref } | undefined {
     const object = field(value.node, 'object');
     const receiver = this.value(object && ref(value.scope, object));
     if (receiver?.node.type !== 'call') return;
@@ -336,7 +368,7 @@ class Registration {
     const target = this.value(fn && ref(receiver.scope, fn));
     if (target?.node.type === 'class_definition' && this.settingsClass(target)) {
       if (overridesSettings(receiver.node)) return;
-      return this.settingsMember(target, receiver, name, issues);
+      return { cls: target, receiver };
     }
     if (target?.node.type === 'function_definition') {
       const annotation = field(target.node, 'return_type');
@@ -352,7 +384,7 @@ class Registration {
         const fn = callee(value);
         return this.value(fn && ref(target.scope, fn))?.node === cls.node;
       });
-      if (plain) return this.settingsMember(cls, receiver, name, issues);
+      if (plain) return { cls, receiver };
     }
   }
 
@@ -410,6 +442,217 @@ class Registration {
     const fallback = member && this.settingsDefault(member)?.node;
     if (!fallback || !['true', 'false'].includes(fallback.type)) return;
     return { value: (fallback.type === 'true') !== negate, flag: value.text, negate, env: issues.length > 0 };
+  }
+
+  // Whether environment variables may hold values set by the code itself: a dotenv loader, or writes to os.environ.
+  private envWritten?: boolean;
+  private environmentWritten() {
+    this.envWritten ??= [...this.modules.modules.values()].some(scope =>
+      /\b(?:load_dotenv|dotenv_values|find_dotenv)\b|\bos\.environ\s*\[[^\]\n]*\]\s*=(?!=)|\bos\.environ\.(?:setdefault|update)\s*\(|\bos\.putenv\s*\(/
+        .test(scope.module.tree.rootNode.text));
+    return this.envWritten;
+  }
+
+  // Whether an env file a settings class reads may exist: a configured `env_file` (class Config, model_config or the
+  // `_env_file` argument) that is not a literal, or names a file in the project.
+  private settingsEnvFile(cls: Ref, receiver: Ref) {
+    const config = classMember(this.modules, cls, 'Config');
+    const envFile = config?.node.type === 'class_definition' && classMember(this.modules, config, 'env_file');
+    const modelConfig = classMember(this.modules, cls, 'model_config');
+    const envEntry = modelConfig?.node.type === 'dictionary' &&
+      children(modelConfig.node).find(entry => stringLiteral(field(entry, 'key')) === 'env_file');
+    const configured = keyword(receiver.node, '_env_file') ?? (modelConfig && keyword(modelConfig.node, 'env_file')) ??
+      (envEntry ? field(envEntry, 'value') : undefined) ?? (envFile || undefined)?.node;
+    const files = configured?.type === 'tuple' || configured?.type === 'list' ? children(configured) :
+      configured && configured.type !== 'none' ? [configured] : [];
+    return files.some(file => {
+      const path = stringLiteral(file);
+      return path === undefined || !!statSync(join(this.root, path), { throwIfNoEntry: false })?.isFile();
+    });
+  }
+
+  // The value of an expression at the default config: environment variables unset, settings fields at their declared
+  // defaults, Enum members, and no-argument settings methods and properties whose body is a single return. `env` holds
+  // when the environment or settings may change it. Anything else is unknown.
+  private defaultOf(scope: Scope, node: PyNode | undefined, depth = 0, self?: SettingsSelf): PyDefault | undefined {
+    node = unwrap(node);
+    if (!node || depth > 10) return;
+    switch (node.type) {
+      case 'true': case 'false': return { value: node.type === 'true', env: false };
+      case 'none': return { value: null, env: false };
+      case 'integer': return /^\d+$/.test(node.text) ? { value: Number(node.text), env: false } : undefined;
+      case 'string': {
+        const value = stringLiteral(node);
+        return value === undefined || value.includes('\\') ? undefined : { value, env: false };
+      }
+      case 'not_operator': {
+        const inner = this.defaultOf(scope, field(node, 'argument'), depth + 1, self);
+        return inner && { value: !truthy(inner.value), env: inner.env };
+      }
+      case 'boolean_operator': {
+        const and = node.children.some(child => child?.type === 'and');
+        const left = this.defaultOf(scope, field(node, 'left'), depth + 1, self);
+        if (!left) return;
+        if (truthy(left.value) !== and) return left;
+        const right = this.defaultOf(scope, field(node, 'right'), depth + 1, self);
+        return right && { value: right.value, env: left.env || right.env };
+      }
+      case 'comparison_operator': {
+        const operands = children(node);
+        const operator = node.children.filter(child => child && !child.isNamed).map(child => child!.type).join(' ');
+        if (operands.length !== 2) return;
+        if (operator === 'in' || operator === 'not in') {
+          const key = this.defaultOf(scope, operands[0], depth + 1, self);
+          if (typeof key?.value !== 'string' || !this.environ(scope, operands[1]) || this.environmentWritten()) return;
+          return { value: operator === 'not in', env: true };
+        }
+        const left = this.defaultOf(scope, operands[0], depth + 1, self);
+        const right = left && this.defaultOf(scope, operands[1], depth + 1, self);
+        if (!left || !right) return;
+        const env = left.env || right.env;
+        if (operator === 'is' || operator === 'is not') {
+          if (left.value !== null && right.value !== null) return;
+          return { value: (left.value === right.value) === (operator === 'is'), env };
+        }
+        const equal = pyEqual(left.value, right.value);
+        if (equal === undefined || operator !== '==' && operator !== '!=') return;
+        return { value: equal === (operator === '=='), env };
+      }
+      case 'call': return this.defaultCall(scope, node, depth, self);
+      case 'identifier': case 'attribute': {
+        if (node.type === 'attribute' && self) {
+          const object = unwrap(field(node, 'object'));
+          if (object?.type === 'identifier' && object.text === self.name) {
+            return this.settingsValue(self.cls, self.receiver, field(node, 'attribute')?.text ?? '', depth);
+          }
+        }
+        if (self && node.type === 'identifier' && node.text === self.name) return;
+        const resolved = this.value(ref(scope, node));
+        if (!resolved) return;
+        if (resolved.node.id !== node.id || resolved.scope.module !== scope.module) {
+          if (resolved.node.type === 'attribute' || resolved.node.type === 'identifier') {
+            if (resolved.node.id === node.id) return;
+          }
+          return this.defaultOf(resolved.scope, resolved.node, depth + 1);
+        }
+        if (node.type !== 'attribute') return;
+        const name = field(node, 'attribute')?.text ?? '';
+        const owner = this.value(ref(scope, field(node, 'object')!));
+        if (owner?.node.type === 'class_definition' && this.enumClass(owner)) {
+          const member = classMember(this.modules, owner, name);
+          const literal = member && member.node.type !== 'function_definition' ? this.defaultOf(member.scope, member.node, depth + 1) : undefined;
+          if (!literal) return;
+          return { value: { member: `${identity(owner)}.${name}`, value: literal.value as string | number | boolean | null,
+            str: this.enumClass(owner) === 'str' }, env: false };
+        }
+        const target = this.settingsTarget(resolved);
+        return target && this.settingsValue(target.cls, target.receiver, name, depth);
+      }
+    }
+  }
+
+  // `os.environ` (the mapping itself).
+  private environ(scope: Scope, node: PyNode | undefined) {
+    return !!node && this.modules.external(ref(scope, node)) === 'os.environ';
+  }
+
+  // An Enum subclass: 'str' when it also derives from str (members compare equal to their values), else 'enum'.
+  private enumClass(cls: Ref): 'str' | 'enum' | undefined {
+    const bases = children(field(cls.node, 'superclasses'));
+    let found: 'str' | 'enum' | undefined;
+    let str = false;
+    for (const base of bases) {
+      if (base.type === 'identifier' && base.text === 'str') str = true;
+      const external = this.modules.external(ref(cls.scope, base));
+      if (external && /^enum\.(?:Enum|StrEnum|IntEnum)$/.test(external)) {
+        found = 'enum';
+        if (external === 'enum.StrEnum') str = true;
+      }
+    }
+    return found && (str ? 'str' : 'enum');
+  }
+
+  // Whether a settings class (or a base) may replace field values after defaults: validators, a custom __init__ or
+  // model_post_init, or extra settings sources.
+  private settingsRewritten(cls: Ref, seen = new Set<string>()): boolean {
+    if (seen.has(identity(cls)) || seen.size > 12) return true;
+    seen.add(identity(cls));
+    if (/@\s*(?:\w+\.)*(?:validator|root_validator|field_validator|model_validator)\b|\bdef\s+(?:__init__|model_post_init|settings_customise_sources|customise_sources)\b/
+      .test(cls.node.text)) return true;
+    return children(field(cls.node, 'superclasses')).some(base => {
+      const parent = this.value(ref(cls.scope, base));
+      return parent?.node.type === 'class_definition' && this.settingsRewritten(parent, seen);
+    });
+  }
+
+  // A settings field at its declared default, or a no-argument property whose body is a single return.
+  private settingsValue(cls: Ref, receiver: Ref, name: string, depth: number): PyDefault | undefined {
+    if (this.settingsEnvFile(cls, receiver) || this.environmentWritten() || this.settingsRewritten(cls) || depth > 8) return;
+    const member = this.settingsMember(cls, receiver, name);
+    if (!member) return;
+    if (member.node.type === 'function_definition') {
+      const decorated = member.node.parent?.type === 'decorated_definition' ? member.node.parent : undefined;
+      if (!decorated || !children(decorated).some(child => child.type === 'decorator' && /^@\s*(?:property|cached_property|functools\.cached_property)\s*$/.test(child.text))) return;
+      return this.methodValue(cls, receiver, member, depth);
+    }
+    const fallback = this.settingsDefault(member);
+    const value = fallback && this.defaultOf(fallback.scope, fallback.node, depth + 1);
+    return value && { value: value.value, env: true };
+  }
+
+  private methodValue(cls: Ref, receiver: Ref, method: Ref, depth: number): PyDefault | undefined {
+    const parameters = children(field(method.node, 'parameters'));
+    if (parameters.length !== 1 || parameters[0].type !== 'identifier') return;
+    const body = statements(method.node).filter(statement => !(statement.type === 'expression_statement' && children(statement)[0]?.type === 'string'));
+    if (body.length !== 1 || body[0].type !== 'return_statement') return;
+    const value = this.defaultOf(method.scope, children(body[0])[0], depth + 1, { cls, receiver, name: parameters[0].text });
+    return value && { value: value.value, env: true };
+  }
+
+  private defaultCall(scope: Scope, node: PyNode, depth: number, self?: SettingsSelf): PyDefault | undefined {
+    const fn = callee(node);
+    const args = argumentsOf(node);
+    if (args.some(arg => arg.type.endsWith('_splat'))) return;
+    const name = fn && this.modules.external(ref(scope, fn));
+    if (name === 'os.getenv' || name === 'os.environ.get') {
+      const key = this.defaultOf(scope, positional(node), depth + 1, self);
+      if (typeof key?.value !== 'string' || this.environmentWritten() || args.length > 2) return;
+      const fallback = positional(node, 1) ?? keyword(node, 'default');
+      const value = fallback ? this.defaultOf(scope, fallback, depth + 1, self) : { value: null, env: false };
+      return value && { value: value.value, env: true };
+    }
+    if (fn?.type === 'identifier' && fn.text === 'bool' && !this.value(ref(scope, fn)) && args.length === 1) {
+      const inner = this.defaultOf(scope, args[0], depth + 1, self);
+      return inner && { value: truthy(inner.value), env: inner.env };
+    }
+    if (fn?.type !== 'attribute') return;
+    const method = field(fn, 'attribute')?.text ?? '';
+    const object = field(fn, 'object');
+    if (['lower', 'upper', 'strip'].includes(method) && !args.length) {
+      const inner = this.defaultOf(scope, object, depth + 1, self);
+      if (typeof inner?.value !== 'string') return;
+      return { value: method === 'lower' ? inner.value.toLowerCase() : method === 'upper' ? inner.value.toUpperCase() : inner.value.trim(), env: inner.env };
+    }
+    if (args.length) return;
+    // A no-argument settings method: `settings.is_development()`, `self.is_production()` inside another one.
+    let target: { cls: Ref; receiver: Ref } | undefined;
+    const base = unwrap(object);
+    if (self && base?.type === 'identifier' && base.text === self.name) target = self;
+    else {
+      const resolved = this.value(ref(scope, fn));
+      target = resolved?.node.type === 'attribute' ? this.settingsTarget(resolved) : undefined;
+    }
+    if (!target || this.settingsEnvFile(target.cls, target.receiver) || this.environmentWritten() || this.settingsRewritten(target.cls)) return;
+    const member = this.settingsMember(target.cls, target.receiver, method);
+    if (member?.node.type !== 'function_definition' || member.node.parent?.type === 'decorated_definition') return;
+    return this.methodValue(target.cls, target.receiver, member, depth);
+  }
+
+  // A condition decided at the default config, read only when it depends on the environment or settings.
+  private decide(scope: Scope, condition: PyNode | undefined): { value: boolean; text: string; at: Site } | undefined {
+    const found = this.defaultOf(scope, condition);
+    if (!found?.env || !condition) return;
+    return { value: truthy(found.value), text: condition.text.replace(/\s+/g, ' '), at: site(ref(scope, condition)) };
   }
 
   private path(value: Ref | undefined, issues: BackendIssue[], notes: string[], kind: string) {
@@ -492,10 +735,33 @@ class Registration {
     const call = args.length ? '(' + args.map(arg => arg.text.replace(/\s*\r?\n\s*/g, ' ')).join(', ') + ')' : undefined;
     // A loop target shows the element it is bound to in this iteration.
     const element = name.type === 'identifier' && this.loops.has(binding.scope) ? binding.scope.args?.get(name.text) : undefined;
-    const layer: BackendLayer = { ...site(binding), kind: 'middleware', name: element?.node.text ?? name.text, call, scope: 'app', via: [via],
-      def: at && [at.file, at.line], flags: conditional ? ['cond'] : undefined };
+    const layerName = element?.node.text ?? name.text;
+    const cond = this.layerGuards(router, layerName, conditional);
+    if (cond === 'off') return;
+    const layer: BackendLayer = { ...site(binding), kind: 'middleware', name: layerName, call, scope: 'app', via: [via],
+      def: at && [at.file, at.line], flags: cond ? ['cond'] : undefined };
     if (via === 'middleware=') router.middleware.push(layer);
     else router.middleware.unshift(layer);
+  }
+
+  // Whether a middleware registration is conditional, after the guards decided at the default config: 'off' when one
+  // keeps it out there (named by a partial), unflagged when only guards that run it there enclose it (each a partial).
+  private layerGuards(router: Router, name: string, conditional: boolean): boolean | 'off' {
+    const off = this.decided.find(decision => !decision.runs);
+    if (off) {
+      router.issues.push({ ...off.at, reason: `layer ${name} off at default config; enabled when ${off.text}` });
+      return 'off';
+    }
+    if (!conditional || this.undecided || !this.decided.length) return conditional;
+    for (const decision of this.decided) {
+      router.issues.push({ ...decision.at, reason: `layer ${name} on at default config (${decision.text}); env or settings may change it` });
+    }
+    return false;
+  }
+
+  // Whether the guards decided at the default config explain why a registration is conditional.
+  private decidedRegistration(conditional: boolean) {
+    return conditional && (this.decided.some(decision => !decision.runs) || !this.undecided && this.decided.length > 0);
   }
 
   private constructorOptions(router: Router) {
@@ -872,11 +1138,17 @@ class Registration {
           this.factoryScopes.add(local);
           for (const dependency of this.modules.importsOf(local)) this.module(dependency);
           const gate = this.gate;
+          const decided = this.decided;
+          const undecided = this.undecided;
           this.gate = undefined;
+          this.decided = [];
+          this.undecided = false;
           try {
             this.scan(local, bodyNode, false);
           } finally {
             this.gate = gate;
+            this.decided = decided;
+            this.undecided = undecided;
           }
         }
         const app = returnedValue && this.servedApp(returnedValue);
@@ -917,11 +1189,17 @@ class Registration {
     this.routers.set(key, router);
     // The constructor's own routes belong to the router wherever it is first read, not to the caller's gate.
     const gate = this.gate;
+    const decided = this.decided;
+    const undecided = this.undecided;
     this.gate = undefined;
+    this.decided = [];
+    this.undecided = false;
     try {
       this.constructorOptions(router);
     } finally {
       this.gate = gate;
+      this.decided = decided;
+      this.undecided = undecided;
     }
     return router;
   }
@@ -965,7 +1243,9 @@ class Registration {
       this.mount(router, binding, positional(node) ?? keyword(node, 'path'), positional(node, 1) ?? keyword(node, 'app'), conditional, registrationIssues);
       return;
     }
-    if (['mount', 'add_middleware', 'middleware'].includes(operation)) router.issues.push(...registrationIssues);
+    if (operation === 'mount' || ['add_middleware', 'middleware'].includes(operation) && !this.decidedRegistration(conditional)) {
+      router.issues.push(...registrationIssues);
+    }
     // APIRouter.mount: whether include_router keeps the mount depends on the fastapi version.
     if (operation === 'mount') return this.issue(router.issues, 'mounted sub-application not indexed', binding);
     if (operation === 'add_middleware') {
@@ -978,9 +1258,12 @@ class Registration {
       const mode = stringLiteral(positional(node) ?? keyword(node, 'middleware_type'));
       if (decorators?.length) this.issue(router.issues, 'middleware decorator unresolved', ref(handler.scope, decorators[0]));
       if (mode !== 'http') this.issue(router.issues, 'middleware type unresolved', binding);
-      else router.middleware.unshift({ ...site(binding), kind: 'middleware', name: nameOf(handler.node), scope: 'app',
-        via: ['middleware("http"); BaseHTTPMiddleware'], def: [site(handler).file, site(handler).line],
-        flags: conditional ? ['cond'] : undefined });
+      else {
+        const cond = this.layerGuards(router, nameOf(handler.node), conditional);
+        if (cond !== 'off') router.middleware.unshift({ ...site(binding), kind: 'middleware', name: nameOf(handler.node), scope: 'app',
+          via: ['middleware("http"); BaseHTTPMiddleware'], def: [site(handler).file, site(handler).line],
+          flags: cond ? ['cond'] : undefined });
+      }
       return;
     }
     if (inert.has(operation)) return;
@@ -1038,10 +1321,14 @@ class Registration {
 
   private scan(scope: Scope, container: PyNode, conditional: boolean, main = false) {
     const outer = this.gate;
+    const decided = this.decided;
+    const undecided = this.undecided;
     try {
       this.scanStatements(scope, container, conditional, main);
     } finally {
       this.gate = outer;
+      this.decided = decided;
+      this.undecided = undecided;
     }
   }
 
@@ -1058,7 +1345,10 @@ class Registration {
     let returned = false;
     for (const entry of statements(container)) {
       // Statements after one that may return (an early return in a helper or factory) run only on some paths.
-      if (returned) conditional = true;
+      if (returned) {
+        conditional = true;
+        this.undecided = true;
+      }
       returned ||= !returns(entry).next().done;
       if (entry.type === 'decorated_definition') {
         const handler = definition(entry);
@@ -1114,16 +1404,36 @@ class Registration {
         const gated = entry.type === 'if_statement' && !mainGuard;
         // `if <flag>:` whose flag is off at the default config: its body does not run there.
         const off = gated ? this.gateOf(scope, field(entry, 'condition'), false) : undefined;
+        // Middleware under a condition decided at the default config is kept or left out (see Decision).
+        const decision = gated ? this.decide(scope, field(entry, 'condition')) : undefined;
+        const guarded = (runs: boolean, text: string, scan: () => void) => {
+          const decided = this.decided;
+          const undecided = this.undecided;
+          if (decision) this.decided = [...decided, { at: decision.at, text, runs }];
+          else this.undecided = true;
+          try {
+            scan();
+          } finally {
+            this.decided = decided;
+            this.undecided = undecided;
+          }
+        };
         for (const child of children(entry)) {
           if (child.type === 'block') {
             const outer = this.gate;
             if (child.id === primary?.id && off) this.gate ??= off;
             try {
-              this.scan(scope, child, true, mainGuard && child.id === primary?.id);
+              guarded(!!decision?.value, decision?.text ?? '', () => this.scan(scope, child, true, mainGuard && child.id === primary?.id));
             } finally {
               this.gate = outer;
             }
-          } else for (const block of children(child).filter(node => node.type === 'block')) this.scan(scope, block, true);
+          } else {
+            // An elif also needs its own condition, which stays undecided.
+            guarded(!decision?.value, `not (${decision?.text})`, () => {
+              if (child.type !== 'else_clause') this.undecided = true;
+              for (const block of children(child).filter(node => node.type === 'block')) this.scan(scope, block, true);
+            });
+          }
         }
         // `if not <flag>: return` whose flag is off at the default config: what follows does not run there.
         const body = primary ? statements(primary) : [];
@@ -1510,12 +1820,18 @@ class Registration {
     if (this.visited.has(scope)) return;
     this.visited.add(scope);
     const gate = this.gate;
+    const decided = this.decided;
+    const undecided = this.undecided;
     this.gate = undefined;
+    this.decided = [];
+    this.undecided = false;
     try {
       for (const dependency of this.modules.importsOf(scope)) this.module(dependency);
       this.scan(scope, scope.module.tree.rootNode, false);
     } finally {
       this.gate = gate;
+      this.decided = decided;
+      this.undecided = undecided;
     }
   }
 }

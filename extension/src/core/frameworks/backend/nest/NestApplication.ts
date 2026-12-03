@@ -1,6 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { join, relative } from 'node:path';
 import { Node, SyntaxKind, type CallExpression, type SourceFile } from 'ts-morph';
+import { NestDefaults } from './NestDefaults';
 import { array, common, conditional, core, definition, functionScope, imported, literal, localFunction, member, opaqueObject, prop,
   value } from './NestSyntax';
 import { NestModel, type Enhancer } from './NestModel';
@@ -428,6 +429,7 @@ export function nestApplication(projectRoot: string, files: SourceFile[], model:
   } else if (!Node.isSourceFile(body)) model.issue('bootstrap execution unresolved', factory);
 
   const onApp = (expression: Node) => !!variable && value(expression) === factory;
+  const defaults = new NestDefaults(projectRoot, files);
   let initialized = false;
   // Walks application calls in source order. A local setup helper that receives the
   // application (`setupApp(app)`, sync or awaited) is walked in place with its parameter
@@ -597,7 +599,22 @@ export function nestApplication(projectRoot: string, files: SourceFile[], model:
         model.issue(`application registration after listen/init: ${name}`, call);
         continue;
       }
-      const cond = outer || conditional(call, boundary);
+      let cond = outer || conditional(call, boundary);
+      // A layer registered under guards decided at the default configuration is left out (off) or kept unflagged
+      // (on), each guard named by a partial. Other registrations, and layers under any other guard, stay conditional.
+      const layerCall = name === 'use' || name === 'enableCors' || !!globalKinds[name];
+      const decided = layerCall && cond && !outer ? defaults.decisions(call, boundary) : undefined;
+      if (decided) {
+        const label = name === 'enableCors' ? 'cors' : args.filter(arg => literal(arg) === undefined)
+          .map(arg => arg.getText().replace(/^new\s+/, '').replace(/[(<][\s\S]*$/, '')).join(', ');
+        const off = decided.find(decision => !decision.runs);
+        if (off) {
+          model.issue(`layer ${label} off at default config; enabled when ${off.text}`, off.at);
+          continue;
+        }
+        for (const decision of decided) model.issue(`layer ${label} on at default config (${decision.text}); env or config may change it`, decision.at);
+        cond = false;
+      }
       if (cond) model.issue('conditional registration', call);
       if (name === 'setGlobalPrefix') {
         prefixSite = call;

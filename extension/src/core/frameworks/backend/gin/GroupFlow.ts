@@ -14,7 +14,8 @@ import { constrained, constraintOf, declarationName, type Binding, type Declarat
 // A gate guard comes from a configuration value read at the app's default configuration (see ConfigGates): `runs` says
 // whether the guarded code runs there. It only decides middleware layers; routes under it stay conditional.
 type Guard = { id: number; kind: 'branch' | 'return'; call: number; leaks?: Set<Origin>; served?: boolean; gate?: Gate };
-type Gate = { runs: boolean; issue: BackendIssue };
+// A gate decided by values set in code (`when` is the condition the branch needs) names each layer it decides.
+type Gate = { runs: boolean; issue: BackendIssue; when?: string };
 // Guards active where an engine was created, and the invocations enclosing it. They cannot separate its routes.
 type Origin = { guards: Set<number>; calls: Set<number> };
 type RawLayer = { layer: BackendLayer; guards: Guard[] };
@@ -1434,7 +1435,8 @@ export class GroupFlow {
       const runs = gate && (consequence?.equals(child) ? gate.taken : !gate.taken);
       const branch: Frame = {
         ...outer, locals: new Map(outer.locals), declared: new Set(), conditional: true, mutations: new Map(),
-        guards: [...outer.guards, { ...this.guard('branch', outer), gate: gate && { runs: runs!, issue: gateIssue! } }]
+        guards: [...outer.guards, { ...this.guard('branch', outer), gate: gate && { runs: runs!, issue: gateIssue!,
+          when: gate.code ? consequence?.equals(child) ? gate.when : `!(${gate.when})` : undefined } }]
       };
       const result = this.statements(child, branch);
       // A nested conditional that may return leaves its return guard on the branch.
@@ -1643,11 +1645,15 @@ export class GroupFlow {
       const { layer, guards } = this.raw[id];
       const own = this.relevant(guards, current).filter(guard => !routeGuards.has(guard.id));
       const off = own.find(guard => guard.gate && !guard.gate.runs);
+      // A gate decided by values set in code names the layer: off, it says what turns it on; on, that it may change.
+      const named = (gate: Gate): BackendIssue => gate.when === undefined ? gate.issue : { ...gate.issue, reason: gate.runs ?
+        `layer ${layer.name} on at default config (${gate.when}); env, flags or config may change it` :
+        `layer ${layer.name} off at default config; enabled when ${gate.when}` };
       if (off) {
-        conditions.push(off.gate!.issue);
+        conditions.push(named(off.gate!));
         return [];
       }
-      conditions.push(...own.flatMap(guard => guard.gate ? [guard.gate.issue] : []));
+      conditions.push(...own.flatMap(guard => guard.gate ? [named(guard.gate)] : []));
       if (!own.some(guard => !guard.gate)) return [this.intern(layer)];
       conditions.push({ file: layer.file, line: layer.line, reason: 'conditional registration' });
       return [this.intern({ ...layer, flags: ['cond'] })];

@@ -1,0 +1,10 @@
+# wrappers GET /api/orders : 1 layers, 2 files (index <timestamp>, fresh)
+# route: src/orders.controller.ts:5 GET /api/orders
+# framework: nestjs 10.4.22 (lockfile)
+# not shown: Nest default body parsers
+# partial: layer compression on at default config (config.compressionEnabled); env or config may change it (src/main.ts:17)
+# partial: layer TimeoutInterceptor off at default config; enabled when config.isProduction (src/main.ts:20)
+# partial: layer requestLogger off at default config; enabled when config.isFeatureEnabled('REQUEST_LOGGING') (src/main.ts:23)
+1 src/main.ts:18 middleware compression() [app; app.use; library compression]
+handler src/orders.controller.ts:6 OrdersController.findAll
+# partial: layer helmet off at default config; enabled when config.helmetEnabled (src/main.ts:14)

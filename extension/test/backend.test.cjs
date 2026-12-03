@@ -637,6 +637,13 @@ function fastifyPartials(output) {
 
 test('Nest follows Fastify instance chains reached through the application', t => {
   const { edit, query } = project(t, fastifyChain);
+  // `if (process.env.ADMIN_ONLY)` is false with the variable unset: the guard is off at the default config.
+  const unset = query('GET /items/:id');
+  assert.doesNotMatch(unset, /AdminGuard\(new\)/);
+  assert.deepEqual(fastifyPartials(unset), ['# partial: layer AdminGuard off at default config; enabled when process.env.ADMIN_ONLY (main.ts:45)']);
+  // Behind a guard that is not decided, it stays conditional.
+  edit('main.ts', content => content.replace('if (process.env.ADMIN_ONLY) app.', 'if (process.env.ADMIN_ONLY) if (adminOnly()) app.')
+    .replace('bootstrap();', 'declare function adminOnly(): boolean;\nbootstrap();'));
   const read = query('GET /items/:id');
   // Runtime order (Nest 10.4.22/fastify 4.28.1 and Nest 11.1.29/fastify 5.11.0): onRequest hooks
   // added before create, Nest middleware (middie), onRequest hooks and CORS added after create in
@@ -3658,4 +3665,105 @@ ${body}
   emitter(`    await app.init();
     fs.writeFileSync('openapi.json', JSON.stringify(app.getHttpAdapter().getInstance()));`);
   partial();
+});
+
+// Layers registered under a guard on environment variables or configuration are decided at the default config:
+// environment variables unset, configuration at the defaults the code declares (env files only when the code loads
+// them). A layer off there is left out and named by a partial; one on there is shown unflagged, partial; anything
+// else stays [cond]. Such a chain is never complete.
+test('Nest decides env- and config-gated app layers at the default config', t => {
+  const fixtureDir = path.join(__dirname, 'fixtures/nest-defaults');
+  const { query } = project(t, fixtureDir);
+  const orders = query('GET /api/orders');
+  golden('nest-defaults', orders);
+  assert.doesNotMatch(orders, /^# complete/m);
+  assert.doesNotMatch(orders, /\[cond\]/);
+  // .env.example is never applied; a .env that ConfigModule.forRoot reads by default may set any key.
+  const withEnv = project(t, fixtureDir);
+  fs.writeFileSync(path.join(withEnv.cwd, '.env'), 'ENABLE_HELMET=true\n');
+  const envFile = withEnv.query('GET /api/orders');
+  assert.match(envFile, /^1 src\/main.ts:15 middleware helmet\(\) .*\[cond\]$/m);
+  assert.match(envFile, /^\d+ src\/main.ts:21 interceptor TimeoutInterceptor\(new\) .*\[cond\]$/m);
+  assert.doesNotMatch(envFile, /default config/);
+  // A schema default computed by a function call is not read: that layer stays conditional, the others are decided.
+  const computed = project(t, fixtureDir);
+  computed.edit('src/config/env.ts', text => text
+    .replace("ENABLE_HELMET: Joi.string().valid('true', 'false').default('false')", 'ENABLE_HELMET: Joi.string().default(helmetDefault())')
+    .replace('export function bool', "export function helmetDefault() {\n  const value = 'false';\n  return value;\n}\n\nexport function bool"));
+  const fallback = computed.query('GET /api/orders');
+  assert.match(fallback, /^1 src\/main.ts:15 middleware helmet\(\) .*\[cond\]$/m);
+  assert.match(fallback, /^# partial: layer TimeoutInterceptor off at default config; enabled when config.isProduction \(src\/main.ts:20\)$/m);
+  // NODE_ENV unset is not 'development': a check for it is false, while code that supplies a default is followed.
+  const nodeEnv = project(t, fixtureDir);
+  nodeEnv.edit('src/config/app-config.service.ts', text => text.replace("process.env.NODE_ENV === 'production'",
+    "(process.env.NODE_ENV ?? 'production') === 'production'"));
+  const production = nodeEnv.query('GET /api/orders');
+  assert.match(production, /^\d+ src\/main.ts:21 interceptor TimeoutInterceptor\(new\) \[[^\]]*\]$/m);
+  assert.match(production, /^# partial: layer TimeoutInterceptor on at default config \(config.isProduction\); env or config may change it \(src\/main.ts:20\)$/m);
+});
+
+test('FastAPI decides settings- and env-gated middleware at the default config', t => {
+  const { query, edit, cwd } = wasmProject(t, 'fastapi-defaults');
+  const orders = query('GET /api/orders/');
+  golden('fastapi-defaults', orders);
+  assert.doesNotMatch(orders, /^# complete/m);
+  assert.doesNotMatch(orders, /\[cond\]/);
+  // An env file the settings do not configure is not applied.
+  fs.writeFileSync(path.join(cwd, '.env.example'), 'APP_ENV=production\n');
+  assert.equal(query('GET /api/orders/').replace(/\(index [^,]*, \w+\)/, ''), orders.replace(/\(index [^,]*, \w+\)/, ''));
+  // A configured env file present in the project may set any field: the settings-gated layers stay conditional.
+  fs.writeFileSync(path.join(cwd, '.env'), 'APP_ENV=production\n');
+  edit('app/core/config.py', text => text.replace('env_prefix="APP_"', 'env_prefix="APP_", env_file=".env"'));
+  const envFile = query('GET /api/orders/');
+  assert.match(envFile, /^\d+ app\/main.py:17 middleware DebugToolbarMiddleware .*\[cond\]$/m);
+  assert.match(envFile, /^\d+ app\/main.py:26 middleware GZipMiddleware\(minimum_size=1000\) .*\[cond\]$/m);
+  // os.environ checks do not depend on the settings env file.
+  assert.match(envFile, /^# partial: layer log_requests off at default config; enabled when os.environ.get\("REQUEST_LOG", "false"\).lower\(\) == "true" \(app\/main.py:31\)$/m);
+  fs.rmSync(path.join(cwd, '.env'));
+  edit('app/core/config.py', text => text.replace(', env_file=".env"', '')
+    .replace('ENABLE_GZIP: bool = True', 'ENABLE_GZIP: bool = gzip_default()')
+    .replace('class Settings(BaseSettings):', 'def gzip_default():\n    return True\n\n\nclass Settings(BaseSettings):'));
+  const computed = query('GET /api/orders/');
+  assert.match(computed, /^\d+ app\/main.py:\d+ middleware GZipMiddleware\(minimum_size=1000\) .*\[cond\]$/m);
+  assert.match(computed, /^# partial: layer CORSMiddleware off at default config; enabled when not settings.is_development\(\) \(app\/main.py:\d+\)$/m);
+  // A dotenv loader may put any variable into the environment.
+  edit('app/main.py', text => text.replace('import os\n', 'import os\n\nfrom dotenv import load_dotenv\n\nload_dotenv()\n'));
+  const dotenv = query('GET /api/orders/');
+  assert.match(dotenv, /^\d+ app\/main.py:\d+ middleware log_requests .*\[cond\]$/m);
+  assert.match(dotenv, /^\d+ app\/main.py:\d+ middleware DebugToolbarMiddleware .*\[cond\]$/m);
+});
+
+test('Gin decides code-default config gates at the default config', t => {
+  const { query, edit } = wasmProject(t, 'gin-defaults');
+  const products = query('GET /api/products');
+  golden('gin-defaults-products', products);
+  assert.doesNotMatch(products, /^# complete/m);
+  assert.doesNotMatch(products, /\[cond\]/);
+  // A default computed by a function call is not read; a dotenv loader may set any environment variable. Flag
+  // defaults still hold.
+  edit('internal/config/config.go', text => text.replace('import "os"', 'import (\n\t"os"\n\t"strconv"\n)')
+    .replace('Debug: false, Compression: true}', 'Debug: debugDefault(), Compression: true}')
+    .replace('func Load()', 'func debugDefault() bool {\n\tv, _ := strconv.ParseBool(os.Getenv("DEBUG"))\n\treturn v\n}\n\nfunc Load()'));
+  const computed = query('GET /api/products');
+  assert.match(computed, /^\d+ \S+ engine-middleware gin.Logger\(\) .*\[cond\]$/m);
+  assert.match(computed, /^# partial: layer middleware.Gzip on at default config \(cfg.Compression\); env, flags or config may change it/m);
+  edit('internal/server/server.go', text => text.replace('"os"\n', '"os"\n\n\t"github.com/joho/godotenv"\n')
+    .replace('func ParseFlags() { flag.Parse() }', 'func ParseFlags() { flag.Parse(); _ = godotenv.Load() }'));
+  const dotenv = query('GET /api/products');
+  assert.match(dotenv, /^\d+ \S+ engine-middleware middleware.Metrics .*\[cond\]$/m);
+  assert.match(dotenv, /^\d+ \S+ engine-middleware middleware.Gzip\(\) .*\[cond\]$/m);
+  assert.match(dotenv, /^# partial: layer middleware.Trace off at default config; enabled when \*trace/m);
+});
+
+test('Gin reads viper defaults only when no configuration file is read', t => {
+  const { query, edit } = wasmProject(t, 'gin-defaults');
+  edit('internal/server/server.go', text => text.replace('"os"\n', '"os"\n\n\t"github.com/spf13/viper"\n')
+    .replace('if *trace {', 'if viper.GetBool("trace") {')
+    .replace('func ParseFlags() { flag.Parse() }', 'func ParseFlags() {\n\tflag.Parse()\n\tviper.SetDefault("trace", true)\n\tviper.AutomaticEnv()\n}'));
+  const on = query('GET /api/products');
+  assert.match(on, /^\d+ \S+ engine-middleware middleware.Trace \[[^\]]*\]$/m);
+  assert.match(on, /^# partial: layer middleware.Trace on at default config \(viper.GetBool\("trace"\)\); env, flags or config may change it/m);
+  // A configuration file read at run time may set the key.
+  edit('internal/server/server.go', text => text.replace('viper.AutomaticEnv()', 'viper.AutomaticEnv()\n\t_ = viper.ReadInConfig()'));
+  assert.match(query('GET /api/products'), /^\d+ \S+ engine-middleware middleware.Trace .*\[cond\]$/m);
 });

@@ -7,7 +7,11 @@ import type { Binding, GoFile, GoPackages } from './GoPackages';
 // A boolean `if` condition that reads one field of a configuration struct, evaluated at the app's default
 // configuration: the file a literal (or flag default) path names, decoded the way the loader decodes it.
 // `value` is the configuration value and `taken` whether the condition holds at that value.
-export type ConfigGate = { value: boolean; taken: boolean; reason: string };
+// `code` marks a gate decided by values set in code (literal struct defaults, viper.SetDefault without a config file,
+// flag defaults, unset environment variables): `when` is the condition text, and the reason names each layer it decides.
+export type ConfigGate = { value: boolean; taken: boolean; reason: string; code?: boolean; when?: string };
+// A value at the default configuration, and whether environment variables, flags or configuration may change it.
+type Default = { value: boolean | string | number; env: boolean };
 
 type Style = 'viper' | 'yaml' | 'json';
 // A decode of a configuration file into Go values: viper.Unmarshal(Key), yaml.Unmarshal or json.Unmarshal.
@@ -74,6 +78,12 @@ export class ConfigGates {
       let result: ConfigGate | undefined;
       try {
         result = this.resolve(condition, file);
+        if (!result) {
+          const found = this.defaultValue(condition, file, 0);
+          if (found?.env && typeof found.value === 'boolean') {
+            result = { value: found.value, taken: found.value, reason: '', code: true, when: condition.text.replace(/\s+/g, ' ') };
+          }
+        }
       } catch {
         result = undefined;
       }
@@ -130,6 +140,15 @@ export class ConfigGates {
       const type = this.declType(file, local!, root);
       // A value parameter or local of the loaded type is a copy of a loaded value; a pointer one points at it.
       resolved = type ? this.typed(type, path, true) : undefined;
+    }
+    if (resolved && !resolved.site.source && resolved.site.viper && this.viperUnread(resolved.site.viper)) {
+      // Viper without a configuration file: a key is its SetDefault value, else the zero value (env may set it).
+      const fallback = this.viperKeys(resolved.site, resolved.keys);
+      if (fallback === 'unknown' || this.fieldWritten(path)) return;
+      if (fallback === undefined && (!resolved.zero || resolved.absentOk.some(ok => !ok))) return;
+      const value = fallback ?? false;
+      const text = (negated ? '!' : '') + [root, ...segments].join('.');
+      return { value, taken: negated ? !value : value, reason: '', code: true, when: text };
     }
     if (!resolved?.site.source) return;
     if (this.fieldWritten(path)) return;
@@ -757,6 +776,319 @@ export class ConfigGates {
       }
     }
     return true;
+  }
+
+  // A viper instance that reads no configuration source: no ReadInConfig and nothing that merges other sources.
+  private viperUnread(viper: string) {
+    this.scan();
+    const calls = this.viperCalls.get(viper) ?? [];
+    return !calls.some(call => viperOpaque.has(call.method) || call.method === 'ReadInConfig' || call.method === 'WatchConfig');
+  }
+
+  // The value an expression has at the default configuration: environment variables unset, flags at their defaults,
+  // viper keys without a configuration file at their SetDefault values, and struct fields at the value every literal,
+  // assignment and flag binding in the source gives them. `env` holds when any of those was read.
+  private defaultValue(node: Node | undefined, file: GoFile, depth: number): Default | undefined {
+    node = unwrap(node);
+    if (!node || depth > 8) return;
+    this.scan();
+    const both = (a: Default | undefined, b: Default | undefined, value: Default['value']) =>
+      a && b ? { value, env: a.env || b.env } : undefined;
+    switch (node.type) {
+      case 'true': case 'false':
+        return this.local(node.text, node) ? undefined : { value: node.type === 'true', env: false };
+      case 'interpreted_string_literal': case 'raw_string_literal': {
+        const value = goString(node.text);
+        return value === undefined ? undefined : { value, env: false };
+      }
+      case 'int_literal':
+        return /^\d+$/.test(node.text) ? { value: Number(node.text), env: false } : undefined;
+      case 'unary_expression': {
+        const operator = field(node, 'operator')?.text;
+        const operand = unwrap(field(node, 'operand'));
+        if (operator === '!') {
+          const inner = this.defaultValue(operand, file, depth + 1);
+          return inner && typeof inner.value === 'boolean' ? { value: !inner.value, env: inner.env } : undefined;
+        }
+        if (operator === '*' && (operand?.type === 'identifier' || operand?.type === 'selector_expression')) {
+          const flag = this.flagValue(operand, file);
+          const inner = flag && this.defaultValue(flag.node, flag.file, depth + 1);
+          return inner && { value: inner.value, env: true };
+        }
+        return;
+      }
+      case 'binary_expression': {
+        const operator = field(node, 'operator')?.text;
+        const left = this.defaultValue(field(node, 'left'), file, depth + 1);
+        if (operator === '&&' || operator === '||') {
+          if (left && typeof left.value === 'boolean' && left.value === (operator === '||')) return left;
+          const right = this.defaultValue(field(node, 'right'), file, depth + 1);
+          if (!left || !right || typeof left.value !== 'boolean' || typeof right.value !== 'boolean') return;
+          return { value: right.value, env: left.env || right.env };
+        }
+        const right = this.defaultValue(field(node, 'right'), file, depth + 1);
+        if (!left || !right || typeof left.value !== typeof right.value) return;
+        if (operator === '==') return both(left, right, left.value === right.value);
+        if (operator === '!=') return both(left, right, left.value !== right.value);
+        return;
+      }
+      case 'call_expression': return this.defaultCall(node, file, depth);
+      case 'identifier': case 'selector_expression': {
+        if (node.type === 'identifier') {
+          const decl = this.local(node.text, node);
+          if (decl === 'ambiguous') return;
+          if (decl) {
+            const fn = this.enclosing(node).find(candidate => this.within(decl, candidate));
+            if (!fn || this.reassigned(fn, node.text) || decl.type !== 'short_var_declaration' && decl.type !== 'var_spec') return;
+            if (this.addresses.some(({ node: address }) => this.within(address, fn) && addressOf(address)?.text === node!.text)) return;
+            const value = this.declValue(decl, node.text);
+            if (!value || unwrap(value)?.type === 'call_expression' && this.resultIndex(decl, node.text) > 0) return;
+            return this.defaultValue(value, file, depth + 1);
+          }
+        }
+        const global = this.globalOf(node, file, true);
+        if (global) {
+          const binding = this.packages.globals.get(global)!;
+          if (binding.node.type === 'const_spec') return this.defaultValue(binding.value, binding.file, depth + 1);
+          if (this.writes.some(write => this.writtenNames(write).some(name => this.globalOf(name, write.file) === global))) return;
+          const bindings = this.addresses.filter(({ file: at, node: address }) => this.globalOf(addressOf(address)!, at) === global);
+          if (!bindings.length) return binding.value ? this.defaultValue(binding.value, binding.file, depth + 1) : undefined;
+          if (bindings.length !== 1 || binding.value) return;
+          const flag = this.flagBinding(bindings[0].node);
+          const inner = flag && this.defaultValue(flag, bindings[0].file, depth + 1);
+          return inner && { value: inner.value, env: true };
+        }
+        return node.type === 'selector_expression' ? this.fieldDefault(node, file, depth) : undefined;
+      }
+    }
+  }
+
+  private defaultCall(node: Node, file: GoFile, depth: number): Default | undefined {
+    const callee = unwrap(field(node, 'function'));
+    const args = children(field(node, 'arguments'));
+    if (callee?.type !== 'selector_expression' && callee?.type !== 'identifier') return;
+    const name = callee.type === 'selector_expression' ? field(callee, 'field')?.text ?? '' : callee.text;
+    const operand = callee.type === 'selector_expression' ? unwrap(field(callee, 'operand')) : undefined;
+    const pkg = operand?.type === 'identifier' && !this.local(operand.text, operand) ? file.imports.get(operand.text) : undefined;
+    if (pkg === 'os' && name === 'Getenv' && args.length === 1) {
+      const key = this.text(args[0], file, 0);
+      return key === undefined || !this.envUnset(key) ? undefined : { value: '', env: true };
+    }
+    if (pkg === 'strings' && ['ToLower', 'ToUpper', 'TrimSpace'].includes(name) && args.length === 1) {
+      const inner = this.defaultValue(args[0], file, depth + 1);
+      if (typeof inner?.value !== 'string') return;
+      return { value: name === 'ToLower' ? inner.value.toLowerCase() : name === 'ToUpper' ? inner.value.toUpperCase() : inner.value.trim(), env: inner.env };
+    }
+    const viper = operand && this.viperInstance(operand, file);
+    if (viper && /^Get(?:Bool|String)$/.test(name) && args.length === 1) {
+      const key = this.text(args[0], file, 0);
+      if (!key || !this.viperUnread(viper)) return;
+      const fallback = this.viperKeys({ style: 'viper', file, viper }, key.split('.'));
+      if (fallback === 'unknown') return;
+      if (name === 'GetBool') return { value: fallback ?? false, env: true };
+      // A string default: only a literal SetDefault, or none at all.
+      const defaults = (this.viperCalls.get(viper) ?? []).filter(call => call.method === 'SetDefault' &&
+        this.text(call.args[0], call.file, 0)?.toLowerCase() === key.toLowerCase());
+      if (defaults.length > 1) return;
+      const value = defaults.length ? this.text(defaults[0].args[1], defaults[0].file, 0) : '';
+      return value === undefined ? undefined : { value, env: true };
+    }
+    // A module function or method whose body is a single return statement, followed one level at a time.
+    if (args.length || depth > 4) return;
+    let def: { file: GoFile; node: Node } | undefined;
+    if (callee.type === 'identifier' && !this.local(callee.text, callee)) def = this.packages.functions.get(`${file.pkg}#${callee.text}`);
+    else if (pkg) def = this.packages.functions.get(`${pkg}#${name}`);
+    else if (operand) {
+      const type = this.expressionType(operand, file);
+      def = type ? this.packages.functions.get(`${type}.${name}`) : undefined;
+    }
+    let body = def && children(field(def.node, 'body'));
+    if (body?.length === 1 && body[0].type === 'statement_list') body = children(body[0]);
+    if (!def || body?.length !== 1 || body[0].type !== 'return_statement') return;
+    const values = children(children(body[0])[0]);
+    const returned = children(body[0])[0]?.type === 'expression_list' ? values : children(body[0]);
+    if (returned.length !== 1) return;
+    return this.defaultValue(returned[0], def.file, depth + 1);
+  }
+
+  // Whether an environment variable is unset at the default configuration: no dotenv loader reads a file into the
+  // environment, and no code sets the variable (or a variable whose name is not a literal).
+  private envUnset(key: string) {
+    if (this.packages.files.some(file => [...file.imports.values()].some(path => /(?:^|\/)(?:godotenv|gotenv|dotenv|envfile)(?:\/|$)/i.test(path)))) {
+      return false;
+    }
+    return !this.calls.some(({ file, node }) => {
+      const callee = unwrap(field(node, 'function'));
+      const pkg = callee?.type === 'selector_expression' ? unwrap(field(callee, 'operand')) : undefined;
+      if (pkg?.type !== 'identifier' || file.imports.get(pkg.text) !== 'os' || field(callee!, 'field')?.text !== 'Setenv') return false;
+      const name = this.text(children(field(node, 'arguments'))[0], file, 0);
+      return name === undefined || name === key;
+    });
+  }
+
+  // The struct type of a local, parameter, global or field selector.
+  private expressionType(node: Node, file: GoFile): string | undefined {
+    node = unwrap(node)!;
+    if (node.type === 'identifier') {
+      const decl = this.local(node.text, node);
+      if (decl === 'ambiguous') return;
+      if (decl) return this.declType(file, decl, node.text);
+      const global = this.globalOf(node, file);
+      return global ? this.bindingType(this.packages.globals.get(global)!) : undefined;
+    }
+    if (node.type !== 'selector_expression') return;
+    const global = this.globalOf(node, file);
+    if (global) return this.bindingType(this.packages.globals.get(global)!);
+    const base = this.expressionType(field(node, 'operand')!, file);
+    return base && this.structField(base, field(node, 'field')?.text ?? '')?.named;
+  }
+
+  // A field of a struct type: its type node and the named struct type it holds.
+  private structField(type: string, name: string) {
+    const declaration = this.packages.typeNodes.get(this.packages.resolveType(type));
+    if (declaration?.node.type !== 'struct_type') return;
+    const matches = children(children(declaration.node)[0]).filter(member =>
+      member.type === 'field_declaration' && fields(member, 'name').some(node => node.text === name));
+    if (matches.length !== 1) return;
+    const typeNode = field(matches[0], 'type');
+    const named = typeNode && (typeNode.type === 'type_identifier' || typeNode.type === 'qualified_type' || typeNode.type === 'pointer_type') ?
+      this.typeKey(declaration.file, typeNode) : undefined;
+    return { typeNode, file: declaration.file, named, tag: field(matches[0], 'tag')?.text ?? '' };
+  }
+
+  // A bool or string field of a module struct type that nothing decodes into: every composite literal of the type, every
+  // assignment to a field of that name and every flag bound to it must agree on one value.
+  private readonly reading = new Set<string>();
+  private fieldDefault(node: Node, file: GoFile, depth: number): Default | undefined {
+    const name = field(node, 'field')?.text ?? '';
+    const type = this.expressionType(field(node, 'operand')!, file);
+    const key = `${type}.${name}`;
+    if (!type || this.reading.has(key)) return;
+    this.reading.add(key);
+    try {
+      return this.fieldValues(type, name, depth);
+    } finally {
+      this.reading.delete(key);
+    }
+  }
+
+  private fieldValues(type: string, name: string, depth: number): Default | undefined {
+    const member = this.structField(type, name);
+    if (!member || member.typeNode?.type !== 'type_identifier' || !['bool', 'string'].includes(member.typeNode.text) ||
+      this.packages.typeNodes.has(`${member.file.pkg}#${member.typeNode.text}`)) return;
+    // A decoder may fill the type (a load site, or a decode whose target is unknown); a default tag is applied by a loader.
+    if (this.instances.has('unknown') || this.instances.has(`type:${type}`) || /\bdefault:/.test(member.tag)) return;
+    const zero: Default['value'] = member.typeNode.text === 'bool' ? false : '';
+    const values: Default[] = [];
+    for (const { file: at, node: literal } of this.literals) {
+      if (this.typeKey(at, field(literal, 'type')) !== type) continue;
+      const elements = children(field(literal, 'body'));
+      if (elements.some(element => element.type !== 'keyed_element')) return;
+      const keyed = elements.find(element => (children(element).map(child => children(child)[0] ?? child)[0])?.text === name);
+      if (!keyed) {
+        values.push({ value: zero, env: false });
+        continue;
+      }
+      const last = children(keyed).at(-1);
+      const value = this.defaultValue(last?.type === 'literal_element' ? children(last)[0] : last, at, depth + 1);
+      if (!value) return;
+      values.push(value);
+    }
+    for (const write of this.writes) {
+      const left = write.node.type === 'assignment_statement' ? children(field(write.node, 'left')) : children(write.node).slice(0, 1);
+      const index = left.findIndex(target => unwrap(target)?.type === 'selector_expression' && field(unwrap(target)!, 'field')?.text === name);
+      if (index < 0) continue;
+      if (this.skipped(write.node, write.file, depth)) continue;
+      const right = children(field(write.node, 'right'));
+      if (write.node.type !== 'assignment_statement' || field(write.node, 'operator')?.text !== '=' || right.length !== left.length) return;
+      const value = this.defaultValue(right[index], write.file, depth + 1);
+      if (!value) return;
+      values.push(value);
+    }
+    for (const { file: at, node: address } of this.addresses) {
+      const operand = addressOf(address);
+      if (operand?.type === 'selector_expression' && field(operand, 'field')?.text === name) {
+        const flag = this.flagBinding(address);
+        const value = flag && this.defaultValue(flag, at, depth + 1);
+        if (!value) return;
+        values.push({ value: value.value, env: true });
+      } else if (operand && this.decodedInto(address, at, type)) return;
+    }
+    if (!values.length || values.some(entry => entry.value !== values[0].value)) return;
+    return { value: values[0].value, env: true };
+  }
+
+  // Whether an address of a value that may be of a type is handed to a call outside the module (a decoder or flag set).
+  private decodedInto(address: Node, file: GoFile, type: string) {
+    const list = address.parent;
+    const call = list?.parent;
+    if (list?.type !== 'argument_list' || call?.type !== 'call_expression') return false;
+    const callee = unwrap(field(call, 'function'));
+    const pkg = callee?.type === 'selector_expression' ? unwrap(field(callee, 'operand')) : undefined;
+    const path = pkg?.type === 'identifier' && !this.local(pkg.text, pkg) ? file.imports.get(pkg.text) : undefined;
+    if (path === undefined || path === this.packages.module || path.startsWith(this.packages.module + '/')) return false;
+    const operand = addressOf(address)!;
+    if (operand.type === 'composite_literal') return this.typeKey(file, field(operand, 'type')) === type;
+    const found = this.expressionType(operand, file);
+    return found === undefined || found === type;
+  }
+
+  // Whether a statement sits in a branch that does not run at the default configuration.
+  private skipped(node: Node, file: GoFile, depth: number) {
+    for (let current: Node | null = node; current?.parent; current = current.parent) {
+      const parent: Node = current.parent;
+      if (functions.has(parent.type)) return false;
+      if (parent.type !== 'if_statement' || field(parent, 'condition')?.equals(current) || field(parent, 'initializer')) continue;
+      const condition = this.defaultValue(field(parent, 'condition'), file, depth + 1);
+      if (typeof condition?.value !== 'boolean') continue;
+      const inConsequence = field(parent, 'consequence')?.equals(current);
+      if (inConsequence ? !condition.value : field(parent, 'alternative')?.equals(current) && condition.value) return true;
+    }
+    return false;
+  }
+
+  // The default of the flag an address argument binds: `BoolVar(&v, name, default, usage)` and the P, String forms.
+  private flagBinding(address: Node) {
+    const list = address.parent;
+    const call = list?.parent;
+    if (list?.type !== 'argument_list' || call?.type !== 'call_expression') return;
+    const callee = unwrap(field(call, 'function'));
+    const method = callee?.type === 'selector_expression' ? field(callee, 'field')?.text : undefined;
+    const args = children(list);
+    if (!args[0]?.equals(address)) return;
+    if ((method === 'BoolVar' || method === 'StringVar') && args.length === 4) return args[2];
+    if ((method === 'BoolVarP' || method === 'StringVarP') && args.length === 5) return args[3];
+  }
+
+  // `debug := flag.Bool("debug", false, usage)` (or BoolP, String, StringP): the default `*debug` has without the flag.
+  private flagValue(pointer: Node, file: GoFile): { node: Node; file: GoFile } | undefined {
+    let value: Node | undefined;
+    let at = file;
+    if (pointer.type === 'identifier') {
+      const decl = this.local(pointer.text, pointer);
+      if (decl === 'ambiguous') return;
+      if (decl) {
+        const fn = this.enclosing(pointer).find(candidate => this.within(decl, candidate));
+        if (!fn || this.reassigned(fn, pointer.text)) return;
+        value = this.declValue(decl, pointer.text);
+      }
+    }
+    if (!value) {
+      const global = this.globalOf(pointer, file);
+      if (!global || this.writes.some(write => this.writtenNames(write).some(name => this.globalOf(name, write.file) === global))) return;
+      const binding = this.packages.globals.get(global)!;
+      value = binding.value;
+      at = binding.file;
+    }
+    const call = unwrap(value);
+    const callee = call?.type === 'call_expression' ? unwrap(field(call, 'function')) : undefined;
+    const pkg = callee?.type === 'selector_expression' ? unwrap(field(callee, 'operand')) : undefined;
+    const path = pkg?.type === 'identifier' ? at.imports.get(pkg.text) : undefined;
+    if (path !== 'flag' && path !== 'github.com/spf13/pflag') return;
+    const method = field(callee!, 'field')?.text;
+    const args = children(field(call!, 'arguments'));
+    if ((method === 'String' || method === 'Bool') && args.length === 3) return { node: args[1], file: at };
+    if ((method === 'StringP' || method === 'BoolP') && args.length === 4) return { node: args[2], file: at };
   }
 
   private pointerTyped(binding: Binding) {
