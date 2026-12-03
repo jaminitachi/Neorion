@@ -605,8 +605,11 @@ export function nestApplication(projectRoot: string, files: SourceFile[], model:
       const layerCall = name === 'use' || name === 'enableCors' || !!globalKinds[name];
       const decided = layerCall && cond && !outer ? defaults.decisions(call, boundary) : undefined;
       if (decided) {
-        const label = name === 'enableCors' ? 'cors' : args.filter(arg => literal(arg) === undefined)
-          .map(arg => arg.getText().replace(/^new\s+/, '').replace(/[(<][\s\S]*$/, '')).join(', ');
+        // An inline function is named by its own name, else as an inline function.
+        const label = name === 'enableCors' ? 'cors' : args.filter(arg => literal(arg) === undefined).map(arg => {
+          if (Node.isArrowFunction(arg) || Node.isFunctionExpression(arg)) return (Node.isFunctionExpression(arg) && arg.getName()) || 'inline function';
+          return arg.getText().replace(/^new\s+/, '').replace(/[(<][\s\S]*$/, '');
+        }).join(', ');
         const off = decided.find(decision => !decision.runs);
         if (off) {
           model.issue(`layer ${label} off at default config; enabled when ${off.text}`, off.at);

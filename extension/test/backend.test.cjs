@@ -3923,6 +3923,71 @@ test('FastAPI decides layers gated by delegating settings methods', t => {
   assert.match(query('GET /api/orders/'), /^\d+ app\/main.py:19 middleware LocalDevMiddleware .*\[cond\]$/m);
 });
 
+// A guard mixing @nestjs/config ConfigService (`app.get<ConfigService>(ConfigService)`) with a validator-backed project
+// service. ConfigModule.forRoot() without envFilePath reads only `.env`: `.env.example`/`.env.dev` are not read.
+test('Nest decides layers gated by ConfigService and a validator-backed config service', t => {
+  const fixtureDir = path.join(__dirname, 'fixtures/nest-config-mixed');
+  const base = project(t, fixtureDir);
+  const orders = base.query('GET /api/orders');
+  golden('nest-config-mixed', orders);
+  assert.doesNotMatch(orders, /\[cond\]/);
+  assert.doesNotMatch(orders, /^# complete/m);
+  assert.doesNotMatch(orders, /^\d+ src\/main.ts:17 /m);
+  assert.match(orders, /^# partial: layer inline function off at default config; enabled when isPaid \|\| appConfig.get\('ENABLE_HEADERS'\) \(src\/main.ts:15\)$/m);
+  // A .env ConfigModule reads sets ENABLE_PAID: the layer is on, with the source named.
+  fs.writeFileSync(path.join(base.cwd, '.env'), 'ENABLE_PAID=true\n');
+  const paid = base.query('GET /api/orders');
+  assert.match(paid, /^1 src\/main.ts:17 middleware \(req, res, next\) => .* \[[^\]]*\]$/m);
+  assert.match(paid, /^# partial: layer inline function on at default config \(isPaid \|\| appConfig.get\('ENABLE_HEADERS'\); ENABLE_PAID=true from \.env\); env or config may change it \(src\/main.ts:15\)$/m);
+  assert.doesNotMatch(paid, /\[cond\]/);
+  fs.rmSync(path.join(base.cwd, '.env'));
+  // An env file named in envFilePath is read.
+  base.edit('src/app.module.ts', text => text.replace('ConfigModule.forRoot()', "ConfigModule.forRoot({ envFilePath: '.env.dev' })"));
+  assert.match(base.query('GET /api/orders'), /^# partial: layer inline function on at default config \(isPaid \|\| appConfig.get\('ENABLE_HEADERS'\); ENABLE_PAID=true from \.env\.dev\)/m);
+  // Only another script sets the variable: undecidable.
+  const other = project(t, fixtureDir);
+  other.edit('package.json', text => JSON.stringify({ ...JSON.parse(text), scripts: { ...JSON.parse(text).scripts, 'start:prod': 'ENABLE_PAID=true node dist/apps/api/main' } }));
+  const undecided = other.query('GET /api/orders');
+  assert.match(undecided, /^\d+ src\/main.ts:17 middleware .*\[cond\]$/m);
+  assert.match(undecided, /^# partial: conditional registration \(src\/main.ts:17\)$/m);
+});
+
+// A pydantic env_file chosen by a module-level if/elif/else on an environment variable: the branch taken at the
+// default config selects the files; missing ones set nothing, and files on other branches are not read.
+test('FastAPI reads the settings env_file a module-level branch selects', t => {
+  const { query, edit, cwd } = wasmProject(t, 'fastapi-settings-envfile');
+  const orders = query('GET /api/orders/');
+  golden('fastapi-settings-envfile', orders);
+  assert.doesNotMatch(orders, /\[cond\]/);
+  assert.doesNotMatch(orders, /^# complete/m);
+  assert.doesNotMatch(orders, /^\d+ .*TrustedHostMiddleware/m);
+  assert.match(orders, /^# partial: layer TrustedHostMiddleware off at default config; enabled when settings.is_production\(\) \(app\/main.py:12\)$/m);
+  assert.match(orders, /^\d+ app\/main.py:16 middleware DebugToolbarMiddleware \[[^\]]*\]$/m);
+  assert.match(orders, /^# partial: layer DebugToolbarMiddleware on at default config \(settings.is_development\(\) or settings.DEBUG\); env or settings may change it \(app\/main.py:15\)$/m);
+  // A selected file that exists is read (server_dir.parent / ".env" is the project's .env).
+  fs.writeFileSync(path.join(cwd, '.env'), 'APP_ENV=production\n');
+  const production = query('GET /api/orders/');
+  assert.match(production, /^\d+ app\/main.py:13 middleware TrustedHostMiddleware\(.*\) \[[^\]]*\]$/m);
+  assert.match(production, /^# partial: layer TrustedHostMiddleware on at default config \(settings.is_production\(\); APP_ENV=production from \.env\)/m);
+  assert.match(production, /^# partial: layer DebugToolbarMiddleware off at default config; enabled when settings.is_development\(\) or settings.DEBUG; APP_ENV=production from \.env/m);
+  fs.rmSync(path.join(cwd, '.env'));
+  fs.writeFileSync(path.join(cwd, 'app/.env'), 'APP_ENV=${DEPLOY_ENV}\n');
+  assert.match(query('GET /api/orders/'), /^\d+ app\/main.py:13 middleware TrustedHostMiddleware.*\[cond\]$/m);
+  fs.rmSync(path.join(cwd, 'app/.env'));
+  // A branch condition that cannot be decided leaves the files, and the layers, undecidable.
+  edit('app/core/config.py', text => text.replace('if env == Environment.testing:', 'if os.path.exists("/etc/testing"):'));
+  assert.match(query('GET /api/orders/'), /^\d+ app\/main.py:13 middleware TrustedHostMiddleware.*\[cond\]$/m);
+  edit('app/core/config.py', text => text.replace('if os.path.exists("/etc/testing"):', 'if env == Environment.testing:'));
+  // A file beyond the project is read only inside its git repository.
+  edit('app/core/config.py', text => text.replace('server_dir = Path(__file__).resolve().parent.parent', 'server_dir = Path(__file__).resolve().parents[2]'));
+  assert.match(query('GET /api/orders/'), /^\d+ app\/main.py:13 middleware TrustedHostMiddleware.*\[cond\]$/m);
+  fs.mkdirSync(path.join(path.dirname(cwd), '.git'));
+  assert.match(query('GET /api/orders/'), /^# partial: layer TrustedHostMiddleware off at default config; enabled when settings.is_production\(\)/m);
+  // A run target that sets the environment name: undecidable.
+  fs.writeFileSync(path.join(cwd, 'Makefile'), 'test:\n\tAPP_ENV=testing pytest\n');
+  assert.match(query('GET /api/orders/'), /^\d+ app\/main.py:16 middleware DebugToolbarMiddleware.*\[cond\]$/m);
+});
+
 // A struct built by a constructor (`func Default() *Config { return &Config{...} }`) whose caller sets fields from
 // viper keys (`cfg.X = viper.GetBool("x")` after `viper.SetDefault("x", ...)`) has those keys' defaults.
 test('Gin decides layers gated by constructor defaults and viper SetDefault', t => {

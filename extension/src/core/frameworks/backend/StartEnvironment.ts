@@ -139,14 +139,15 @@ export class StartEnvironment {
     return entry[1] === null ? { kind: 'unknown' } : { kind: 'set', value: entry[1], source: normalize(path).split(sep).join('/') };
   }
 
-  // An env file at a project-relative path. One git ignores is not part of the project: it is absent.
+  // An env file at a project-relative path. One git ignores is not part of the project: it is absent. A path outside
+  // the project is read only inside its git repository; beyond it, the file depends on the machine (unknown).
   file(path: string): EnvFile {
     const key = normalize(path);
     let found = this.files.get(key);
     if (found) return found;
     const absolute = join(this.root, key);
     const rel = relative(this.root, absolute).split(sep).join('/');
-    if (rel.startsWith('..')) found = 'unknown';
+    if (rel.startsWith('..') && relative(this.repositoryRoot(), absolute).split(sep).join('/').startsWith('..')) found = 'unknown';
     else {
       const text = read(absolute);
       found = text === undefined || this.ignored(rel) ? 'absent' : parseEnvFile(text);
@@ -158,6 +159,27 @@ export class StartEnvironment {
   // Whether git ignores a project-relative path: .gitignore files from the repository root (the nearest directory
   // holding .git, else the project root) down to its directory, and .git/info/exclude; the last matching pattern decides.
   ignored(path: string) {
+    const full = relative(this.repositoryRoot(), join(this.root, path)).split(sep).join('/');
+    const patterns: { regex: RegExp; negate: boolean }[] = [];
+    const add = (text: string | undefined, base: string) => {
+      for (const raw of text?.split(/\r?\n/) ?? []) {
+        const line = raw.replace(/(?<!\\)\s+$/, '');
+        if (line && !line.startsWith('#')) patterns.push(ignorePattern(line, base));
+      }
+    };
+    add(read(join(this.repositoryRoot(), '.git', 'info', 'exclude')), '');
+    const parts = full.split('/');
+    for (let index = 0; index < parts.length; index++) {
+      const base = parts.slice(0, index).join('/');
+      add(read(join(this.repositoryRoot(), base, '.gitignore')), base);
+    }
+    let ignored = false;
+    for (const { regex, negate } of patterns) if (regex.test(full)) ignored = !negate;
+    return ignored;
+  }
+
+  // The nearest directory holding .git, else the project root.
+  private repositoryRoot() {
     if (this.repository === undefined) {
       this.repository = this.root;
       for (let directory = this.root; ; directory = dirname(directory)) {
@@ -168,23 +190,7 @@ export class StartEnvironment {
         if (dirname(directory) === directory) break;
       }
     }
-    const full = relative(this.repository, join(this.root, path)).split(sep).join('/');
-    const patterns: { regex: RegExp; negate: boolean }[] = [];
-    const add = (text: string | undefined, base: string) => {
-      for (const raw of text?.split(/\r?\n/) ?? []) {
-        const line = raw.replace(/(?<!\\)\s+$/, '');
-        if (line && !line.startsWith('#')) patterns.push(ignorePattern(line, base));
-      }
-    };
-    add(read(join(this.repository, '.git', 'info', 'exclude')), '');
-    const parts = full.split('/');
-    for (let index = 0; index < parts.length; index++) {
-      const base = parts.slice(0, index).join('/');
-      add(read(join(this.repository, base, '.gitignore')), base);
-    }
-    let ignored = false;
-    for (const { regex, negate } of patterns) if (regex.test(full)) ignored = !negate;
-    return ignored;
+    return this.repository;
   }
 
   private scripts(): Record<string, string> {

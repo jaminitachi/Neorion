@@ -627,8 +627,12 @@ export class NestDefaults {
     const typeNode = declaration.getTypeNode();
     const name = Node.isTypeReference(typeNode) ? typeNode.getTypeName() : undefined;
     if (name && imported(name, '@nestjs/config') === 'ConfigService') return true;
-    const init = Node.isVariableDeclaration(declaration) ? declaration.getInitializer() : undefined;
-    return !!init && Node.isCallExpression(init) && /\.get\(\s*ConfigService\s*\)$/.test(init.getText()) &&
+    // `app.get(ConfigService)`, `app.get<ConfigService>(ConfigService)`, `await app.resolve(ConfigService)`.
+    let init = Node.isVariableDeclaration(declaration) && declaration.getInitializer() ? wrappers(declaration.getInitializer()!) : undefined;
+    if (Node.isAwaitExpression(init)) init = wrappers(init.getExpression());
+    if (!Node.isCallExpression(init) || init.getArguments().length !== 1) return false;
+    const callee = wrappers(init.getExpression());
+    return Node.isPropertyAccessExpression(callee) && ['get', 'resolve'].includes(callee.getName()) &&
       imported(init.getArguments()[0], '@nestjs/config') === 'ConfigService';
   }
 

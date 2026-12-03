@@ -511,11 +511,127 @@ class Registration {
     const modelConfig = classMember(this.modules, cls, 'model_config');
     const envEntry = modelConfig?.node.type === 'dictionary' &&
       children(modelConfig.node).find(entry => stringLiteral(field(entry, 'key')) === 'env_file');
-    const configured = keyword(receiver.node, '_env_file') ?? (modelConfig && keyword(modelConfig.node, 'env_file')) ??
-      (envEntry ? field(envEntry, 'value') : undefined) ?? (envFile || undefined)?.node;
-    const files = configured?.type === 'tuple' || configured?.type === 'list' ? children(configured) :
-      configured && configured.type !== 'none' ? [configured] : [];
-    return files.map(file => stringLiteral(file) ?? null).reverse();
+    const argument = keyword(receiver.node, '_env_file');
+    const option = modelConfig && (keyword(modelConfig.node, 'env_file') ?? (envEntry ? field(envEntry, 'value') : undefined));
+    const configured = argument ? ref(receiver.scope, argument) : option ? ref(modelConfig!.scope, option) : envFile || undefined;
+    return configured ? this.envFilePaths(configured.scope, configured.node).reverse() : [];
+  }
+
+  // The project-relative paths an `env_file` option names: string literals (relative to the working directory, the
+  // project root), tuples or lists of paths, pathlib paths built from `Path(__file__)` (`.parent`, `.parents[n]`,
+  // `.resolve()`, `/ "name"`), and a module-level name assigned on every branch of an if/elif/else chain, the branch
+  // taken at the default config. Null for a path that cannot be read.
+  private envFilePaths(scope: Scope, node: PyNode | undefined, depth = 0): (string | null)[] {
+    node = unwrap(node);
+    if (!node || node.type === 'none') return [];
+    if (depth > 8) return [null];
+    if (node.type === 'tuple' || node.type === 'list') return children(node).flatMap(item => this.envFilePaths(scope, item, depth + 1));
+    if (node.type === 'identifier') {
+      const branch = this.branchAssignment(scope, node);
+      if (branch === null) return [null];
+      if (branch) return this.envFilePaths(branch.scope, branch.node, depth + 1);
+      const resolved = this.value(ref(scope, node));
+      if (resolved && (resolved.node.id !== node.id || resolved.scope.module !== scope.module)) return this.envFilePaths(resolved.scope, resolved.node, depth + 1);
+    }
+    const path = this.pathOf(scope, node, depth);
+    return [path ?? null];
+  }
+
+  // A filesystem path expression as a project-relative path: a string literal, `Path(...)`/`PurePath(...)` of paths,
+  // `__file__`, `.parent`, `.parents[n]`, `.resolve()`/`.absolute()`, `/` and `joinpath`, os.path.join/dirname/abspath.
+  private pathOf(scope: Scope, input: PyNode | undefined, depth: number): string | undefined {
+    const node = unwrap(input);
+    if (!node || depth > 12) return;
+    const literal = stringLiteral(node);
+    if (literal !== undefined) return literal && !/[\\$~]/.test(literal) ? posix.normalize(literal) : undefined;
+    if (node.type === 'identifier') {
+      if (node.text === '__file__' && !this.modules.resolve(ref(scope, node))) return scope.module.file;
+      const resolved = this.value(ref(scope, node));
+      if (!resolved || resolved.node.id === node.id && resolved.scope.module === scope.module) return;
+      return this.pathOf(resolved.scope, resolved.node, depth + 1);
+    }
+    if (node.type === 'attribute' && field(node, 'attribute')?.text === 'parent') {
+      const base = this.pathOf(scope, field(node, 'object'), depth + 1);
+      return base === undefined ? undefined : posix.join(base, '..');
+    }
+    if (node.type === 'subscript') {
+      const value = unwrap(field(node, 'value'));
+      const index = unwrap(field(node, 'subscript'));
+      if (value?.type !== 'attribute' || field(value, 'attribute')?.text !== 'parents' || index?.type !== 'integer' || !/^\d+$/.test(index.text)) return;
+      const base = this.pathOf(scope, field(value, 'object'), depth + 1);
+      return base === undefined ? undefined : posix.join(base, ...Array(Number(index.text) + 1).fill('..'));
+    }
+    if (node.type === 'binary_operator' && node.children.some(child => child?.type === '/')) {
+      const left = this.pathOf(scope, field(node, 'left'), depth + 1);
+      const right = left === undefined ? undefined : this.pathOf(scope, field(node, 'right'), depth + 1);
+      return right === undefined || right.startsWith('/') ? undefined : posix.join(left!, right);
+    }
+    if (node.type !== 'call') return;
+    const fn = callee(node);
+    const args = argumentsOf(node);
+    if (args.some(arg => arg.type === 'keyword_argument' || arg.type.endsWith('_splat'))) return;
+    const join = (parts: PyNode[]) => {
+      const paths = parts.map(part => this.pathOf(scope, part, depth + 1));
+      if (!paths.length || paths.some((path, index) => path === undefined || index > 0 && path.startsWith('/'))) return;
+      return posix.join(...paths as string[]);
+    };
+    const name = fn && this.modules.external(ref(scope, fn));
+    if (name && /^pathlib\.(?:Pure)?(?:Posix)?Path$/.test(name) || name === 'os.path.join') return join(args);
+    if (name === 'os.path.dirname' && args.length === 1) {
+      const base = this.pathOf(scope, args[0], depth + 1);
+      return base === undefined ? undefined : posix.join(base, '..');
+    }
+    if ((name === 'os.path.abspath' || name === 'os.path.realpath' || fn?.type === 'identifier' && fn.text === 'str' && !this.value(ref(scope, fn))) && args.length === 1) {
+      return this.pathOf(scope, args[0], depth + 1);
+    }
+    if (fn?.type !== 'attribute') return;
+    const method = field(fn, 'attribute')?.text;
+    if ((method === 'resolve' || method === 'absolute') && !args.length) return this.pathOf(scope, field(fn, 'object'), depth + 1);
+    if (method === 'joinpath' && args.length) return join([field(fn, 'object')!, ...args]);
+  }
+
+  // The value a module-level name holds when it is assigned on every branch of one top-level if/elif/else chain (and
+  // nowhere else in the module): the assignment in the branch whose condition holds at the default config, conditions
+  // tried in order. Null when the chain or a condition cannot be decided; undefined when the name is not bound that way.
+  private branchAssignment(scope: Scope, name: PyNode): Ref | null | undefined {
+    let owner: Scope | undefined = scope;
+    while (owner && !owner.locals.has(name.text) && !owner.args?.has(name.text)) owner = owner.parent;
+    if (!owner || owner.parent || owner.args?.has(name.text) || owner.locals.get(name.text)) return;
+    const module = owner;
+    const root = module.module.tree.rootNode;
+    if (new RegExp(`\\b(?:global|nonlocal)\\s+(?:\\w+\\s*,\\s*)*${name.text}\\b`).test(root.text)) return null;
+    // Assignments to the name in a statement (not inside nested functions or classes, which bind their own names).
+    const assigns = (node: PyNode) => [...descendants(node)].filter(entry =>
+      ['assignment', 'augmented_assignment', 'named_expression', 'for_statement', 'with_item', 'as_pattern', 'import_from_statement', 'import_statement'].includes(entry.type) &&
+      (entry.type === 'named_expression' ? field(entry, 'name') : entry.type.startsWith('import') ? entry : field(entry, 'left') ?? field(entry, 'alias') ?? entry)?.text
+        .split(/[^\w]+/).includes(name.text));
+    const chains = statements(root).filter(statement => assigns(statement).length);
+    const chain = chains[0];
+    if (chains.length !== 1 || chain.type !== 'if_statement') return null;
+    if (scope.module === module.module && name.startIndex < chain.endIndex) return null;
+    const branches: { condition?: PyNode; body: PyNode | undefined }[] = [{ condition: field(chain, 'condition'), body: field(chain, 'consequence') }];
+    for (const clause of children(chain)) {
+      if (clause.type === 'elif_clause') branches.push({ condition: field(clause, 'condition'), body: field(clause, 'consequence') });
+      else if (clause.type === 'else_clause') branches.push({ body: field(clause, 'body') });
+    }
+    if (branches[branches.length - 1].condition) return null;
+    for (const branch of branches) {
+      let taken = !branch.condition;
+      if (branch.condition) {
+        const found = this.defaultOf(module, branch.condition);
+        if (!found) return null;
+        taken = truthy(found.value);
+      }
+      if (!taken) continue;
+      const body = branch.body ? children(branch.body) : [];
+      const direct = body.filter(statement => assigns(statement).length);
+      const assignment = direct.length === 1 && direct[0].type === 'expression_statement' ? children(direct[0])[0] : undefined;
+      const left = assignment?.type === 'assignment' ? field(assignment, 'left') : undefined;
+      const right = assignment && field(assignment, 'right');
+      if (left?.type !== 'identifier' || left.text !== name.text || !right || right.type === 'assignment' || assigns(right).length) return null;
+      return ref(module, right);
+    }
+    return null;
   }
 
   // A literal option of a settings class (model_config entry or class Config attribute): a string, a boolean, or null
@@ -685,6 +801,22 @@ class Registration {
     return !!node && this.modules.external(ref(scope, node)) === 'os.environ';
   }
 
+  // The member of an Enum class `EnumClass(value)` returns: the member itself, or the member whose value equals it.
+  // Undefined when no member matches (the call raises) or a member value cannot be read.
+  private enumMember(cls: Ref, value: PyValue, depth: number): PyValue | undefined {
+    const prefix = `${identity(cls)}.`;
+    if (typeof value === 'object' && value !== null) return !('items' in value) && value.member.startsWith(prefix) && !value.member.slice(prefix.length).includes('.') ? value : undefined;
+    for (const statement of children(field(cls.node, 'body'))) {
+      const assign = statement.type === 'expression_statement' ? children(statement)[0] : undefined;
+      if (assign?.type !== 'assignment') continue;
+      const left = field(assign, 'left');
+      if (left?.type !== 'identifier') continue;
+      const literal = this.defaultOf(cls.scope, field(assign, 'right'), depth + 1);
+      if (!literal || typeof literal.value === 'object' && literal.value !== null) return;
+      if (literal.value === value) return { member: `${prefix}${left.text}`, value: literal.value, str: this.enumClass(cls) === 'str' };
+    }
+  }
+
   // An Enum subclass: 'str' when it also derives from str (members compare equal to their values), else 'enum'.
   private enumClass(cls: Ref): 'str' | 'enum' | undefined {
     const bases = children(field(cls.node, 'superclasses'));
@@ -776,6 +908,15 @@ class Registration {
     if (fn?.type === 'identifier' && fn.text === 'bool' && !this.value(ref(scope, fn)) && args.length === 1) {
       const inner = this.defaultOf(scope, args[0], depth + 1, self);
       return inner && { ...inner, value: truthy(inner.value) };
+    }
+    // An Enum looked up by value: `Environment(os.getenv("APP_ENV", Environment.development))`.
+    if (fn?.type === 'identifier' && args.length === 1 && args[0].type !== 'keyword_argument') {
+      const cls = this.value(ref(scope, fn));
+      if (cls?.node.type === 'class_definition' && this.enumClass(cls)) {
+        const inner = this.defaultOf(scope, args[0], depth + 1, self);
+        const member = inner && this.enumMember(cls, inner.value, depth);
+        return inner && member !== undefined ? { ...inner, value: member } : undefined;
+      }
     }
     if (fn?.type !== 'attribute') return;
     const method = field(fn, 'attribute')?.text ?? '';

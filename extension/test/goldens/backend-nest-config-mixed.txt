@@ -1,0 +1,6 @@
+# wrappers GET /api/orders : 0 layers, 1 files (index <timestamp>, fresh)
+# route: src/orders.controller.ts:5 GET /api/orders
+# framework: nestjs 10.4.22 (lockfile)
+# not shown: Nest default body parsers
+handler src/orders.controller.ts:6 OrdersController.findAll
+# partial: layer inline function off at default config; enabled when isPaid || appConfig.get('ENABLE_HEADERS') (src/main.ts:15)

@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { lstatSync, readFileSync, readdirSync, realpathSync, statSync } from 'node:fs';
-import { isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 
 import { pythonManifestPaths } from './frameworks/BackendProbe';
 import { launchFile } from './frameworks/backend/LaunchFiles';
@@ -38,6 +38,24 @@ export function projectSnapshot(root: string, backend?: import('./frameworks/Bac
         }
     }
     visit('');
+    // Env files above the project inside its git repository may be read (a settings env_file such as
+    // `Path(__file__).parent.parent / ".env"`, see StartEnvironment.file), and where the repository starts decides that.
+    if (backend) {
+        for (let directory = resolve(root); dirname(directory) !== directory;) {
+            directory = dirname(directory);
+            let entries: string[] = [];
+            try {
+                entries = readdirSync(directory).sort();
+            } catch {
+                // An unreadable ancestor contributes nothing.
+            }
+            for (const name of entries.filter(entry => /^(?:\.env(?:\..+)?|\.gitignore|\.git)$/.test(entry))) {
+                const info = statSync(join(directory, name), { throwIfNoEntry: false });
+                hash.update(JSON.stringify([relative(root, join(directory, name)), info?.isFile() ? [info.size, info.mtimeMs, info.ctimeMs] : 'directory']));
+            }
+            if (entries.includes('.git')) break;
+        }
+    }
     return hash.digest('hex');
 }
 
