@@ -49,6 +49,8 @@ type Frame = {
   roots: Value[]; captured: string[];
   // Set when a return of this invocation may hand back something other than an engine (nil, an error path, unknown).
   returns?: { other: boolean };
+  // Set inside a followed hook of a CLI that declares flags. Flag parsing may write any variable before the hook runs.
+  flagged?: boolean;
 };
 type Result = { value: Value; leaks?: Set<Origin> };
 // A runnable CLI command: its hooks in run order, and whether it runs without arguments (the root).
@@ -459,11 +461,7 @@ export class GroupFlow {
           return { ...this.command(members, frame), type: typeKey };
         }
         const object = this.object(this.packages.typeKey(frame.file, type));
-        if (!object) {
-          // A literal of an unmodeled type (a flag with Destination: &prefix) may write through the addresses it holds.
-          this.escapeAddresses(members, frame);
-          return;
-        }
+        if (!object) return;
         const keys = [...this.packages.types.get(object.type)!.fields.keys()];
         members.forEach((member, index) => {
           const key = children(field(member, 'key'))[0]?.text ?? keys[index];
@@ -683,7 +681,7 @@ export class GroupFlow {
       command, name: use(command), root: command === root,
       hooks: chain(command).map(({ label, value }) => ({ label, value, via: `cobra ${use(command) ? `"${use(command)}" ` : ''}${label}` })),
       args: (label: string) => label.startsWith('cobra.') ? [] : [{ value: command, node }, { value: undefined, node }]
-    })), 'cobra', node, frame);
+    })), 'cobra', node, frame, this.declaresFlags());
   }
 
   // urfave/cli: Run parses os.Args and runs one command. Without arguments the root Action runs; a subcommand runs the
@@ -722,13 +720,23 @@ export class GroupFlow {
         ...[...path].reverse().filter(entry => entry.members.has('After')).map(entry => ({ label: 'After', value: entry.members.get('After') }))
       ].map(hook => ({ ...hook, via: `cli ${label} ${hook.label}` }));
       return { command, name: command === root ? undefined : name(command), root: command === root, hooks, args: () => [] };
-    }), 'CLI', node, frame);
+    }), 'CLI', node, frame, entries.some(({ path }) => path.at(-1)!.members.has('Flags')) || this.declaresFlags());
+  }
+
+  // Whether the analyzed source may declare command-line flags: the flag or pflag package, a cobra Flags() or
+  // PersistentFlags() call, or a Flags field. Over-approximates; a match only keeps CLI route paths unresolved.
+  private flagsDeclared?: boolean;
+  private declaresFlags() {
+    this.flagsDeclared ??= this.packages.files.some(file =>
+      [...file.imports.values()].some(path => path === 'flag' || path === 'github.com/spf13/pflag') ||
+      /\.(?:Persistent)?Flags\(\)|\bFlags\s*:/.test(file.tree.rootNode.text));
+    return this.flagsDeclared;
   }
 
   // Runs the hooks of the CLI command that registers routes. Only the commands whose hooks may reach Gin count. When
   // several do, the one that runs depends on os.Args: each runs on its own state, its routes carry the command, and
   // the default command (a runnable root) or else the only one named like a server command is preferred.
-  private runCommands(commands: CliCommand[], kind: 'cobra' | 'CLI', node: Node, frame: Frame): Value {
+  private runCommands(commands: CliCommand[], kind: 'cobra' | 'CLI', node: Node, frame: Frame, flagged: boolean): Value {
     const reaches = (value: Value) => typeof value !== 'object' || value.kind !== 'reference' || !value.def ||
       value.receiver !== undefined || this.carries([...value.closure?.values() ?? []]) || this.reachesGin(value.def);
     const selected = commands.filter(command => command.hooks.some(hook => reaches(hook.value)));
@@ -744,7 +752,7 @@ export class GroupFlow {
           continue;
         }
         const via = [...frame.via, `${text(node)} at ${frame.file.path}:${site(frame, node).line}`, hop];
-        this.invoke(value.def, command.args(label), value.receiver, { ...frame, via }, value.closure);
+        this.invoke(value.def, command.args(label), value.receiver, { ...frame, via, flagged: frame.flagged || flagged }, value.closure);
       }
     };
     if (selected.length === 1) {
@@ -1019,25 +1027,6 @@ export class GroupFlow {
       }
     };
     for (const arg of args) escape(arg.value);
-  }
-
-  // Variables whose address `&x` sits in a literal of an unmodeled type: library code (flag parsing) may write them,
-  // so their value is unknown from here on. Routers and modeled objects keep their value.
-  private escapeAddresses(nodes: Node[], frame: Frame) {
-    const stack = [...nodes];
-    while (stack.length) {
-      const current = stack.pop()!;
-      if (current.type === 'func_literal' || current.type === 'call_expression') continue;
-      const operand = current.type === 'unary_expression' && goOperator(current) === '&' ? field(current, 'operand') : undefined;
-      if (operand && ['identifier', 'selector_expression', 'index_expression'].includes(operand.type)) {
-        const value = this.evaluate(operand, frame);
-        if (typeof value !== 'object' || value.kind !== 'group' && value.kind !== 'object') {
-          this.assign(operand, undefined, frame, false);
-        }
-        continue;
-      }
-      stack.push(...children(current));
-    }
   }
 
   // Whether a function value handed to unanalyzed code may add routes or middleware. Its declaration reaches Gin, or it
@@ -1640,6 +1629,12 @@ export class GroupFlow {
     const current: Group = { ...group, layers: [...group.layers], issues: [...group.issues] };
     const pathIndex = method === 'Handle' || method === 'Match' ? 1 : 0;
     let relative = args[pathIndex]?.value;
+    // Inside a hook of a CLI with flags, any variable may have been written by flag parsing (a Destination pointer, a
+    // flag.StringVar) before the hook ran: only string literals and constants keep their value; other pieces are unknown.
+    if (frame.flagged && args[pathIndex]) {
+      const fixed = this.flaggedPath(args[pathIndex].node, frame);
+      if (fixed.includes('<?>')) relative = fixed;
+    }
     // A path read from configuration: "" at a default shown to be empty, else an optional unknown prefix. Either way
     // the configuration can change it, so the route stays partial and names the value.
     const configured = args[pathIndex] && (typeof relative !== 'string' || relative.includes('<?>')) ?
@@ -1739,6 +1734,19 @@ export class GroupFlow {
     if (typeof this.evaluate(node, frame) === 'string') return;
     const config = this.prefixes.resolve(node, frame.file);
     return config && { path: config.empty ? '' : '<?>', fields: [config] };
+  }
+
+  // A path expression with every piece that is not a string literal or constant replaced by an unknown segment.
+  private flaggedPath(node: Node, frame: Frame): string {
+    if (node.type === 'parenthesized_expression') {
+      const inner = children(node)[0];
+      return inner ? this.flaggedPath(inner, frame) : '<?>';
+    }
+    if (node.type === 'binary_expression' && field(node, 'operator')?.text === '+') {
+      return this.flaggedPath(field(node, 'left')!, frame) + this.flaggedPath(field(node, 'right')!, frame);
+    }
+    const value = this.constant(node, frame);
+    return typeof value === 'string' && !value.includes('<?>') ? value : '<?>';
   }
 
   private constantPath(node: Node, frame: Frame): { path: string; fields: ConfigField[] } | undefined {

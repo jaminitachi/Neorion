@@ -2753,21 +2753,49 @@ test('Gin keeps answers partial when a CLI callback that is not followed may rea
   assert.doesNotMatch(shared, /^# complete/m, shared);
 });
 
-test('Gin keeps a prefix read from a flag Destination variable unresolved inside a followed CLI Action', t => {
-  // Reviewer repro: --admin-prefix defaults to /internal and writes adminPrefix through Destination before the Action
-  // runs, so GET /api/items reaches the tenant route at runtime. The initial "/api" is not the prefix.
+test('Gin keeps a prefix read from a variable unresolved inside a followed hook of a CLI with flags', t => {
+  // Reviewer repros: --admin-prefix defaults to /internal and writes adminPrefix through Destination before the Action
+  // runs, so GET /api/items reaches the tenant route at runtime. However the variable is bound to the flag (directly,
+  // through a pointer variable, a helper, or reassigned after the flag literal), its value in the Action is unknown.
   const gomod = { 'go.mod': 'module example.com/app\n\ngo 1.22\n\nrequire (\n\tgithub.com/gin-gonic/gin v1.10.0\n' +
     '\tgithub.com/urfave/cli/v2 v2.27.7\n)\n' };
-  const output = goProject(t, 'package main\n\nimport (\n\t"net/http"\n\t"os"\n\n\t"github.com/gin-gonic/gin"\n\t"github.com/urfave/cli/v2"\n)\n\n' +
+  const app = (setup, flags, extra = '') => 'package main\n\nimport (\n\t"net/http"\n\t"os"\n\n\t"github.com/gin-gonic/gin"\n\t"github.com/urfave/cli/v2"\n)\n\n' +
     'func tenantAudit(c *gin.Context) { c.Next() }\nfunc adminAudit(c *gin.Context) { c.Next() }\n' +
-    'func items(c *gin.Context) { c.Status(200) }\nfunc adminItems(c *gin.Context) { c.Status(200) }\n\n' +
-    'func main() {\n\tr := gin.New()\n\tr.GET("/:tenant/items", tenantAudit, items)\n\tadminPrefix := "/api"\n' +
-    '\tapp := &cli.App{Flags: []cli.Flag{&cli.StringFlag{Name: "admin-prefix", Value: "/internal", Destination: &adminPrefix}},\n' +
+    'func items(c *gin.Context) { c.Status(200) }\nfunc adminItems(c *gin.Context) { c.Status(200) }\n' + extra + '\n' +
+    'func main() {\n\tr := gin.New()\n\tr.GET("/:tenant/items", tenantAudit, items)\n' + setup +
+    `\tapp := &cli.App{Flags: ${flags},\n` +
     '\t\tAction: func(_ *cli.Context) error { r.Group(adminPrefix, adminAudit).GET("/items", adminItems); return http.ListenAndServe(":8080", r) }}\n' +
-    '\t_ = app.Run(os.Args)\n}\n', gomod)('GET /api/items');
-  assert.doesNotMatch(output, /^# complete/m, output);
-  assert.match(output, /^route main\.go:21 GET \/<\?>\/items$/m, output);
-  assert.doesNotMatch(output, /GET \/api\/items$/m, output);
+    '\t_ = app.Run(os.Args)\n}\n';
+  const flag = target => `[]cli.Flag{&cli.StringFlag{Name: "admin-prefix", Value: "/internal", Destination: ${target}}}`;
+  const cases = {
+    direct: app('\tadminPrefix := "/api"\n', flag('&adminPrefix')),
+    pointer: app('\tadminPrefix := "/api"\n\tp := &adminPrefix\n', flag('p')),
+    reassigned: app(`\tvar adminPrefix string\n\tflags := ${flag('&adminPrefix')}\n\tadminPrefix = "/api"\n`, 'flags'),
+    helper: app('\tadminPrefix := "/api"\n', 'flags(&adminPrefix)',
+      `func flags(p *string) []cli.Flag { return ${flag('p')} }\n`)
+  };
+  for (const [name, source] of Object.entries(cases)) {
+    const output = goProject(t, source, gomod)('GET /api/items');
+    assert.doesNotMatch(output, /^# complete/m, `${name}\n${output}`);
+    assert.match(output, /^route main\.go:\d+ GET \/<\?>\/items$/m, `${name}\n${output}`);
+    assert.doesNotMatch(output, /GET \/api\/items$/m, `${name}\n${output}`);
+    assert.doesNotMatch(output, /adminAudit[\s\S]*^# complete/m, `${name}\n${output}`);
+  }
+  // A literal prefix stays resolved.
+  const literal = goProject(t, cases.direct.replace('r.Group(adminPrefix,', 'r.Group("/admin",'), gomod)('GET /admin/items');
+  assert.match(literal, /adminAudit/, literal);
+});
+
+test('Gin evaluates a call inside a flag literal once', t => {
+  // Reviewer repro: setup(r) runs once in Go; its middleware is listed once.
+  const gomod = { 'go.mod': 'module example.com/app\n\ngo 1.22\n\nrequire (\n\tgithub.com/gin-gonic/gin v1.10.0\n' +
+    '\tgithub.com/urfave/cli/v2 v2.27.7\n)\n' };
+  const output = goProject(t, 'package main\n\nimport (\n\t"github.com/gin-gonic/gin"\n\t"github.com/urfave/cli/v2"\n)\n\n' +
+    'type config struct{ Prefix string }\n\nfunc audit(c *gin.Context) { c.Next() }\nfunc items(c *gin.Context) { c.Status(200) }\n' +
+    'func setup(r *gin.Engine) *config {\n\tr.Use(audit)\n\treturn &config{Prefix: "/api"}\n}\n\n' +
+    'func main() {\n\tr := gin.New()\n\t_ = &cli.StringFlag{Name: "prefix", Destination: &setup(r).Prefix}\n\tr.GET("/items", items)\n\tr.Run()\n}\n',
+  gomod)('GET /items');
+  assert.ok((output.match(/engine-middleware audit/g) ?? []).length <= 1, output);
 });
 
 test('Gin keeps a nil fallback partial when the factory may return nil on another path', t => {
