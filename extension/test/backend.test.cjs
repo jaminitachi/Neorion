@@ -1685,6 +1685,37 @@ test('FastAPI does not assume a settings default that the settings constructor o
   assert.match(query('GET /users/me'), /^# assumes default config\.api_prefix=""/m);
 });
 
+test('FastAPI reads a settings default through a class picked from a literal mapping', t => {
+  // An lru_cache'd factory annotated -> AppSettings returns environments[app_env]() with no field values: every class
+  // the mapping holds inherits api_prefix from AppSettings, so its default holds (each env file may still override).
+  const { query, edit } = wasmProject(t, 'fastapi-settings-environments');
+  const me = query('GET /api/users/me');
+  assert.match(me, /^# route: app\/main\.py:9 GET \/api\/users\/me$/m);
+  assert.match(me, /^# assumes default settings\.api_prefix="\/api" \(app\/core\/settings\/app\.py:6; env may override\)$/m);
+  assert.match(me, /^# partial: settings prefix may be overridden by env file \(dev\.env:1\)$/m);
+  // One candidate redefining the field (or a validator that may set it) leaves the prefix unknown, as before.
+  const unresolved = /^# partial: prefix unresolved \(app\/main\.py:16\)$/m;
+  const file = 'app/core/settings/environments.py';
+  edit(file, text => text.replace('class ProdAppSettings(AppSettings):\n    pass', 'class ProdAppSettings(AppSettings):\n    api_prefix: str = "/v2"'));
+  const redefined = query('GET /api/users/me');
+  assert.match(redefined, unresolved);
+  assert.doesNotMatch(redefined, /assumes default/);
+  edit(file, text => text.replace('    api_prefix: str = "/v2"', '    @validator("api_prefix")\n    def prefix(cls, value):\n        return "/v2"'));
+  assert.match(query('GET /api/users/me'), unresolved);
+  // A fallback `return AppSettings()` ("/api") is a candidate too: mapped classes agreeing on "/v2" do not settle it.
+  edit(file, text => text.replace('    @validator("api_prefix")\n    def prefix(cls, value):\n        return "/v2"', '    api_prefix: str = "/v2"'));
+  edit('app/core/config.py', text => text
+    .replace('    AppEnvTypes.dev: DevAppSettings,\n', '').replace('    AppEnvTypes.test: TestAppSettings,\n', '')
+    .replace('    config = environments[app_env]\n    return config()',
+      '    if app_env in environments:\n        return environments[app_env]()\n    return AppSettings()'));
+  edit('app/core/settings/base.py', text => text.replace('\n    class Config:\n        env_file = ".env"\n', ''));
+  for (const target of ['GET /api/users/me', 'GET /v2/users/me']) {
+    const out = query(target);
+    assert.match(out, unresolved, target);
+    assert.doesNotMatch(out, /^# complete/m, target);
+  }
+});
+
 test('FastAPI built-in docs routes keep requests to their paths partial', t => {
   // Checked against fastapi 0.79.1 / starlette 0.19.1 by calling the ASGI app: FastAPI.__init__ adds the docs routes
   // (setup()) before any decorated route, so GET /portal/docs, /api-docs and /redoc are answered by the docs pages
