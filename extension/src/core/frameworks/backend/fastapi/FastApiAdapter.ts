@@ -386,14 +386,68 @@ class Registration {
       // `return Settings()`); `Settings(prefix="/x")` or any other return may override it.
       const body = field(target.node, 'body');
       const returns = body ? [...descendants(body)].filter(node => node.type === 'return_statement') : [];
+      // A return may also build a class picked at runtime (`config = environments[env]; return config()`): the default
+      // holds only when every candidate class reads the same field declaration and nothing else sets it.
+      const local = this.modules.scope(target.scope.module, target.node, identity(target) + '#settings', target.scope);
+      const candidates: Ref[] = [];
       const plain = returns.length > 0 && returns.every(node => {
         const value = unwrap(children(node)[0]);
         if (value?.type !== 'call' || overridesSettings(value)) return false;
         const fn = callee(value);
-        return this.value(fn && ref(target.scope, fn))?.node === cls.node;
+        if (this.value(fn && ref(target.scope, fn))?.node === cls.node) return true;
+        const picked = fn && this.pickedClasses(local, fn);
+        return !!picked && candidates.push(...picked) > 0;
       });
-      if (plain) return this.settingsMember(cls, receiver, name, issues);
+      if (!plain) return;
+      if (!candidates.length) return this.settingsMember(cls, receiver, name, issues);
+      const found = new Map<string, BackendIssue>();
+      const members = candidates.map(candidate => {
+        const own: BackendIssue[] = [];
+        const member = this.settingsTouched(candidate, name) ? undefined : this.settingsMember(candidate, receiver, name, issues && own);
+        for (const issue of own) found.set(`${issue.file}:${issue.line}:${issue.reason}`, issue);
+        return member;
+      });
+      if (members.every(member => member && identity(member) === identity(members[0]!))) {
+        issues?.push(...found.values());
+        return members[0];
+      }
     }
+  }
+
+  // Settings classes a local callee picks (`config = environments[env]`): every value of a module-level dict, tuple
+  // or list literal it subscripts, or either branch of a conditional; undefined unless all are settings classes.
+  private pickedClasses(scope: Scope, node: PyNode): Ref[] | undefined {
+    const bound = node.type === 'identifier' ? scope.locals.get(node.text) : ref(scope, node);
+    const picked = bound && unwrap(bound.node);
+    if (!bound || !picked) return;
+    let entries: Ref[] = [];
+    if (picked.type === 'conditional_expression') {
+      const [yes, , no] = children(picked);
+      if (yes && no) entries = [ref(bound.scope, yes), ref(bound.scope, no)];
+    } else if (picked.type === 'subscript') {
+      const object = field(picked, 'value');
+      const literal = this.value(object && ref(bound.scope, object));
+      if (!literal || literal.scope.parent || !['dictionary', 'tuple', 'list'].includes(literal.node.type)) return;
+      const values = children(literal.node).map(entry => literal.node.type !== 'dictionary' ? entry : entry.type === 'pair' ? field(entry, 'value') : undefined);
+      if (values.some(entry => !entry || entry.type === 'list_splat')) return;
+      entries = values.map(entry => ref(literal.scope, entry!));
+    }
+    const classes = entries.map(entry => this.value(entry));
+    return classes.length && classes.every(cls => cls?.node.type === 'class_definition' && this.settingsClass(cls)) ? classes as Ref[] : undefined;
+  }
+
+  // A local settings class (or base) that may set a field at construction: an __init__, a root/model validator, or a
+  // field validator naming it.
+  private settingsTouched(cls: Ref, name: string, seen = new Set<string>()): boolean {
+    if (seen.has(identity(cls)) || seen.size >= 12) return seen.size >= 12;
+    seen.add(identity(cls));
+    const sets = (decorator: PyNode) => decorator.type === 'decorator' && (/(?:root|model)_validator\b/.test(decorator.text) ||
+      /validator\b/.test(decorator.text) && [...descendants(decorator)].some(arg => ['*', name].includes(stringLiteral(arg) ?? '')));
+    const touches = statements(cls.node).some(statement => nameOf(definition(statement)) === '__init__' || children(statement).some(sets));
+    return touches || children(field(cls.node, 'superclasses')).some(base => {
+      const parent = this.value(ref(cls.scope, base));
+      return parent?.node.type === 'class_definition' && this.settingsTouched(parent, name, seen);
+    });
   }
 
   private settingsMember(cls: Ref, receiver: Ref, name: string, issues?: BackendIssue[]) {
