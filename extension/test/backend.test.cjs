@@ -1702,6 +1702,18 @@ test('FastAPI reads a settings default through a class picked from a literal map
   assert.doesNotMatch(redefined, /assumes default/);
   edit(file, text => text.replace('    api_prefix: str = "/v2"', '    @validator("api_prefix")\n    def prefix(cls, value):\n        return "/v2"'));
   assert.match(query('GET /api/users/me'), unresolved);
+  // A fallback `return AppSettings()` ("/api") is a candidate too: mapped classes agreeing on "/v2" do not settle it.
+  edit(file, text => text.replace('    @validator("api_prefix")\n    def prefix(cls, value):\n        return "/v2"', '    api_prefix: str = "/v2"'));
+  edit('app/core/config.py', text => text
+    .replace('    AppEnvTypes.dev: DevAppSettings,\n', '').replace('    AppEnvTypes.test: TestAppSettings,\n', '')
+    .replace('    config = environments[app_env]\n    return config()',
+      '    if app_env in environments:\n        return environments[app_env]()\n    return AppSettings()'));
+  edit('app/core/settings/base.py', text => text.replace('\n    class Config:\n        env_file = ".env"\n', ''));
+  for (const target of ['GET /api/users/me', 'GET /v2/users/me']) {
+    const out = query(target);
+    assert.match(out, unresolved, target);
+    assert.doesNotMatch(out, /^# complete/m, target);
+  }
 });
 
 test('FastAPI built-in docs routes keep requests to their paths partial', t => {

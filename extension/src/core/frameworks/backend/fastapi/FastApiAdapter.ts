@@ -394,12 +394,13 @@ class Registration {
         const value = unwrap(children(node)[0]);
         if (value?.type !== 'call' || overridesSettings(value)) return false;
         const fn = callee(value);
-        if (this.value(fn && ref(target.scope, fn))?.node === cls.node) return true;
+        if (this.value(fn && ref(target.scope, fn))?.node === cls.node) return candidates.push(cls) > 0;
         const picked = fn && this.pickedClasses(local, fn);
         return !!picked && candidates.push(...picked) > 0;
       });
       if (!plain) return;
-      if (!candidates.length) return this.settingsMember(cls, receiver, name, issues);
+      // Every return contributes its class; a lone direct construction keeps the plain default.
+      if (candidates.every(candidate => candidate.node === cls.node)) return this.settingsMember(cls, receiver, name, issues);
       const found = new Map<string, BackendIssue>();
       const members = candidates.map(candidate => {
         const own: BackendIssue[] = [];
