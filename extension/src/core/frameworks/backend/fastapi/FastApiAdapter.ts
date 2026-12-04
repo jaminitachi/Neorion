@@ -8,7 +8,7 @@ import { loadParser } from '../treesitter/Load';
 import { argumentsOf, callee, callText, children, definition, descendants, field, keyword, nameOf, positional, statements, stringLiteral, unwrap, type PyModule, type PyNode } from '../treesitter/PySyntax';
 import { bindFunction, classMember, dependencyList, Depends, type Dependency } from './Depends';
 import { launchCommands, pyprojectEntrypoint, type Launch } from './Launchers';
-import { identity, PyModules, ref, site, type Ref, type Scope } from './PyModules';
+import { identity, PyModules, ref, site, type Ref, type Scope, type Value } from './PyModules';
 
 const ignored = new Set(['node_modules', 'vendor', 'venv', '__pycache__', 'site-packages', 'build', 'dist']);
 const appConstructor = /^(?:fastapi\.(?:applications\.)?FastAPI|starlette\.(?:applications\.)?Starlette)$/;
@@ -22,6 +22,9 @@ type Route = {
   conditional: boolean; inject: boolean; opaqueHandler: boolean; issues: BackendIssue[]; notes: string[];
   // The path with \0 in place of each prefix at a settings default (see settingsPrefix), and those prefixes.
   loose?: string; overrides?: Override[];
+  // Handler wrappers of the route class (route_class / route_class_override get_route_handler overrides), outermost
+  // first. include_router keeps them: it re-adds each APIRoute with route_class_override=type(route).
+  wrappers?: BackendLayer[];
 };
 // A router prefix at a settings default (`include_router(r, prefix=settings.API_V1_STR)`, `APIRouter(prefix=...)`):
 // any env var may set another one, and the routes under it then match other requests.
@@ -45,7 +48,44 @@ type Router = {
   routes: Route[]; mounts: Mount[]; middleware: BackendLayer[]; issues: BackendIssue[]; notes: string[];
   // FastAPI built-in docs routes, relative to the app (see docsPaths).
   docs: string[];
+  // Handler wrappers of the router's route_class, given to every APIRoute it registers (see routeClass).
+  routeClass?: BackendLayer[];
 };
+// Arguments of a call as Python binds them to parameters: positional values in order and keyword values by name.
+type CallArguments = { positional: Ref[]; keywords: Map<string, Ref> };
+
+// Attributes APIRouter.__init__ (and starlette Router.__init__) always assigns on the instance, so a class attribute of
+// that name on an APIRouter subclass is never read (fastapi 0.79.1 routing.py APIRouter.__init__ `self.route_class =
+// route_class`, `self.dependencies = list(dependencies or [])`, ...).
+const routerInstanceAttributes = new Set(['prefix', 'tags', 'dependencies', 'deprecated', 'include_in_schema', 'responses',
+  'callbacks', 'dependency_overrides_provider', 'route_class', 'default_response_class', 'generate_unique_id_function',
+  'routes', 'redirect_slashes', 'default', 'on_startup', 'on_shutdown']);
+
+// Python parameters of a function definition, without the leading `self`.
+function parameters(fn: PyNode) {
+  const named: { name: string; keywordOnly: boolean; fallback?: PyNode }[] = [];
+  let star: string | undefined;
+  let doubleStar: string | undefined;
+  let keywordOnly = false;
+  let supported = true;
+  const all = children(field(fn, 'parameters'));
+  for (const param of all.slice(1)) {
+    if (param.type === 'keyword_separator') keywordOnly = true;
+    else if (param.type === 'positional_separator') supported = false;
+    else if (param.type === 'list_splat_pattern') {
+      star = children(param).find(child => child.type === 'identifier')?.text;
+      keywordOnly = true;
+    } else if (param.type === 'dictionary_splat_pattern') doubleStar = children(param).find(child => child.type === 'identifier')?.text;
+    else {
+      const name = param.type === 'identifier' ? param.text : nameOf(param) || children(param).find(child => child.type === 'identifier')?.text;
+      if (!name) supported = false;
+      else named.push({ name, keywordOnly, fallback: field(param, 'value') });
+    }
+  }
+  const self = all[0];
+  const selfName = self?.type === 'identifier' ? self.text : self?.type === 'typed_parameter' ? children(self)[0]?.text : undefined;
+  return { named, star, doubleStar, self: selfName, supported: supported && !!selfName };
+}
 
 function* pythonFiles(root: string, directory = ''): Generator<string> {
   for (const entry of readdirSync(join(root, directory), { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
@@ -537,7 +577,7 @@ class Registration {
     if (router.app && !router.starlette) router.docs = this.docsPaths(binding);
     const routes = keyword(binding.node, 'routes');
     if (routes) this.constructorRoutes(router, ref(binding.scope, routes));
-    if (keyword(binding.node, 'route_class')) this.issue(router.issues, 'custom route class unresolved', binding);
+    if (router.app && keyword(binding.node, 'route_class')) this.issue(router.issues, 'custom route class unresolved', binding);
   }
 
   // FastAPI.__init__ calls setup() (fastapi 0.79.1 applications.py:146 -> 213-264; 0.165.0 applications.py:1059 ->
@@ -904,26 +944,224 @@ class Registration {
         this.activeFactories.delete(factory);
       }
     }
-    const name = this.modules.constructorName(resolved);
+    // An APIRouter subclass: the keyword arguments its __init__ chain passes to APIRouter.__init__.
+    const subclass = target?.node.type === 'class_definition' ? this.routerSubclass(target, resolved) : undefined;
+    const name = subclass ? 'fastapi.routing.APIRouter' : this.modules.constructorName(resolved);
     if (!name || !appConstructor.test(name) && !routerConstructor.test(name)) return;
-    const issues: BackendIssue[] = [];
-    const notes: string[] = [];
+    const issues: BackendIssue[] = [...subclass?.issues ?? []];
+    const notes: string[] = [...subclass?.notes ?? []];
     const app = appConstructor.test(name);
-    const node = keyword(resolved.node, 'prefix');
-    const prefix = this.path(node && ref(resolved.scope, node), issues, notes, 'prefix');
+    const option = (option: string) => {
+      if (subclass) return subclass.options?.get(option);
+      const node = keyword(resolved.node, option);
+      return node && ref(resolved.scope, node);
+    };
+    // A subclass whose __init__ is not followed may pass any prefix.
+    const prefix = subclass && !subclass.options ? '/<?>' : this.path(option('prefix'), issues, notes, 'prefix');
+    const dependencies = subclass ? dependencyList(this.modules, option('dependencies'), 'router', (reason, at) => issues.push({ ...at, reason }), true) :
+      this.dependencies(resolved, app ? 'app' : 'router', issues);
     const router: Router = { app, starlette: name.startsWith('starlette.'), binding: resolved, prefix,
       override: this.settingsPrefix(notes, 0, resolved),
-      dependencies: this.dependencies(resolved, app ? 'app' : 'router', issues), routes: [], mounts: [], middleware: [], issues, notes, docs: [] };
+      dependencies, routes: [], mounts: [], middleware: [], issues, notes, docs: [] };
     this.routers.set(key, router);
     // The constructor's own routes belong to the router wherever it is first read, not to the caller's gate.
     const gate = this.gate;
     this.gate = undefined;
     try {
-      this.constructorOptions(router);
+      if (!subclass) this.constructorOptions(router);
+      else {
+        const routes = option('routes');
+        if (routes) this.constructorRoutes(router, routes);
+      }
+      const routeClass = !app ? option('route_class') : undefined;
+      if (routeClass) router.routeClass = this.routeClass(routeClass, 'router', router.issues);
     } finally {
       this.gate = gate;
     }
     return router;
+  }
+
+  // Whether a class derives from fastapi APIRouter through classes of the project (at most 12 deep).
+  private derivesRouter(cls: Ref, depth = 0): boolean {
+    if (depth >= 12) return false;
+    return children(field(cls.node, 'superclasses')).filter(base => base.type !== 'keyword_argument').some(base => {
+      const value = this.modules.resolve(ref(cls.scope, base));
+      return !!value && ('external' in value ? routerConstructor.test(value.external) :
+        'node' in value && value.node.type === 'class_definition' && this.derivesRouter(value, depth + 1));
+    });
+  }
+
+  // A call of an APIRouter subclass (`AuthedRouter(prefix="/x")`): the keyword arguments APIRouter.__init__ receives,
+  // following each class from the called one up to APIRouter. A class without __init__ passes the call on; one whose
+  // __init__ only calls `super().__init__(...)` passes those arguments, with its parameters bound to the call (`**kw`
+  // forwards the keywords no parameter takes, so a keyword both written there and given by the caller is a TypeError).
+  // Class attributes APIRouter.__init__ assigns on the instance (route_class, dependencies, ...) are never read. `options`
+  // is undefined when an __init__ is not followed; other members are partials on every route of the router.
+  // Undefined when the class does not derive from APIRouter.
+  private routerSubclass(cls: Ref, call: Ref): { options?: Map<string, Ref>; issues: BackendIssue[]; notes: string[] } | undefined {
+    if (!this.derivesRouter(cls)) return;
+    const issues: BackendIssue[] = [];
+    const notes: string[] = [];
+    const label = nameOf(cls.node);
+    let args: CallArguments | undefined = { positional: [], keywords: new Map() };
+    for (const arg of argumentsOf(call.node)) {
+      if (arg.type === 'keyword_argument') {
+        const value = field(arg, 'value');
+        if (value) args.keywords.set(nameOf(arg), ref(call.scope, value));
+      } else if (arg.type.endsWith('_splat')) {
+        this.issue(issues, 'router constructor arguments unresolved', ref(call.scope, arg));
+        return { issues, notes };
+      } else args.positional.push(ref(call.scope, arg));
+    }
+    let current: Ref | undefined = cls;
+    for (let depth = 0; current && depth < 12; depth++) {
+      const bases: PyNode[] = children(field(current.node, 'superclasses')).filter(base => base.type !== 'keyword_argument');
+      const base: Value | undefined = bases.length === 1 ? this.modules.resolve(ref(current.scope, bases[0])) : undefined;
+      if (!base || !('external' in base && routerConstructor.test(base.external) || 'node' in base && base.node.type === 'class_definition')) {
+        this.issue(issues, `APIRouter subclass ${nameOf(current.node)} bases not resolved`, current);
+        return { issues, notes };
+      }
+      const name = nameOf(current.node);
+      let init: Ref | undefined;
+      for (const statement of statements(current.node)) {
+        const node = statement.type === 'expression_statement' ? children(statement)[0] : statement;
+        if (statement.type === 'pass_statement' || node?.type === 'string') continue;
+        const left = node?.type === 'assignment' ? field(node, 'left') : undefined;
+        if (left?.type === 'identifier' && routerInstanceAttributes.has(left.text)) {
+          const at = site(ref(current.scope, statement));
+          notes.push(`# not shown: class attribute ${name}.${left.text} (${at.file}:${at.line}), replaced by APIRouter.__init__`);
+        } else if (statement.type === 'function_definition' && nameOf(statement) === '__init__') init = ref(current.scope, statement);
+        else {
+          const member = statement.type === 'function_definition' ? nameOf(statement) : left?.text ?? definition(statement).type;
+          this.issue(issues, `APIRouter subclass member ${name}.${member} not resolved`, ref(current.scope, statement));
+        }
+      }
+      if (init) {
+        args = this.forwarded(init, args, 'node' in base ? base : undefined, call);
+        if (!args) {
+          this.issue(issues, `APIRouter subclass ${name}.__init__ not resolved`, init);
+          return { issues, notes };
+        }
+      }
+      current = 'node' in base ? base : undefined;
+    }
+    if (current) {
+      this.issue(issues, `APIRouter subclass ${label} depth exceeded`, cls);
+      return { issues, notes };
+    }
+    // APIRouter.__init__ takes keyword arguments only.
+    if (args.positional.length) {
+      this.issue(issues, `APIRouter subclass ${label} call arguments unresolved`, call);
+      return { issues, notes };
+    }
+    return { options: args.keywords, issues, notes };
+  }
+
+  // The arguments an `__init__` whose body only calls `super().__init__(...)` (or `Base.__init__(self, ...)`) passes on,
+  // with its parameters bound to `args`. Undefined for any other body or binding Python would reject.
+  private forwarded(init: Ref, args: CallArguments, base: Ref | undefined, call: Ref): CallArguments | undefined {
+    const body = statements(init.node).filter(statement => !(statement.type === 'expression_statement' && children(statement)[0]?.type === 'string'));
+    const node = body.length === 1 && body[0].type === 'expression_statement' ? children(body[0])[0] : undefined;
+    const fn = node?.type === 'call' ? callee(node) : undefined;
+    const object = field(fn, 'object');
+    const { named, star, doubleStar, self, supported } = parameters(init.node);
+    if (!node || fn?.type !== 'attribute' || field(fn, 'attribute')?.text !== '__init__' || !object || !supported) return;
+    const parent = object.type === 'call' && callee(object)?.text === 'super' && this.modules.resolve(ref(init.scope, callee(object)!)) === undefined;
+    const explicit = object.type !== 'call' && this.modules.resolve(ref(init.scope, object));
+    const direct = explicit && ('node' in explicit ? base && explicit.node.id === base.node.id : 'external' in explicit && routerConstructor.test(explicit.external));
+    const passed = argumentsOf(node);
+    if (!parent && !(direct && passed[0]?.type === 'identifier' && passed[0].text === self)) return;
+    // Bind the call to the parameters.
+    const bound = new Map<string, Ref | null>([[self!, null]]);
+    const extraPositional: Ref[] = [];
+    const extraKeywords = new Map<string, Ref>();
+    const positional = named.filter(param => !param.keywordOnly);
+    args.positional.forEach((value, index) => {
+      if (index < positional.length) bound.set(positional[index].name, value);
+      else extraPositional.push(value);
+    });
+    if (extraPositional.length && !star) return;
+    for (const [key, value] of args.keywords) {
+      if (bound.has(key)) return;
+      if (named.some(param => param.name === key)) bound.set(key, value);
+      else if (doubleStar) extraKeywords.set(key, value);
+      else return;
+    }
+    for (const param of named) {
+      if (bound.has(param.name)) continue;
+      if (!param.fallback) return;
+      bound.set(param.name, ref(init.scope, param.fallback));
+    }
+    if (star) bound.set(star, null);
+    if (doubleStar) bound.set(doubleStar, null);
+    const local = this.modules.scope(init.scope.module, init.node, identity(call) + '>' + identity(init), init.scope, bound);
+    const next: CallArguments = { positional: [], keywords: new Map() };
+    const put = (key: string, value: Ref) => {
+      if (next.keywords.has(key)) return false;
+      next.keywords.set(key, value);
+      return true;
+    };
+    for (const arg of parent ? passed : passed.slice(1)) {
+      const inner = children(arg).find(child => child.type === 'identifier');
+      if (arg.type === 'keyword_argument') {
+        const value = field(arg, 'value');
+        if (!value || !put(nameOf(arg), ref(local, value))) return;
+      } else if (arg.type === 'dictionary_splat') {
+        if (!doubleStar || inner?.text !== doubleStar || children(arg).length !== 1) return;
+        for (const [key, value] of extraKeywords) if (!put(key, value)) return;
+      } else if (arg.type === 'list_splat') {
+        if (!star || inner?.text !== star || children(arg).length !== 1) return;
+        next.positional.push(...extraPositional);
+      } else next.positional.push(ref(local, arg));
+    }
+    // A parameter read anywhere else in the body (reassigned, mutated) is not followed: the body is the one call.
+    return next;
+  }
+
+  // The handler wrappers a route class adds. APIRoute.__init__ serves `request_response(self.get_route_handler())`, and
+  // the inherited get_route_handler solves the dependencies and runs the endpoint, so a get_route_handler override that
+  // calls the inherited one wraps all of them, inside every middleware. Each class from the given one up to fastapi
+  // APIRoute adds one, most derived outermost. A class with any other member, several bases, or a get_route_handler that
+  // does not call the inherited one is unresolved: a partial in `issues` and no layers.
+  private routeClass(value: Ref, scope: 'router' | 'route', issues: BackendIssue[]): BackendLayer[] {
+    const unresolved = () => {
+      this.issue(issues, 'custom route class unresolved', value);
+      return [];
+    };
+    const layers: BackendLayer[] = [];
+    let current = this.modules.resolve(value);
+    // The class the route is built with, as bound (a factory parameter shows the class passed to it).
+    const used = current && 'node' in current && current.node.type === 'class_definition' ? nameOf(current.node) : value.node.text.replace(/\s+/g, ' ');
+    for (let depth = 0; depth < 12; depth++) {
+      if (!current) return unresolved();
+      if ('external' in current) return /^fastapi\.routing\.APIRoute$/.test(current.external) ? layers : unresolved();
+      if (!('node' in current) || current.node.type !== 'class_definition') return unresolved();
+      const cls: Ref = current;
+      const bases = children(field(cls.node, 'superclasses'));
+      if (bases.length !== 1 || bases[0].type === 'keyword_argument') return unresolved();
+      let handler: PyNode | undefined;
+      for (const statement of statements(cls.node)) {
+        const node = statement.type === 'expression_statement' ? children(statement)[0] : statement;
+        if (statement.type === 'pass_statement' || node?.type === 'string') continue;
+        if (statement.type !== 'function_definition' || nameOf(statement) !== 'get_route_handler') return unresolved();
+        handler = statement;
+      }
+      if (handler) {
+        const inherited = [...descendants(handler)].some(node => {
+          if (node.type !== 'call') return false;
+          const fn = callee(node);
+          const object = field(fn, 'object');
+          return fn?.type === 'attribute' && field(fn, 'attribute')?.text === 'get_route_handler' &&
+            object?.type === 'call' && callee(object)?.text === 'super';
+        });
+        if (!inherited) return unresolved();
+        const at = site(ref(cls.scope, handler));
+        layers.push({ ...site(value), kind: 'route-middleware', name: nameOf(cls.node), scope,
+          via: [`${scope === 'router' ? 'route_class' : 'route_class_override'}=${used}`, 'get_route_handler'], def: [at.file, at.line] });
+      }
+      current = this.modules.resolve(ref(cls.scope, bases[0]));
+    }
+    return unresolved();
   }
 
   private register(router: Router, binding: Ref, operation: string, conditional: boolean, handler?: Ref, decorators?: PyNode[]) {
@@ -1023,8 +1261,12 @@ class Registration {
     if (methods.some(method => !method)) this.issue(issues, 'route methods unresolved', binding);
     const inject = !router.starlette && !['route', 'add_route'].includes(operation);
     if (!inject && methods.includes('GET') && !methods.includes('HEAD')) methods.push('HEAD');
+    // add_api_route / api_route build the route with `route_class_override or self.route_class`.
+    const override = inject ? keyword(node, 'route_class_override') : undefined;
+    const wrappers = !inject ? undefined : override ? this.routeClass(ref(scope, override), 'route', issues) : router.routeClass;
     router.routes.push({ path: router.prefix + raw, ...looseRoute(router, '', raw, []), methods: methods.map(method => method ?? '*'), handler, binding,
-      dependencies: inject ? [...router.dependencies, ...this.dependencies(binding, 'route', issues)] : [], inject, opaqueHandler: !!unknownDecorators.length, conditional, issues, notes });
+      dependencies: inject ? [...router.dependencies, ...this.dependencies(binding, 'route', issues)] : [], inject, opaqueHandler: !!unknownDecorators.length, conditional, issues, notes,
+      ...wrappers?.length ? { wrappers } : {} });
   }
 
   private mutation(binding: Ref, target: PyNode | undefined) {
@@ -1678,7 +1920,7 @@ export async function analyzeFastApi(root: string) {
     // Registrations that may hide routes are reported on unmatched targets as well as on the routes that carry them.
     // An app's mount answers every request under its path itself, so its partials never explain a missing target
     // elsewhere; an APIRouter mount carried by included routes still does.
-    const coverage = /^(?:included router unresolved|router passed to an unresolved call|mounted sub-application not indexed)$/;
+    const coverage = /^(?:included router unresolved|router passed to an unresolved call|mounted sub-application not indexed|APIRouter subclass .+ not resolved|router constructor arguments unresolved|APIRouter subclass .+ (?:call arguments unresolved|depth exceeded))$/;
     const served = new Map(apps.map(app => [app, [...entries(app)]]));
     // A path built from a settings default moves when the env file sets that value: the route may then answer a
     // request that matched a later route, or one that matched nothing.
@@ -1733,7 +1975,7 @@ export async function analyzeFastApi(root: string) {
           for (const note of depends.notes.values()) notes.add(note);
           layers.push(...depends.layers);
         }
-        const chain = [...entry.middleware, ...layers].map(intern);
+        const chain = [...entry.middleware, ...route?.wrappers ?? [], ...layers].map(intern);
         const handler = route ? { ...site(route.handler), name: nameOf(route.handler.node) } :
           { ...site(mount!.binding), name: `mount ${mount!.label}` };
         for (const method of route?.methods ?? ['*']) {
