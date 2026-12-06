@@ -1083,7 +1083,8 @@ export class QueryIndexBuilder {
     const recordWriteIssue = (from: number, to: number, site: Node, write: Node) => {
       const key = gateKey(from, to, startLine(site));
       writtenCalls.add(key);
-      (index.callIssues ??= {})[key] = `${CALLABLE_WRITE_ISSUE} (${relativePath(write.getSourceFile())}:${startLine(write)})`;
+      const budget = callableFlow.writes.budgetExceeded(write) ? '; write analysis budget exceeded' : '';
+      (index.callIssues ??= {})[key] = `${CALLABLE_WRITE_ISSUE} (${relativePath(write.getSourceFile())}:${startLine(write)}${budget})`;
     };
     const eventReferences = suppliedCallbacks;
     const actionBySymbol = new Map([...actionSymbols].map(([id, symbol]) => [symbol, this.actions.get(id)]));

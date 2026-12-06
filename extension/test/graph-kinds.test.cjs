@@ -3385,6 +3385,35 @@ test('API consumers treat indirect calls through written bindings or members as 
   }
 });
 
+test('API consumers treat calls as possible when callable write analysis exceeds its budget', t => {
+  const { root, run, build, query } = fixture(t);
+  const directory = path.join(root, 'app/api/budget');
+  fs.mkdirSync(directory, { recursive: true });
+  fs.writeFileSync(path.join(directory, 'route.ts'), 'export function GET() { return Response.json({}); }');
+  fs.writeFileSync(path.join(root, 'budget.tsx'), [
+    'const offline = () => Promise.resolve(new Response("offline"));',
+    "const makeActions = () => ({ run: () => fetch('/api/budget'), other: { run: offline } });",
+    'const actions = makeActions();',
+    'function replace(obj: typeof actions.other) { obj.run = offline; }',
+    'replace(actions.other);',
+    'export function Store() {',
+    '  return <button onClick={() => actions.run()}>Run</button>;',
+    '}'
+  ].join('\n'));
+  const consumers = () => query('api_consumers', '/api/budget', '--limit', '2');
+  const index = build();
+  const exact = consumers();
+  assert.match(exact, /^ *call\d+ +budget\.tsx:7 run$/m);
+  assert.match(exact, /^# complete:/m);
+  // A projection cut short may still reach actions.run: never report it as complete.
+  fs.rmSync(index);
+  run(['graph'], { NEORION_CALLABLE_WRITE_BUDGET: '1' });
+  const bounded = consumers();
+  assert.match(bounded, /^ *call\d+ +budget\.tsx:7 run \[possible\]$/m);
+  assert.match(bounded, /^# partial: .*unresolved caller coverage/m);
+  assert.doesNotMatch(bounded, /^# complete:/m);
+});
+
 test('API consumers locate native listener escapes through object rest', t => {
   const { root, build, query } = fixture(t);
   const directory = path.join(root, 'app/api/rest-escape');

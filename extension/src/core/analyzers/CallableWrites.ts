@@ -50,6 +50,11 @@ const writeKinds = new Set([
 const objectMutators = new Set(['assign', 'defineProperty', 'defineProperties', 'setPrototypeOf']);
 const reflectMutators = new Set(['set', 'defineProperty', 'deleteProperty', 'setPrototypeOf']);
 const arrayMutators = new Set(['copyWithin', 'fill', 'pop', 'push', 'reverse', 'shift', 'sort', 'splice', 'unshift']);
+/**
+ * Path members one member's argument projection may record before its answers turn conservative.
+ * NEORION_CALLABLE_WRITE_BUDGET lowers it, so tests can exhaust it on small inputs.
+ */
+const PROJECTION_BUDGET = Number(process.env.NEORION_CALLABLE_WRITE_BUDGET) || 1 << 28;
 
 function matchingPath(write: Member[], read: readonly Member[]) {
   return write.length <= read.length && write.every((member, index) =>
@@ -125,8 +130,17 @@ export class CallableWrites {
   private readWrites = new WeakMap<Node, Node | null>();
   private arrayReceivers = new WeakMap<Node, Node>();
   private arrayWrites = new WeakMap<Node, boolean>();
+  /** Members whose projection ran out of budget, with the seed write reported for any read it could reach. */
+  private truncated = new Map<Member, Node>();
+  private truncatedSites = new WeakSet<Node>();
 
-  constructor(private files: Set<SourceFile>, private declarations: (node: Node) => Node[], private references: CallableReferences) {}
+  constructor(private files: Set<SourceFile>, private declarations: (node: Node) => Node[], private references: CallableReferences,
+    private budget = PROJECTION_BUDGET) {}
+
+  /** The write was reported because its projection was cut short, not because a matching write was found. */
+  budgetExceeded(site: Node) {
+    return this.truncatedSites.has(site);
+  }
 
   private collect() {
     const writes = new WeakMap<Node, Write[]>();
@@ -164,14 +178,17 @@ export class CallableWrites {
     const keys = members.includes(undefined) ?
       new Set([...this.parameterWrites.keys(), ...this.projected.keys()]) : new Set([undefined, ...members]);
     let first: ProjectedWrite | undefined;
+    let truncated: Node | undefined;
     for (const key of keys) {
       if (!this.parameterWrites.has(key) && !this.projected.has(key)) continue;
       for (const write of this.project(key).get(binding) ?? []) {
         if (!matchingPath(write.path, members) || !this.isWrite(write.site)) continue;
         if (!first || write.depth < first.depth || write.depth === first.depth && write.order < first.order) first = write;
       }
+      // An unfinished projection may still reach this binding: answer "may be written".
+      truncated ??= this.truncated.get(key);
     }
-    return first?.site;
+    return first?.site ?? truncated;
   }
 
   private project(member: Member) {
@@ -183,19 +200,24 @@ export class CallableWrites {
     const seen = new WriteSet();
     const recorded = new WriteSet();
     for (const { parameter, path, site } of seeds) seen.add(parameter, path, site);
+    // Recursive or cyclic projection can grow without a useful bound: stop at the budget.
+    let budget = this.budget;
     // The terminal member survives argument projection, even through destructuring.
     // Resolve only groups that could change a callable read.
-    for (let depth = 1; current.length; depth++) {
+    for (let depth = 1; current.length && budget >= 0; depth++) {
       const next: (ParameterWrite & ProjectedWrite)[] = [];
       for (const { parameter, path, site, order } of current) {
+        if (budget < 0) break;
         const addParameter: ParameterSink = (target, projectedPath, origin) => {
           // A recursive projection can keep adding prefixes to the same write.
           // Callable value resolution has a finite member budget.
-          if (projectedPath.length > 64 || !seen.add(target, projectedPath, origin)) return;
+          if (budget < 0 || projectedPath.length > 64 || !seen.add(target, projectedPath, origin)) return;
+          budget -= projectedPath.length;
           next.push({ parameter: target, path: projectedPath, site: origin, depth, order });
         };
         const addWrite: WriteSink = (binding, projectedPath, origin) => {
-          if (!recorded.add(binding, projectedPath, origin)) return;
+          if (budget < 0 || !recorded.add(binding, projectedPath, origin)) return;
+          budget -= projectedPath.length;
           const entries = writes.get(binding) ?? [];
           entries.push({ path: projectedPath, site: origin, depth, order });
           writes.set(binding, entries);
@@ -204,6 +226,10 @@ export class CallableWrites {
         for (const argument of this.argumentsAt(parameter)) this.record(argument, path, site, addWrite, addParameter);
       }
       current = next;
+    }
+    if (budget < 0 && seeds.length) {
+      this.truncated.set(member, (seeds.find(seed => !this.arrayReceivers.has(seed.site)) ?? seeds[0]).site);
+      for (const { site } of seeds) this.truncatedSites.add(site);
     }
     this.projected.set(member, writes);
     this.parameterWrites.delete(member);
