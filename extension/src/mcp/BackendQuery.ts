@@ -1,4 +1,4 @@
-import type { BackendIndex } from '../core/frameworks/backend/BackendTypes';
+import type { BackendIndex, BackendIssue } from '../core/frameworks/backend/BackendTypes';
 import { compareGinPaths, matchGinPath, matchPath, matchStarlettePath, starletteUuidDependent } from '../core/frameworks/backend/PathMatch';
 import type { QueryResult, QueryRow } from './Graph';
 
@@ -13,9 +13,15 @@ const catchAll = /(?:^|\/)(?:\*\w*|\{\*\w*\}|:?\w*\(\.\*\)|\{\w+:path\})(?:\/|$)
 // RouterModule tree counts when no indexed route carries it (the adapters' "may explain a missing route" marker) or when
 // the catch-all itself does (it sits in the catch-all's own group). Adapter-wide analysis limits (budgets, depth,
 // recursion, call graph failures, a registration function passed to an unknown call) never count: large apps almost
-// always carry some. No adapter records where an unresolved registration adds its routes, so each counted one could add
-// them under any prefix.
+// always carry some.
+// Only a generic fallback is suspect: a catch-all with no literal segment before its wildcard, or any Nest wildcard
+// route (Nest orders them by module and controller; they are typically not-found handlers). A catch-all under a literal
+// prefix (a Gin `/proxy/*p`, a Starlette `/pools/{name:path}`, a mount at `/auth`) is the handler unless a counted issue
+// can add routes under an overlapping prefix: its recorded literal prefix, or, when none is known, its carrying the
+// catch-all (the same router). A Gin issue without a prefix sits on the engine root (or an unresolved group): it
+// overlaps a catch-all registered on the root itself, not one in a group.
 const moduleGap = /^(?:controllers? (?:decorator |metadata )?unresolved|inherited (?:module configuration|controller routes) unresolved|module (?:imports?|metadata) unresolved|(?:module imports|controllers) assume |dynamic module metadata depends on runtime)/;
+const ginCall = /^unresolved registration call /;
 const routerGap = /^(?:RouterModule (?:paths?|module) unresolved|unresolved registration call |included router unresolved|router passed to an unresolved call|mounted sub-application not indexed|router constructor arguments unresolved|APIRouter subclass .+ (?:not resolved|call arguments unresolved)$)/;
 
 export function backendWrappers(index: BackendIndex, target: string, expired: () => boolean) {
@@ -106,9 +112,17 @@ export function backendWrappers(index: BackendIndex, target: string, expired: ()
   // An issue at an indexed route's own registration (an unresolved path segment) was already matched above.
   const registered = endpoint && (catchAll.test(endpoint.path) || catchAll.test(endpoint.rawPath)) ?
     new Set(index.endpoints.map(other => `${other.site.file}:${other.site.line}`)) : undefined;
+  // The literal segments before the wildcard, `undefined` for a parameter or unresolved segment (it matches any).
+  const segments = (value: string) => value.split('/').filter(Boolean).map(segment => /[<:*{(]/.test(segment) ? undefined : segment);
+  const wildcard = endpoint?.rawPath.search(/\/(?:\*|\{\*|\{\w+:path\}|:?\w*\(\.\*\))/) ?? -1;
+  const literals = registered && segments(endpoint!.rawPath.slice(0, Math.max(wildcard, 0)));
+  const generic = index.framework === 'nestjs' || !literals?.some(Boolean);
+  const overlaps = (issue: BackendIssue) => generic || (issue.prefix ?
+    segments(issue.prefix).every((segment, position) => position >= literals!.length || !segment || !literals![position] || segment === literals![position]) :
+    ginCall.test(issue.reason) ? !endpoint!.group : !!issue.endpoints?.includes(endpoint!.id));
   const gap = registered && index.issues.find(issue => (moduleGap.test(issue.reason) ||
     routerGap.test(issue.reason) && (issue.endpoints?.length === 0 || issue.endpoints?.includes(endpoint!.id))) &&
-    !registered.has(`${issue.file}:${issue.line}`));
+    !registered.has(`${issue.file}:${issue.line}`) && overlaps(issue));
   const partial = gap ? `handler unresolved: only a catch-all route matched while routes are unresolved (${gap.file}:${gap.line})` :
     endpoint ? issueRows.shift()?.[0] : undefined;
   const notes = [

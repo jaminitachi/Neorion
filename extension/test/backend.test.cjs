@@ -4143,3 +4143,44 @@ test('Gin keeps a prefixed catch-all as the handler of a resolved group beside a
     .replace('\tproxy.Use(Verbose, Late)\n', '\tproxy.Use(Verbose, Late)\n\thook(proxy)\n'));
   assert.match(query('POST /proxy/message:send'), /^# fallback candidate: main.go:\d+ gin.WrapH/m);
 });
+
+test('A catch-all under a literal prefix keeps its handler beside unrelated unresolved registrations', t => {
+  // Gin: a proxy group catch-all; a library registers its routes under its own literal prefix only.
+  const gin = wasmProject(t, 'gin-cond');
+  gin.edit('main.go', source => source.replace('\t"strings"\n', '\t"net/http"\n\t"strings"\n')
+    .replace('var LOG []string', 'var LOG []string\n\nvar register func(*gin.Engine, string)')
+    .replace('\tg.GET("/after", Endpoint)\n', '\tg.GET("/after", Endpoint)\n' +
+      '\tproxy := g.Group("/proxy")\n\tproxy.Use(Verbose, Late)\n\tproxy.POST("/*proxyPath", gin.WrapH(http.NotFoundHandler()))\n' +
+      '\tg.GET("/api/*rest", Endpoint)\n\tregister(g, "/api/debug/pprof")\n'));
+  const proxied = gin.query('POST /proxy/message:send');
+  assert.match(proxied, /^# route: main.go:\d+ POST \/proxy\/\*proxyPath$/m, proxied);
+  assert.match(proxied, /^6 main.go:\d+ group-middleware Late /m, proxied);
+  assert.match(proxied, /^handler main.go:\d+ gin.WrapH\(http.NotFoundHandler\(\)\)$/m, proxied);
+  assert.doesNotMatch(proxied, /fallback candidate|handler unresolved/, proxied);
+  // A catch-all whose prefix overlaps the library's may be shadowed by its routes.
+  assert.match(gin.query('GET /api/debug/pprof/heap'), /^# fallback candidate: main.go:\d+ Endpoint \(registered as catch-all GET \/api\/\*rest/m);
+
+  // FastAPI: a typed path parameter after literal segments, beside an unrelated APIRouter subclass issue.
+  const fastapi = wasmProject(t, 'fastapi-router-factories');
+  fs.writeFileSync(path.join(fastapi.cwd, 'app/routers/pools.py'), 'from fastapi import APIRouter\n\nrouter = APIRouter(prefix="/pools")\n\n\n' +
+    '@router.get("/{pool_name:path}")\ndef get_pool(pool_name: str):\n    return {}\n');
+  fastapi.edit('app/routing.py', text => text.replace(/    def __init__\(self, \*\*kwargs\):\n/,
+    '    def add_api_route(self, path, endpoint, **kwargs):\n        super().add_api_route(path.rstrip("/"), endpoint, **kwargs)\n\n    def __init__(self, **kwargs):\n'));
+  fastapi.edit('app/main.py', text => text.replace('from .routers import staff', 'from .routers import pools, staff')
+    .replace('app.include_router(staff.router, prefix="/api/v1")',
+      'app.include_router(staff.router, prefix="/api/v1")\napp.include_router(pools.router, prefix="/api/v2")\n' +
+      'app.mount("/auth", LegacyASGI())') + '\n\n@app.get("/{full_path:path}")\ndef spa(full_path: str):\n    return {}\n');
+  const pool = fastapi.query('GET /api/v2/pools/x');
+  assert.match(pool, /^# route: app\/routers\/pools.py:\d+ GET \/api\/v2\/pools\/:pool_name$/m, pool);
+  assert.match(pool, /^1 app\/main.py:\d+ middleware GZipMiddleware/m, pool);
+  assert.match(pool, /^handler app\/routers\/pools.py:\d+ get_pool$/m, pool);
+  assert.doesNotMatch(pool, /fallback candidate|handler unresolved/, pool);
+  // A mount at a literal prefix receives the request.
+  const mounted = fastapi.query('GET /auth/login');
+  assert.match(mounted, /^handler app\/main.py:\d+ mount LegacyASGI\(\)$/m, mounted);
+  assert.doesNotMatch(mounted, /fallback candidate|handler unresolved/, mounted);
+  // A root-level catch-all remains a fallback candidate.
+  const root = fastapi.query('GET /elsewhere');
+  assert.match(root, /^# fallback candidate: app\/main.py:\d+ spa /m, root);
+  assert.match(root, /^# partial: handler unresolved: .* \(app\/routing.py:\d+\)$/m, root);
+});
