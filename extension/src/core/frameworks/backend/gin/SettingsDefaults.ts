@@ -23,7 +23,14 @@ function walk(root: Node, visit: (node: Node) => void) {
   }
 }
 
-// Whether an expression is the target of a write: assigned, incremented, address taken, passed to a call, or declared.
+// Visits the descendants of `root` of the given types, found in one tree-sitter query (no other node is materialized).
+function each(root: Node, types: string[], visit: (node: Node) => void) {
+  for (const node of root.descendantsOfType(types)) if (node) visit(node);
+}
+const assigning = ['parameter_declaration', 'var_spec', 'short_var_declaration', 'assignment_statement', 'inc_statement',
+  'dec_statement', 'unary_expression', 'range_clause'];
+
+// Whether an element read (`m[k]`) is the target of a write: assigned, incremented or addressed.
 function written(node: Node) {
   let current = node;
   let parent = current.parent;
@@ -33,20 +40,21 @@ function written(node: Node) {
     parent = current.parent;
   }
   if (!parent) return false;
-  if (parent.type === 'expression_list') {
-    const statement = parent.parent;
-    return !!statement && ['assignment_statement', 'short_var_declaration'].includes(statement.type) && !!field(statement, 'left')?.equals(parent) ||
-      statement?.type === 'argument_list' || statement?.type === 'range_clause';
-  }
-  return parent.type === 'inc_dec_statement' || parent.type === 'argument_list' || parent.type === 'range_clause' ||
-    parent.type === 'unary_expression' && field(parent, 'operator')?.text === '&';
+  if (parent.type === 'expression_list') return parent.parent?.type === 'assignment_statement' && !!field(parent.parent, 'left')?.equals(parent);
+  return parent.type === 'inc_statement' || parent.type === 'dec_statement' || parent.type === 'unary_expression' && field(parent, 'operator')?.text === '&';
 }
 
+type Site = { file: GoFile; node: Node };
+// The nodes ConfigGates collects in its single walk over the analyzed source: calls, assignments and inc/dec statements,
+// address-of expressions, var specs, and short variable declarations, parameters, range clauses and keyed elements.
+export type Sites = { calls: Site[]; writes: Site[]; addresses: Site[]; variables: Site[]; declarations: Site[] };
 type FieldSite = { file: GoFile; lhs: Node[]; rhs: Node[]; target: string };
-// Everything the project-wide checks need, gathered in one walk over every file on first use: package-level variables
-// written, addressed, passed or shadowed in their own package (`own`) or through an import (`imported`), written
-// selectors by field name, and the keys of every keyed element.
-type Index = { own: Set<string>; imported: Set<string>; writes: Map<string, { file: GoFile; node: Node }[]>; keys: Set<string> };
+// Everything the project-wide checks need, built once from those sites: package-level variables written, addressed,
+// passed or shadowed in their own package (`own`) or through an import (`imported`), written selectors by field name, and
+// the keys of every keyed element. Ranging over a variable or passing one of its elements (`f(m[k])`) reads it.
+type Index = { own: Set<string>; imported: Set<string>; writes: Map<string, Site[]>; keys: Set<string> };
+type Result = { value: boolean; notes: string[] } | undefined;
+type Local = { sites: { lhs: Node[]; rhs: Node[] }[]; other: boolean };
 
 // Whether a condition could have a default value at all: it reads a name, field or call somewhere.
 function candidate(condition: Node) {
@@ -63,6 +71,13 @@ export class SettingsDefaults {
   private index?: Index;
   private readonly fields = new Map<string, FieldSite | undefined>();
   private methods?: Map<string, Declaration[]>;
+  private source?: () => Sites;
+  private maps?: boolean;
+  private readonly results = new Map<string, Result>();
+  private readonly locals = new Map<string, Map<string, Local>>();
+  // While probing, every package-level variable counts as read-only and `reached` counts the defaults reached.
+  private probing = false;
+  private reached = 0;
   private constructor(private readonly packages: GoPackages) {}
 
   // One per source set, so the anchored and forward searches share the index and caches.
@@ -76,42 +91,107 @@ export class SettingsDefaults {
     if (this.index) return this.index;
     const index: Index = { own: new Set(), imported: new Set(), writes: new Map(), keys: new Set() };
     const { globals } = this.packages;
-    for (const file of this.packages.files) {
-      // The first alias each import path has in this file.
-      const aliases = new Map<string, string>();
-      for (const [alias, path] of file.imports) if (!aliases.has(path)) aliases.set(path, alias);
-      walk(file.tree.rootNode, node => {
-        if (node.type === 'identifier') {
-          const key = `${file.pkg}#${node.text}`;
-          if (!globals.has(key) || index.own.has(key)) return;
-          const parent = node.parent;
-          let declaration = parent?.type === 'var_spec' ? parent.parent : undefined;
-          while (declaration && declaration.type !== 'var_declaration') declaration = declaration.parent;
-          // A local declaration of the same name shadows it.
-          if (parent?.type === 'parameter_declaration' || declaration && declaration.parent?.type !== 'source_file' || written(node)) index.own.add(key);
-        } else if (node.type === 'selector_expression') {
-          const name = field(node, 'field')?.text;
-          if (!name || !written(node)) return;
-          const sites = index.writes.get(name) ?? [];
-          sites.push({ file, node });
-          index.writes.set(name, sites);
-          const alias = field(node, 'operand')?.text ?? '';
-          const path = file.imports.get(alias);
-          if (path !== undefined && path !== file.pkg && aliases.get(path) === alias) index.imported.add(`${path}#${name}`);
-        } else if (node.type === 'keyed_element') {
-          const key = children(node)[0]?.text;
-          if (key !== undefined) index.keys.add(key);
-        }
-      });
+    const own = (file: GoFile, name: string) => {
+      if (globals.has(`${file.pkg}#${name}`)) index.own.add(`${file.pkg}#${name}`);
+    };
+    // The first alias each import path has in a file.
+    const aliases = new Map<GoFile, Map<string, string>>();
+    const alias = (file: GoFile, path: string) => {
+      let first = aliases.get(file);
+      if (!first) {
+        aliases.set(file, first = new Map());
+        for (const [name, imported] of file.imports) if (!first.has(imported)) first.set(imported, name);
+      }
+      return first.get(path);
+    };
+    // The root variable and the selectors of a write target; an element passed by value is only read.
+    const mark = (file: GoFile, target: Node | undefined, passed: boolean) => {
+      let node = unwrap(target);
+      const selectors: Node[] = [];
+      let element = false;
+      while (node?.type === 'selector_expression' || node?.type === 'index_expression') {
+        if (node.type === 'selector_expression') selectors.push(node);
+        else element = true;
+        node = unwrap(field(node, 'operand'));
+      }
+      if (passed && element) return;
+      for (const selector of selectors) {
+        const name = field(selector, 'field')?.text;
+        if (!name) continue;
+        const sites = index.writes.get(name) ?? [];
+        sites.push({ file, node: selector });
+        index.writes.set(name, sites);
+        const operand = field(selector, 'operand')?.text ?? '';
+        const path = file.imports.get(operand);
+        if (path !== undefined && path !== file.pkg && alias(file, path) === operand) index.imported.add(`${path}#${name}`);
+      }
+      if (node?.type === 'identifier') own(file, node.text);
+    };
+    const sites = this.source!();
+    for (const { file, node } of sites.writes) {
+      if (node.type === 'assignment_statement') for (const target of children(field(node, 'left'))) mark(file, target, false);
+      else mark(file, children(node)[0], false);
+    }
+    for (const { file, node } of sites.addresses) mark(file, field(node, 'operand'), false);
+    for (const { file, node } of sites.calls) for (const arg of children(field(node, 'arguments'))) mark(file, arg, true);
+    // A local declaration of the same name shadows it.
+    for (const { file, node } of sites.variables) {
+      let declaration = node.parent;
+      while (declaration && declaration.type !== 'var_declaration') declaration = declaration.parent;
+      if (declaration?.parent?.type === 'source_file') continue;
+      for (const name of children(node)) if (name.type === 'identifier') own(file, name.text);
+    }
+    for (const { file, node } of sites.declarations) {
+      if (node.type === 'keyed_element') {
+        const key = children(node)[0]?.text;
+        if (key !== undefined) index.keys.add(key);
+      } else if (node.type === 'range_clause') {
+        for (const target of children(field(node, 'left'))) mark(file, target, false);
+      } else {
+        const names = node.type === 'short_var_declaration' ? children(field(node, 'left')) : children(node);
+        for (const name of names) if (name.type === 'identifier') own(file, name.text);
+      }
     }
     return this.index = index;
   }
 
-  evaluate(condition: Node, file: GoFile): { value: boolean; notes: string[] } | undefined {
-    if (!candidate(condition)) return;
-    const notes: string[] = [];
-    const value = this.expr(condition, file, notes, new Map(), 0);
-    return typeof value === 'boolean' && notes.length ? { value, notes: [...new Set(notes)] } : undefined;
+  // Whether the project has a package-level map literal at all: a field default can only come from one.
+  private hasMaps() {
+    if (this.maps === undefined) {
+      this.maps = false;
+      for (const binding of this.packages.globals.values()) {
+        const literal = unwrap(binding.value);
+        if (literal?.type === 'composite_literal' && field(literal, 'type')?.type === 'map_type') this.maps = true;
+        if (this.maps) break;
+      }
+    }
+    return this.maps;
+  }
+
+  // `sites` gives the nodes of ConfigGates' walk; it is called only when a condition reaches a default.
+  evaluate(condition: Node, file: GoFile, sites: () => Sites): Result {
+    this.source ??= sites;
+    const key = `${file.path}:${condition.startIndex}:${condition.endIndex}`;
+    if (this.results.has(key)) return this.results.get(key);
+    let result: Result;
+    if (candidate(condition)) {
+      // A probe first, with every package-level variable assumed read-only: it reaches every default the real evaluation
+      // could, so a condition that reaches none (locals, literals, plain globals and fields) bails before any project work.
+      this.probing = true;
+      this.reached = 0;
+      try {
+        this.expr(condition, file, [], new Map(), 0);
+      } finally {
+        this.probing = false;
+      }
+      if (this.reached) {
+        const notes: string[] = [];
+        const value = this.expr(condition, file, notes, new Map(), 0);
+        if (typeof value === 'boolean' && notes.length) result = { value, notes: [...new Set(notes)] };
+      }
+    }
+    this.results.set(key, result);
+    return result;
   }
 
   private expr(input: Node | undefined, file: GoFile, notes: string[], env: Env, depth: number): Scalar | undefined {
@@ -166,27 +246,50 @@ export class SettingsDefaults {
     const name = node.text;
     let fn = node.parent;
     while (fn && !functionTypes.has(fn.type)) fn = fn.parent;
-    const sites: { lhs: Node[]; rhs: Node[] }[] = [];
-    let other = false;
-    if (fn) {
-      walk(fn, current => {
-        if (current.type === 'identifier' && current.text === name && current.parent?.type === 'parameter_declaration') other = true;
-        if (current.type === 'var_spec' && children(current).some(child => child.type === 'identifier' && child.text === name)) {
-          sites.push({ lhs: children(current).filter(child => child.type === 'identifier'), rhs: children(field(current, 'value')) });
-        }
-        if (current.type === 'short_var_declaration' || current.type === 'assignment_statement') {
-          const lhs = children(field(current, 'left'));
-          if (lhs.some(child => child.type === 'identifier' && child.text === name)) sites.push({ lhs, rhs: children(field(current, 'right')) });
-        }
-        const parent = current.type === 'identifier' && current.text === name ? current.parent : undefined;
-        if (parent?.type === 'inc_dec_statement' || parent?.type === 'unary_expression' && field(parent, 'operator')?.text === '&') other = true;
-        if (current.type === 'range_clause' && children(field(current, 'left')).some(child => child.text === name)) other = true;
-      });
-    }
+    const { sites, other } = fn ? this.assignments(fn, file, name) : { sites: [], other: false };
     if (other) return;
     if (!sites.length) return this.global(file.pkg, name, notes, depth);
     if (sites.length !== 1) return;
     return this.assigned(sites[0].lhs, sites[0].rhs, name, file, notes, depth);
+  }
+
+  // The assignments of a name in a function, and whether it is also a parameter, incremented, addressed or ranged into.
+  // One walk per function records every name.
+  private assignments(fn: Node, file: GoFile, name: string): Local {
+    const key = `${file.path}:${fn.startIndex}`;
+    let names = this.locals.get(key);
+    if (!names) {
+      const found = names = new Map<string, Local>();
+      const local = (node: Node | undefined) => {
+        if (node?.type !== 'identifier') return undefined;
+        let entry = found.get(node.text);
+        if (!entry) found.set(node.text, entry = { sites: [], other: false });
+        return entry;
+      };
+      const site = (lhs: Node[], rhs: Node[]) => {
+        for (const entry of new Set(lhs.map(local))) entry?.sites.push({ lhs, rhs });
+      };
+      each(fn, assigning, current => {
+        switch (current.type) {
+          case 'parameter_declaration': for (const child of children(current)) { const entry = local(child); if (entry) entry.other = true; } break;
+          case 'var_spec': {
+            const lhs = children(current).filter(child => child.type === 'identifier');
+            site(lhs, children(field(current, 'value')));
+            break;
+          }
+          case 'short_var_declaration': case 'assignment_statement': site(children(field(current, 'left')), children(field(current, 'right'))); break;
+          case 'inc_statement': case 'dec_statement': { const entry = local(children(current)[0]); if (entry) entry.other = true; break; }
+          case 'unary_expression': {
+            const entry = field(current, 'operator')?.text === '&' ? local(field(current, 'operand')) : undefined;
+            if (entry) entry.other = true;
+            break;
+          }
+          case 'range_clause': for (const child of children(field(current, 'left'))) { const entry = local(child); if (entry) entry.other = true; } break;
+        }
+      });
+      this.locals.set(key, names);
+    }
+    return names.get(name) ?? { sites: [], other: false };
   }
 
   private assigned(lhs: Node[], rhs: Node[], name: string, file: GoFile, notes: string[], depth: number) {
@@ -205,6 +308,7 @@ export class SettingsDefaults {
 
   // A package-level variable whose every use reads it: never assigned, incremented, addressed, passed or shadowed.
   private readOnly(pkg: string, name: string) {
+    if (this.probing) return true;
     const key = `${pkg}#${name}`;
     const index = this.project();
     return !index.own.has(key) && !(/^[A-Z]/.test(name) && index.imported.has(key));
@@ -250,7 +354,7 @@ export class SettingsDefaults {
         if (field(member, 'tag')) tagged = true;
       }
     }
-    if (declared !== 1 || tagged) return;
+    if (declared !== 1 || tagged || !this.hasMaps()) return;
     const index = this.project();
     const writes = index.writes.get(name) ?? [];
     if (index.keys.has(name) || writes.length !== 1) return;
@@ -272,6 +376,7 @@ export class SettingsDefaults {
     if (imported === 'os' && name === 'Getenv' && args.length === 1) {
       const variable = goString(args[0].text);
       if (variable === undefined) return;
+      this.reached++;
       notes.push(`# assumes default ${variable}="" (${at(file, node)}; env may override)`);
       return '';
     }
@@ -279,6 +384,7 @@ export class SettingsDefaults {
       const flag = goString(args[0].text);
       const value = this.expr(args[1], file, [], new Map(), depth + 1);
       if (flag === undefined || value === undefined) return;
+      this.reached++;
       notes.push(`# assumes default -${flag}=${JSON.stringify(String(value))} (${at(file, node)}; flags may override)`);
       return value;
     }
@@ -305,29 +411,42 @@ export class SettingsDefaults {
     // A typed wrapper: reads `defaults[key]` from a package-level map literal, or calls another wrapper with its key.
     const result = field(declaration.node, 'result');
     const returns = result?.type === 'parameter_list' ? field(children(result)[0], 'type')?.text : result?.text;
-    // A defaults-map read wins over other calls with the key (the store lookup it falls back from); otherwise exactly one
-    // call with the key must resolve.
+    // A defaults-map read with the key wins over other calls (the store lookup it falls back from, or a comma-ok check);
+    // otherwise every call with the key, or with a local holding a resolved call (`v, err := getString(key)` then
+    // `normalize(key, v)`), must resolve to the same value.
+    const keys = new Set(inner.keys());
     const reads: (Scalar | undefined)[] = [];
     const calls: { value: Scalar; notes: string[] }[] = [];
     walk(field(declaration.node, 'body')!, current => {
       if (current.type === 'index_expression') {
         const map = unwrap(field(current, 'operand'));
         const index = unwrap(field(current, 'index'));
-        if (map?.type !== 'identifier' || index?.type !== 'identifier' || !inner.has(index.text) || written(current)) return;
+        // A local or field map indexed with the key is a store lookup, not a default.
+        if (map?.type !== 'identifier' || index?.type !== 'identifier' || !keys.has(index.text) || written(current) ||
+          !this.packages.globals.has(`${declaration.file.pkg}#${map.text}`)) return;
         reads.push(this.entry(declaration.file, map.text, inner.get(index.text)!, notes));
+      } else if (current.type === 'assignment_statement' || current.type === 'short_var_declaration') {
+        // A local assigned again no longer holds the resolved value.
+        for (const name of children(field(current, 'left'))) if (!keys.has(name.text)) inner.delete(name.text);
       } else if (current.type === 'call_expression' && children(field(current, 'arguments')).some(arg => arg.type === 'identifier' && inner.has(arg.text))) {
         const nested = unwrap(field(current, 'function'));
         if (nested?.type === 'selector_expression' && unwrap(field(nested, 'operand'))?.text === 'strconv') return;
         const callNotes: string[] = [];
         const found = this.call(current, declaration.file, callNotes, inner, depth + 4);
-        if (found !== undefined) calls.push({ value: found, notes: callNotes });
+        if (found === undefined) return;
+        calls.push({ value: found, notes: callNotes });
+        const list = current.parent;
+        const statement = list?.parent;
+        const local = children(field(statement, 'left'))[0];
+        if (list?.type === 'expression_list' && children(list).length === 1 && field(statement!, 'right')?.equals(list) &&
+          local?.type === 'identifier' && local.text !== '_' && !keys.has(local.text)) inner.set(local.text, found);
       }
     });
     let value: Scalar | undefined;
-    if (reads.length) value = reads.length === 1 ? reads[0] : undefined;
-    else if (calls.length === 1) {
+    if (reads.length) value = reads.every(read => read === reads[0]) ? reads[0] : undefined;
+    else if (calls.length && calls.every(call => call.value === calls[0].value)) {
       value = calls[0].value;
-      notes.push(...calls[0].notes);
+      notes.push(...calls.flatMap(call => call.notes));
     }
     if (value === undefined) return;
     const parses = (fn: string) => new RegExp(`\\bstrconv\\.${fn}\\(`).test(field(declaration.node, 'body')!.text);
@@ -369,6 +488,7 @@ export class SettingsDefaults {
     const valueNode = children(children(entries[0])[1])[0] ?? children(entries[0])[1];
     const value = this.expr(valueNode, binding.file, [], new Map(), 0);
     if (value === undefined) return;
+    this.reached++;
     notes.push(`# assumes default ${key}=${JSON.stringify(String(value))} (${at(binding.file, entries[0])}; config may override)`);
     return value;
   }

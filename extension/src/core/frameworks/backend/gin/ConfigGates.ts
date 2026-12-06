@@ -3,7 +3,7 @@ import { join, posix } from 'node:path';
 import type { Node } from 'web-tree-sitter';
 import { children, field, fields, goString } from '../treesitter/GoSyntax';
 import type { Binding, GoFile, GoPackages } from './GoPackages';
-import { SettingsDefaults } from './SettingsDefaults';
+import { SettingsDefaults, type Sites } from './SettingsDefaults';
 
 // A boolean `if` condition that reads one field of a configuration struct, evaluated at the app's default
 // configuration: the file a literal (or flag default) path names, decoded the way the loader decodes it.
@@ -68,6 +68,8 @@ export class ConfigGates {
   private readonly addresses: { file: GoFile; node: Node }[] = [];
   private readonly literals: { file: GoFile; node: Node }[] = [];
   private readonly variables: { file: GoFile; node: Node }[] = [];
+  // Declarations and keyed elements, for SettingsDefaults (which reads every list from this one walk).
+  private readonly extras: { file: GoFile; node: Node }[] = [];
 
   private readonly defaults: SettingsDefaults;
 
@@ -81,7 +83,7 @@ export class ConfigGates {
       let result: ConfigGate | undefined;
       try {
         result = this.resolve(condition, file);
-        const assumed = result ? undefined : this.defaults.evaluate(condition, file);
+        const assumed = result ? undefined : this.defaults.evaluate(condition, file, () => this.sites());
         if (assumed) result = { value: assumed.value, taken: assumed.value, reason: 'settings default assumed', notes: assumed.notes };
       } catch {
         result = undefined;
@@ -311,6 +313,11 @@ export class ConfigGates {
     return fallback;
   }
 
+  private sites(): Sites {
+    this.scan();
+    return { calls: this.calls, writes: this.writes, addresses: this.addresses, variables: this.variables, declarations: this.extras };
+  }
+
   private scan() {
     if (this.scanned) return;
     this.scanned = true;
@@ -322,6 +329,8 @@ export class ConfigGates {
           case 'unary_expression': if (field(node, 'operator')?.text === '&') this.addresses.push({ file, node }); break;
           case 'composite_literal': this.literals.push({ file, node }); break;
           case 'var_spec': this.variables.push({ file, node }); break;
+          case 'short_var_declaration': case 'parameter_declaration': case 'range_clause': case 'keyed_element':
+            this.extras.push({ file, node }); break;
         }
       });
     }

@@ -3273,6 +3273,76 @@ test('Gin evaluates guards on settings defaults and keeps them partial', t => {
   unresolved(source => source.replace('return s.getString("allowedHost")', 'return s.getString(hostKey)') + '\nvar hostKey = "allowed" + "Host"\n',
     'non-literal key');
   unresolved(source => source + '\nfunc init() { settingDefaults["allowedHost"] = "example.com" }\n', 'map mutated elsewhere');
+  // Common getter idioms read the same defaults: ranging over the map, reading or comparing a literal key elsewhere, a
+  // comma-ok read in the not-found branch next to a store lookup, and a bool getter parsing through a pure helper.
+  const variants = {
+    'range over the map': source => source + `
+func (s *ConfigService) Seed() {
+	for k, v := range settingDefaults {
+		s.seed(k, v)
+	}
+}
+func (s *ConfigService) seed(k, v string) { s.values[k] = v }
+`,
+    'literal-key reads': source => source + `
+func (s *ConfigService) DefaultHost() string            { return settingDefaults["allowedHost"] }
+func (s *ConfigService) IsDefaultExport(v string) bool { return v == settingDefaults["exportEnabled"] }
+func (s *ConfigService) AuditDefault() bool {
+	b, _ := strconv.ParseBool(settingDefaults["auditEnabled"])
+	return b
+}
+`,
+    'comma-ok read': source => source.replace('"errors"', '"errors"\n\t"fmt"').replace(/func \(s \*ConfigService\) getString[\s\S]*?\n}\n/, `func (s *ConfigService) getString(key string) (string, error) {
+	stored := s.values
+	if cached, ok := stored[key]; ok {
+		return cached, nil
+	}
+	row, err := s.find(key)
+	if err != nil {
+		if errors.Is(err, ErrNotFound) {
+			value, ok := settingDefaults[key]
+			if !ok {
+				return "", fmt.Errorf("unknown setting %q", key)
+			}
+			return value, nil
+		}
+		return "", err
+	}
+	return row.Value, nil
+}
+
+type setting struct{ Value string }
+
+func (s *ConfigService) find(key string) (*setting, error) {
+	if _, err := s.store(key); err != nil {
+		return nil, err
+	}
+	return &setting{Value: s.values[key]}, nil
+}
+`),
+    'parse through a helper': source => source.replace('return strconv.ParseBool(v)', 'return strconv.ParseBool(normalize(key, v))') + `
+func normalize(key, stored string) string {
+	if stored == "" {
+		if d, ok := settingDefaults[key]; ok {
+			return d
+		}
+	}
+	return stored
+}
+`
+  };
+  for (const [why, change] of [...Object.entries(variants), ['all idioms', source => Object.values(variants).reduce((text, apply) => apply(text), source)]]) {
+    edit('internal/service/config.go', change);
+    const output = query('GET /api/users/1');
+    assert.match(output, /^1 \S+ engine-middleware server.Audit \[[^\]]*\]$/m, `${why}\n${output}`);
+    assert.doesNotMatch(output, /HostCheck|\[cond\]|^# complete:/m, `${why}\n${output}`);
+    assert.match(output, /^# assumes default allowedHost="" \(internal\/service\/config.go:\d+; config may override\)$/m, `${why}\n${output}`);
+    assert.match(output, /^# assumes default auditEnabled="true" /m, `${why}\n${output}`);
+    const exported = query('GET /api/export/1');
+    assert.match(exported, /^handler \S+ server.Show$/m, `${why}\n${exported}`);
+    assert.match(exported, /not registered at default exportEnabled="false"/, `${why}\n${exported}`);
+    restore('internal/service/config.go');
+  }
 });
 
 test('Gin evaluates viper config gates and keeps unreadable viper setups conditional', t => {
