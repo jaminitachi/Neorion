@@ -191,7 +191,7 @@ export function nestModules(root: Node | undefined, model: NestModel) {
       const result = staticModules(entry, unknown, defaults);
       // Deploy-time environments are never visible here, so the default-taking answer stays partial.
       for (const { name, fallback, node: site } of defaults)
-        model.issue(`module imports assume process.env.${name} unset (default ${JSON.stringify(fallback)})`, site);
+        model.issue(`module imports assume process.env.${name} unset${fallback === undefined ? '' : ` (default ${JSON.stringify(fallback)})`}`, site);
       return result;
     };
     // A named list goes through staticModules, which rejects lists mutated or aliased anywhere.
@@ -269,7 +269,9 @@ export function nestModules(root: Node | undefined, model: NestModel) {
     const metadata = value(decorator?.getArguments()[0]);
     if (!metadata || opaqueObject(metadata)) model.issue('module metadata unresolved', decorator ?? entry);
     if (type.getExtends()) model.issue('inherited module configuration unresolved', type);
-    const controllers = array(prop(metadata, 'controllers'), node => model.issue('controllers unresolved', node)).flatMap(node => {
+    // Deploy-time environments are never visible here, so an answer taking the unset default stays partial.
+    const assumed = (key: string) => (name: string, node: Node) => model.issue(`${key} assume process.env.${name} unset`, node);
+    const controllers = array(prop(metadata, 'controllers'), node => model.issue('controllers unresolved', node), assumed('controllers')).flatMap(node => {
       const controller = classValue(node);
       if (!controller) model.issue('controller unresolved', node);
       return controller ? [controller] : [];
@@ -311,7 +313,7 @@ export function nestModules(root: Node | undefined, model: NestModel) {
     }
     modules.push({ type, controllers, ...runtime.size ? { runtime } : {} });
     // Nest scans modules depth-first and scans each module's providers in declaration order.
-    for (const node of array(prop(metadata, 'providers'), node => model.issue('providers unresolved', node))) {
+    for (const node of array(prop(metadata, 'providers'), node => model.issue('providers unresolved', node), assumed('providers'))) {
       const provider = value(node);
       if (Node.isObjectLiteralExpression(provider)) {
         if (opaqueObject(provider)) model.issue('provider metadata unresolved', node);

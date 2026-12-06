@@ -59,11 +59,54 @@ export function literal(node: Node | undefined): string | undefined {
   if (Node.isStringLiteral(resolved) || Node.isNoSubstitutionTemplateLiteral(resolved)) return resolved.getLiteralText();
 }
 
-export function elements(nodes: readonly Node[], unknown: (node: Node) => void, flatten = false): Node[] {
+// Folds an expression over process.env reads taken as unset (undefined): literals, `!`, `===`, `!==`, `==`, `!=`,
+// `&&`, `||`, `??` and `?:`. `assumed` receives each env read the result depends on.
+export function envValue(node: Node | undefined, assumed: (name: string, node: Node) => void): { value: unknown } | undefined {
+  const resolved = value(node);
+  const text = literal(resolved);
+  if (text !== undefined) return { value: text };
+  if (Node.isNumericLiteral(resolved)) return { value: resolved.getLiteralValue() };
+  if (Node.isTrueLiteral(resolved) || Node.isFalseLiteral(resolved)) return { value: Node.isTrueLiteral(resolved) };
+  if (Node.isNullLiteral(resolved)) return { value: null };
+  if (Node.isIdentifier(resolved) && resolved.getText() === 'undefined' && !definition(resolved)) return { value: undefined };
+  if (Node.isPropertyAccessExpression(resolved) || Node.isElementAccessExpression(resolved)) {
+    const env = resolved.getExpression();
+    const name = Node.isPropertyAccessExpression(resolved) ? resolved.getName() : literal(resolved.getArgumentExpression());
+    if (!name || !Node.isPropertyAccessExpression(env) || env.getName() !== 'env' || env.getExpression().getText() !== 'process') return;
+    assumed(name, resolved);
+    return { value: undefined };
+  }
+  if (Node.isPrefixUnaryExpression(resolved) && resolved.getOperatorToken() === SyntaxKind.ExclamationToken) {
+    const operand = envValue(resolved.getOperand(), assumed);
+    return operand && { value: !operand.value };
+  }
+  if (Node.isConditionalExpression(resolved)) {
+    const test = envValue(resolved.getCondition(), assumed);
+    return test && envValue(test.value ? resolved.getWhenTrue() : resolved.getWhenFalse(), assumed);
+  }
+  if (!Node.isBinaryExpression(resolved)) return;
+  const left = envValue(resolved.getLeft(), assumed);
+  if (!left) return;
+  const operator = resolved.getOperatorToken().getKind();
+  if (operator === SyntaxKind.AmpersandAmpersandToken) return left.value ? envValue(resolved.getRight(), assumed) : left;
+  if (operator === SyntaxKind.BarBarToken) return left.value ? left : envValue(resolved.getRight(), assumed);
+  if (operator === SyntaxKind.QuestionQuestionToken) return left.value != null ? left : envValue(resolved.getRight(), assumed);
+  const right = envValue(resolved.getRight(), assumed);
+  if (!right) return;
+  if (operator === SyntaxKind.EqualsEqualsEqualsToken) return { value: left.value === right.value };
+  if (operator === SyntaxKind.ExclamationEqualsEqualsToken) return { value: left.value !== right.value };
+  if (operator === SyntaxKind.EqualsEqualsToken) return { value: left.value == right.value };
+  if (operator === SyntaxKind.ExclamationEqualsToken) return { value: left.value != right.value };
+}
+
+// `assumed` enables spreads of a conditional on process.env reads (`...(cond ? [A] : [])`, see envValue).
+export function elements(nodes: readonly Node[], unknown: (node: Node) => void, flatten = false,
+  assumed?: (name: string, node: Node) => void): Node[] {
   const result: Node[] = [];
-  const visit = (node: Node, active: Set<Node>) => {
-    const spread = Node.isSpreadElement(node);
-    const resolved = value(spread ? node.getExpression() : node);
+  const visit = (node: Node, active: Set<Node>, spread = Node.isSpreadElement(node)): void => {
+    const resolved = value(Node.isSpreadElement(node) ? node.getExpression() : node);
+    const test = spread && assumed && Node.isConditionalExpression(resolved) ? envValue(resolved.getCondition(), assumed) : undefined;
+    if (test && Node.isConditionalExpression(resolved)) return visit(test.value ? resolved.getWhenTrue() : resolved.getWhenFalse(), active, true);
     if (Node.isArrayLiteralExpression(resolved) && (spread || flatten)) {
       if (active.has(resolved)) return unknown(node);
       const next = new Set(active).add(resolved);
@@ -75,10 +118,10 @@ export function elements(nodes: readonly Node[], unknown: (node: Node) => void, 
   return result;
 }
 
-export function array(node: Node | undefined, unknown: (node: Node) => void) {
+export function array(node: Node | undefined, unknown: (node: Node) => void, assumed?: (name: string, node: Node) => void) {
   if (!node) return [];
   const resolved = value(node);
-  if (Node.isArrayLiteralExpression(resolved)) return elements(resolved.getElements(), unknown);
+  if (Node.isArrayLiteralExpression(resolved)) return elements(resolved.getElements(), unknown, false, assumed);
   unknown(node);
   return [];
 }

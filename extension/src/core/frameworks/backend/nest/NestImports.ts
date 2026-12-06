@@ -1,8 +1,8 @@
 import { Node, SyntaxKind, type Identifier, type Statement } from 'ts-morph';
-import { bindArguments, definition, functionScope, literal, localFunction, value, type FunctionNode } from './NestSyntax';
+import { bindArguments, definition, envValue, functionScope, literal, localFunction, value, type FunctionNode } from './NestSyntax';
 
 // An environment variable whose literal fallback decided a static value.
-export type EnvDefault = { name: string; fallback: string; node: Node };
+export type EnvDefault = { name: string; fallback?: string; node: Node };
 
 const failed = Symbol('unresolved');
 
@@ -40,6 +40,11 @@ function list(node: Node, env: Env, defaults: EnvDefault[], depth: number): Node
       } else out.push(element);
     }
     return out;
+  }
+  // `...(cond ? [A] : [])` on process.env reads, taken as unset.
+  if (Node.isConditionalExpression(resolved)) {
+    const test = envValue(resolved.getCondition(), (name, site) => defaults.push({ name, node: site }));
+    return test ? list(test.value ? resolved.getWhenTrue() : resolved.getWhenFalse(), env, defaults, depth + 1) : failed;
   }
   if (Node.isCallExpression(resolved)) {
     const fn = localFunction(resolved.getExpression());

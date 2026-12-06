@@ -4088,3 +4088,35 @@ test('Gin builds the call graph of several mains sharing an engine constructor w
   assert.match(deep, /^# partial: /m, deep);
   assert.doesNotMatch(deep, /^# complete/m, deep);
 });
+
+test('A catch-all route is only a fallback candidate while route registrations are unresolved', t => {
+  const { edit, query } = project(t, path.join(__dirname, 'fixtures/nest-catchall'));
+  // The controllers spread folds at an unset environment: the real handler answers, partial for the assumption.
+  const items = query('GET /v2/items');
+  assert.match(items, /^handler main.ts:\d+ ItemsController.list$/m);
+  assert.match(items, /^# partial: controllers assume process.env.DISABLE_ITEMS unset \(main.ts:\d+\)$/m);
+  assert.doesNotMatch(items, /# complete:|NotFoundController/);
+  // A condition that cannot be folded leaves the controllers unresolved: the catch-all is not the handler.
+  edit('main.ts', content => content.replace("process.env.DISABLE_ITEMS === 'true'", 'flags().items'));
+  const unresolved = query('GET /v2/items');
+  assert.match(unresolved, /^# fallback candidate: main.ts:\d+ NotFoundController.missing \(registered as catch-all \* \/v2\/\* at main.ts:\d+; unresolved routes may match first\)$/m);
+  assert.match(unresolved, /^# partial: handler unresolved: only a catch-all route matched while routes are unresolved \(main.ts:\d+\)$/m);
+  assert.doesNotMatch(unresolved, /^handler |^# route:|# complete:/m);
+  // Fully resolved, the catch-all is the genuine answer for an unknown path.
+  edit('main.ts', content => content.replace(/controllers: \[\.\.\..*\],/, 'controllers: [ItemsController],'));
+  const fallback = query('GET /v2/other');
+  assert.match(fallback, /^handler main.ts:\d+ NotFoundController.missing$/m);
+  assert.doesNotMatch(fallback, /fallback candidate|handler unresolved/);
+  assert.match(query('GET /v2/items'), /^handler main.ts:\d+ ItemsController.list$/m);
+});
+
+test('Gin keeps only app-wide layers when only a catch-all matches beside an unresolved registration call', t => {
+  const { query, edit } = wasmProject(t, 'gin-cond');
+  edit('main.go', source => source.replace('var LOG []string', 'var LOG []string\n\nvar hook func(*gin.Engine)')
+    .replace('\tg.GET("/after", Endpoint)\n', '\tg.GET("/after", Endpoint)\n\tg.GET("/v2/*any", Endpoint)\n\thook(g)\n'));
+  const output = query('GET /v2/x/y');
+  assert.match(output, /^# fallback candidate: main.go:\d+ Endpoint \(registered as catch-all GET \/v2\/\*any at main.go:\d+; unresolved routes may match first\)$/m);
+  assert.match(output, /^# partial: handler unresolved: only a catch-all route matched while routes are unresolved \(main.go:\d+\)$/m);
+  assert.doesNotMatch(output, /^handler |Optional/m);
+  assert.match(output, /^1 main.go:\d+ engine-middleware Always /m);
+});
