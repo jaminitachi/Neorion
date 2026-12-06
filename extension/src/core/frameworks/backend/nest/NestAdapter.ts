@@ -9,8 +9,8 @@ import { nestModules } from './NestModules';
 import { nestMiddleware, routeInfo, type RouteMeta } from './NestMiddleware';
 import { nestCompanionIssues, nestVersion } from './NestVersion';
 import type { EntryConfig } from './NestTsconfig';
-import { bindArguments, common, definition, elements, imported, literal, localFunction, opaqueObject, prop, returned, substitute,
-  value } from './NestSyntax';
+import { bindArguments, common, definition, elements, imported, literal, localFunction, opaqueObject, prop, readRunEnv, returned,
+  substitute, value } from './NestSyntax';
 
 const verbs: Record<string, string> = {
   Get: 'GET', Post: 'POST', Put: 'PUT', Delete: 'DELETE', Patch: 'PATCH', Options: 'OPTIONS',
@@ -57,6 +57,7 @@ export function analyzeNest(root: string, project: Project, config?: EntryConfig
     const name = relative(root, file.getFilePath());
     return !file.isDeclarationFile() && !name.startsWith('..') && !/(?:^|[\\/])node_modules[\\/]|\.(?:spec|test)\.[cm]?tsx?$/.test(name);
   });
+  readRunEnv(project, root);
   const model = new NestModel(node => ({ file: relative(root, node.getSourceFile().getFilePath()).split('\\').join('/'), line: node.getStartLineNumber() }));
   const version = nestVersion(root);
   const verified = version.verified;

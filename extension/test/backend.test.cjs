@@ -1551,6 +1551,14 @@ test('FastAPI evaluates config guards on middleware at their defaults', t => {
   assert.match(out, /^# assumes default ENABLE_GZIP="true" \(app\/main\.py:\d+; env\/config may override\)$/m, out);
   assert.match(out, /^# partial: settings default assumed \(app\/main\.py:\d+\)$/m, out);
   assert.doesNotMatch(out, /^# complete/m, out);
+  // A Dockerfile ENV and a compose `environment:` entry may set ENABLE_GZIP and CORS_ORIGINS: neither is assumed.
+  fs.writeFileSync(path.join(cwd, 'Dockerfile'), 'FROM python:3.11-slim\nENV ENABLE_GZIP=false\nCMD ["uvicorn", "app.main:app"]\n');
+  fs.writeFileSync(path.join(cwd, 'docker-compose.yml'), 'services:\n  api:\n    build: .\n    environment:\n      CORS_ORIGINS: \'["*"]\'\n');
+  const set = query('GET /api/v1/items/7');
+  assert.match(set, /^\d+ app\/main\.py:\d+ middleware GZipMiddleware\(minimum_size=1000\) \[app; add_middleware\] \[cond\]$/m, set);
+  assert.match(set, /^\d+ app\/main\.py:\d+ middleware CORSMiddleware\(.*\) \[app; add_middleware\] \[cond\]$/m, set);
+  assert.doesNotMatch(set, /assumes default (?:ENABLE_GZIP|settings\.cors_origins)/, set);
+  assert.doesNotMatch(set, /^# complete/m, set);
 });
 
 test('FastAPI keeps settings-gated and unresolved mounts from shadowing resolved routes', t => {
@@ -3744,6 +3752,50 @@ test('Nest drops registrations behind an env guard that is false at the default 
   assert.doesNotMatch(out, /^# complete/m, out);
 });
 
+test('Nest does not assume an environment variable unset when a run script, env file or container sets it', t => {
+  // `npm start` runs `cross-env NODE_ENV=development nest start`, so the development-only interceptor runs on the
+  // documented default run: it stays conditional, without a default assumption.
+  const { cwd, edit, query } = project(t, configBootstrap);
+  fs.writeFileSync(path.join(cwd, 'src/env.ts'), "export const isDevEnv = process.env.NODE_ENV === 'development';\n");
+  edit('src/main.ts', text => text.replace("import { AppModule } from './app.module';",
+    "import { AppModule } from './app.module';\nimport { isDevEnv } from './env';\n\n" +
+    'class LoggingInterceptor {\n  intercept(context: unknown, next: { handle(): unknown }) { return next.handle(); }\n}')
+    .replace('  app.use(requestId);\n', '  app.use(requestId);\n  if (isDevEnv) app.useGlobalInterceptors(new LoggingInterceptor());\n'));
+  const target = 'GET /api/v1/items/:id';
+  const assumed = /^# assumes default NODE_ENV=undefined/m;
+  const original = fs.readFileSync(path.join(cwd, 'package.json'), 'utf8');
+  edit('package.json', text => text.replace('"start":"nest start"',
+    '"start":"cross-env NODE_ENV=development nest start","start:prod":"cross-env NODE_ENV=production node dist/main"'));
+  const scripted = query(target);
+  assert.match(scripted, /^\d+ src\/main\.ts:\d+ interceptor LoggingInterceptor\(new\) .*\[cond\]/m, scripted);
+  assert.match(scripted, /^# partial: conditional registration \(src\/main\.ts:\d+\)$/m, scripted);
+  assert.doesNotMatch(scripted, assumed, scripted);
+  // Nothing in the repository sets it: the documented default run has NODE_ENV unset, so the interceptor is left out.
+  fs.writeFileSync(path.join(cwd, 'package.json'), original);
+  const unset = query(target);
+  assert.doesNotMatch(unset, /LoggingInterceptor/, unset);
+  assert.match(unset, /^# assumes default NODE_ENV=undefined \(src\/env\.ts:1; env\/config may override\)$/m, unset);
+  // The same for a compose `environment:` entry, a Dockerfile ENV, a Procfile, a Makefile recipe and an env file a
+  // script loads.
+  const sources = [
+    ['docker-compose.yml', 'services:\n  api:\n    build: .\n    environment:\n      - NODE_ENV=development\n'],
+    ['docker-compose.yml', 'services:\n  api:\n    environment:\n      NODE_ENV: development\n'],
+    ['Dockerfile', 'FROM node:20\nENV PORT=3000 \\\n    NODE_ENV=development\nCMD ["node", "dist/main"]\n'],
+    ['Procfile', 'web: NODE_ENV=development node dist/main\n'],
+    ['Makefile', 'dev:\n\tNODE_ENV=development nest start\n'],
+  ];
+  for (const [file, content] of sources) {
+    fs.writeFileSync(path.join(cwd, file), content);
+    const set = query(target);
+    assert.match(set, /interceptor LoggingInterceptor\(new\) .*\[cond\]/, `${file}\n${set}`);
+    assert.doesNotMatch(set, assumed, set);
+    fs.rmSync(path.join(cwd, file));
+  }
+  fs.writeFileSync(path.join(cwd, 'dev.env'), 'NODE_ENV=development\n');
+  edit('package.json', text => text.replace('"start":"nest start"', '"start":"dotenv -e dev.env -- nest start"'));
+  assert.match(query(target), /interceptor LoggingInterceptor\(new\) .*\[cond\]/);
+});
+
 test('Nest keeps several applications partial unless exactly one may serve', t => {
   const { edit, query } = project(t, configBootstrap);
   const target = 'GET /api/v1/items/:id';
@@ -4284,6 +4336,13 @@ test('A catch-all route is only a fallback candidate while route registrations a
   assert.match(items, /^handler main.ts:\d+ ItemsController.list$/m);
   assert.match(items, /^# partial: controllers assume process.env.DISABLE_ITEMS unset \(main.ts:\d+\)$/m);
   assert.doesNotMatch(items, /# complete:|NotFoundController/);
+  // A package.json script that sets DISABLE_ITEMS: the variable cannot be assumed unset, so the spread stays unresolved.
+  edit('package.json', content => content.replace('{"name":"nest-catchall-fixture",',
+    '{"name":"nest-catchall-fixture","scripts":{"start:lite":"cross-env DISABLE_ITEMS=true node dist/main"},'));
+  const scripted = query('GET /v2/items');
+  assert.match(scripted, /^# fallback candidate: main.ts:\d+ NotFoundController.missing /m, scripted);
+  assert.doesNotMatch(scripted, /assume process.env.DISABLE_ITEMS|^handler |# complete:/m, scripted);
+  edit('package.json', content => content.replace('"scripts":{"start:lite":"cross-env DISABLE_ITEMS=true node dist/main"},', ''));
   // A condition that cannot be folded leaves the controllers unresolved: the catch-all is not the handler.
   edit('main.ts', content => content.replace("process.env.DISABLE_ITEMS === 'true'", 'flags().items'));
   const unresolved = query('GET /v2/items');

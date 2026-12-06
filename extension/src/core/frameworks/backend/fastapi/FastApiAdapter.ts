@@ -4,6 +4,7 @@ import { dirname, join, posix, resolve } from 'node:path';
 import { BACKEND_INDEX_REVISION } from '../../../../mcp/Index';
 import { pythonManifestPaths, readPythonManifest } from '../../BackendProbe';
 import type { BackendEndpoint, BackendIndex, BackendIssue, BackendLayer, Site } from '../BackendTypes';
+import { RunEnv } from '../RunEnv';
 import { loadParser } from '../treesitter/Load';
 import { argumentsOf, callee, callText, children, definition, descendants, field, keyword, nameOf, positional, statements, stringLiteral, unwrap, type PyModule, type PyNode } from '../treesitter/PySyntax';
 import { bindFunction, classMember, dependencyList, Depends, type Dependency } from './Depends';
@@ -349,6 +350,8 @@ class Registration {
   // The settings class settingsMember last read a field of, and env file contents read for defaultGuard.
   private settingsOwner?: Ref;
   private readonly envFiles = new Map<string, string>();
+  // Variables a run script, env file or container definition may set (see RunEnv): never assumed at their default.
+  private readonly runEnv: RunEnv;
   private readonly settingsReads = new Map<string, { member: Ref; fallback: Ref } | null>();
   private readonly touchedFields = new Map<string, { all: boolean; names: Set<string> }>();
   // applications() selected the served app from launch targets that all agree.
@@ -356,7 +359,9 @@ class Registration {
   // Launch sites whose targets are unresolved or disagree, reported when no single route answers.
   readonly launchConflicts: BackendIssue[] = [];
 
-  constructor(private readonly modules: PyModules, private readonly root: string, private readonly frontend = false) {}
+  constructor(private readonly modules: PyModules, private readonly root: string, private readonly frontend = false) {
+    this.runEnv = new RunEnv(root);
+  }
 
   private value(value: Ref | undefined) {
     return this.modules.local(value);
@@ -1404,9 +1409,10 @@ class Registration {
   }
 
   // A condition's value at the default config: environment variables unset (`os.getenv` / `os.environ.get` give
-  // their literal default, else None), settings fields at their literal default (settingsDefault) unless an env file
-  // sets them or a validator may, and `conf.get(section, key, fallback=<literal>)` at its fallback. Literals, names
-  // bound once, `not`, `and`, `or`, `==`, `!=` and `.lower()` fold. `notes` receives each default read.
+  // their literal default, else None) unless the run configuration may set them (RunEnv), settings fields at their
+  // literal default (settingsDefault) unless an env file or the run configuration sets them or a validator may, and
+  // `conf.get(section, key, fallback=<literal>)` at its fallback. Literals, names bound once, `not`, `and`, `or`, `==`,
+  // `!=` and `.lower()` fold. `notes` receives each default read.
   private atDefault(scope: Scope, node: PyNode | undefined, notes: string[], depth = 0): { value: PyValue } | undefined {
     const value = unwrap(node);
     if (!value || depth > 8) return;
@@ -1455,7 +1461,10 @@ class Registration {
         this.settingsOwner = undefined;
         const member = this.settingsProperty(resolved, name, issues);
         const fallback = member && this.settingsDefault(member);
-        read = !fallback || !this.settingsOwner || this.settingsTouched(this.settingsOwner, name) ||
+        // A settings field reads the variable of its name (with any prefix, case-insensitively).
+        const field = name.toLowerCase();
+        const runSet = member && [...this.runEnv.keys(member.scope.module.file)].some(key => key.toLowerCase().endsWith(field));
+        read = !fallback || !this.settingsOwner || runSet || this.settingsTouched(this.settingsOwner, name) ||
           issues.some(issue => issue.reason !== envFileReason || this.envFileSets(issue.file, name)) ? null : { member: member!, fallback };
         if (key) this.settingsReads.set(key, read);
       }
@@ -1473,7 +1482,8 @@ class Registration {
     if (name === 'os.getenv' || name === 'os.environ.get') {
       const key = stringLiteral(positional(value));
       const fallback = positional(value, 1) ?? keyword(value, 'default');
-      const result = key === undefined || args.length > 2 ? undefined : fallback ? next(scope, fallback) : { value: null };
+      const result = key === undefined || args.length > 2 || this.runEnv.sets(key, scope.module.file) ? undefined :
+        fallback ? next(scope, fallback) : { value: null };
       if (result) assume(key!, fallback?.text ?? 'None', ref(scope, value));
       return result;
     }

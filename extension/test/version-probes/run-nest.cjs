@@ -28,6 +28,7 @@ const lockDir = path.join(probeDir, 'locks');
 // probe apps, so the evidence records a hash of both.
 const modelFiles = [
   'extension/src/core/frameworks/backend/PathMatch.ts',
+  'extension/src/core/frameworks/backend/RunEnv.ts',
   'extension/src/core/frameworks/backend/VerifiedVersions.ts',
   'extension/src/mcp/BackendQuery.ts',
   'extension/test/version-probes/common.cjs',

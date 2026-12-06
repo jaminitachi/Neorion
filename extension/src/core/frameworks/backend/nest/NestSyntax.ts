@@ -1,4 +1,5 @@
-import { Node, SyntaxKind, ts, type Expression } from 'ts-morph';
+import { Node, SyntaxKind, ts, type Expression, type Project } from 'ts-morph';
+import { RunEnv } from '../RunEnv';
 
 export function value(node: Node | undefined, seen = new Set<Node>()): Node | undefined {
   if (!node || seen.has(node)) return;
@@ -59,7 +60,19 @@ export function literal(node: Node | undefined): string | undefined {
   if (Node.isStringLiteral(resolved) || Node.isNoSubstitutionTemplateLiteral(resolved)) return resolved.getLiteralText();
 }
 
-// Folds an expression over process.env reads taken as unset (undefined): literals, `!`, `===`, `!==`, `==`, `!=`,
+// The run configuration of the project analyzeNest reads (see RunEnv), fresh for each analysis.
+const runEnvs = new WeakMap<Project, RunEnv>();
+export function readRunEnv(project: Project, root: string) {
+  runEnvs.set(project, new RunEnv(root));
+}
+
+// Whether a run script, env file or container definition of the project may set the environment variable `name` that
+// `node` reads: then it cannot be assumed unset.
+export function runSets(name: string, node: Node) {
+  return runEnvs.get(node.getProject())?.sets(name, node.getSourceFile().getFilePath()) ?? false;
+}
+
+// Folds an expression over process.env reads taken as unset (undefined), except those runSets says may be set: literals, `!`, `===`, `!==`, `==`, `!=`,
 // `&&`, `||`, `??` and `?:`. `assumed` receives each env read the result depends on. With `config` (the keys a
 // configuration source may set), `ConfigService.get('KEY')` without a default argument is unset unless config has KEY.
 export function envValue(node: Node | undefined, assumed: (name: string, node: Node) => void,
@@ -69,7 +82,8 @@ export function envValue(node: Node | undefined, assumed: (name: string, node: N
     const access = member(resolved.getExpression());
     const [key, ...rest] = resolved.getArguments();
     const name = literal(key);
-    if (access?.getName() !== 'get' || name === undefined || rest.length || config.has(name) || !configService(access.getExpression())) return;
+    if (access?.getName() !== 'get' || name === undefined || rest.length || config.has(name) || runSets(name, resolved) ||
+      !configService(access.getExpression())) return;
     assumed(name, resolved);
     return { value: undefined };
   }
@@ -82,7 +96,8 @@ export function envValue(node: Node | undefined, assumed: (name: string, node: N
   if (Node.isPropertyAccessExpression(resolved) || Node.isElementAccessExpression(resolved)) {
     const env = resolved.getExpression();
     const name = Node.isPropertyAccessExpression(resolved) ? resolved.getName() : literal(resolved.getArgumentExpression());
-    if (!name || !Node.isPropertyAccessExpression(env) || env.getName() !== 'env' || env.getExpression().getText() !== 'process') return;
+    if (!name || !Node.isPropertyAccessExpression(env) || env.getName() !== 'env' || env.getExpression().getText() !== 'process' ||
+      runSets(name, resolved)) return;
     assumed(name, resolved);
     return { value: undefined };
   }
