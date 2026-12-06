@@ -63,7 +63,61 @@ function anchoredOrForward(packages: GoPackages, backend: BackendIndex) {
   backend.layers = result.layers;
   backend.endpoints = result.endpoints;
   backend.issues = result.issues;
+  // A route absent at the default settings (a shadow, see GroupFlow) never answers, whatever the registration order: every
+  // route a request to it could reach names the assumption.
+  // Routes go into a trie of path segments (':' for a parameter); catch-all routes are always compared.
+  const absents = result.endpoints.filter(endpoint => endpoint.shadow?.absent);
+  type Route = typeof result.endpoints[number];
+  type Trie = { next: Map<string, Trie>; routes: Route[] };
+  const trie: Trie = { next: new Map(), routes: [] };
+  const catchAll: Route[] = [];
+  const order = new Map<Route, number>();
+  for (const route of absents.length ? result.endpoints.filter(endpoint => !endpoint.shadow) : []) {
+    order.set(route, order.size);
+    const parts = route.path.split('/');
+    if (parts.some(part => part.startsWith('*'))) {
+      catchAll.push(route);
+      continue;
+    }
+    let node = trie;
+    for (const part of parts) {
+      const key = part.startsWith(':') ? ':' : part;
+      let child = node.next.get(key);
+      if (!child) node.next.set(key, child = { next: new Map(), routes: [] });
+      node = child;
+    }
+    node.routes.push(route);
+  }
+  const matching = (node: Trie, parts: string[], index: number, found: Route[]) => {
+    if (index === parts.length) {
+      for (const route of node.routes) found.push(route);
+      return;
+    }
+    const part = parts[index];
+    const children = part.startsWith(':') ? [...node.next.values()] : [node.next.get(part), node.next.get(':')];
+    for (const child of children) if (child) matching(child, parts, index + 1, found);
+  };
+  for (const absent of absents) {
+    const parts = absent.path.split('/');
+    const wild = parts.some(part => part.startsWith('*'));
+    const candidates = wild ? [...order.keys()] : catchAll.slice();
+    if (!wild) matching(trie, parts, 0, candidates);
+    const ids = [...new Set(candidates)].sort((a, b) => order.get(a)! - order.get(b)!).filter(other => (other.method === absent.method ||
+      other.method === '*' || absent.method === '*') && overlap(other.path, absent.path)).map(other => other.id);
+    if (ids.length) backend.issues.push({ file: absent.shadow!.file, line: absent.shadow!.line, reason: absent.shadow!.reason, endpoints: ids });
+  }
   const failed = !anchored ? 'Gin call graph analysis failed: every call followed' :
     !forward ? 'Gin forward search failed: only calls that may reach Gin followed' : undefined;
   if (failed) backend.issues.unshift({ file: 'go.mod', line: 1, reason: failed });
+}
+
+// Whether some request path matches both Gin patterns.
+function overlap(left: string, right: string) {
+  const a = left.split('/'), b = right.split('/');
+  for (let index = 0; index < Math.max(a.length, b.length); index++) {
+    if (a[index]?.startsWith('*') || b[index]?.startsWith('*')) return true;
+    if (a[index] === undefined || b[index] === undefined) return false;
+    if (a[index] !== b[index] && !a[index].startsWith(':') && !b[index].startsWith(':')) return false;
+  }
+  return true;
 }
