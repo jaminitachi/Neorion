@@ -3234,6 +3234,47 @@ test('Gin evaluates boolean config gates at the default config file and keeps th
     'non-zero initial value for an absent key');
 });
 
+test('Gin evaluates guards on settings defaults and keeps them partial', t => {
+  const { query, edit, cwd } = wasmProject(t, 'gin-settings-defaults');
+  const original = file => fs.readFileSync(path.join(__dirname, 'fixtures/gin-settings-defaults', file), 'utf8');
+  const restore = file => fs.writeFileSync(path.join(cwd, file), original(file));
+  // Getters fall back to a package-level defaults map through getString/getBool: allowedHost "" (HostCheck skipped),
+  // auditEnabled "true" (Audit runs), exportEnabled "false" (the export route is never registered).
+  const show = query('GET /api/users/1');
+  assert.match(show, /^1 \S+ engine-middleware server.Audit \[[^\]]*\]\nhandler \S+ server.Show$/m, show);
+  assert.doesNotMatch(show, /HostCheck|\[cond\]/, show);
+  assert.match(show, /^# assumes default allowedHost="" \(internal\/service\/config.go:11; config may override\)$/m, show);
+  assert.match(show, /^# assumes default auditEnabled="true" \(internal\/service\/config.go:13; config may override\)$/m, show);
+  assert.match(show, /^# partial: settings default assumed \(internal\/server\/server.go:27\)$/m, show);
+  assert.doesNotMatch(show, /^# complete:/m, show);
+  // The export route, registered after its sibling, does not exist at the default settings: the sibling answers alone,
+  // naming the assumption.
+  const exported = query('GET /api/export/1');
+  assert.match(exported, /^handler \S+ server.Show$/m, exported);
+  assert.match(exported, /^# partial: GET \/api\/export\/:id not registered at default exportEnabled="false": settings default assumed \(internal\/server\/server.go:35\)$/m, exported);
+  assert.doesNotMatch(exported, /^# complete:/m, exported);
+  // A literal "true" default registers it without [cond].
+  edit('internal/service/config.go', source => source.replace('"exportEnabled": "false"', '"exportEnabled": "true"'));
+  const on = query('GET /api/export/1');
+  assert.match(on, /^handler \S+ server.Export$/m, on);
+  assert.match(on, /^# assumes default exportEnabled="true" /m, on);
+  assert.doesNotMatch(on, /\[cond\]|^# complete:/m, on);
+  restore('internal/service/config.go');
+  // Whenever the default cannot be read, the guard keeps today's conditional layer and route.
+  const unresolved = (change, why) => {
+    edit('internal/service/config.go', change);
+    const output = query('GET /api/users/1');
+    assert.match(output, /^\d+ \S+ engine-middleware server.HostCheck\(host\) .*\[cond\]$/m, `${why}\n${output}`);
+    assert.match(output, /^# partial: conditional registration \(internal\/server\/server.go:28\)$/m, `${why}\n${output}`);
+    assert.doesNotMatch(output, /allowedHost/, why);
+    assert.doesNotMatch(output, /^# complete:/m, why);
+    restore('internal/service/config.go');
+  };
+  unresolved(source => source.replace('return s.getString("allowedHost")', 'return s.getString(hostKey)') + '\nvar hostKey = "allowed" + "Host"\n',
+    'non-literal key');
+  unresolved(source => source + '\nfunc init() { settingDefaults["allowedHost"] = "example.com" }\n', 'map mutated elsewhere');
+});
+
 test('Gin evaluates viper config gates and keeps unreadable viper setups conditional', t => {
   const { query, edit, cwd } = wasmProject(t, 'gin-config-viper');
   const original = file => fs.readFileSync(path.join(__dirname, 'fixtures/gin-config-viper', file), 'utf8');

@@ -63,7 +63,25 @@ function anchoredOrForward(packages: GoPackages, backend: BackendIndex) {
   backend.layers = result.layers;
   backend.endpoints = result.endpoints;
   backend.issues = result.issues;
+  // A route absent at the default settings (a shadow, see GroupFlow) never answers, whatever the registration order: every
+  // route a request to it could reach names the assumption.
+  for (const absent of result.endpoints.filter(endpoint => endpoint.shadow?.absent)) {
+    const ids = result.endpoints.filter(other => !other.shadow && (other.method === absent.method || other.method === '*' ||
+      absent.method === '*') && overlap(other.path, absent.path)).map(other => other.id);
+    if (ids.length) backend.issues.push({ file: absent.shadow!.file, line: absent.shadow!.line, reason: absent.shadow!.reason, endpoints: ids });
+  }
   const failed = !anchored ? 'Gin call graph analysis failed: every call followed' :
     !forward ? 'Gin forward search failed: only calls that may reach Gin followed' : undefined;
   if (failed) backend.issues.unshift({ file: 'go.mod', line: 1, reason: failed });
+}
+
+// Whether some request path matches both Gin patterns.
+function overlap(left: string, right: string) {
+  const a = left.split('/'), b = right.split('/');
+  for (let index = 0; index < Math.max(a.length, b.length); index++) {
+    if (a[index]?.startsWith('*') || b[index]?.startsWith('*')) return true;
+    if (a[index] === undefined || b[index] === undefined) return false;
+    if (a[index] !== b[index] && !a[index].startsWith(':') && !b[index].startsWith(':')) return false;
+  }
+  return true;
 }
