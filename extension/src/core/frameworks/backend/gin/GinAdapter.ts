@@ -99,16 +99,61 @@ function anchoredOrForward(packages: GoPackages, backend: BackendIndex) {
   };
   for (const absent of absents) {
     const parts = absent.path.split('/');
-    const wild = parts.some(part => part.startsWith('*'));
+    // An unresolved piece (`<?>`) may be any text, slashes included: every route is compared, the piece matching anything.
+    const unresolved = absent.path.includes('<?>');
+    const wild = unresolved || parts.some(part => part.startsWith('*'));
     const candidates = wild ? [...order.keys()] : catchAll.slice();
     if (!wild) matching(trie, parts, 0, candidates);
     const ids = [...new Set(candidates)].sort((a, b) => order.get(a)! - order.get(b)!).filter(other => (other.method === absent.method ||
-      other.method === '*' || absent.method === '*') && overlap(other.path, absent.path)).map(other => other.id);
+      other.method === '*' || absent.method === '*') && (unresolved ? looseOverlap(other.path, absent.path) : overlap(other.path, absent.path)))
+      .map(other => other.id);
     if (ids.length) backend.issues.push({ file: absent.shadow!.file, line: absent.shadow!.line, reason: absent.shadow!.reason, endpoints: ids });
   }
   const failed = !anchored ? 'Gin call graph analysis failed: every call followed' :
     !forward ? 'Gin forward search failed: only calls that may reach Gin followed' : undefined;
   if (failed) backend.issues.unshift({ file: 'go.mod', line: 1, reason: failed });
+}
+
+// Whether some request path may match both Gin patterns when an unresolved piece (`<?>`) stands for any text, slashes
+// included. A parameter stands for any text without a slash (empty too: an over-approximation), a catch-all for any text.
+function looseOverlap(left: string, right: string) {
+  // Each pattern as tokens: a character, '/' or a class: 1 = any text without '/', 2 = any text.
+  const tokens = (path: string) => {
+    const result: (string | 1 | 2)[] = [];
+    for (const part of path.split(/(<\?>)/)) {
+      if (part === '<?>') {
+        result.push(2);
+        continue;
+      }
+      part.split('/').forEach((segment, index) => {
+        if (index) result.push('/');
+        if (segment.startsWith('*')) result.push(2);
+        else if (segment.startsWith(':')) result.push(1);
+        else result.push(...segment);
+      });
+    }
+    return result;
+  };
+  // `/<?>` may be empty: the class produces the slash itself.
+  const a = tokens(left.replace(/\/<\?>/g, '<?>')), b = tokens(right.replace(/\/<\?>/g, '<?>'));
+  const admits = (token: 1 | 2, char: string) => token === 2 || char !== '/';
+  const seen = new Set<number>();
+  // Whether a[i..] and b[j..] match a common text (classes skip or consume one character at a time).
+  const meet = (i: number, j: number): boolean => {
+    const key = i * (b.length + 1) + j;
+    if (seen.has(key)) return false;
+    seen.add(key);
+    if (i === a.length && j === b.length) return true;
+    const x = a[i], y = b[j];
+    if (typeof x === 'number' && meet(i + 1, j)) return true;
+    if (typeof y === 'number' && meet(i, j + 1)) return true;
+    if (x === undefined || y === undefined) return false;
+    if (typeof x === 'string' && typeof y === 'string') return x === y && meet(i + 1, j + 1);
+    if (typeof x === 'number' && typeof y === 'string') return admits(x, y) && meet(i, j + 1);
+    if (typeof x === 'string' && typeof y === 'number') return admits(y, x) && meet(i + 1, j);
+    return false;
+  };
+  return meet(0, 0);
 }
 
 // Whether some request path matches both Gin patterns.

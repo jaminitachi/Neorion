@@ -1,3 +1,5 @@
+import { readFileSync, readdirSync } from 'node:fs';
+import { join } from 'node:path';
 import type { Node } from 'web-tree-sitter';
 import { children, field, goString } from '../treesitter/GoSyntax';
 import type { Binding, Declaration, GoFile, GoPackages } from './GoPackages';
@@ -31,6 +33,9 @@ function names(text: string): Name[] {
 const word = (name: string) => new RegExp(`\\b${name}\\b`);
 // An environment read or a flag default, the origins that need no package-level declaration.
 const origin = /\bGetenv\b|\bflag\s*\.\s*(?:Bool|String|Int)\b/;
+// Import paths of libraries that load environment variables from a file (a dotenv file), or a config library that may read one.
+const envLoaders = /(?:^|\/)(?:go)?dotenv(?:\/|$)|(?:^|\/)gotenv$|(?:^|\/)cleanenv$|(?:^|\/)envfile$|(?:^|\/)go-envparse$/i;
+const viperModule = 'github.com/spf13/viper';
 
 // Visits the descendants of `root` of the given types, found in one tree-sitter query (no other node is materialized).
 function each(root: Node, types: string[], visit: (node: Node) => void) {
@@ -92,7 +97,38 @@ export class SettingsDefaults {
   private probing = false;
   private assumed = false;
   private reached = 0;
+  private envFiles?: { loader: boolean; texts: string[] };
   private constructor(private readonly packages: GoPackages) {}
+
+  // Whether the environment may come from a file in the repository, so an unset variable is no default: the project imports
+  // a dotenv loader (or viper and names a `.env` file), or a `.env*` file at the module root sets `variable`.
+  private envFromFile(variable: string): boolean {
+    if (!this.envFiles) {
+      let loader = false;
+      for (const file of this.packages.files) {
+        for (const path of file.imports.values()) {
+          if (envLoaders.test(path) || path === viperModule && /["`][^"`\n]*\.env["`]|SetConfigType\s*\(\s*"(?:dot)?env"/.test(this.text(file))) loader = true;
+        }
+        if (loader) break;
+      }
+      const texts: string[] = [];
+      if (!loader) {
+        let entries: string[] = [];
+        try {
+          entries = readdirSync(this.packages.root).filter(entry => entry.startsWith('.env'));
+        } catch { /* no directory listing: no file */ }
+        for (const entry of entries) {
+          try {
+            texts.push(readFileSync(join(this.packages.root, entry), 'utf8'));
+          } catch { /* a directory or unreadable: skipped */ }
+        }
+      }
+      this.envFiles = { loader, texts };
+    }
+    if (this.envFiles.loader) return true;
+    const key = new RegExp(`^\\s*(?:export\\s+)?${variable.replace(/[^\w]/g, '\\$&')}\\s*[=:]`, 'm');
+    return this.envFiles.texts.some(text => key.test(text));
+  }
 
   // One per source set, so the anchored and forward searches share the caches.
   static of(packages: GoPackages) {
@@ -551,7 +587,7 @@ export class SettingsDefaults {
     const imported = operand?.type === 'identifier' && !env.has(operand.text) ? file.imports.get(operand.text) : undefined;
     if (imported === 'os' && name === 'Getenv' && args.length === 1) {
       const variable = goString(args[0].text);
-      if (variable === undefined) return;
+      if (variable === undefined || this.envFromFile(variable)) return;
       this.reached++;
       notes.push(`# assumes default ${variable}="" (${at(file, node)}; env may override)`);
       return '';

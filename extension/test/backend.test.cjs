@@ -3345,6 +3345,40 @@ func normalize(key, stored string) string {
   }
 });
 
+test('Gin keeps a route gated on an unset environment variable partial when its path is unresolved or env comes from a file', t => {
+  // At the default (ENABLE_METRICS unset) the metrics route is absent; its prefix is unresolved, so it may shadow any route.
+  const plain = wasmProject(t, 'gin-env-prefix');
+  const metrics = plain.query('GET /ops/metrics');
+  assert.match(metrics, /^handler \S+ page$/m, metrics);
+  assert.match(metrics, /^# partial: GET \/<\?>\/metrics not registered at default ENABLE_METRICS="": settings default assumed \(main.go:16\)$/m, metrics);
+  assert.doesNotMatch(metrics, /^# complete:/m, metrics);
+  // A resolved path keeps the shadow note on the routes it overlaps only.
+  const debug = plain.query('GET /ops/debug');
+  assert.match(debug, /^# partial: GET \/ops\/debug not registered at default ENABLE_DEBUG="": settings default assumed \(main.go:20\)$/m, debug);
+  // A request neither could match (the unresolved route still ends in /metrics) names neither.
+  const health = plain.query('GET /health');
+  assert.doesNotMatch(health, /ENABLE_DEBUG|ENABLE_METRICS/, health);
+  // An empty prefix: /metrics itself.
+  plain.edit('main.go', source => source.replace('r.GET("/health", page)', 'r.GET("/:any", page)'));
+  const root = plain.query('GET /metrics');
+  assert.match(root, /GET \/<\?>\/metrics not registered at default ENABLE_METRICS=""/, root);
+  assert.doesNotMatch(root, /^# complete:/m, root);
+  // A `.env` at the module root setting the key, or a dotenv loader, makes the guard undetermined (conditional), never complete.
+  const dotenv = wasmProject(t, 'gin-env-prefix');
+  fs.writeFileSync(path.join(dotenv.cwd, '.env'), 'ENABLE_METRICS=true\nMETRICS_PREFIX=/ops\n');
+  const fromFile = dotenv.query('GET /ops/metrics');
+  assert.match(fromFile, /^# ambiguous wrappers GET \/ops\/metrics/m, fromFile);
+  assert.doesNotMatch(fromFile, /ENABLE_METRICS=""|^# complete:/m, fromFile);
+  assert.match(dotenv.query('GET /ops/debug'), /not registered at default ENABLE_DEBUG=""/);
+  const loader = wasmProject(t, 'gin-env-prefix');
+  loader.edit('main.go', source => source.replace('"os"', '"os"\n\n\t"github.com/joho/godotenv"').replace('r := gin.New()', '_ = godotenv.Load()\n\tr := gin.New()'));
+  for (const target of ['GET /ops/metrics', 'GET /ops/debug']) {
+    const output = loader.query(target);
+    assert.doesNotMatch(output, /settings default assumed|^# complete:/m, output);
+    assert.match(output, /^# partial: /m, output);
+  }
+});
+
 test('Gin evaluates viper config gates and keeps unreadable viper setups conditional', t => {
   const { query, edit, cwd } = wasmProject(t, 'gin-config-viper');
   const original = file => fs.readFileSync(path.join(__dirname, 'fixtures/gin-config-viper', file), 'utf8');
