@@ -1,6 +1,6 @@
 import type { Node } from 'web-tree-sitter';
 import { children, field, goString } from '../treesitter/GoSyntax';
-import type { GoFile, GoPackages } from './GoPackages';
+import type { Declaration, GoFile, GoPackages } from './GoPackages';
 
 // A condition that is a pure function of configuration defaults: environment variables unset (`os.Getenv` is ""),
 // `flag.Bool/String/Int` literal defaults, a package-level struct literal of defaults, and settings getters that look a
@@ -42,11 +42,73 @@ function written(node: Node) {
     parent.type === 'unary_expression' && field(parent, 'operator')?.text === '&';
 }
 
+type FieldSite = { file: GoFile; lhs: Node[]; rhs: Node[]; target: string };
+// Everything the project-wide checks need, gathered in one walk over every file on first use: package-level variables
+// written, addressed, passed or shadowed in their own package (`own`) or through an import (`imported`), written
+// selectors by field name, and the keys of every keyed element.
+type Index = { own: Set<string>; imported: Set<string>; writes: Map<string, { file: GoFile; node: Node }[]>; keys: Set<string> };
+
+// Whether a condition could have a default value at all: it reads a name, field or call somewhere.
+function candidate(condition: Node) {
+  let found = false;
+  walk(condition, node => {
+    if (node.type === 'identifier' || node.type === 'selector_expression' || node.type === 'call_expression') found = true;
+  });
+  return found;
+}
+
+const shared = new WeakMap<GoPackages, SettingsDefaults>();
+
 export class SettingsDefaults {
-  private readonly checked = new Map<string, boolean>();
-  constructor(private readonly packages: GoPackages) {}
+  private index?: Index;
+  private readonly fields = new Map<string, FieldSite | undefined>();
+  private methods?: Map<string, Declaration[]>;
+  private constructor(private readonly packages: GoPackages) {}
+
+  // One per source set, so the anchored and forward searches share the index and caches.
+  static of(packages: GoPackages) {
+    let defaults = shared.get(packages);
+    if (!defaults) shared.set(packages, defaults = new SettingsDefaults(packages));
+    return defaults;
+  }
+
+  private project(): Index {
+    if (this.index) return this.index;
+    const index: Index = { own: new Set(), imported: new Set(), writes: new Map(), keys: new Set() };
+    const { globals } = this.packages;
+    for (const file of this.packages.files) {
+      // The first alias each import path has in this file.
+      const aliases = new Map<string, string>();
+      for (const [alias, path] of file.imports) if (!aliases.has(path)) aliases.set(path, alias);
+      walk(file.tree.rootNode, node => {
+        if (node.type === 'identifier') {
+          const key = `${file.pkg}#${node.text}`;
+          if (!globals.has(key) || index.own.has(key)) return;
+          const parent = node.parent;
+          let declaration = parent?.type === 'var_spec' ? parent.parent : undefined;
+          while (declaration && declaration.type !== 'var_declaration') declaration = declaration.parent;
+          // A local declaration of the same name shadows it.
+          if (parent?.type === 'parameter_declaration' || declaration && declaration.parent?.type !== 'source_file' || written(node)) index.own.add(key);
+        } else if (node.type === 'selector_expression') {
+          const name = field(node, 'field')?.text;
+          if (!name || !written(node)) return;
+          const sites = index.writes.get(name) ?? [];
+          sites.push({ file, node });
+          index.writes.set(name, sites);
+          const alias = field(node, 'operand')?.text ?? '';
+          const path = file.imports.get(alias);
+          if (path !== undefined && path !== file.pkg && aliases.get(path) === alias) index.imported.add(`${path}#${name}`);
+        } else if (node.type === 'keyed_element') {
+          const key = children(node)[0]?.text;
+          if (key !== undefined) index.keys.add(key);
+        }
+      });
+    }
+    return this.index = index;
+  }
 
   evaluate(condition: Node, file: GoFile): { value: boolean; notes: string[] } | undefined {
+    if (!candidate(condition)) return;
     const notes: string[] = [];
     const value = this.expr(condition, file, notes, new Map(), 0);
     return typeof value === 'boolean' && notes.length ? { value, notes: [...new Set(notes)] } : undefined;
@@ -85,6 +147,8 @@ export class SettingsDefaults {
           notes.push(...leftNotes, ...rightNotes);
           return !stop;
         }
+        // `x != nil` and the like never have a default value.
+        if (unwrap(field(node, 'left'))?.type === 'nil' || unwrap(field(node, 'right'))?.type === 'nil') return;
         const left = this.expr(field(node, 'left'), file, notes, env, depth + 1);
         const right = this.expr(field(node, 'right'), file, notes, env, depth + 1);
         if (left === undefined || typeof left !== typeof right) return;
@@ -142,27 +206,8 @@ export class SettingsDefaults {
   // A package-level variable whose every use reads it: never assigned, incremented, addressed, passed or shadowed.
   private readOnly(pkg: string, name: string) {
     const key = `${pkg}#${name}`;
-    if (!this.checked.has(key)) {
-      let ok = true;
-      for (const file of this.packages.files) {
-        const own = file.pkg === pkg;
-        const alias = [...file.imports].find(([, path]) => path === pkg)?.[0];
-        if (!own && (!alias || !/^[A-Z]/.test(name))) continue;
-        walk(file.tree.rootNode, node => {
-          if (!ok) return;
-          if (own && node.type === 'identifier' && node.text === name) {
-            const parent = node.parent;
-            let declaration = parent?.type === 'var_spec' ? parent.parent : undefined;
-            while (declaration && declaration.type !== 'var_declaration') declaration = declaration.parent;
-            // A local declaration of the same name shadows it.
-            if (parent?.type === 'parameter_declaration' || declaration && declaration.parent?.type !== 'source_file' || written(node)) ok = false;
-          } else if (!own && node.type === 'selector_expression' && field(node, 'operand')?.text === alias && field(node, 'field')?.text === name &&
-            written(node)) ok = false;
-        });
-      }
-      this.checked.set(key, ok);
-    }
-    return this.checked.get(key)!;
+    const index = this.project();
+    return !index.own.has(key) && !(/^[A-Z]/.test(name) && index.imported.has(key));
   }
 
   // `pkg.Var`, `defaults.Field` of a package-level struct literal, or a field written exactly once in the analyzed source
@@ -182,7 +227,19 @@ export class SettingsDefaults {
         return entries.length === 1 ? this.expr(children(children(entries[0])[1])[0] ?? children(entries[0])[1], binding.file, notes, new Map(), depth + 1) : undefined;
       }
     }
-    // A field of a struct type declared once without tags (never decoded), written exactly once from a settings default.
+    const site = this.fieldSite(name);
+    if (!site) return;
+    const fieldNotes: string[] = [];
+    const value = this.assigned(site.lhs, site.rhs, site.target, site.file, fieldNotes, depth);
+    if (!fieldNotes.some(note => note.includes('config may override'))) return;
+    notes.push(...fieldNotes);
+    return value;
+  }
+
+  // The one assignment to a field of a struct type declared once without tags (never decoded), if it has no other write.
+  private fieldSite(name: string): FieldSite | undefined {
+    if (this.fields.has(name)) return this.fields.get(name);
+    this.fields.set(name, undefined);
     let declared = 0;
     let tagged = false;
     for (const { node: type } of this.packages.typeNodes.values()) {
@@ -194,25 +251,15 @@ export class SettingsDefaults {
       }
     }
     if (declared !== 1 || tagged) return;
-    const sites: { file: GoFile; lhs: Node[]; rhs: Node[]; target: string }[] = [];
-    let other = false;
-    for (const source of this.packages.files) {
-      walk(source.tree.rootNode, current => {
-        if (current.type === 'selector_expression' && field(current, 'field')?.text === name && written(current)) {
-          const statement = current.parent?.parent;
-          if (current.parent?.type === 'expression_list' && statement?.type === 'assignment_statement') {
-            sites.push({ file: source, lhs: children(field(statement, 'left')), rhs: children(field(statement, 'right')), target: current.text });
-          } else other = true;
-        }
-        if (current.type === 'keyed_element' && children(current)[0]?.text === name) other = true;
-      });
-    }
-    if (other || sites.length !== 1) return;
-    const fieldNotes: string[] = [];
-    const value = this.assigned(sites[0].lhs, sites[0].rhs, sites[0].target, sites[0].file, fieldNotes, depth);
-    if (!fieldNotes.some(note => note.includes('config may override'))) return;
-    notes.push(...fieldNotes);
-    return value;
+    const index = this.project();
+    const writes = index.writes.get(name) ?? [];
+    if (index.keys.has(name) || writes.length !== 1) return;
+    const { file, node } = writes[0];
+    const statement = node.parent?.parent;
+    if (node.parent?.type !== 'expression_list' || statement?.type !== 'assignment_statement') return;
+    const site = { file, lhs: children(field(statement, 'left')), rhs: children(field(statement, 'right')), target: node.text };
+    this.fields.set(name, site);
+    return site;
   }
 
   private call(node: Node, file: GoFile, notes: string[], env: Env, depth: number): Scalar | undefined {
@@ -235,17 +282,18 @@ export class SettingsDefaults {
       notes.push(`# assumes default -${flag}=${JSON.stringify(String(value))} (${at(file, node)}; flags may override)`);
       return value;
     }
-    const values = args.map(arg => this.expr(arg, file, notes, env, depth + 1));
-    if (values.some(value => value === undefined)) return;
+    // The declaration first: a call to anything else (len, a library) has no default, whatever its arguments.
     let declaration;
     if (imported) declaration = this.packages.functions.get(`${imported}#${name}`);
     else if (callee.type === 'identifier') declaration = this.packages.functions.get(`${file.pkg}#${name}`);
     else {
-      const methods = [...this.packages.functions].filter(([key]) => key.endsWith(`.${name}`) && key.split('#').at(-1)!.includes('.'));
+      const methods = this.method(name);
       if (methods.length !== 1) return;
-      declaration = methods[0][1];
+      declaration = methods[0];
     }
     if (!declaration || depth > 8) return;
+    const values = args.map(arg => this.expr(arg, file, notes, env, depth + 1));
+    if (values.some(value => value === undefined)) return;
     const params = children(field(declaration.node, 'parameters')).flatMap(param => children(param).filter(child => child.type === 'identifier'));
     if (params.length !== values.length) return;
     const inner: Env = new Map(params.map((param, index) => [param.text, values[index] as Scalar]));
@@ -294,6 +342,19 @@ export class SettingsDefaults {
       if (typeof value === 'number') return value;
       return (parses('Atoi') || parses('ParseInt')) && /^[+-]?\d+$/.test(value as string) ? Number(value) : undefined;
     }
+  }
+
+  // Methods (`pkg#Type.name`) by name.
+  private method(name: string) {
+    if (!this.methods) {
+      this.methods = new Map();
+      for (const [key, declaration] of this.packages.functions) {
+        if (!key.split('#').at(-1)!.includes('.')) continue;
+        const method = key.slice(key.lastIndexOf('.') + 1);
+        this.methods.set(method, [...this.methods.get(method) ?? [], declaration]);
+      }
+    }
+    return this.methods.get(name) ?? [];
   }
 
   // The literal value of a string key in a package-level map literal that nothing else writes.

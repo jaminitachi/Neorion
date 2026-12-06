@@ -72,7 +72,7 @@ export class ConfigGates {
   private readonly defaults: SettingsDefaults;
 
   constructor(private readonly packages: GoPackages) {
-    this.defaults = new SettingsDefaults(packages);
+    this.defaults = SettingsDefaults.of(packages);
   }
 
   evaluate(condition: Node, file: GoFile): ConfigGate | undefined {
