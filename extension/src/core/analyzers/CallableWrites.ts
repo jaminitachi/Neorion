@@ -56,9 +56,28 @@ function matchingPath(write: Member[], read: readonly Member[]) {
     member === undefined || read[index] === undefined || member === read[index]);
 }
 
-function sameWrite(write: Write, path: Member[], site: Node) {
-  return write.site === site && write.path.length === path.length &&
-    write.path.every((member, index) => member === path[index]);
+/** Remembers (owner, site, path) once. Paths hash by member ids; a hash match probes the next slot. */
+class WriteSet {
+  private ids = new Map<Member, number>();
+  private owners = new WeakMap<Node, Map<Node, Map<number, Member[]>>>();
+
+  add(owner: Node, path: Member[], site: Node) {
+    let sites = this.owners.get(owner);
+    if (!sites) this.owners.set(owner, sites = new Map());
+    let paths = sites.get(site);
+    if (!paths) sites.set(site, paths = new Map());
+    let hash = path.length;
+    for (const member of path) {
+      let id = this.ids.get(member);
+      if (id === undefined) this.ids.set(member, id = this.ids.size);
+      hash = Math.imul(hash, 31) + id | 0;
+    }
+    for (let entry = paths.get(hash); entry; entry = paths.get(hash = hash + 1 | 0)) {
+      if (entry.length === path.length && entry.every((member, index) => member === path[index])) return false;
+    }
+    paths.set(hash, path);
+    return true;
+  }
 }
 
 function isWriteOperation(node: ts.Node) {
@@ -111,6 +130,7 @@ export class CallableWrites {
 
   private collect() {
     const writes = new WeakMap<Node, Write[]>();
+    const recorded = new WriteSet();
     let order = 0;
     const addParameter: ParameterSink = (parameter, path, site) => {
       const member = path[path.length - 1];
@@ -119,8 +139,8 @@ export class CallableWrites {
       this.parameterWrites.set(member, entries);
     };
     const addWrite: WriteSink = (binding, path, site) => {
+      if (!recorded.add(binding, path, site)) return;
       const entries = writes.get(binding) ?? [];
-      if (entries.some(entry => sameWrite(entry, path, site))) return;
       entries.push({ path, site });
       writes.set(binding, entries);
       if (path.length && Node.isParameterDeclaration(binding)) addParameter(binding, path, site);
@@ -160,30 +180,23 @@ export class CallableWrites {
     const writes = new WeakMap<Node, ProjectedWrite[]>();
     const seeds = this.parameterWrites.get(member) ?? [];
     let current = seeds.map(write => ({ ...write, depth: 0 }));
-    const seen = new Map<Parameter, Write[]>();
-    for (const { parameter, path, site } of seeds) {
-      const entries = seen.get(parameter) ?? [];
-      entries.push({ path, site });
-      seen.set(parameter, entries);
-    }
+    const seen = new WriteSet();
+    const recorded = new WriteSet();
+    for (const { parameter, path, site } of seeds) seen.add(parameter, path, site);
     // The terminal member survives argument projection, even through destructuring.
     // Resolve only groups that could change a callable read.
     for (let depth = 1; current.length; depth++) {
       const next: (ParameterWrite & ProjectedWrite)[] = [];
       for (const { parameter, path, site, order } of current) {
         const addParameter: ParameterSink = (target, projectedPath, origin) => {
-          const entries = seen.get(target) ?? [];
-          if (entries.some(entry => sameWrite(entry, projectedPath, origin))) return;
           // A recursive projection can keep adding prefixes to the same write.
           // Callable value resolution has a finite member budget.
-          if (projectedPath.length > 64) return;
-          entries.push({ path: projectedPath, site: origin });
-          seen.set(target, entries);
+          if (projectedPath.length > 64 || !seen.add(target, projectedPath, origin)) return;
           next.push({ parameter: target, path: projectedPath, site: origin, depth, order });
         };
         const addWrite: WriteSink = (binding, projectedPath, origin) => {
+          if (!recorded.add(binding, projectedPath, origin)) return;
           const entries = writes.get(binding) ?? [];
-          if (entries.some(entry => sameWrite(entry, projectedPath, origin))) return;
           entries.push({ path: projectedPath, site: origin, depth, order });
           writes.set(binding, entries);
           if (Node.isParameterDeclaration(binding)) addParameter(binding, projectedPath, origin);
