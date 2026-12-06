@@ -1693,6 +1693,10 @@ test('FastAPI reads a settings default through a class picked from a literal map
   assert.match(me, /^# route: app\/main\.py:9 GET \/api\/users\/me$/m);
   assert.match(me, /^# assumes default settings\.api_prefix="\/api" \(app\/core\/settings\/app\.py:6; env may override\)$/m);
   assert.match(me, /^# partial: settings prefix may be overridden by env file \(dev\.env:1\)$/m);
+  // A picked class built with an argument (a per-profile `_env_file=`) is not read: the prefix stays unknown.
+  edit('app/core/config.py', text => text.replace('    return config()', '    return config(_env_file=f".env.{app_env}")'));
+  assert.match(query('GET /api/users/me'), /^# partial: prefix unresolved \(app\/main\.py:16\)$/m);
+  edit('app/core/config.py', text => text.replace('    return config(_env_file=f".env.{app_env}")', '    return config()'));
   // One candidate redefining the field (or a validator that may set it) leaves the prefix unknown, as before.
   const unresolved = /^# partial: prefix unresolved \(app\/main\.py:16\)$/m;
   const file = 'app/core/settings/environments.py';

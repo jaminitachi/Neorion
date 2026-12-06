@@ -395,7 +395,8 @@ class Registration {
         if (value?.type !== 'call' || overridesSettings(value)) return false;
         const fn = callee(value);
         if (this.value(fn && ref(target.scope, fn))?.node === cls.node) return candidates.push(cls) > 0;
-        const picked = fn && this.pickedClasses(local, fn);
+        // A picked class built with any argument (e.g. a per-profile `_env_file=`) is not read here: stay unresolved.
+        const picked = fn && !argumentsOf(value).length && this.pickedClasses(local, fn);
         return !!picked && candidates.push(...picked) > 0;
       });
       if (!plain) return;
