@@ -471,7 +471,7 @@ test('Nest keeps unresolvable composite, factory and helper sites partial', t =>
     .replace("return Param('id', new ParseIntPipe());", "return process.env.LOOSE ? Param('id') : Param('id', new ParseIntPipe());"));
   edit('main.ts', content => content
     .replace('useFactory: () => new TimeoutInterceptor(5000)', 'useFactory: async () => new TimeoutInterceptor(5000)')
-    .replace('await setupApp(app);', 'if (process.env.SETUP) await setupApp(app);'));
+    .replace('await setupApp(app);', 'if (process.argv.includes(\'--setup\')) await setupApp(app);'));
   const show = query('GET /items/:id');
   assert.match(show, /# partial: custom decorator Auth not resolved \(main.ts:\d+\)/);
   assert.match(show, /# partial: parameter decorator unresolved \(main.ts:\d+\)/);
@@ -479,7 +479,7 @@ test('Nest keeps unresolvable composite, factory and helper sites partial', t =>
   assert.match(show, /# partial: conditional registration \(setup.ts:9\)/);
   assert.match(show, /middleware helmet\(\) .*\[cond\]/);
   assert.doesNotMatch(show, /# complete:|TimeoutInterceptor|SessionGuard/);
-  edit('main.ts', content => content.replace('if (process.env.SETUP) await setupApp(app);', 'setupApp(app);'));
+  edit('main.ts', content => content.replace('if (process.argv.includes(\'--setup\')) await setupApp(app);', 'setupApp(app);'));
   assert.match(query('GET /items/uuid/:uuid'), /# partial: application passed to unresolved call \(main.ts:\d+\)/);
   edit('modules.ts', content => content.replace('switch (MODE)', 'switch (process.env.APP_MODE)'));
   const dynamic = query('GET /shared/ping');
@@ -649,11 +649,11 @@ test('Nest follows Fastify instance chains reached through the application', t =
   assert.match(query('POST /items'), /^7 main.ts:39 interceptor TimingInterceptor\(new\) .*\n8 main.ts:40 pipe TrimPipe\(new\) .*\nhandler main.ts:13 Items.create$/m);
   // The same callback as an arrow function, and registrations inside a function expression.
   edit('main.ts', content => content.replace('function (reason) {', 'reason => {')
-    .replace('  if (process.env.ADMIN_ONLY)', '  setImmediate(function () { app.useGlobalPipes(new TrimPipe()); });\n  if (process.env.ADMIN_ONLY)'));
+    .replace('  if (process.argv.includes(\'--admin\'))', '  setImmediate(function () { app.useGlobalPipes(new TrimPipe()); });\n  if (process.argv.includes(\'--admin\'))'));
   assert.deepEqual(fastifyPartials(query('GET /items/:id')),
     ['# partial: conditional registration (main.ts:45)', '# partial: conditional registration (main.ts:46)']);
   edit('main.ts', content => content.replace('  setImmediate(function () { app.useGlobalPipes(new TrimPipe()); });\n', '')
-    .replace('  if (process.env.ADMIN_ONLY)', '  if (process.env.DRY) return;\n  if (process.env.ADMIN_ONLY)'));
+    .replace('  if (process.argv.includes(\'--admin\'))', '  if (process.env.DRY) return;\n  if (process.argv.includes(\'--admin\'))'));
   assert.match(query('GET /items/:id'), /# partial: conditional application initialization \(main.ts:47\)/);
   edit('main.ts', content => content.replace('  if (process.env.DRY) return;\n', ''));
   // A conditional chain keeps its hook partial.
@@ -1474,7 +1474,7 @@ test('FastAPI indexes mounted sub-applications in route order behind the parent 
 test('FastAPI keeps conditional, wrapped and unresolved mounts partial under their path', t => {
   const { query, edit } = wasmProject(t, 'fastapi-mounts');
   edit('app/main.py', text => text.replace('import Depends, FastAPI', 'import Depends, FastAPI\nimport os')
-    .replace('app.mount("/admin/api", api_app)', 'if os.environ.get("ADMIN"):\n    app.mount("/admin/api", api_app)')
+    .replace('app.mount("/admin/api", api_app)', 'if os.path.exists("admin.flag"):\n    app.mount("/admin/api", api_app)')
     .replace('app.mount("/admin", admin_app)', 'app.mount("/admin", CORSMiddleware(admin_app, allow_origins=["*"]))')
     .replace('from fastapi.staticfiles', 'from starlette.middleware.cors import CORSMiddleware\nfrom fastapi.staticfiles'));
   const users = query('GET /admin/api/users');
@@ -1530,6 +1530,27 @@ test('FastAPI resolves f-string paths so mounts keep their literal suffix', t =>
     '# partial: mount StaticFiles with unresolved path /<?> registered earlier may match (app/main.py:17)');
   assert.equal(chainOf(query('GET /nothing')), '# route: app/main.py:17 * /<?>/:path\nhandler app/main.py:17 mount StaticFiles\n' +
     '# partial: mount path unresolved (app/main.py:17)');
+});
+
+test('FastAPI evaluates config guards on middleware at their defaults', t => {
+  // A list default [] is falsy, so its CORS middleware is not added; os.getenv's literal default makes the GZip guard
+  // true; a field the root .env sets stays undecided.
+  const { cwd, query, edit } = wasmProject(t, 'fastapi-router-factories');
+  edit('app/config.py', text => text.replace('ENABLE_LEGACY: bool = False', 'ENABLE_LEGACY: bool = False\n    cors_origins: list = []\n    trusted_hosts: str = ""'));
+  fs.writeFileSync(path.join(cwd, '.env'), 'TRUSTED_HOSTS=example.com\n');
+  edit('app/main.py', text => 'import os\n\nfrom starlette.middleware.cors import CORSMiddleware\nfrom starlette.middleware.trustedhost import TrustedHostMiddleware\n' +
+    text.replace('app.add_middleware(GZipMiddleware, minimum_size=1000)\n',
+      'if settings.cors_origins:\n    app.add_middleware(CORSMiddleware, allow_origins=settings.cors_origins)\n' +
+      'if os.getenv("ENABLE_GZIP", "true") == "true":\n    app.add_middleware(GZipMiddleware, minimum_size=1000)\n' +
+      'if settings.trusted_hosts:\n    app.add_middleware(TrustedHostMiddleware, allowed_hosts=[settings.trusted_hosts])\n'));
+  const out = query('GET /api/v1/items/7');
+  assert.doesNotMatch(out, /CORSMiddleware/, out);
+  assert.match(out, /^\d+ app\/main\.py:\d+ middleware GZipMiddleware\(minimum_size=1000\) \[app; add_middleware\]$/m, out);
+  assert.match(out, /^\d+ app\/main\.py:\d+ middleware TrustedHostMiddleware\(.*\) \[app; add_middleware\] \[cond\]$/m, out);
+  assert.match(out, /^# assumes default settings\.cors_origins=\[\] \(app\/config\.py:\d+; env\/config may override\)$/m, out);
+  assert.match(out, /^# assumes default ENABLE_GZIP="true" \(app\/main\.py:\d+; env\/config may override\)$/m, out);
+  assert.match(out, /^# partial: settings default assumed \(app\/main\.py:\d+\)$/m, out);
+  assert.doesNotMatch(out, /^# complete/m, out);
 });
 
 test('FastAPI keeps settings-gated and unresolved mounts from shadowing resolved routes', t => {
@@ -2460,11 +2481,11 @@ test('FastAPI treats code after a helper early return as conditional and follows
   const header = 'import os\nfrom fastapi import FastAPI, APIRouter\nfrom starlette.middleware.base import BaseHTTPMiddleware\n\n' +
     'class Added(BaseHTTPMiddleware):\n    pass\n\napp = FastAPI()\nr = APIRouter()\n\n@r.get("/x")\ndef x():\n    return {}\n\n' +
     '@app.get("/y")\ndef y():\n    return {}\n\n';
-  write(header + 'def setup(app_):\n    if not os.getenv("X"):\n        return\n    app_.add_middleware(Added)\n\nsetup(app)\n');
+  write(header + 'def setup(app_):\n    if not os.path.exists("x.flag"):\n        return\n    app_.add_middleware(Added)\n\nsetup(app)\n');
   const middleware = query('GET /y');
   assert.match(middleware, /^1 main.py:\d+ middleware Added .*\[cond\]$/m);
   assert.doesNotMatch(middleware, /^# complete:/m);
-  write(header + 'def routes():\n    if os.getenv("X"):\n        return\n    app.include_router(r)\n\nroutes()\n');
+  write(header + 'def routes():\n    if os.path.exists("x.flag"):\n        return\n    app.include_router(r)\n\nroutes()\n');
   const include = query('GET /x');
   assert.match(include, /^handler main.py:\d+ x \[cond\]$/m);
   assert.doesNotMatch(include, /^# complete:/m);
@@ -3554,6 +3575,21 @@ test('Nest serves from the application that listens when a config application is
   assert.match(query('GET /api/v3/reports/latest'), /# complete:/);
   assert.match(query('GET /api/v1/reports/latest'), /0 results/);
   assert.match(query('GET /api/items/:id'), /0 results/);
+});
+
+test('Nest drops registrations behind an env guard that is false at the default configuration', t => {
+  // A bootstrap helper returns early unless AUDIT is 'true': with the environment unset, its app.use never runs.
+  const { edit, query } = project(t, configBootstrap);
+  edit('src/main.ts', text => text.replace('async function bootstrap() {',
+    'const audit = (req: unknown, res: unknown, next: () => void) => next();\n\n' +
+    'function setupAudit(app: NestExpressApplication) {\n  if (process.env.AUDIT !== \'true\') return;\n  app.use(audit);\n}\n\n' +
+    'async function bootstrap() {').replace('  app.use(requestId);\n', '  app.use(requestId);\n  setupAudit(app);\n'));
+  const out = query('GET /api/v1/items/:id');
+  assert.doesNotMatch(out, /audit/, out);
+  assert.match(out, /^1 src\/main\.ts:\d+ middleware requestId \[app; app\.use; def src\/request-id\.middleware\.ts:1\]$/m, out);
+  assert.match(out, /^# assumes default AUDIT=undefined \(src\/main\.ts:\d+; env\/config may override\)$/m, out);
+  assert.match(out, /^# partial: settings default assumed \(src\/main\.ts:\d+\)$/m, out);
+  assert.doesNotMatch(out, /^# complete/m, out);
 });
 
 test('Nest keeps several applications partial unless exactly one may serve', t => {

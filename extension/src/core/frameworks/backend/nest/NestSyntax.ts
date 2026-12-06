@@ -60,9 +60,19 @@ export function literal(node: Node | undefined): string | undefined {
 }
 
 // Folds an expression over process.env reads taken as unset (undefined): literals, `!`, `===`, `!==`, `==`, `!=`,
-// `&&`, `||`, `??` and `?:`. `assumed` receives each env read the result depends on.
-export function envValue(node: Node | undefined, assumed: (name: string, node: Node) => void): { value: unknown } | undefined {
+// `&&`, `||`, `??` and `?:`. `assumed` receives each env read the result depends on. With `config` (the keys a
+// configuration source may set), `ConfigService.get('KEY')` without a default argument is unset unless config has KEY.
+export function envValue(node: Node | undefined, assumed: (name: string, node: Node) => void,
+  config?: ReadonlySet<string>): { value: unknown } | undefined {
   const resolved = value(node);
+  if (config && Node.isCallExpression(resolved)) {
+    const access = member(resolved.getExpression());
+    const [key, ...rest] = resolved.getArguments();
+    const name = literal(key);
+    if (access?.getName() !== 'get' || name === undefined || rest.length || config.has(name) || !configService(access.getExpression())) return;
+    assumed(name, resolved);
+    return { value: undefined };
+  }
   const text = literal(resolved);
   if (text !== undefined) return { value: text };
   if (Node.isNumericLiteral(resolved)) return { value: resolved.getLiteralValue() };
@@ -77,26 +87,60 @@ export function envValue(node: Node | undefined, assumed: (name: string, node: N
     return { value: undefined };
   }
   if (Node.isPrefixUnaryExpression(resolved) && resolved.getOperatorToken() === SyntaxKind.ExclamationToken) {
-    const operand = envValue(resolved.getOperand(), assumed);
+    const operand = envValue(resolved.getOperand(), assumed, config);
     return operand && { value: !operand.value };
   }
   if (Node.isConditionalExpression(resolved)) {
-    const test = envValue(resolved.getCondition(), assumed);
-    return test && envValue(test.value ? resolved.getWhenTrue() : resolved.getWhenFalse(), assumed);
+    const test = envValue(resolved.getCondition(), assumed, config);
+    return test && envValue(test.value ? resolved.getWhenTrue() : resolved.getWhenFalse(), assumed, config);
   }
   if (!Node.isBinaryExpression(resolved)) return;
-  const left = envValue(resolved.getLeft(), assumed);
+  const left = envValue(resolved.getLeft(), assumed, config);
   if (!left) return;
   const operator = resolved.getOperatorToken().getKind();
-  if (operator === SyntaxKind.AmpersandAmpersandToken) return left.value ? envValue(resolved.getRight(), assumed) : left;
-  if (operator === SyntaxKind.BarBarToken) return left.value ? left : envValue(resolved.getRight(), assumed);
-  if (operator === SyntaxKind.QuestionQuestionToken) return left.value != null ? left : envValue(resolved.getRight(), assumed);
-  const right = envValue(resolved.getRight(), assumed);
+  if (operator === SyntaxKind.AmpersandAmpersandToken) return left.value ? envValue(resolved.getRight(), assumed, config) : left;
+  if (operator === SyntaxKind.BarBarToken) return left.value ? left : envValue(resolved.getRight(), assumed, config);
+  if (operator === SyntaxKind.QuestionQuestionToken) return left.value != null ? left : envValue(resolved.getRight(), assumed, config);
+  const right = envValue(resolved.getRight(), assumed, config);
   if (!right) return;
   if (operator === SyntaxKind.EqualsEqualsEqualsToken) return { value: left.value === right.value };
   if (operator === SyntaxKind.ExclamationEqualsEqualsToken) return { value: left.value !== right.value };
   if (operator === SyntaxKind.EqualsEqualsToken) return { value: left.value == right.value };
   if (operator === SyntaxKind.ExclamationEqualsToken) return { value: left.value != right.value };
+}
+
+// A ConfigService from @nestjs/config: `app.get(ConfigService)`, or a variable, parameter or property typed ConfigService.
+function configService(node: Node): boolean {
+  const resolved = value(node);
+  if (Node.isCallExpression(resolved)) {
+    return member(resolved.getExpression())?.getName() === 'get' && imported(resolved.getArguments()[0], '@nestjs/config') === 'ConfigService';
+  }
+  const decl = definition(Node.isPropertyAccessExpression(resolved) ? resolved.getNameNode() : resolved);
+  const type = Node.isParameterDeclaration(decl) || Node.isPropertyDeclaration(decl) || Node.isVariableDeclaration(decl) ? decl.getTypeNode() : undefined;
+  return Node.isTypeReference(type) && imported(type.getTypeName(), '@nestjs/config') === 'ConfigService';
+}
+
+// Whether `node` runs at default configuration as far as the branches holding it below `boundary` go: false when an
+// enclosing `if` (folded by envValue) does not take its branch, true when every enclosing branch is such an `if`
+// taken, undefined otherwise (see conditional). `assumed` receives the reads a decided answer depends on.
+export function atDefault(node: Node, boundary: Node, assumed: (name: string, node: Node) => void,
+  config?: ReadonlySet<string>): boolean | undefined {
+  const reads: [string, Node][] = [];
+  let decided: boolean | undefined = true;
+  for (let child = node, parent = node.getParent(); parent && parent !== boundary; child = parent, parent = parent.getParent()) {
+    if (Node.isIfStatement(parent) && child !== parent.getExpression()) {
+      const own: [string, Node][] = [];
+      const test = envValue(parent.getExpression(), (name, site) => own.push([name, site]), config);
+      if (test) reads.push(...own);
+      if (test && !test.value === (child === parent.getThenStatement())) {
+        decided = false;
+        break;
+      }
+      if (!test) decided = undefined;
+    } else if (conditional(child, parent.getParent()!)) decided = undefined;
+  }
+  if (decided !== undefined) reads.forEach(([name, site]) => assumed(name, site));
+  return decided;
 }
 
 const metadataKeys = new Set(['controllers', 'imports', 'providers', 'exports']);

@@ -100,10 +100,14 @@ function returned(fn: Ref, scope: Scope, module: PyModules): Ref | undefined {
   return result && ref(scope, result);
 }
 
+// Class body scopes by class, built once per PyModules: a settings class is read once per field.
+const classBodies = new WeakMap<PyModules, Map<string, Scope>>();
+
 export function classMember(module: PyModules, cls: Ref, name: string, seen = new Set<string>()): Ref | undefined {
   if (seen.size >= 12 || seen.has(identity(cls))) return;
   const path = new Set(seen).add(identity(cls));
-  const body = module.scope(cls.scope.module, cls.node, identity(cls), cls.scope);
+  const bodies = classBodies.get(module) ?? classBodies.set(module, new Map()).get(module)!;
+  const body = bodies.get(identity(cls)) ?? bodies.set(identity(cls), module.scope(cls.scope.module, cls.node, identity(cls), cls.scope)).get(identity(cls))!;
   const own = body.locals.get(name);
   if (own) return own.node.type === 'function_definition' ? ref(cls.scope, own.node) : own;
   for (const base of children(field(cls.node, 'superclasses'))) {

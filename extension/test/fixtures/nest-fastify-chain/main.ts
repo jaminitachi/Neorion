@@ -42,7 +42,7 @@ async function bootstrap() {
     if (reason instanceof Error) return console.error(reason.message);
     console.error(reason);
   });
-  if (process.env.ADMIN_ONLY) app.useGlobalGuards(new AdminGuard());
+  if (process.argv.includes('--admin')) app.useGlobalGuards(new AdminGuard());
   await app.listen(3000, '0.0.0.0');
 }
 bootstrap();

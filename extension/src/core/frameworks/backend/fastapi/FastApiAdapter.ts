@@ -43,6 +43,13 @@ type Mount = {
 };
 // A settings flag condition that is off at the default config, and the registrations it keeps out.
 type Gate = { at: Site; text: string; env: boolean };
+// Guards evaluated at the default config (see defaultGuard) around the statements being scanned: `drop` when one is
+// false there, so their registrations are left out. Their notes and issues keep the answers they decide partial.
+type Assumed = { drop: boolean; notes: string[]; issues: BackendIssue[] };
+// A Python value at the default config: a container is known only by its size.
+type PyValue = string | number | boolean | null | { size: number };
+const truthy = (value: PyValue) => typeof value === 'object' && value !== null ? value.size > 0 : !!value;
+const envFileReason = 'settings prefix may be overridden by env file';
 type Router = {
   app: boolean; starlette: boolean; binding: Ref; prefix: string; override?: Override; dependencies: Dependency[];
   routes: Route[]; mounts: Mount[]; middleware: BackendLayer[]; issues: BackendIssue[]; notes: string[];
@@ -336,6 +343,14 @@ class Registration {
   // The innermost-first settings gate that is off at the default config around the statements being scanned, carried
   // into the helpers they call (a helper body runs only when its call does). Factory and module bodies start without.
   private gate?: Gate;
+  private assumed?: Assumed;
+  // Notes and issues of guards decided at the default config around app-wide registrations (see register).
+  readonly appAssumed = { notes: [] as string[], issues: [] as BackendIssue[] };
+  // The settings class settingsMember last read a field of, and env file contents read for defaultGuard.
+  private settingsOwner?: Ref;
+  private readonly envFiles = new Map<string, string>();
+  private readonly settingsReads = new Map<string, { member: Ref; fallback: Ref } | null>();
+  private readonly touchedFields = new Map<string, { all: boolean; names: Set<string> }>();
   // applications() selected the served app from launch targets that all agree.
   launchResolved = false;
   // Launch sites whose targets are unresolved or disagree, reported when no single route answers.
@@ -443,9 +458,20 @@ class Registration {
   private settingsTouched(cls: Ref, name: string, seen = new Set<string>()): boolean {
     if (seen.has(identity(cls)) || seen.size >= 12) return seen.size >= 12;
     seen.add(identity(cls));
-    const sets = (decorator: PyNode) => decorator.type === 'decorator' && (/(?:root|model)_validator\b/.test(decorator.text) ||
-      /validator\b/.test(decorator.text) && [...descendants(decorator)].some(arg => ['*', name].includes(stringLiteral(arg) ?? '')));
-    const touches = statements(cls.node).some(statement => nameOf(definition(statement)) === '__init__' || children(statement).some(sets));
+    // Read once per class: whether it may set any field, and the names its field validators take.
+    let own = this.touchedFields.get(identity(cls));
+    if (!own) {
+      own = { all: false, names: new Set<string>() };
+      for (const statement of statements(cls.node)) {
+        if (nameOf(definition(statement)) === '__init__') own.all = true;
+        for (const decorator of children(statement).filter(node => node.type === 'decorator')) {
+          if (/(?:root|model)_validator\b/.test(decorator.text)) own.all = true;
+          else if (/validator\b/.test(decorator.text)) for (const arg of descendants(decorator)) own.names.add(stringLiteral(arg) ?? '');
+        }
+      }
+      this.touchedFields.set(identity(cls), own);
+    }
+    const touches = own.all || own.names.has('*') || own.names.has(name);
     return touches || children(field(cls.node, 'superclasses')).some(base => {
       const parent = this.value(ref(cls.scope, base));
       return parent?.node.type === 'class_definition' && this.settingsTouched(parent, name, seen);
@@ -453,6 +479,7 @@ class Registration {
   }
 
   private settingsMember(cls: Ref, receiver: Ref, name: string, issues?: BackendIssue[]) {
+    this.settingsOwner = cls;
     if (issues) {
       const config = classMember(this.modules, cls, 'Config');
       const envFile = config?.node.type === 'class_definition' && classMember(this.modules, config, 'env_file');
@@ -465,13 +492,13 @@ class Registration {
       const files = configured?.type === 'tuple' || configured?.type === 'list' ? children(configured) :
         configured && configured.type !== 'none' ? [configured] : [];
       if (statSync(join(this.root, '.env'), { throwIfNoEntry: false })?.isFile()) {
-        issues.push({ file: '.env', line: 1, reason: 'settings prefix may be overridden by env file' });
+        issues.push({ file: '.env', line: 1, reason: envFileReason });
       }
       for (const file of files) {
         const path = stringLiteral(file);
         if (!path) this.issue(issues, 'settings env_file unresolved', ref(cls.scope, file));
         else if (path !== '.env' || !issues.some(issue => issue.file === '.env')) {
-          issues.push({ file: path, line: 1, reason: 'settings prefix may be overridden by env file' });
+          issues.push({ file: path, line: 1, reason: envFileReason });
         }
       }
     }
@@ -967,12 +994,13 @@ class Registration {
           this.evaluatedCalls.add(key);
           this.factoryScopes.add(local);
           for (const dependency of this.modules.importsOf(local)) this.module(dependency);
-          const gate = this.gate;
-          this.gate = undefined;
+          const gate = this.gate, assumed = this.assumed;
+          this.gate = this.assumed = undefined;
           try {
             this.scan(local, bodyNode, false);
           } finally {
             this.gate = gate;
+            this.assumed = assumed;
           }
         }
         const app = returnedValue && this.servedApp(returnedValue);
@@ -1021,8 +1049,8 @@ class Registration {
       dependencies, routes: [], mounts: [], middleware: [], issues, notes, docs: [] };
     this.routers.set(key, router);
     // The constructor's own routes belong to the router wherever it is first read, not to the caller's gate.
-    const gate = this.gate;
-    this.gate = undefined;
+    const gate = this.gate, assumed = this.assumed;
+    this.gate = this.assumed = undefined;
     try {
       if (!subclass) this.constructorOptions(router);
       else {
@@ -1033,6 +1061,7 @@ class Registration {
       if (routeClass) router.routeClass = this.routeClass(routeClass, 'router', router.issues);
     } finally {
       this.gate = gate;
+      this.assumed = assumed;
     }
     return router;
   }
@@ -1223,7 +1252,19 @@ class Registration {
   private register(router: Router, binding: Ref, operation: string, conditional: boolean, handler?: Ref, decorators?: PyNode[]) {
     const { node, scope } = binding;
     const registrationIssues: BackendIssue[] = [];
-    if (routeOperations.has(operation) || ['include_router', 'add_middleware', 'middleware', 'mount'].includes(operation)) {
+    const registers = routeOperations.has(operation) || ['include_router', 'add_middleware', 'middleware', 'mount'].includes(operation);
+    // Under a guard decided at the default config, a route keeps its notes; anything else, or a registration left out
+    // there, notes the router (every answer through it), stored once for the index when the router is an app.
+    const assumed = registers ? this.assumed : undefined;
+    const local = assumed && !assumed.drop && (routeOperations.has(operation) || operation === 'include_router');
+    if (assumed && !local) {
+      const target = router.app ? this.appAssumed : router;
+      for (const note of assumed.notes) if (!target.notes.includes(note)) target.notes.push(note);
+      for (const issue of assumed.issues) if (!target.issues.includes(issue)) target.issues.push(issue);
+      if (assumed.drop) return;
+    }
+    if (local) registrationIssues.push(...assumed.issues);
+    if (registers) {
       const files = this.registrationFiles.get(router) ?? new Set<string>();
       if (!files.has(scope.module.file) && files.size === 1) {
         this.issue(router.issues, 'registration order across modules unresolved', binding);
@@ -1244,6 +1285,7 @@ class Registration {
       const notes: string[] = [...included.notes];
       const path = this.path(prefix && ref(scope, prefix), issues, notes, 'prefix');
       const override = this.settingsPrefix(notes, included.notes.length, binding);
+      if (local) notes.push(...assumed.notes);
       const dependencies = this.dependencies(binding, 'router', issues);
       if (argumentsOf(node).some(arg => arg.type.endsWith('_splat'))) this.issue(issues, 'include_router arguments unresolved', binding);
       for (const route of included.routes) router.routes.push({
@@ -1305,7 +1347,7 @@ class Registration {
       const name = (callee(expression) ?? expression)?.text.replace(/\s+/g, ' ') ?? decorator.text;
       this.issue(issues, `endpoint decorator ${name} not resolved`, ref(handler.scope, decorator));
     }
-    const notes: string[] = [];
+    const notes: string[] = local ? [...assumed.notes] : [];
     if (argumentsOf(node).some(arg => arg.type.endsWith('_splat'))) this.issue(issues, 'route arguments unresolved', binding);
     const path = positional(node) ?? keyword(node, 'path');
     if (!path) this.issue(issues, 'route path unresolved', binding);
@@ -1335,12 +1377,130 @@ class Registration {
   }
 
   private scan(scope: Scope, container: PyNode, conditional: boolean, main = false) {
-    const outer = this.gate;
+    const outer = this.gate, assumed = this.assumed;
     try {
       this.scanStatements(scope, container, conditional, main);
     } finally {
       this.gate = outer;
+      this.assumed = assumed;
     }
+  }
+
+  // An `if` (without elif) whose condition reads the config and has a value at the default config (atDefault). A
+  // bare settings flag keeps its settings gate (gateOf) instead.
+  private defaultGuard(scope: Scope, entry: PyNode) {
+    if (entry.type !== 'if_statement') return;
+    const condition = field(entry, 'condition');
+    if (children(entry).some(child => child.type === 'elif_clause') || this.condition(scope, condition)) return;
+    const notes: string[] = [];
+    const result = this.atDefault(scope, condition, notes);
+    if (!result || !notes.length) return;
+    return { taken: truthy(result.value), notes, issue: { ...site(ref(scope, condition!)), reason: 'settings default assumed' } };
+  }
+
+  private assume(guard: NonNullable<ReturnType<Registration['defaultGuard']>>, drop: boolean) {
+    const outer = this.assumed;
+    this.assumed = { drop: drop || !!outer?.drop, notes: [...outer?.notes ?? [], ...guard.notes], issues: [...outer?.issues ?? [], guard.issue] };
+  }
+
+  // A condition's value at the default config: environment variables unset (`os.getenv` / `os.environ.get` give
+  // their literal default, else None), settings fields at their literal default (settingsDefault) unless an env file
+  // sets them or a validator may, and `conf.get(section, key, fallback=<literal>)` at its fallback. Literals, names
+  // bound once, `not`, `and`, `or`, `==`, `!=` and `.lower()` fold. `notes` receives each default read.
+  private atDefault(scope: Scope, node: PyNode | undefined, notes: string[], depth = 0): { value: PyValue } | undefined {
+    const value = unwrap(node);
+    if (!value || depth > 8) return;
+    const next = (at: Scope, operand: PyNode | undefined) => this.atDefault(at, operand, notes, depth + 1);
+    const assume = (name: string, fallback: string, at: Ref) => {
+      const where = site(at);
+      notes.push(`# assumes default ${name}=${fallback} (${where.file}:${where.line}; env/config may override)`);
+    };
+    if (value.type === 'string') {
+      const text = stringLiteral(value);
+      return text === undefined ? undefined : { value: text };
+    }
+    if (value.type === 'integer') return /^\d+$/.test(value.text) ? { value: Number(value.text) } : undefined;
+    if (value.type === 'true' || value.type === 'false') return { value: value.type === 'true' };
+    if (value.type === 'none') return { value: null };
+    if (['list', 'tuple', 'dictionary', 'set'].includes(value.type)) return { value: { size: children(value).length } };
+    if (value.type === 'not_operator') {
+      const operand = next(scope, field(value, 'argument'));
+      return operand && { value: !truthy(operand.value) };
+    }
+    if (value.type === 'boolean_operator') {
+      const left = next(scope, field(value, 'left'));
+      if (!left) return;
+      return (field(value, 'operator')?.type === 'and') !== truthy(left.value) ? left : next(scope, field(value, 'right'));
+    }
+    if (value.type === 'comparison_operator') {
+      const operator = value.children.find(child => child && !child.isNamed)?.type;
+      const operands = children(value);
+      if (operands.length !== 2 || operator !== '==' && operator !== '!=') return;
+      const [left, right] = operands.map(operand => next(scope, operand));
+      const plain = (side?: { value: PyValue }) => side && (side.value === null || typeof side.value !== 'object');
+      if (!plain(left) || !plain(right) || left!.value !== null && right!.value !== null && typeof left!.value !== typeof right!.value) return;
+      return { value: (left!.value === right!.value) === (operator === '==') };
+    }
+    if (value.type === 'identifier' || value.type === 'attribute') {
+      const resolved = this.value(ref(scope, value));
+      if (!resolved || resolved.node.type !== 'attribute') return resolved && resolved.node !== value ? next(resolved.scope, resolved.node) : undefined;
+      const name = field(resolved.node, 'attribute')?.text ?? '';
+      // Read once per settings object and field.
+      const object = field(resolved.node, 'object');
+      const receiver = this.value(object && ref(resolved.scope, object));
+      const key = receiver && `${identity(receiver)}\0${name}`;
+      let read = key ? this.settingsReads.get(key) : undefined;
+      if (read === undefined) {
+        const issues: BackendIssue[] = [];
+        this.settingsOwner = undefined;
+        const member = this.settingsProperty(resolved, name, issues);
+        const fallback = member && this.settingsDefault(member);
+        read = !fallback || !this.settingsOwner || this.settingsTouched(this.settingsOwner, name) ||
+          issues.some(issue => issue.reason !== envFileReason || this.envFileSets(issue.file, name)) ? null : { member: member!, fallback };
+        if (key) this.settingsReads.set(key, read);
+      }
+      if (!read) return;
+      const { member, fallback } = read;
+      const result = next(fallback.scope, fallback.node);
+      if (result) assume(resolved.node.text, fallback.node.text, member);
+      return result;
+    }
+    if (value.type !== 'call') return;
+    const fn = callee(value);
+    const method = fn?.type === 'attribute' ? field(fn, 'attribute')?.text : undefined;
+    const args = argumentsOf(value);
+    const name = /(?:getenv|\bget)$/.test(fn?.text ?? '') ? this.modules.constructorName(ref(scope, value)) : undefined;
+    if (name === 'os.getenv' || name === 'os.environ.get') {
+      const key = stringLiteral(positional(value));
+      const fallback = positional(value, 1) ?? keyword(value, 'default');
+      const result = key === undefined || args.length > 2 ? undefined : fallback ? next(scope, fallback) : { value: null };
+      if (result) assume(key!, fallback?.text ?? 'None', ref(scope, value));
+      return result;
+    }
+    if (method === 'lower' && !args.length) {
+      const text = next(scope, field(fn, 'object'));
+      return typeof text?.value === 'string' ? { value: text.value.toLowerCase() } : undefined;
+    }
+    const [section, key] = [positional(value), positional(value, 1)].map(arg => stringLiteral(arg));
+    const fallback = keyword(value, 'fallback');
+    if (method !== 'get' || section === undefined || key === undefined || !fallback || args.length !== 3) return;
+    const result = next(scope, fallback);
+    if (result) assume(`${section}.${key}`, fallback.text, ref(scope, value));
+    return result;
+  }
+
+  // Whether an env file (relative to the project root) assigns a settings field, by name or with a prefix.
+  private envFileSets(file: string, name: string) {
+    let text = this.envFiles.get(file);
+    if (text === undefined) {
+      try {
+        text = readFileSync(join(this.root, file), 'utf8');
+      } catch {
+        text = '';
+      }
+      this.envFiles.set(file, text);
+    }
+    return new RegExp(`^\\s*(?:export\\s+)?\\w*${name}\\s*=`, 'im').test(text);
   }
 
   // A settings flag condition that holds the statements of a branch out at the default config.
@@ -1357,7 +1517,12 @@ class Registration {
     for (const entry of statements(container)) {
       // Statements after one that may return (an early return in a helper or factory) run only on some paths.
       if (returned) conditional = true;
-      returned ||= !returns(entry).next().done;
+      const guard = this.defaultGuard(scope, entry);
+      const consequence = guard ? statements(field(entry, 'consequence')!) : [];
+      // `if <guard>: return` decided at the default config: what follows does not run there, or runs as before it.
+      const exit = guard && consequence.length === 1 && consequence[0].type === 'return_statement' &&
+        !children(entry).some(child => child.type === 'else_clause') ? guard : undefined;
+      if (!exit) returned ||= !returns(entry).next().done;
       if (entry.type === 'decorated_definition') {
         const handler = definition(entry);
         const unknown: PyNode[] = [];
@@ -1412,17 +1577,30 @@ class Registration {
         const gated = entry.type === 'if_statement' && !mainGuard;
         // `if <flag>:` whose flag is off at the default config: its body does not run there.
         const off = gated ? this.gateOf(scope, field(entry, 'condition'), false) : undefined;
+        // A guard decided at the default config: the branch taken there runs as the statements around it do; the
+        // other one's registrations are left out.
+        const branch = (block: PyNode, main = false) => {
+          const taken = guard && !exit && (block.id === primary?.id) === guard.taken;
+          const assumed = this.assumed;
+          if (guard && !exit) this.assume(guard, !taken);
+          try {
+            this.scan(scope, block, taken ? conditional : true, main);
+          } finally {
+            this.assumed = assumed;
+          }
+        };
         for (const child of children(entry)) {
           if (child.type === 'block') {
             const outer = this.gate;
             if (child.id === primary?.id && off) this.gate ??= off;
             try {
-              this.scan(scope, child, true, mainGuard && child.id === primary?.id);
+              branch(child, mainGuard && child.id === primary?.id);
             } finally {
               this.gate = outer;
             }
-          } else for (const block of children(child).filter(node => node.type === 'block')) this.scan(scope, block, true);
+          } else for (const block of children(child).filter(node => node.type === 'block')) branch(block);
         }
+        if (exit) this.assume(exit, exit.taken);
         // `if not <flag>: return` whose flag is off at the default config: what follows does not run there.
         const body = primary ? statements(primary) : [];
         if (gated && body.length === 1 && body[0].type === 'return_statement' && !children(entry).some(child => /^(?:elif|else)_clause$/.test(child.type))) {
@@ -1807,13 +1985,14 @@ class Registration {
   module(scope: Scope) {
     if (this.visited.has(scope)) return;
     this.visited.add(scope);
-    const gate = this.gate;
-    this.gate = undefined;
+    const gate = this.gate, assumed = this.assumed;
+    this.gate = this.assumed = undefined;
     try {
       for (const dependency of this.modules.importsOf(scope)) this.module(dependency);
       this.scan(scope, scope.module.tree.rootNode, false);
     } finally {
       this.gate = gate;
+      this.assumed = assumed;
     }
   }
 }
@@ -1958,6 +2137,8 @@ export async function analyzeFastApi(root: string) {
       }
     }
     if (apps.length > 1) for (const issue of registration.launchConflicts) backend.issues.push({ ...issue, endpoints: [] });
+    backend.notes!.push(...registration.appAssumed.notes);
+    backend.issues.push(...registration.appAssumed.issues);
     const layerIds = new Map<string, number>();
     const intern = (layer: BackendLayer) => {
       const key = JSON.stringify(layer);

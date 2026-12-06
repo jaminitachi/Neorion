@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { join, relative } from 'node:path';
 import { Node, SyntaxKind, type CallExpression, type SourceFile } from 'ts-morph';
-import { array, common, conditional, core, definition, functionScope, imported, literal, localFunction, member, opaqueObject, prop,
+import { array, atDefault, common, conditional, core, definition, functionScope, imported, literal, localFunction, member, opaqueObject, prop,
   value } from './NestSyntax';
 import { NestModel, type Enhancer } from './NestModel';
 
@@ -232,12 +232,16 @@ function corsHook(options: Node | undefined, model: NestModel, site: Node): numb
   model.issue('Fastify CORS hook unresolved', hook);
 }
 
-// Calls placed after a return or throw of `frame` (other than its final statement) run only on some paths.
-function afterExit(body: Node, frame: Node | undefined, calls: CallExpression[]) {
+// The calls after an exit (return or throw) of the frame: `dead` after a `return` that `decide` says is taken at default
+// configuration, `early` (run on some paths) after any other exit that decide does not rule out.
+function afterExit(body: Node, frame: Node | undefined, calls: CallExpression[], decide?: (exit: Node) => boolean | undefined) {
   const last = Node.isBlock(body) || Node.isSourceFile(body) ? body.getStatements().at(-1) : undefined;
   const exits = [...body.getDescendantsOfKind(SyntaxKind.ReturnStatement), ...body.getDescendantsOfKind(SyntaxKind.ThrowStatement)]
-    .filter(statement => statement !== last && statement.getFirstAncestor(parent => functionScope(parent)) === frame);
-  return calls.filter(call => exits.some(statement => statement.getEnd() <= call.getStart()));
+    .filter(statement => statement !== last && statement.getFirstAncestor(parent => functionScope(parent)) === frame)
+    .map(statement => ({ statement, runs: decide && Node.isReturnStatement(statement) ? decide(statement) : undefined }));
+  const after = (call: Node, runs: boolean | undefined) => exits.some(exit => exit.runs === runs && exit.statement.getEnd() <= call.getStart());
+  const dead = calls.filter(call => after(call, true));
+  return { early: calls.filter(call => !dead.includes(call) && after(call, undefined)), dead };
 }
 
 // Whether the application a NestFactory.create call builds serves HTTP. Only listen() binds a port
@@ -457,6 +461,30 @@ export function nestApplication(projectRoot: string, files: SourceFile[], model:
   } else if (!Node.isSourceFile(body)) model.issue('bootstrap execution unresolved', factory);
 
   const onApp = (expression: Node) => !!variable && value(expression) === factory;
+  // Keys a ConfigService may hold at default configuration: those of the root .env, when every ConfigModule.forRoot
+  // reads only that file. Otherwise (a load factory, validation defaults, another env file) its reads stay undecided.
+  const configRoots = calls.filter(call => {
+    const access = member(call.getExpression());
+    return access && /^forRoot/.test(access.getName()) && imported(access.getExpression(), '@nestjs/config') === 'ConfigModule';
+  });
+  const configKeys = !configRoots.length || configRoots.some(call => call.getArguments().some(arg => {
+    const options = value(arg);
+    return !Node.isObjectLiteralExpression(options) || opaqueObject(options) ||
+      options.getProperties().some(field => !['isGlobal', 'cache', 'expandVariables'].includes((field as import('ts-morph').PropertyAssignment).getName()));
+  })) ? undefined : (() => {
+    try {
+      return new Set(readFileSync(join(projectRoot, '.env'), 'utf8').split(/\r?\n/).flatMap(line => /^\s*(?:export\s+)?([\w.-]+)\s*=/.exec(line)?.[1] ?? []));
+    } catch {
+      return new Set<string>();
+    }
+  })();
+  // Whether a registration's branches run at default configuration (atDefault): a decided guard is noted, and the
+  // answer stays partial since the environment may differ. True when nothing guards it.
+  const runs = (node: Node, boundary: Node) => !conditional(node, boundary) || atDefault(node, boundary, (name, site) => {
+    const at = model.site(site);
+    model.notes.add(`# assumes default ${name}=undefined (${at.file}:${at.line}; env/config may override)`);
+    model.issue('settings default assumed', site);
+  }, configKeys);
   let initialized = false;
   // Walks application calls in source order. A local setup helper that receives the
   // application (`setupApp(app)`, sync or awaited) is walked in place with its parameter
@@ -605,12 +633,15 @@ export function nestApplication(projectRoot: string, files: SourceFile[], model:
         const defaults = helper.getParameters().find(param => param.getDescendantsOfKind(SyntaxKind.CallExpression).length);
         if (defaults) model.issue('setup helper parameter default unresolved', defaults);
         // Registrations inside a conditionally invoked helper are reported as conditional at their sites.
-        const cond = outer || conditional(call, boundary);
-        // Registrations after an early return or throw in the helper run only on some paths.
+        const invoked = runs(call, boundary);
+        if (invoked === false) continue;
+        const cond = outer || invoked === undefined;
+        // Registrations after an early return or throw in the helper run only on some paths; none after a return
+        // taken at default configuration.
         const inner = helperBody.getDescendantsOfKind(SyntaxKind.CallExpression);
-        const early = afterExit(helperBody, helper, inner);
+        const { early, dead } = afterExit(helperBody, helper, inner, exit => runs(exit, helperBody));
         const isParameter = (node: Node) => definition(value(node)) === parameter;
-        walk(inner.filter(entry => !early.includes(entry)), isParameter, helperBody, cond, new Set(helpers).add(helper));
+        walk(inner.filter(entry => !early.includes(entry) && !dead.includes(entry)), isParameter, helperBody, cond, new Set(helpers).add(helper));
         walk(early, isParameter, helperBody, true, new Set(helpers).add(helper));
         continue;
       }
@@ -626,7 +657,9 @@ export function nestApplication(projectRoot: string, files: SourceFile[], model:
         model.issue(`application registration after listen/init: ${name}`, call);
         continue;
       }
-      const cond = outer || conditional(call, boundary);
+      const registered = runs(call, boundary);
+      if (registered === false) continue;
+      const cond = outer || registered === undefined;
       if (cond) model.issue('conditional registration', call);
       if (name === 'setGlobalPrefix') {
         prefixSite = call;
@@ -677,7 +710,7 @@ export function nestApplication(projectRoot: string, files: SourceFile[], model:
     }
   };
   const after = calls.filter(call => call.getSourceFile() === factory.getSourceFile() && call.getStart() > factory.getStart());
-  const exited = afterExit(body, Node.isSourceFile(body) ? undefined : body.getParent(), after);
+  const exited = afterExit(body, Node.isSourceFile(body) ? undefined : body.getParent(), after).early;
   walk(after.filter(call => !exited.includes(call)), onApp, body, false, new Set());
   if (exited.length) walk(exited, onApp, body, true, new Set());
   // Nest applies the CORS option during init, before parser and module middleware registration.
