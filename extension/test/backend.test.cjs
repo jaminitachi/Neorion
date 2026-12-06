@@ -4198,7 +4198,7 @@ test('A catch-all under a literal prefix keeps its handler beside unrelated unre
 });
 
 test('Nest 11 runs middleware of @Global() modules first, whether the module is folded from a spread or imported', t => {
-  // Measured on 11.1.29 and 12.6.3: RequestId (global RequestContextModule) runs before Audit (AppModule); 10.4.22
+  // Measured on 11.1.29 and 12.6.3 (global-first since 11.0.5): RequestId (global RequestContextModule) runs before Audit (AppModule); 10.4.22
   // and a non-global RequestContextModule run Audit first.
   const { edit, query } = project(t, path.join(__dirname, 'fixtures/nest-catchall'));
   const version = v => content => content.replace(/7\.6\.18/g, v);
@@ -4244,8 +4244,13 @@ bootstrap();
   const direct = query('GET /items');
   assert.deepEqual(layers(direct), ['RequestId', 'Audit'], direct);
   assert.match(direct, /^# complete:/m, direct);
+  // Global-first shipped in 11.0.5: 11.0.4 keeps the distance order, left partial.
+  for (const file of ['package.json', 'package-lock.json']) edit(file, content => content.replace(/11\.1\.29/g, '11.0.4'));
+  const early = query('GET /items');
+  assert.deepEqual(layers(early), ['Audit', 'RequestId'], early);
+  assert.match(early, /^# partial: middleware order across modules uncertain/m, early);
   // Before Nest 11 every module orders by import distance: AppModule first, still left partial.
-  for (const file of ['package.json', 'package-lock.json']) edit(file, content => content.replace(/11\.1\.29/g, '10.4.22'));
+  for (const file of ['package.json', 'package-lock.json']) edit(file, content => content.replace(/11\.0\.4/g, '10.4.22'));
   const nest10 = query('GET /items');
   assert.deepEqual(layers(nest10), ['Audit', 'RequestId'], nest10);
   assert.match(nest10, /^# partial: middleware order across modules uncertain/m, nest10);

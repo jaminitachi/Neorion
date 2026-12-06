@@ -2,7 +2,7 @@
   "framework": "nestjs",
   "probe": "test/version-probes/nest",
   "casesHash": "0daa949809ac7da394d41338a3bd970659aaeca29901a1328743db2f2533b529",
-  "modelHash": "f7c8d59c6b26fd9d2d0473b7ca5a39a13cbee71a502f0eeff606609c5149fa8b",
+  "modelHash": "cac4709f05ff83b7408f929899f66399dcb487d0c6f8174e1c680c60e935a8b2",
   "versions": {
     "7.6.18": {
       "profile": "nest7",
