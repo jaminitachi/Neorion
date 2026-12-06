@@ -4196,3 +4196,91 @@ test('A catch-all under a literal prefix keeps its handler beside unrelated unre
   assert.match(root, /^# fallback candidate: app\/main.py:\d+ spa /m, root);
   assert.match(root, /^# partial: handler unresolved: .* \(app\/routing.py:\d+\)$/m, root);
 });
+
+test('Nest 11 runs middleware of @Global() modules first, whether the module is folded from a spread or imported', t => {
+  // Measured on 11.1.29 and 12.6.3: RequestId (global RequestContextModule) runs before Audit (AppModule); 10.4.22
+  // and a non-global RequestContextModule run Audit first.
+  const { edit, query } = project(t, path.join(__dirname, 'fixtures/nest-catchall'));
+  const version = v => content => content.replace(/7\.6\.18/g, v);
+  for (const file of ['package.json', 'package-lock.json']) edit(file, version('11.1.29'));
+  edit('main.ts', () => `import { Controller, Get, Global, MiddlewareConsumer, Module, NestModule } from '@nestjs/common';
+import { NestFactory } from '@nestjs/core';
+
+class RequestId { use(req: any, res: any, next: () => void) { next(); } }
+class Audit { use(req: any, res: any, next: () => void) { next(); } }
+
+@Controller('items')
+class ItemsController {
+  @Get()
+  list() { return []; }
+}
+
+@Global()
+@Module({})
+class RequestContextModule implements NestModule {
+  configure(consumer: MiddlewareConsumer) { consumer.apply(RequestId).forRoutes(ItemsController); }
+}
+
+@Module({
+  imports: [...(process.env.DISABLE_REQUEST_CONTEXT === 'true' ? [] : [RequestContextModule])],
+  controllers: [ItemsController],
+})
+class AppModule implements NestModule {
+  configure(consumer: MiddlewareConsumer) { consumer.apply(Audit).forRoutes(ItemsController); }
+}
+
+async function bootstrap() {
+  const app = await NestFactory.create(AppModule);
+  await app.listen(3000);
+}
+bootstrap();
+`);
+  const layers = output => [...output.matchAll(/^\d+ \S+ middleware (\w+) /gm)].map(match => match[1]);
+  const folded = query('GET /items');
+  assert.deepEqual(layers(folded), ['RequestId', 'Audit'], folded);
+  assert.doesNotMatch(folded, /order across modules uncertain/, folded);
+  assert.match(folded, /^# partial: module imports assume process.env.DISABLE_REQUEST_CONTEXT unset \(main.ts:\d+\)$/m, folded);
+  edit('main.ts', content => content.replace(/imports: \[\.\.\..*\],/, 'imports: [RequestContextModule],'));
+  const direct = query('GET /items');
+  assert.deepEqual(layers(direct), ['RequestId', 'Audit'], direct);
+  assert.match(direct, /^# complete:/m, direct);
+  // Before Nest 11 every module orders by import distance: AppModule first, still left partial.
+  for (const file of ['package.json', 'package-lock.json']) edit(file, content => content.replace(/11\.1\.29/g, '10.4.22'));
+  const nest10 = query('GET /items');
+  assert.deepEqual(layers(nest10), ['Audit', 'RequestId'], nest10);
+  assert.match(nest10, /^# partial: middleware order across modules uncertain/m, nest10);
+  // An unknown version claims no order across modules.
+  for (const file of ['package.json', 'package-lock.json']) edit(file, content => content.replace(/"version":"10\.4\.22"/g, '"version":"x"').replace(/\^10\.4\.22/g, '*'));
+  const unknown = query('GET /items');
+  assert.match(unknown, /^# partial: middleware order across modules uncertain/m, unknown);
+  assert.doesNotMatch(unknown, /^# complete/m, unknown);
+});
+
+test('Nest does not fold an env-conditional spread of a list mutated anywhere', t => {
+  const { edit, query } = project(t, path.join(__dirname, 'fixtures/nest-catchall'));
+  edit('main.ts', content => content.replace('const metadata = {', 'const items = [ItemsController];\n\nconst metadata = {')
+    .replace('[...(process.env.DISABLE_ITEMS === \'true\' ? [] : [ItemsController])]', '[...(process.env.DISABLE_ITEMS === \'true\' ? [] : items)]'));
+  assert.match(query('GET /v2/items'), /^handler main.ts:\d+ ItemsController.list$/m);
+  for (const mutation of ['items.reverse();', 'items.push(NotFoundController);', 'items[0] = NotFoundController;', 'items.length = 0;',
+    'register(items);', 'metadata.controllers.reverse();']) {
+    edit('main.ts', content => content.replace(/\n\/\/ mutation\n.*\n/, '\n').replace('@Module(metadata)', `// mutation\n${mutation}\n@Module(metadata)`));
+    const output = query('GET /v2/items');
+    assert.match(output, /^# partial: controllers unresolved \(main.ts:\d+\)$/m, `${mutation}\n${output}`);
+    assert.doesNotMatch(output, /^# complete|^handler main.ts:\d+ ItemsController.list$/m, `${mutation}\n${output}`);
+  }
+  // A let list reassigned anywhere is not folded either.
+  edit('main.ts', content => content.replace(/\n\/\/ mutation\n.*\n/, '\n').replace('const items =', 'let items =')
+    .replace('@Module(metadata)', 'items = [];\n@Module(metadata)'));
+  assert.match(query('GET /v2/items'), /^# partial: controllers unresolved \(main.ts:\d+\)$/m);
+  // A reversed APP_GUARD list: no guard is claimed in initializer order.
+  edit('main.ts', content => content.replace('items = [];\n', '').replace('let items =', 'const items =')
+    .replace("import { NestFactory } from '@nestjs/core';", "import { APP_GUARD, NestFactory } from '@nestjs/core';\n\n" +
+      'class First { canActivate() { return true; } }\nclass Second { canActivate() { return true; } }\n' +
+      'const guards = [{ provide: APP_GUARD, useClass: First }, { provide: APP_GUARD, useClass: Second }];')
+    .replace('const metadata = {', "const metadata = {\n  providers: [...(process.env.NO_GUARDS ? [] : guards)],"));
+  assert.match(query('GET /v2/items'), /^\d+ \S+ guard First [\s\S]*^\d+ \S+ guard Second /m);
+  edit('main.ts', content => content.replace('@Module(metadata)', 'guards.reverse();\n@Module(metadata)'));
+  const reversed = query('GET /v2/items');
+  assert.match(reversed, /^# partial: providers unresolved \(main.ts:\d+\)$/m, reversed);
+  assert.doesNotMatch(reversed, /^# complete|guard First|guard Second/m, reversed);
+});

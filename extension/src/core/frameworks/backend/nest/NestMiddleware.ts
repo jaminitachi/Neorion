@@ -27,7 +27,7 @@ export function routeInfo(node: Node): Route | undefined {
 }
 
 type Registration = {
-  module: ClassDeclaration; apply: CallExpression; applySite: Node; routes: { route: Route; node: Node }[]; excludes: Route[];
+  module: ClassDeclaration; global?: boolean; apply: CallExpression; applySite: Node; routes: { route: Route; node: Node }[]; excludes: Route[];
   uncertainExclude: boolean; cond: boolean;
 };
 
@@ -56,7 +56,7 @@ const parameterOverlap = (target: Target, path: string) => {
   return through;
 };
 
-export function nestMiddleware(modules: { type: ClassDeclaration }[], controllers: Map<ClassDeclaration, BackendEndpoint[]>,
+export function nestMiddleware(modules: { type: ClassDeclaration; global?: boolean }[], controllers: Map<ClassDeclaration, BackendEndpoint[]>,
                                routeMeta: Map<number, RouteMeta>, prefixExcludes: Route[],
                                app: NestApplication, version: BackendIndex['version'], model: NestModel) {
   const registrations: Registration[] = [];
@@ -123,7 +123,7 @@ export function nestMiddleware(modules: { type: ClassDeclaration }[], controller
     if (wildcardRoot(route.path)) return route.path;
     return joinPath(prefixExcluded(route.path, route.method) ? '' : app.prefix, route.path);
   };
-  for (const { type } of modules) {
+  for (const { type, global } of modules) {
     const configure = type.getInstanceMethod('configure');
     if (!configure) {
       const property = type.getInstanceProperty('configure');
@@ -195,7 +195,7 @@ export function nestMiddleware(modules: { type: ClassDeclaration }[], controller
         model.issue('middleware exclude unresolved', node);
       };
       const excludes = elements(exclude?.getArguments() ?? [], unknownExclude).flatMap(node => read(node, true, unknownExclude));
-      registrations.push({ module: type, apply: previous, applySite: access.getNameNode(), routes, excludes, uncertainExclude, cond });
+      registrations.push({ module: type, global, apply: previous, applySite: access.getNameNode(), routes, excludes, uncertainExclude, cond });
     }
     for (const call of calls) {
       if (recognized.has(call)) continue;
@@ -206,6 +206,11 @@ export function nestMiddleware(modules: { type: ClassDeclaration }[], controller
       }
     }
   }
+  // From Nest 11, middleware of @Global() modules registers before that of other modules, which register by import
+  // distance (core middleware/middleware-module.js registerMiddleware, 11.1.29:78-93 and 12.6.3; global modules get
+  // distance MAX_VALUE, injector/container.js:106). Earlier majors sort every module by distance alone.
+  const globalFirst = Number.isFinite(major) && major >= 11;
+  if (globalFirst) registrations.sort((a, b) => Number(b.global === true) - Number(a.global === true));
   return {
     // `request` is the HTTP method of the request. A HEAD request reaches a GET
     // handler, but middleware registered for GET runs on it only in Nest 7
@@ -213,7 +218,7 @@ export function nestMiddleware(modules: { type: ClassDeclaration }[], controller
     // exactly in every version.
     forEndpoint(endpoint: BackendEndpoint, request = endpoint.method, ids = [endpoint.id]) {
       const result: number[] = [];
-      const matchingModules = new Set<ClassDeclaration>();
+      const matchingModules = new Map<ClassDeclaration, boolean | undefined>();
       const prefix = app.prefix;
       const methodMatches = (route: Route) => endpoint.method === '*' || route.method === '*' || route.method === request ||
         request === 'HEAD' && route.method === 'GET' && (nest7 || profile === 'nest11');
@@ -299,7 +304,7 @@ export function nestMiddleware(modules: { type: ClassDeclaration }[], controller
           if (excluded || exclusionUncertain) continue;
           const site = model.site(node);
           const prefixSite = app.prefixSite && model.site(app.prefixSite);
-          matchingModules.add(registration.module);
+          matchingModules.set(registration.module, registration.global);
           const mounts = Array.from({ length: runs }, () => model.bind(registration.apply.getArguments(), 'middleware', 'module',
             registration.applySite, [`forRoutes ${node.getText()} at ${site.file}:${site.line}`,
               ...prefixSite ? [`prefix ${JSON.stringify(prefix)} at ${prefixSite.file}:${prefixSite.line}`] : []],
@@ -311,7 +316,12 @@ export function nestMiddleware(modules: { type: ClassDeclaration }[], controller
           mounts[0].forEach((_, index) => mounts.forEach(layers => { if (index < layers.length) result.push(layers[index]); }));
         }
       }
-      if (matchingModules.size > 1) model.issue('middleware order across modules uncertain', endpoint.site, ids);
+      // Only the global/non-global split is ordered; modules within each class order by import distance, not modelled.
+      const kinds = [...matchingModules.values()];
+      const count = (kind: boolean | undefined) => kinds.filter(global => global === kind).length;
+      if (globalFirst ? kinds.length > 1 && count(undefined) > 0 || count(true) > 1 || count(false) > 1 : kinds.length > 1) {
+        model.issue('middleware order across modules uncertain', endpoint.site, ids);
+      }
       return result;
     }
   };

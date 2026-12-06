@@ -99,6 +99,60 @@ export function envValue(node: Node | undefined, assumed: (name: string, node: N
   if (operator === SyntaxKind.ExclamationEqualsToken) return { value: left.value != right.value };
 }
 
+const metadataKeys = new Set(['controllers', 'imports', 'providers', 'exports']);
+
+// True when every const a value resolves through (`providers`, `const extra = base`, spreads of an
+// array literal) is only read where `allowed` says. Any other use (`providers.push(...)`,
+// `providers[0] = X`, an alias, a call argument, `Object.assign(mod, ...)`) may change it out of sight.
+export function unmutated(node: Node | undefined, allowed: (reference: Node) => boolean, seen = new Set<Node>()): boolean {
+  while (Node.isParenthesizedExpression(node) || Node.isAsExpression(node) || Node.isSatisfiesExpression(node) ||
+         Node.isNonNullExpression(node) || Node.isAwaitExpression(node)) node = node.getExpression();
+  if (Node.isArrayLiteralExpression(node)) {
+    return node.getElements().every(element => !Node.isSpreadElement(element) || unmutated(element.getExpression(), listRead, seen));
+  }
+  if (Node.isConditionalExpression(node)) {
+    return unmutated(node.getWhenTrue(), allowed, seen) && unmutated(node.getWhenFalse(), allowed, seen);
+  }
+  const decl = Node.isShorthandPropertyAssignment(node) ? node.getValueSymbol()?.getDeclarations()[0]
+    : Node.isIdentifier(node) ? definition(node) : undefined;
+  if (!Node.isVariableDeclaration(decl) || seen.has(decl)) return true;
+  seen.add(decl);
+  const name = decl.getNameNode();
+  if (!Node.isIdentifier(name)) return false;
+  if (name.findReferencesAsNodes().some(reference => reference !== name && !allowed(reference))) return false;
+  return unmutated(decl.getInitializer(), allowed, seen);
+}
+
+// A metadata list read as an array element spread or as a module metadata field value, directly or as a branch of
+// a conditional in that position (`...(cond ? list : [])`).
+export function listRead(reference: Node) {
+  let node = reference;
+  let parent = reference.getParent();
+  while (Node.isParenthesizedExpression(parent) || Node.isConditionalExpression(parent) && parent.getCondition() !== node) {
+    node = parent;
+    parent = parent.getParent();
+  }
+  if (Node.isSpreadElement(parent)) return Node.isArrayLiteralExpression(parent.getParent());
+  if (Node.isShorthandPropertyAssignment(parent)) return metadataKeys.has(parent.getName());
+  return Node.isPropertyAssignment(parent) && parent.getInitializer() === node && metadataKeys.has(parent.getName());
+}
+
+// True unless a const list or metadata object literal holding `node` (`const metadata = { controllers: [...] }`) is used
+// other than as a list read or as a decorator argument (`@Module(metadata)`), so it may change out of sight.
+function unmutatedContainer(node: Node): boolean {
+  for (let current = node.getParent(); current; current = current.getParent()) {
+    if (Node.isVariableDeclaration(current)) {
+      const name = current.getNameNode();
+      return Node.isIdentifier(name) && name.findReferencesAsNodes().every(reference => reference === name || listRead(reference) ||
+        Node.isCallExpression(reference.getParent()) && Node.isDecorator(reference.getParent()!.getParent()));
+    }
+    if (!Node.isArrayLiteralExpression(current) && !Node.isObjectLiteralExpression(current) && !Node.isPropertyAssignment(current) &&
+        !Node.isSpreadElement(current) && !Node.isParenthesizedExpression(current) && !Node.isAsExpression(current) &&
+        !Node.isSatisfiesExpression(current)) return true;
+  }
+  return true;
+}
+
 // `assumed` enables spreads of a conditional on process.env reads (`...(cond ? [A] : [])`, see envValue).
 export function elements(nodes: readonly Node[], unknown: (node: Node) => void, flatten = false,
   assumed?: (name: string, node: Node) => void): Node[] {
@@ -106,7 +160,11 @@ export function elements(nodes: readonly Node[], unknown: (node: Node) => void, 
   const visit = (node: Node, active: Set<Node>, spread = Node.isSpreadElement(node)): void => {
     const resolved = value(Node.isSpreadElement(node) ? node.getExpression() : node);
     const test = spread && assumed && Node.isConditionalExpression(resolved) ? envValue(resolved.getCondition(), assumed) : undefined;
-    if (test && Node.isConditionalExpression(resolved)) return visit(test.value ? resolved.getWhenTrue() : resolved.getWhenFalse(), active, true);
+    if (test && Node.isConditionalExpression(resolved)) {
+      // Only lists read nowhere else fold: one reversed, pushed to, reassigned or passed on anywhere stays unresolved.
+      if (!unmutated(Node.isSpreadElement(node) ? node.getExpression() : node, listRead) || !unmutatedContainer(node)) return unknown(node);
+      return visit(test.value ? resolved.getWhenTrue() : resolved.getWhenFalse(), active, true);
+    }
     if (Node.isArrayLiteralExpression(resolved) && (spread || flatten)) {
       if (active.has(resolved)) return unknown(node);
       const next = new Set(active).add(resolved);

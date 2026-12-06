@@ -1,8 +1,8 @@
 import { dirname } from 'node:path';
 import { Node, SyntaxKind, ts, type ClassDeclaration, type ObjectLiteralExpression } from 'ts-morph';
 import { classValue, NestModel, type Enhancer } from './NestModel';
-import { array, common, core, definition, functionScope, imported, literal, localFunction, opaqueObject, prop, returned, value,
-  type FunctionNode } from './NestSyntax';
+import { array, common, core, definition, functionScope, imported, listRead, literal, localFunction, opaqueObject, prop, returned, unmutated,
+  value, type FunctionNode } from './NestSyntax';
 import { joinPath } from '../PathMatch';
 import { staticModules, type EnvDefault } from './NestImports';
 import { inertPackage, packageName } from './NestPackages';
@@ -54,35 +54,6 @@ function plainData(node: Node | undefined, depth = 0): boolean {
     return !opaqueObject(resolved) && resolved.getProperties().every(field => plainData(fieldValue(resolved, field), depth + 1));
   }
   return false;
-}
-
-const metadataKeys = new Set(['controllers', 'imports', 'providers', 'exports']);
-
-// True when every const a value resolves through (`providers`, `const extra = base`, spreads of an
-// array literal) is only read where `allowed` says. Any other use (`providers.push(...)`,
-// `providers[0] = X`, an alias, a call argument, `Object.assign(mod, ...)`) may change it out of sight.
-function unmutated(node: Node | undefined, allowed: (reference: Node) => boolean, seen = new Set<Node>()): boolean {
-  while (Node.isParenthesizedExpression(node) || Node.isAsExpression(node) || Node.isSatisfiesExpression(node) ||
-         Node.isNonNullExpression(node) || Node.isAwaitExpression(node)) node = node.getExpression();
-  if (Node.isArrayLiteralExpression(node)) {
-    return node.getElements().every(element => !Node.isSpreadElement(element) || unmutated(element.getExpression(), listRead, seen));
-  }
-  const decl = Node.isShorthandPropertyAssignment(node) ? node.getValueSymbol()?.getDeclarations()[0]
-    : Node.isIdentifier(node) ? definition(node) : undefined;
-  if (!Node.isVariableDeclaration(decl) || seen.has(decl)) return true;
-  seen.add(decl);
-  const name = decl.getNameNode();
-  if (!Node.isIdentifier(name)) return false;
-  if (name.findReferencesAsNodes().some(reference => reference !== name && !allowed(reference))) return false;
-  return unmutated(decl.getInitializer(), allowed, seen);
-}
-
-// A metadata list read as an array element spread or as a module metadata field value.
-function listRead(reference: Node) {
-  const parent = reference.getParent();
-  if (Node.isSpreadElement(parent)) return Node.isArrayLiteralExpression(parent.getParent());
-  if (Node.isShorthandPropertyAssignment(parent)) return metadataKeys.has(parent.getName());
-  return Node.isPropertyAssignment(parent) && parent.getInitializer() === reference && metadataKeys.has(parent.getName());
 }
 
 // The unevaluated value of a returned dynamic module's field (`prop` resolves a const to its initializer).
@@ -147,7 +118,8 @@ function sameExpression(a: Node, b: Node) {
 
 export function nestModules(root: Node | undefined, model: NestModel) {
   // `runtime` lists controllers a dynamic module's returned metadata adds on some branches only.
-  const modules: { type: ClassDeclaration; controllers: ClassDeclaration[]; runtime?: Map<ClassDeclaration, Node> }[] = [];
+  // `global` is undefined when a dynamic module return may set it (`{ module: X, global: ... }`).
+  const modules: { type: ClassDeclaration; controllers: ClassDeclaration[]; runtime?: Map<ClassDeclaration, Node>; global?: boolean }[] = [];
   // How each module class was imported: as the class itself or through a call of its own static method.
   const reached = new Map<ClassDeclaration, string>();
   const paths = new Map<ClassDeclaration, string>();
@@ -311,7 +283,9 @@ export function nestModules(root: Node | undefined, model: NestModel) {
         }
       }
     }
-    modules.push({ type, controllers, ...runtime.size ? { runtime } : {} });
+    const global = type.getDecorators().some(decorator => common(decorator.getCallExpression()?.getExpression()) === 'Global') ||
+      (returns?.some(result => opaqueObject(result) || result.getProperty('global')) ? undefined : false);
+    modules.push({ type, controllers, global, ...runtime.size ? { runtime } : {} });
     // Nest scans modules depth-first and scans each module's providers in declaration order.
     for (const node of array(prop(metadata, 'providers'), node => model.issue('providers unresolved', node), assumed('providers'))) {
       const provider = value(node);
