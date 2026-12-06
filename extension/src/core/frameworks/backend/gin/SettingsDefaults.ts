@@ -56,15 +56,6 @@ type Index = { own: Set<string>; imported: Set<string>; writes: Map<string, Site
 type Result = { value: boolean; notes: string[] } | undefined;
 type Local = { sites: { lhs: Node[]; rhs: Node[] }[]; other: boolean };
 
-// Whether a condition could have a default value at all: it reads a name, field or call somewhere.
-function candidate(condition: Node) {
-  let found = false;
-  walk(condition, node => {
-    if (node.type === 'identifier' || node.type === 'selector_expression' || node.type === 'call_expression') found = true;
-  });
-  return found;
-}
-
 const shared = new WeakMap<GoPackages, SettingsDefaults>();
 
 export class SettingsDefaults {
@@ -75,8 +66,10 @@ export class SettingsDefaults {
   private maps?: boolean;
   private readonly results = new Map<string, Result>();
   private readonly locals = new Map<string, Map<string, Local>>();
-  // While probing, every package-level variable counts as read-only and `reached` counts the defaults reached.
+  // While probing, every package-level variable counts as read-only (`assumed` records that one was read) and `reached`
+  // counts the defaults reached.
   private probing = false;
+  private assumed = false;
   private reached = 0;
   private constructor(private readonly packages: GoPackages) {}
 
@@ -174,22 +167,22 @@ export class SettingsDefaults {
     const key = `${file.path}:${condition.startIndex}:${condition.endIndex}`;
     if (this.results.has(key)) return this.results.get(key);
     let result: Result;
-    if (candidate(condition)) {
-      // A probe first, with every package-level variable assumed read-only: it reaches every default the real evaluation
-      // could, so a condition that reaches none (locals, literals, plain globals and fields) bails before any project work.
-      this.probing = true;
-      this.reached = 0;
-      try {
-        this.expr(condition, file, [], new Map(), 0);
-      } finally {
-        this.probing = false;
-      }
-      if (this.reached) {
-        const notes: string[] = [];
-        const value = this.expr(condition, file, notes, new Map(), 0);
-        if (typeof value === 'boolean' && notes.length) result = { value, notes: [...new Set(notes)] };
-      }
+    // A probe first, with every package-level variable assumed read-only: it reaches every default the real evaluation
+    // could, so a condition on locals, literals and plain globals that reaches none bails before any project-wide work
+    // (a field consults the shared index only when declared once untagged in a project with a package-level map literal).
+    // Without a package-level variable read, the probe is the evaluation.
+    this.probing = true;
+    this.assumed = false;
+    this.reached = 0;
+    let notes: string[] = [];
+    let value: Scalar | undefined;
+    try {
+      value = this.expr(condition, file, notes, new Map(), 0);
+    } finally {
+      this.probing = false;
     }
+    if (this.reached && this.assumed) value = this.expr(condition, file, notes = [], new Map(), 0);
+    if (this.reached && typeof value === 'boolean' && notes.length) result = { value, notes: [...new Set(notes)] };
     this.results.set(key, result);
     return result;
   }
@@ -244,19 +237,21 @@ export class SettingsDefaults {
   // A local assigned exactly once in its function (not a parameter), or an unwritten package-level variable.
   private variable(node: Node, file: GoFile, notes: string[], depth: number): Scalar | undefined {
     const name = node.text;
-    let fn = node.parent;
-    while (fn && !functionTypes.has(fn.type)) fn = fn.parent;
-    const { sites, other } = fn ? this.assignments(fn, file, name) : { sites: [], other: false };
+    // A name declared in an enclosing if or switch initializer is scoped to that statement; otherwise to the function.
+    let scope = node.parent;
+    while (scope && !functionTypes.has(scope.type) && !((scope.type === 'if_statement' || scope.type === 'expression_switch_statement') &&
+      children(field(field(scope, 'initializer'), 'left')).some(child => child.type === 'identifier' && child.text === name))) scope = scope.parent;
+    const { sites, other } = scope ? this.assignments(scope, file, name) : { sites: [], other: false };
     if (other) return;
     if (!sites.length) return this.global(file.pkg, name, notes, depth);
     if (sites.length !== 1) return;
     return this.assigned(sites[0].lhs, sites[0].rhs, name, file, notes, depth);
   }
 
-  // The assignments of a name in a function, and whether it is also a parameter, incremented, addressed or ranged into.
-  // One walk per function records every name.
+  // The assignments of a name in a function (or statement), and whether it is also a parameter, incremented, addressed or
+  // ranged into. One walk per scope records every name.
   private assignments(fn: Node, file: GoFile, name: string): Local {
-    const key = `${file.path}:${fn.startIndex}`;
+    const key = `${file.path}:${fn.startIndex}:${fn.type}`;
     let names = this.locals.get(key);
     if (!names) {
       const found = names = new Map<string, Local>();
@@ -308,7 +303,7 @@ export class SettingsDefaults {
 
   // A package-level variable whose every use reads it: never assigned, incremented, addressed, passed or shadowed.
   private readOnly(pkg: string, name: string) {
-    if (this.probing) return true;
+    if (this.probing) return this.assumed = true;
     const key = `${pkg}#${name}`;
     const index = this.project();
     return !index.own.has(key) && !(/^[A-Z]/.test(name) && index.imported.has(key));
