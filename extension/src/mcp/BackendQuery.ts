@@ -19,9 +19,12 @@ const catchAll = /(?:^|\/)(?:\*\w*|\{\*\w*\}|:?\w*\(\.\*\)|\{\w+:path\})(?:\/|$)
 // prefix (a Gin `/proxy/*p`, a Starlette `/pools/{name:path}`, a mount at `/auth`) is the handler unless a counted issue
 // can add routes under an overlapping prefix: its recorded literal prefix, or, when none is known, its carrying the
 // catch-all (the same router). A Gin issue without a prefix sits on the engine root (or an unresolved group): it
-// overlaps a catch-all registered on the root itself, not one in a group.
+// overlaps a catch-all registered on the root itself, not one in a group. Only an issue that can add unknown routes
+// (an unresolved registration call, include or mount target) counts there; one that only leaves the semantics of
+// indexed routes unverified (a router subclass member or constructor arguments) cannot shadow such a route.
 const moduleGap = /^(?:controllers? (?:decorator |metadata )?unresolved|inherited (?:module configuration|controller routes) unresolved|module (?:imports?|metadata) unresolved|(?:module imports|controllers) assume |dynamic module metadata depends on runtime)/;
 const ginCall = /^unresolved registration call /;
+const addsRoutes = /^(?:RouterModule (?:paths?|module) unresolved|unresolved registration call |included router unresolved|router passed to an unresolved call|mounted sub-application not indexed)/;
 const routerGap = /^(?:RouterModule (?:paths?|module) unresolved|unresolved registration call |included router unresolved|router passed to an unresolved call|mounted sub-application not indexed|router constructor arguments unresolved|APIRouter subclass .+ (?:not resolved|call arguments unresolved)$)/;
 
 export function backendWrappers(index: BackendIndex, target: string, expired: () => boolean) {
@@ -117,7 +120,7 @@ export function backendWrappers(index: BackendIndex, target: string, expired: ()
   const wildcard = endpoint?.rawPath.search(/\/(?:\*|\{\*|\{\w+:path\}|:?\w*\(\.\*\))/) ?? -1;
   const literals = registered && segments(endpoint!.rawPath.slice(0, Math.max(wildcard, 0)));
   const generic = index.framework === 'nestjs' || !literals?.some(Boolean);
-  const overlaps = (issue: BackendIssue) => generic || (issue.prefix ?
+  const overlaps = (issue: BackendIssue) => generic || addsRoutes.test(issue.reason) && (issue.prefix ?
     segments(issue.prefix).every((segment, position) => position >= literals!.length || !segment || !literals![position] || segment === literals![position]) :
     ginCall.test(issue.reason) ? !endpoint!.group : !!issue.endpoints?.includes(endpoint!.id));
   const gap = registered && index.issues.find(issue => (moduleGap.test(issue.reason) ||

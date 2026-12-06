@@ -4170,6 +4170,18 @@ test('A catch-all under a literal prefix keeps its handler beside unrelated unre
     .replace('app.include_router(staff.router, prefix="/api/v1")',
       'app.include_router(staff.router, prefix="/api/v1")\napp.include_router(pools.router, prefix="/api/v2")\n' +
       'app.mount("/auth", LegacyASGI())') + '\n\n@app.get("/{full_path:path}")\ndef spa(full_path: str):\n    return {}\n');
+  // A router of a subclass overriding a registration member: that issue concerns its known routes, not unknown ones.
+  fastapi.edit('app/routing.py', text => text + '\n\nclass MyRouter(APIRouter):\n    def api_route(self, path, **kwargs):\n' +
+    '        return super().api_route(path, **kwargs)\n');
+  fs.writeFileSync(path.join(fastapi.cwd, 'app/routers/items.py'), 'from ..routing import MyRouter\n\nr = MyRouter(prefix="/items")\n\n\n' +
+    '@r.get("/{item_id:path}")\ndef get_item(item_id: str):\n    return {}\n');
+  fastapi.edit('app/main.py', text => text.replace('from .routers import pools, staff', 'from .routers import items, pools, staff')
+    .replace('app.include_router(pools.router, prefix="/api/v2")\n', 'app.include_router(pools.router, prefix="/api/v2")\napp.include_router(items.r, prefix="/api/v3")\n'));
+  const item = fastapi.query('GET /api/v3/items/x');
+  assert.match(item, /^# route: app\/routers\/items.py:\d+ GET \/api\/v3\/items\/:item_id$/m, item);
+  assert.match(item, /^1 app\/main.py:\d+ middleware GZipMiddleware/m, item);
+  assert.match(item, /^handler app\/routers\/items.py:\d+ get_item$/m, item);
+  assert.doesNotMatch(item, /fallback candidate|handler unresolved/, item);
   const pool = fastapi.query('GET /api/v2/pools/x');
   assert.match(pool, /^# route: app\/routers\/pools.py:\d+ GET \/api\/v2\/pools\/:pool_name$/m, pool);
   assert.match(pool, /^1 app\/main.py:\d+ middleware GZipMiddleware/m, pool);
