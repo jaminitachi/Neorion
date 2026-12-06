@@ -13,9 +13,10 @@ import { constrained, constraintOf, declarationName, type Binding, type Declarat
 // A return guard created after any call that may serve an engine never exempts later registrations: the served engine
 // already lacks them on that path.
 // A gate guard comes from a configuration value read at the app's default configuration (see ConfigGates): `runs` says
-// whether the guarded code runs there. It only decides middleware layers; routes under it stay conditional.
+// whether the guarded code runs there. It only decides middleware layers; routes under it stay conditional, except
+// under a gate on settings defaults (`notes` set): a route it skips is kept only as an absent shadow.
 type Guard = { id: number; kind: 'branch' | 'return'; call: number; leaks?: Set<Origin>; served?: boolean; gate?: Gate };
-type Gate = { runs: boolean; issue: BackendIssue };
+type Gate = { runs: boolean; issue: BackendIssue; notes?: string[] };
 // Guards active where an engine was created, and the invocations enclosing it. They cannot separate its routes.
 type Origin = { guards: Set<number>; calls: Set<number> };
 type RawLayer = { layer: BackendLayer; guards: Guard[] };
@@ -112,6 +113,8 @@ const exits = new Set(['break_statement', 'continue_statement', 'goto_statement'
 
 // Query rows are capped at 400 bytes. A long call chain (cobra hooks, slice elements) first elides call arguments,
 // then directories of call sites, then folds middle hops, so the note keeps its first and last hops intact.
+const endpointLabel = (method: unknown, path: string) => `${typeof method === 'string' && /^[A-Z]+$/.test(method) ? method : '*'} ${path}`;
+
 function viaNote(via: string[]) {
   const note = (hops: string[]) => `# registered via: ${hops.join(' > ')}`;
   let hops = [...via];
@@ -1647,7 +1650,7 @@ export class GroupFlow {
       const runs = gate && (consequence?.equals(child) ? gate.taken : !gate.taken);
       const branch: Frame = {
         ...outer, locals: new Map(outer.locals), declared: new Set(), conditional: true, mutations: new Map(),
-        guards: [...outer.guards, { ...this.guard('branch', outer), gate: gate && { runs: runs!, issue: gateIssue! } }]
+        guards: [...outer.guards, { ...this.guard('branch', outer), gate: gate && { runs: runs!, issue: gateIssue!, notes: gate.notes } }]
       };
       const result = this.statements(child, branch);
       // A nested conditional that may return leaves its return guard on the branch.
@@ -1849,12 +1852,19 @@ export class GroupFlow {
     // A layer is conditional for this route only when a guard can skip it while the route is still registered.
     // A configuration gate on the layer alone is decided at the default configuration: a layer it skips there is left
     // out, one it runs is kept unflagged, and either way the gate stays a partial (flags and environment variables can
-    // change it). Gates on the route itself are ordinary conditional registration.
-    const routeGuards = new Set(this.relevant(frame.guards, current).map(guard => guard.id));
-    const conditions: BackendIssue[] = routeGuards.size ? [{ ...binding, reason: 'conditional registration' }] : [];
+    // change it). Gates on the route itself are ordinary conditional registration, except gates on settings defaults.
+    const guards = this.relevant(frame.guards, current);
+    const routeGuards = new Set(guards.map(guard => guard.id));
+    const settled = guards.filter(guard => guard.gate?.notes);
+    const open = guards.length > settled.length;
+    const conditions: BackendIssue[] = open ? [{ ...binding, reason: 'conditional registration' }] : [];
+    append(conditions, settled.map(guard => guard.gate!.issue));
+    const assumed = settled.flatMap(guard => guard.gate!.notes!);
+    const absent = settled.find(guard => !guard.gate!.runs)?.gate;
     const chain = current.layers.flatMap(id => {
       const { layer, guards } = this.raw[id];
       const own = this.relevant(guards, current).filter(guard => !routeGuards.has(guard.id));
+      append(assumed, own.flatMap(guard => guard.gate?.notes ?? []));
       const off = own.find(guard => guard.gate && !guard.gate.runs);
       if (off) {
         conditions.push(off.gate!.issue);
@@ -1878,8 +1888,11 @@ export class GroupFlow {
         path, rawPath: path, site: binding, chain,
         handler: { name: name ? name + (typeof value === 'object' && value.kind === 'reference' ? value.call ?? '' : '') : '<?>',
           file: def?.file.path ?? binding.file, line: def ? def.node.startPosition.row + 1 : binding.line },
-        notes: frame.via.length ? [viaNote(frame.via)] : undefined,
-        flags: routeGuards.size ? ['cond'] : undefined,
+        notes: frame.via.length || assumed.length ? [...frame.via.length ? [viaNote(frame.via)] : [], ...new Set(assumed)] : undefined,
+        flags: open ? ['cond'] : undefined,
+        // Not registered at the default settings: it never answers, but a request it matches names the assumption.
+        shadow: absent && { ...absent.issue, absent: true, reason: `${endpointLabel(candidate, path)} not registered at default ` +
+          `${absent.notes!.map(note => /^# assumes default (\S+)/.exec(note)![1]).join(', ')}: settings default assumed` },
         ...group.path !== '/' && path.includes('/*') ? { group: group.path } : {}
       };
       this.index.endpoints.push(endpoint);
