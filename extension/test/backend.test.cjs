@@ -3370,6 +3370,13 @@ test('Gin keeps a route gated on an unset environment variable partial when its 
   assert.match(fromFile, /^# ambiguous wrappers GET \/ops\/metrics/m, fromFile);
   assert.doesNotMatch(fromFile, /ENABLE_METRICS=""|^# complete:/m, fromFile);
   assert.match(dotenv.query('GET /ops/debug'), /not registered at default ENABLE_DEBUG=""/);
+  // A parameter after a literal prefix inside a segment (`/v:version`) is a parameter to Gin: it overlaps the absent route.
+  const versioned = wasmProject(t, 'gin-env-prefix');
+  versioned.edit('main.go', source => source.replace('r.GET("/health", page)', 'r.GET("/api/v:version/debug", page)')
+    .replace('r.GET("/ops/debug", metricsAuth, metrics)', 'r.GET("/api/v1/debug", metricsAuth, metrics)'));
+  const shared = versioned.query('GET /api/v:version/debug');
+  assert.match(shared, /GET \/api\/v1\/debug not registered at default ENABLE_DEBUG=""/, shared);
+  assert.doesNotMatch(shared, /^# complete:/m, shared);
   const loader = wasmProject(t, 'gin-env-prefix');
   loader.edit('main.go', source => source.replace('"os"', '"os"\n\n\t"github.com/joho/godotenv"').replace('r := gin.New()', '_ = godotenv.Load()\n\tr := gin.New()'));
   for (const target of ['GET /ops/metrics', 'GET /ops/debug']) {

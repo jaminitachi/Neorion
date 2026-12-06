@@ -75,7 +75,7 @@ function anchoredOrForward(packages: GoPackages, backend: BackendIndex) {
   for (const route of absents.length ? result.endpoints.filter(endpoint => !endpoint.shadow) : []) {
     order.set(route, order.size);
     const parts = route.path.split('/');
-    if (parts.some(part => part.startsWith('*'))) {
+    if (parts.some(part => part.startsWith('*')) || midParam(route.path)) {
       catchAll.push(route);
       continue;
     }
@@ -101,17 +101,24 @@ function anchoredOrForward(packages: GoPackages, backend: BackendIndex) {
     const parts = absent.path.split('/');
     // An unresolved piece (`<?>`) may be any text, slashes included: every route is compared, the piece matching anything.
     const unresolved = absent.path.includes('<?>');
-    const wild = unresolved || parts.some(part => part.startsWith('*'));
+    const wild = unresolved || parts.some(part => part.startsWith('*')) || midParam(absent.path);
     const candidates = wild ? [...order.keys()] : catchAll.slice();
     if (!wild) matching(trie, parts, 0, candidates);
     const ids = [...new Set(candidates)].sort((a, b) => order.get(a)! - order.get(b)!).filter(other => (other.method === absent.method ||
-      other.method === '*' || absent.method === '*') && (unresolved ? looseOverlap(other.path, absent.path) : overlap(other.path, absent.path)))
+      other.method === '*' || absent.method === '*') && (midParam(other.path) || midParam(absent.path) ||
+      (unresolved ? looseOverlap(other.path, absent.path) : overlap(other.path, absent.path))))
       .map(other => other.id);
     if (ids.length) backend.issues.push({ file: absent.shadow!.file, line: absent.shadow!.line, reason: absent.shadow!.reason, endpoints: ids });
   }
   const failed = !anchored ? 'Gin call graph analysis failed: every call followed' :
     !forward ? 'Gin forward search failed: only calls that may reach Gin followed' : undefined;
   if (failed) backend.issues.unshift({ file: 'go.mod', line: 1, reason: failed });
+}
+
+// A parameter or catch-all after a literal prefix inside one segment (`/v:version`): Gin matches it as a parameter. It is
+// compared with every route and assumed to overlap (an over-approximation that only adds partials).
+function midParam(path: string) {
+  return path.split('/').some(part => /.[:*]/.test(part));
 }
 
 // Whether some request path may match both Gin patterns when an unresolved piece (`<?>`) stands for any text, slashes
