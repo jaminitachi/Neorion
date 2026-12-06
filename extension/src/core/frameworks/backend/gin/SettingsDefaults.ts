@@ -54,9 +54,11 @@ function written(node: Node) {
 }
 
 type Site = { file: GoFile; node: Node };
-// The nodes ConfigGates collects in its single walk over the analyzed source: calls, assignments and inc/dec statements,
-// address-of expressions, var specs, and short variable declarations, parameters, range clauses and keyed elements.
-export type Sites = { calls: Site[]; writes: Site[]; addresses: Site[]; variables: Site[]; declarations: Site[] };
+// The node types the per-name lookups read: calls, assignments and inc/dec statements, address-of expressions, var specs,
+// and short variable declarations, parameters, range clauses and keyed elements.
+const siteTypes = new Set(['call_expression', 'assignment_statement', 'inc_statement', 'dec_statement', 'unary_expression', 'var_spec',
+  'short_var_declaration', 'parameter_declaration', 'range_clause', 'keyed_element']);
+const writeTypes = new Set(['assignment_statement', 'inc_statement', 'dec_statement']);
 type FieldSite = { file: GoFile; lhs: Node[]; rhs: Node[]; target: string };
 // What the project-wide checks need about one name, built from the sites whose source mentions it: package-level
 // variables written, addressed, passed or shadowed in their own package (`own`) or through an import (`imported`), written
@@ -70,11 +72,14 @@ const shared = new WeakMap<GoPackages, SettingsDefaults>();
 
 export class SettingsDefaults {
   private readonly indexes = new Map<string, Index>();
+  private readonly sitesByName = new Map<string, Site[]>();
+  private readonly texts = new Map<GoFile, string>();
+  private readonly bodies = new Map<string, { head: string; lines: string[] } | undefined>();
   private readonly fields = new Map<string, FieldSite | undefined>();
+  private readonly plain = new Map<string, boolean>();
   private named?: { functions: Map<string, Declaration[]>; methods: Map<string, Declaration[]>; globals: Map<string, Binding[]> };
-  private source?: () => Sites;
   private maps?: boolean;
-  private fieldWrites?: Map<string, string[]>;
+  private readonly fieldWrites = new Map<string, string[]>();
   private readonly results = new Map<string, Result>();
   private readonly locals = new Map<string, Map<string, Local>>();
   private readonly reaching = new Map<string, boolean>();
@@ -96,14 +101,45 @@ export class SettingsDefaults {
     return defaults;
   }
 
-  // The project-wide facts about `name`, from the sites of ConfigGates' walk whose source mentions it.
+  private text(file: GoFile) {
+    let text = this.texts.get(file);
+    if (text === undefined) this.texts.set(file, text = file.tree.rootNode.text);
+    return text;
+  }
+
+  // The site nodes (see siteTypes; `&` only for unary expressions) whose source mentions `name` as a whole word, in walk
+  // order: only files whose text contains it are read, and only the ancestors of each occurrence are visited.
+  private mentioning(name: string): Site[] {
+    const cached = this.sitesByName.get(name);
+    if (cached) return cached;
+    const found: Site[] = [];
+    const pattern = new RegExp(`\\b${name}\\b`, 'g');
+    for (const file of this.packages.files) {
+      const text = this.text(file);
+      if (!text.includes(name)) continue;
+      const root = file.tree.rootNode;
+      const seen = new Set<number>();
+      const sites: Node[] = [];
+      for (const match of text.matchAll(pattern)) {
+        for (let node: Node | null = root.descendantForIndex(match.index!, match.index! + name.length); node; node = node.parent) {
+          if (seen.has(node.id)) break;
+          seen.add(node.id);
+          if (siteTypes.has(node.type) && (node.type !== 'unary_expression' || field(node, 'operator')?.text === '&')) sites.push(node);
+        }
+      }
+      sites.sort((x, y) => x.startIndex - y.startIndex || y.endIndex - x.endIndex);
+      for (const node of sites) found.push({ file, node });
+    }
+    this.sitesByName.set(name, found);
+    return found;
+  }
+
+  // The project-wide facts about `name`, from the site nodes whose source mentions it.
   private uses(name: string): Index {
     const cached = this.indexes.get(name);
     if (cached) return cached;
     const index: Index = { own: new Set(), imported: new Set(), writes: new Map(), keys: new Set() };
     const { globals } = this.packages;
-    const pattern = word(name);
-    const mentions = new Set(this.packages.files.filter(file => pattern.test(file.tree.rootNode.text)));
     const own = (file: GoFile, name: string) => {
       if (globals.has(`${file.pkg}#${name}`)) index.own.add(`${file.pkg}#${name}`);
     };
@@ -140,22 +176,22 @@ export class SettingsDefaults {
       }
       if (node?.type === 'identifier') own(file, node.text);
     };
-    const sites = this.source!();
-    const mentioning = (list: Site[]) => list.filter(({ file, node }) => mentions.has(file) && pattern.test(node.text));
-    for (const { file, node } of mentioning(sites.writes)) {
+    const sites = this.mentioning(name);
+    const of = (types: Set<string>) => sites.filter(({ node }) => types.has(node.type));
+    for (const { file, node } of of(writeTypes)) {
       if (node.type === 'assignment_statement') for (const target of children(field(node, 'left'))) mark(file, target, false);
       else mark(file, children(node)[0], false);
     }
-    for (const { file, node } of mentioning(sites.addresses)) mark(file, field(node, 'operand'), false);
-    for (const { file, node } of mentioning(sites.calls)) for (const arg of children(field(node, 'arguments'))) mark(file, arg, true);
+    for (const { file, node } of of(new Set(['unary_expression']))) mark(file, field(node, 'operand'), false);
+    for (const { file, node } of of(new Set(['call_expression']))) for (const arg of children(field(node, 'arguments'))) mark(file, arg, true);
     // A local declaration of the same name shadows it.
-    for (const { file, node } of mentioning(sites.variables)) {
+    for (const { file, node } of of(new Set(['var_spec']))) {
       let declaration = node.parent;
       while (declaration && declaration.type !== 'var_declaration') declaration = declaration.parent;
       if (declaration?.parent?.type === 'source_file') continue;
       for (const name of children(node)) if (name.type === 'identifier') own(file, name.text);
     }
-    for (const { file, node } of mentioning(sites.declarations)) {
+    for (const { file, node } of of(new Set(['short_var_declaration', 'parameter_declaration', 'range_clause', 'keyed_element']))) {
       if (node.type === 'keyed_element') {
         const key = children(node)[0]?.text;
         if (key !== undefined) index.keys.add(key);
@@ -199,8 +235,9 @@ export class SettingsDefaults {
   }
 
   // Whether source text may reach a default, from its names alone: an environment read or flag default, a package-level
-  // map literal or a variable whose value reaches one, a function whose body does, a field assigned from such text, or (in
-  // `fn`) a local on a line that does. A cheap superset of what evaluation reaches, checked before any evaluation.
+  // map literal or a variable whose value reaches one, a function whose body does, a plain field (see plainField) assigned
+  // from such text, or (in `fn`) a local on a line that does. A cheap superset of what evaluation reaches, checked before
+  // any evaluation.
   private reaches(text: string, depth: number, fn?: Node, file?: GoFile): boolean {
     if (origin.test(text)) return true;
     if (depth > 6) {
@@ -215,7 +252,8 @@ export class SettingsDefaults {
           return literal?.type === 'composite_literal' && field(literal, 'type')?.type === 'map_type' ||
             !!binding.value && this.reaches(binding.value.text, depth + 1, undefined, binding.file);
         })) ||
-        dot && this.hasMaps() && this.reachesBy(`d:${name}`, depth, () => this.writtenFrom().get(name)?.some(text => this.reaches(text, depth + 1))) ||
+        // A field's default is read only through fieldSite, which needs a plain field.
+        dot && this.hasMaps() && this.plainField(name) && this.reachesBy(`d:${name}`, depth, () => this.writtenFrom(name).some(text => this.reaches(text, depth + 1))) ||
         !dot && !!fn && !file?.imports.has(name) && this.reachesBy(`l:${file?.path}:${fn.startIndex}:${name}`, depth, () => this.local(name, fn, file!, depth))) return true;
     }
     return false;
@@ -240,34 +278,55 @@ export class SettingsDefaults {
 
   // The lines of the body of `fn` that mention a local; a parameter or receiver never has a default.
   private local(name: string, fn: Node, file: GoFile, depth: number) {
-    const body = field(fn, 'body');
-    if (!body) return false;
-    const text = fn.text;
-    const offset = body.startIndex - fn.startIndex;
+    // The signature and body lines of each function, read once.
+    const key = `${file.path}:${fn.startIndex}`;
+    if (!this.bodies.has(key)) {
+      const body = field(fn, 'body');
+      const text = body ? fn.text : '';
+      const offset = body ? body.startIndex - fn.startIndex : 0;
+      this.bodies.set(key, body ? { head: text.slice(0, offset), lines: text.slice(offset).split('\n') } : undefined);
+    }
+    const parts = this.bodies.get(key);
+    if (!parts) return false;
     const pattern = word(name);
-    if (pattern.test(text.slice(0, offset))) return false;
-    return this.reaches(text.slice(offset).split('\n').filter(line => pattern.test(line)).join('\n'), depth + 1, fn, file);
+    if (pattern.test(parts.head)) return false;
+    return this.reaches(parts.lines.filter(line => pattern.test(line)).join('\n'), depth + 1, fn, file);
   }
 
-  // The source of each assignment, inc/dec statement or range clause, by the fields its targets select.
-  private writtenFrom() {
-    if (!this.fieldWrites) {
-      const writes = this.fieldWrites = new Map<string, string[]>();
-      const sites = this.source!();
-      for (const { node } of [...sites.writes, ...sites.declarations.filter(site => site.node.type === 'range_clause')]) {
+  // The source of each assignment, inc/dec statement or range clause whose targets select the field `name`.
+  private writtenFrom(name: string) {
+    let texts = this.fieldWrites.get(name);
+    if (!texts) {
+      this.fieldWrites.set(name, texts = []);
+      // Such a target mentions `.name`: only files whose text does are read, and there only the ancestors of each mention.
+      const pattern = new RegExp(`\\.\\s*${name}\\b`, 'g');
+      const writes: Node[] = [], ranges: Node[] = [];
+      for (const file of this.packages.files) {
+        const source = this.text(file);
+        if (!source.includes(name)) continue;
+        const root = file.tree.rootNode;
+        const seen = new Set<number>();
+        const found: Node[] = [];
+        for (const match of source.matchAll(pattern)) {
+          for (let node = root.descendantForIndex(match.index!); node; node = node.parent) {
+            if (seen.has(node.id)) break;
+            seen.add(node.id);
+            if (writeTypes.has(node.type) || node.type === 'range_clause') found.push(node);
+          }
+        }
+        const sorted = found.sort((x, y) => x.startIndex - y.startIndex || y.endIndex - x.endIndex);
+        for (const node of sorted) (node.type === 'range_clause' ? ranges : writes).push(node);
+      }
+      for (const node of [...writes, ...ranges]) {
         const text = node.text;
         const assign = /(?<![=!<>])=(?!=)/.exec(text);
-        for (const match of text.slice(0, assign ? assign.index : undefined).matchAll(/\.\s*([A-Za-z_]\w*)/g)) {
-          writes.set(match[1], [...writes.get(match[1]) ?? [], text]);
-        }
+        for (const match of text.slice(0, assign ? assign.index : undefined).matchAll(/\.\s*([A-Za-z_]\w*)/g)) if (match[1] === name) texts.push(text);
       }
     }
-    return this.fieldWrites;
+    return texts;
   }
 
-  // `sites` gives the nodes of ConfigGates' walk; it is called only when a condition reaches a default.
-  evaluate(condition: Node, file: GoFile, sites: () => Sites): Result {
-    this.source ??= sites;
+  evaluate(condition: Node, file: GoFile): Result {
     const key = `${file.path}:${condition.startIndex}:${condition.endIndex}`;
     if (this.results.has(key)) return this.results.get(key);
     let result: Result;
@@ -448,21 +507,30 @@ export class SettingsDefaults {
     return value;
   }
 
+  // Whether exactly one struct type declares a field `name`, without a tag (never decoded).
+  private plainField(name: string) {
+    let plain = this.plain.get(name);
+    if (plain === undefined) {
+      let declared = 0;
+      let tagged = false;
+      for (const { node: type } of this.packages.typeNodes.values()) {
+        if (type.type !== 'struct_type' || !type.text.includes(name)) continue;
+        for (const member of children(children(type)[0])) {
+          if (!children(member).some(child => child.type === 'field_identifier' && child.text === name)) continue;
+          declared++;
+          if (field(member, 'tag')) tagged = true;
+        }
+      }
+      this.plain.set(name, plain = declared === 1 && !tagged);
+    }
+    return plain;
+  }
+
   // The one assignment to a field of a struct type declared once without tags (never decoded), if it has no other write.
   private fieldSite(name: string): FieldSite | undefined {
     if (this.fields.has(name)) return this.fields.get(name);
     this.fields.set(name, undefined);
-    let declared = 0;
-    let tagged = false;
-    for (const { node: type } of this.packages.typeNodes.values()) {
-      if (type.type !== 'struct_type' || !type.text.includes(name)) continue;
-      for (const member of children(children(type)[0])) {
-        if (!children(member).some(child => child.type === 'field_identifier' && child.text === name)) continue;
-        declared++;
-        if (field(member, 'tag')) tagged = true;
-      }
-    }
-    if (declared !== 1 || tagged || !this.hasMaps()) return;
+    if (!this.plainField(name) || !this.hasMaps()) return;
     const index = this.uses(name);
     const writes = index.writes.get(name) ?? [];
     if (index.keys.has(name) || writes.length !== 1) return;

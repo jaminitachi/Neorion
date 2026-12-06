@@ -3,7 +3,7 @@ import { join, posix } from 'node:path';
 import type { Node } from 'web-tree-sitter';
 import { children, field, fields, goString } from '../treesitter/GoSyntax';
 import type { Binding, GoFile, GoPackages } from './GoPackages';
-import { SettingsDefaults, type Sites } from './SettingsDefaults';
+import { SettingsDefaults } from './SettingsDefaults';
 
 // A boolean `if` condition that reads one field of a configuration struct, evaluated at the app's default
 // configuration: the file a literal (or flag default) path names, decoded the way the loader decodes it.
@@ -68,8 +68,6 @@ export class ConfigGates {
   private readonly addresses: { file: GoFile; node: Node }[] = [];
   private readonly literals: { file: GoFile; node: Node }[] = [];
   private readonly variables: { file: GoFile; node: Node }[] = [];
-  // Declarations and keyed elements, for SettingsDefaults (which reads every list from this one walk).
-  private readonly extras: { file: GoFile; node: Node }[] = [];
 
   private readonly defaults: SettingsDefaults;
 
@@ -83,7 +81,8 @@ export class ConfigGates {
       let result: ConfigGate | undefined;
       try {
         result = this.resolve(condition, file);
-        const assumed = result ? undefined : this.defaults.evaluate(condition, file, () => this.sites());
+        // SettingsDefaults reads the source by itself, per name: it never triggers this class's project-wide scan.
+        const assumed = result ? undefined : this.defaults.evaluate(condition, file);
         if (assumed) result = { value: assumed.value, taken: assumed.value, reason: 'settings default assumed', notes: assumed.notes };
       } catch {
         result = undefined;
@@ -313,11 +312,6 @@ export class ConfigGates {
     return fallback;
   }
 
-  private sites(): Sites {
-    this.scan();
-    return { calls: this.calls, writes: this.writes, addresses: this.addresses, variables: this.variables, declarations: this.extras };
-  }
-
   private scan() {
     if (this.scanned) return;
     this.scanned = true;
@@ -329,8 +323,6 @@ export class ConfigGates {
           case 'unary_expression': if (field(node, 'operator')?.text === '&') this.addresses.push({ file, node }); break;
           case 'composite_literal': this.literals.push({ file, node }); break;
           case 'var_spec': this.variables.push({ file, node }); break;
-          case 'short_var_declaration': case 'parameter_declaration': case 'range_clause': case 'keyed_element':
-            this.extras.push({ file, node }); break;
         }
       });
     }
@@ -356,9 +348,9 @@ export class ConfigGates {
         }
         continue;
       }
-      const style = operand?.type === 'identifier' && !this.local(operand.text, operand) ?
-        decoders.get(importPath(file, operand.text) ?? '') : undefined;
-      if (style && method === 'Unmarshal') {
+      // The import check first: the scope lookup is the expensive part.
+      const style = operand?.type === 'identifier' ? decoders.get(importPath(file, operand.text) ?? '') : undefined;
+      if (style && method === 'Unmarshal' && !this.local(operand!.text, operand!)) {
         const fn = this.enclosing(node)[0];
         sites.push({ site: { style, file, fn, source: this.readSource(args[0], file) }, target: args[1], prefix: [] });
       }
@@ -463,6 +455,9 @@ export class ConfigGates {
       return pkg?.type === 'identifier' && file.imports.get(pkg.text) === viperModule && field(callee!, 'field')?.text === 'New';
     };
     if (operand.type === 'identifier') {
+      // In a file that does not import viper, only a package-level viper.New() variable can be an instance: that cheap
+      // check goes before the scope lookup.
+      if (![...file.imports.values()].includes(viperModule) && !this.viperNew(`${file.pkg}#${operand.text}`)) return;
       const decl = this.local(operand.text, operand);
       if (decl === 'ambiguous') return;
       if (!decl) return this.viperGlobal(operand, file);
@@ -478,13 +473,16 @@ export class ConfigGates {
 
   private viperGlobal(operand: Node, file: GoFile) {
     const global = this.globalOf(operand, file);
-    if (!global) return;
-    const binding = this.packages.globals.get(global)!;
-    const call = unwrap(binding.value);
+    return global && this.viperNew(global) ? global : undefined;
+  }
+
+  // Whether a package-level variable holds viper.New().
+  private viperNew(key: string) {
+    const binding = this.packages.globals.get(key);
+    const call = unwrap(binding?.value);
     const callee = call?.type === 'call_expression' ? unwrap(field(call, 'function')) : undefined;
     const pkg = callee?.type === 'selector_expression' ? unwrap(field(callee, 'operand')) : undefined;
-    return pkg?.type === 'identifier' && binding.file.imports.get(pkg.text) === viperModule && field(callee!, 'field')?.text === 'New' ?
-      global : undefined;
+    return pkg?.type === 'identifier' && binding!.file.imports.get(pkg.text) === viperModule && field(callee!, 'field')?.text === 'New';
   }
 
   // The configuration file one viper instance reads: exactly one SetConfigFile, or one AddConfigPath with one
