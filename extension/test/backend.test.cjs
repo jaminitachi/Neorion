@@ -4199,3 +4199,210 @@ test('Gin builds the call graph of several mains sharing an engine constructor w
   assert.match(deep, /^# partial: /m, deep);
   assert.doesNotMatch(deep, /^# complete/m, deep);
 });
+
+test('A catch-all route is only a fallback candidate while route registrations are unresolved', t => {
+  const { edit, query } = project(t, path.join(__dirname, 'fixtures/nest-catchall'));
+  // The controllers spread folds at an unset environment: the real handler answers, partial for the assumption.
+  const items = query('GET /v2/items');
+  assert.match(items, /^handler main.ts:\d+ ItemsController.list$/m);
+  assert.match(items, /^# partial: controllers assume process.env.DISABLE_ITEMS unset \(main.ts:\d+\)$/m);
+  assert.doesNotMatch(items, /# complete:|NotFoundController/);
+  // A condition that cannot be folded leaves the controllers unresolved: the catch-all is not the handler.
+  edit('main.ts', content => content.replace("process.env.DISABLE_ITEMS === 'true'", 'flags().items'));
+  const unresolved = query('GET /v2/items');
+  assert.match(unresolved, /^# fallback candidate: main.ts:\d+ NotFoundController.missing \(registered as catch-all \* \/v2\/\* at main.ts:\d+; unresolved routes may match first\)$/m);
+  assert.match(unresolved, /^# partial: handler unresolved: only a catch-all route matched while routes are unresolved \(main.ts:\d+\)$/m);
+  assert.doesNotMatch(unresolved, /^handler |^# route:|# complete:/m);
+  // Fully resolved, the catch-all is the genuine answer for an unknown path.
+  edit('main.ts', content => content.replace(/controllers: \[\.\.\..*\],/, 'controllers: [ItemsController],'));
+  const fallback = query('GET /v2/other');
+  assert.match(fallback, /^handler main.ts:\d+ NotFoundController.missing$/m);
+  assert.doesNotMatch(fallback, /fallback candidate|handler unresolved/);
+  assert.match(query('GET /v2/items'), /^handler main.ts:\d+ ItemsController.list$/m);
+});
+
+test('Gin keeps only app-wide layers when only a catch-all matches beside an unresolved registration call', t => {
+  const { query, edit } = wasmProject(t, 'gin-cond');
+  edit('main.go', source => source.replace('var LOG []string', 'var LOG []string\n\nvar hook func(*gin.Engine)')
+    .replace('\tg.GET("/after", Endpoint)\n', '\tg.GET("/after", Endpoint)\n\tg.GET("/v2/*any", Endpoint)\n\thook(g)\n'));
+  const output = query('GET /v2/x/y');
+  assert.match(output, /^# fallback candidate: main.go:\d+ Endpoint \(registered as catch-all GET \/v2\/\*any at main.go:\d+; unresolved routes may match first\)$/m);
+  assert.match(output, /^# partial: handler unresolved: only a catch-all route matched while routes are unresolved \(main.go:\d+\)$/m);
+  assert.doesNotMatch(output, /^handler |Optional/m);
+  assert.match(output, /^1 main.go:\d+ engine-middleware Always /m);
+});
+
+test('Gin keeps a prefixed catch-all as the handler of a resolved group beside adapter-wide hints', t => {
+  const { query, edit } = wasmProject(t, 'gin-cond');
+  edit('main.go', source => source.replace('\t"strings"\n', '\t"net/http"\n\t"strings"\n\t"sync"\n')
+    .replace('var LOG []string', 'var LOG []string\n\nvar once sync.Once\n\nfunc extra(g *gin.Engine) { g.GET("/extra2", Endpoint) }\n\n' +
+      'func walk(g *gin.Engine, n int) {\n\tg.GET("/walk", Endpoint)\n\tif n > 0 {\n\t\twalk(g, n-1)\n\t}\n}')
+    .replace('\tg.GET("/after", Endpoint)\n', '\tg.GET("/after", Endpoint)\n' +
+      '\tproxy := g.Group("/proxy")\n\tproxy.Use(Verbose, Late)\n\tproxy.POST("/*proxyPath", gin.WrapH(http.NotFoundHandler()))\n' +
+      '\tonce.Do(func() { extra(g) })\n\twalk(g, 2)\n'));
+  // Adapter-wide hints: a registration function handed to an unknown call, a recursive registration call.
+  const missing = query('GET /nothing');
+  assert.match(missing, /^# partial: Gin registration function .* passed to once.Do unresolved/m, missing);
+  assert.match(missing, /^# partial: recursive Gin registration call/m, missing);
+  const output = query('POST /proxy/message:send');
+  assert.match(output, /^6 main.go:\d+ group-middleware Late /m, output);
+  assert.match(output, /^# route: main.go:\d+ POST \/proxy\/\*proxyPath$/m, output);
+  assert.match(output, /^handler main.go:\d+ gin.WrapH\(http.NotFoundHandler\(\)\)$/m, output);
+  assert.doesNotMatch(output, /fallback candidate|handler unresolved/, output);
+  // An unresolved registration call on the proxy group itself may add routes the catch-all would shadow.
+  edit('main.go', source => source.replace('var once sync.Once', 'var once sync.Once\n\nvar hook func(*gin.RouterGroup)')
+    .replace('\tproxy.Use(Verbose, Late)\n', '\tproxy.Use(Verbose, Late)\n\thook(proxy)\n'));
+  assert.match(query('POST /proxy/message:send'), /^# fallback candidate: main.go:\d+ gin.WrapH/m);
+});
+
+test('A catch-all under a literal prefix keeps its handler beside unrelated unresolved registrations', t => {
+  // Gin: a proxy group catch-all; a library registers its routes under its own literal prefix only.
+  const gin = wasmProject(t, 'gin-cond');
+  gin.edit('main.go', source => source.replace('\t"strings"\n', '\t"net/http"\n\t"strings"\n')
+    .replace('var LOG []string', 'var LOG []string\n\nvar register func(*gin.Engine, string)')
+    .replace('\tg.GET("/after", Endpoint)\n', '\tg.GET("/after", Endpoint)\n' +
+      '\tproxy := g.Group("/proxy")\n\tproxy.Use(Verbose, Late)\n\tproxy.POST("/*proxyPath", gin.WrapH(http.NotFoundHandler()))\n' +
+      '\tg.GET("/api/*rest", Endpoint)\n\tregister(g, "/api/debug/pprof")\n'));
+  const proxied = gin.query('POST /proxy/message:send');
+  assert.match(proxied, /^# route: main.go:\d+ POST \/proxy\/\*proxyPath$/m, proxied);
+  assert.match(proxied, /^6 main.go:\d+ group-middleware Late /m, proxied);
+  assert.match(proxied, /^handler main.go:\d+ gin.WrapH\(http.NotFoundHandler\(\)\)$/m, proxied);
+  assert.doesNotMatch(proxied, /fallback candidate|handler unresolved/, proxied);
+  // A catch-all whose prefix overlaps the library's may be shadowed by its routes.
+  assert.match(gin.query('GET /api/debug/pprof/heap'), /^# fallback candidate: main.go:\d+ Endpoint \(registered as catch-all GET \/api\/\*rest/m);
+
+  // FastAPI: a typed path parameter after literal segments, beside an unrelated APIRouter subclass issue.
+  const fastapi = wasmProject(t, 'fastapi-router-factories');
+  fs.writeFileSync(path.join(fastapi.cwd, 'app/routers/pools.py'), 'from fastapi import APIRouter\n\nrouter = APIRouter(prefix="/pools")\n\n\n' +
+    '@router.get("/{pool_name:path}")\ndef get_pool(pool_name: str):\n    return {}\n');
+  fastapi.edit('app/routing.py', text => text.replace(/    def __init__\(self, \*\*kwargs\):\n/,
+    '    def add_api_route(self, path, endpoint, **kwargs):\n        super().add_api_route(path.rstrip("/"), endpoint, **kwargs)\n\n    def __init__(self, **kwargs):\n'));
+  fastapi.edit('app/main.py', text => text.replace('from .routers import staff', 'from .routers import pools, staff')
+    .replace('app.include_router(staff.router, prefix="/api/v1")',
+      'app.include_router(staff.router, prefix="/api/v1")\napp.include_router(pools.router, prefix="/api/v2")\n' +
+      'app.mount("/auth", LegacyASGI())') + '\n\n@app.get("/{full_path:path}")\ndef spa(full_path: str):\n    return {}\n');
+  // A router of a subclass overriding a registration member: that issue concerns its known routes, not unknown ones.
+  fastapi.edit('app/routing.py', text => text + '\n\nclass MyRouter(APIRouter):\n    def api_route(self, path, **kwargs):\n' +
+    '        return super().api_route(path, **kwargs)\n');
+  fs.writeFileSync(path.join(fastapi.cwd, 'app/routers/items.py'), 'from ..routing import MyRouter\n\nr = MyRouter(prefix="/items")\n\n\n' +
+    '@r.get("/{item_id:path}")\ndef get_item(item_id: str):\n    return {}\n');
+  fastapi.edit('app/main.py', text => text.replace('from .routers import pools, staff', 'from .routers import items, pools, staff')
+    .replace('app.include_router(pools.router, prefix="/api/v2")\n', 'app.include_router(pools.router, prefix="/api/v2")\napp.include_router(items.r, prefix="/api/v3")\n'));
+  const item = fastapi.query('GET /api/v3/items/x');
+  assert.match(item, /^# route: app\/routers\/items.py:\d+ GET \/api\/v3\/items\/:item_id$/m, item);
+  assert.match(item, /^1 app\/main.py:\d+ middleware GZipMiddleware/m, item);
+  assert.match(item, /^handler app\/routers\/items.py:\d+ get_item$/m, item);
+  assert.doesNotMatch(item, /fallback candidate|handler unresolved/, item);
+  const pool = fastapi.query('GET /api/v2/pools/x');
+  assert.match(pool, /^# route: app\/routers\/pools.py:\d+ GET \/api\/v2\/pools\/:pool_name$/m, pool);
+  assert.match(pool, /^1 app\/main.py:\d+ middleware GZipMiddleware/m, pool);
+  assert.match(pool, /^handler app\/routers\/pools.py:\d+ get_pool$/m, pool);
+  assert.doesNotMatch(pool, /fallback candidate|handler unresolved/, pool);
+  // A mount at a literal prefix receives the request.
+  const mounted = fastapi.query('GET /auth/login');
+  assert.match(mounted, /^handler app\/main.py:\d+ mount LegacyASGI\(\)$/m, mounted);
+  assert.doesNotMatch(mounted, /fallback candidate|handler unresolved/, mounted);
+  // A root-level catch-all remains a fallback candidate.
+  const root = fastapi.query('GET /elsewhere');
+  assert.match(root, /^# fallback candidate: app\/main.py:\d+ spa /m, root);
+  assert.match(root, /^# partial: handler unresolved: .* \(app\/routing.py:\d+\)$/m, root);
+});
+
+test('Nest 11 runs middleware of @Global() modules first, whether the module is folded from a spread or imported', t => {
+  // Measured on 11.1.29 and 12.6.3 (global-first since 11.0.5): RequestId (global RequestContextModule) runs before Audit (AppModule); 10.4.22
+  // and a non-global RequestContextModule run Audit first.
+  const { edit, query } = project(t, path.join(__dirname, 'fixtures/nest-catchall'));
+  const version = v => content => content.replace(/7\.6\.18/g, v);
+  for (const file of ['package.json', 'package-lock.json']) edit(file, version('11.1.29'));
+  edit('main.ts', () => `import { Controller, Get, Global, MiddlewareConsumer, Module, NestModule } from '@nestjs/common';
+import { NestFactory } from '@nestjs/core';
+
+class RequestId { use(req: any, res: any, next: () => void) { next(); } }
+class Audit { use(req: any, res: any, next: () => void) { next(); } }
+
+@Controller('items')
+class ItemsController {
+  @Get()
+  list() { return []; }
+}
+
+@Global()
+@Module({})
+class RequestContextModule implements NestModule {
+  configure(consumer: MiddlewareConsumer) { consumer.apply(RequestId).forRoutes(ItemsController); }
+}
+
+@Module({
+  imports: [...(process.env.DISABLE_REQUEST_CONTEXT === 'true' ? [] : [RequestContextModule])],
+  controllers: [ItemsController],
+})
+class AppModule implements NestModule {
+  configure(consumer: MiddlewareConsumer) { consumer.apply(Audit).forRoutes(ItemsController); }
+}
+
+async function bootstrap() {
+  const app = await NestFactory.create(AppModule);
+  await app.listen(3000);
+}
+bootstrap();
+`);
+  const layers = output => [...output.matchAll(/^\d+ \S+ middleware (\w+) /gm)].map(match => match[1]);
+  const folded = query('GET /items');
+  assert.deepEqual(layers(folded), ['RequestId', 'Audit'], folded);
+  assert.doesNotMatch(folded, /order across modules uncertain/, folded);
+  assert.match(folded, /^# partial: module imports assume process.env.DISABLE_REQUEST_CONTEXT unset \(main.ts:\d+\)$/m, folded);
+  edit('main.ts', content => content.replace(/imports: \[\.\.\..*\],/, 'imports: [RequestContextModule],'));
+  const direct = query('GET /items');
+  assert.deepEqual(layers(direct), ['RequestId', 'Audit'], direct);
+  assert.match(direct, /^# complete:/m, direct);
+  // Global-first shipped in 11.0.5: 11.0.4 keeps the distance order, left partial.
+  for (const file of ['package.json', 'package-lock.json']) edit(file, content => content.replace(/11\.1\.29/g, '11.0.4'));
+  const early = query('GET /items');
+  assert.deepEqual(layers(early), ['Audit', 'RequestId'], early);
+  assert.match(early, /^# partial: middleware order across modules uncertain/m, early);
+  // A range read by its lower bound: ~11.1 is 11.1.0, after 11.0.5.
+  edit('package.json', content => content.replace(/"@nestjs\/core":\s*"[^"]*"/, '"@nestjs/core":"~11.1"'));
+  edit('package-lock.json', () => '{"lockfileVersion":3,"packages":{}}');
+  const ranged = query('GET /items');
+  assert.deepEqual(layers(ranged), ['RequestId', 'Audit'], ranged);
+  for (const file of ['package.json', 'package-lock.json']) edit(file, () => fs.readFileSync(path.join(__dirname, 'fixtures/nest-catchall', file), 'utf8').replace(/7\.6\.18/g, '11.0.4'));
+  // Before Nest 11 every module orders by import distance: AppModule first, still left partial.
+  for (const file of ['package.json', 'package-lock.json']) edit(file, content => content.replace(/11\.0\.4/g, '10.4.22'));
+  const nest10 = query('GET /items');
+  assert.deepEqual(layers(nest10), ['Audit', 'RequestId'], nest10);
+  assert.match(nest10, /^# partial: middleware order across modules uncertain/m, nest10);
+  // An unknown version claims no order across modules.
+  for (const file of ['package.json', 'package-lock.json']) edit(file, content => content.replace(/"version":"10\.4\.22"/g, '"version":"x"').replace(/\^10\.4\.22/g, '*'));
+  const unknown = query('GET /items');
+  assert.match(unknown, /^# partial: middleware order across modules uncertain/m, unknown);
+  assert.doesNotMatch(unknown, /^# complete/m, unknown);
+});
+
+test('Nest does not fold an env-conditional spread of a list mutated anywhere', t => {
+  const { edit, query } = project(t, path.join(__dirname, 'fixtures/nest-catchall'));
+  edit('main.ts', content => content.replace('const metadata = {', 'const items = [ItemsController];\n\nconst metadata = {')
+    .replace('[...(process.env.DISABLE_ITEMS === \'true\' ? [] : [ItemsController])]', '[...(process.env.DISABLE_ITEMS === \'true\' ? [] : items)]'));
+  assert.match(query('GET /v2/items'), /^handler main.ts:\d+ ItemsController.list$/m);
+  for (const mutation of ['items.reverse();', 'items.push(NotFoundController);', 'items[0] = NotFoundController;', 'items.length = 0;',
+    'register(items);', 'metadata.controllers.reverse();']) {
+    edit('main.ts', content => content.replace(/\n\/\/ mutation\n.*\n/, '\n').replace('@Module(metadata)', `// mutation\n${mutation}\n@Module(metadata)`));
+    const output = query('GET /v2/items');
+    assert.match(output, /^# partial: controllers unresolved \(main.ts:\d+\)$/m, `${mutation}\n${output}`);
+    assert.doesNotMatch(output, /^# complete|^handler main.ts:\d+ ItemsController.list$/m, `${mutation}\n${output}`);
+  }
+  // A let list reassigned anywhere is not folded either.
+  edit('main.ts', content => content.replace(/\n\/\/ mutation\n.*\n/, '\n').replace('const items =', 'let items =')
+    .replace('@Module(metadata)', 'items = [];\n@Module(metadata)'));
+  assert.match(query('GET /v2/items'), /^# partial: controllers unresolved \(main.ts:\d+\)$/m);
+  // A reversed APP_GUARD list: no guard is claimed in initializer order.
+  edit('main.ts', content => content.replace('items = [];\n', '').replace('let items =', 'const items =')
+    .replace("import { NestFactory } from '@nestjs/core';", "import { APP_GUARD, NestFactory } from '@nestjs/core';\n\n" +
+      'class First { canActivate() { return true; } }\nclass Second { canActivate() { return true; } }\n' +
+      'const guards = [{ provide: APP_GUARD, useClass: First }, { provide: APP_GUARD, useClass: Second }];')
+    .replace('const metadata = {', "const metadata = {\n  providers: [...(process.env.NO_GUARDS ? [] : guards)],"));
+  assert.match(query('GET /v2/items'), /^\d+ \S+ guard First [\s\S]*^\d+ \S+ guard Second /m);
+  edit('main.ts', content => content.replace('@Module(metadata)', 'guards.reverse();\n@Module(metadata)'));
+  const reversed = query('GET /v2/items');
+  assert.match(reversed, /^# partial: providers unresolved \(main.ts:\d+\)$/m, reversed);
+  assert.doesNotMatch(reversed, /^# complete|guard First|guard Second/m, reversed);
+});
