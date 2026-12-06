@@ -4249,6 +4249,12 @@ bootstrap();
   const early = query('GET /items');
   assert.deepEqual(layers(early), ['Audit', 'RequestId'], early);
   assert.match(early, /^# partial: middleware order across modules uncertain/m, early);
+  // A range read by its lower bound: ~11.1 is 11.1.0, after 11.0.5.
+  edit('package.json', content => content.replace(/"@nestjs\/core":\s*"[^"]*"/, '"@nestjs/core":"~11.1"'));
+  edit('package-lock.json', () => '{"lockfileVersion":3,"packages":{}}');
+  const ranged = query('GET /items');
+  assert.deepEqual(layers(ranged), ['RequestId', 'Audit'], ranged);
+  for (const file of ['package.json', 'package-lock.json']) edit(file, () => fs.readFileSync(path.join(__dirname, 'fixtures/nest-catchall', file), 'utf8').replace(/7\.6\.18/g, '11.0.4'));
   // Before Nest 11 every module orders by import distance: AppModule first, still left partial.
   for (const file of ['package.json', 'package-lock.json']) edit(file, content => content.replace(/11\.0\.4/g, '10.4.22'));
   const nest10 = query('GET /items');

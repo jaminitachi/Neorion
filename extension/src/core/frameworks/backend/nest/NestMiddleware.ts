@@ -210,9 +210,9 @@ export function nestMiddleware(modules: { type: ClassDeclaration; global?: boole
   // distance (core middleware/middleware-module.js registerMiddleware, 11.1.29:78-93 and 12.6.3; global modules get
   // distance MAX_VALUE, injector/container.js:106). This shipped in 11.0.5; earlier versions sort every module by
   // distance alone. Only a known version at or after 11.0.5 gets the global-first order.
-  const [, vMinor = '', vPatch = ''] = /^\D*\d+\.(\d+)\.(\d+)/.exec(version.value ?? '') ?? [];
-  const globalFirst = Number.isFinite(major) && (major > 11 ||
-    major === 11 && vMinor !== '' && (Number(vMinor) > 0 || Number(vPatch) >= 5));
+  // A range is read by its lower bound, with missing parts as 0 (`~11.1` is 11.1.0).
+  const [, vMinor = '0', vPatch = '0'] = /^\D*\d+(?:\.(\d+))?(?:\.(\d+))?/.exec(version.value ?? '') ?? [];
+  const globalFirst = Number.isFinite(major) && (major > 11 || major === 11 && (Number(vMinor) > 0 || Number(vPatch) >= 5));
   if (globalFirst) registrations.sort((a, b) => Number(b.global === true) - Number(a.global === true));
   return {
     // `request` is the HTTP method of the request. A HEAD request reaches a GET
