@@ -11,20 +11,28 @@ export function staticMember(node: Node | undefined, identifier = true): string 
 }
 
 export function bindingSelection<T extends Member>(binding: import('ts-morph').BindingElement, members: T[]): (T | string)[] | undefined {
+  const step = selectionStep(binding, members[0], members.length);
+  if (!step) return;
+  const rest = step.drop ? members.slice(1) : members;
+  return step.name === undefined ? rest : [step.name, ...rest];
+}
+
+/** How a binding element maps the members read from it onto its initializer: drop the first, then prepend a name. */
+function selectionStep(binding: import('ts-morph').BindingElement, member: unknown, length: number):
+  { drop: boolean; name?: string } | undefined {
   const pattern = binding.getParent();
   if (!binding.getDotDotDotToken()) {
     const name = Node.isArrayBindingPattern(pattern) ? String(pattern.getElements().indexOf(binding)) :
       staticMember(binding.getPropertyNameNode() ?? binding.getNameNode());
-    if (name !== undefined) return [name, ...members];
+    if (name !== undefined) return { drop: false, name };
     return;
   }
-  const [member, ...rest] = members;
-  if (!members.length) return;
+  if (!length) return;
   if (Node.isArrayBindingPattern(pattern)) {
     const index = Number(member);
-    if (member === undefined) return [member, ...rest];
+    if (member === undefined) return { drop: false };
     if (String(index) === member && index >= 0 && Number.isInteger(index)) {
-      return [String(index + pattern.getElements().indexOf(binding)), ...rest];
+      return { drop: true, name: String(index + pattern.getElements().indexOf(binding)) };
     }
     return;
   }
@@ -33,16 +41,22 @@ export function bindingSelection<T extends Member>(binding: import('ts-morph').B
     const name = element.getPropertyNameNode() ?? element.getNameNode();
     return Node.isComputedPropertyName(name) || staticMember(name) === member && member !== undefined;
   })) return;
-  return members;
+  return { drop: false };
 }
 
 type Member = string | undefined;
-type Write = { site: Node; path: Member[] };
+/**
+ * A path is a persistent list: `member` is its first member and `rest` the remaining path.
+ * Paths are interned per (member, rest), so equal paths are the same object and a longer
+ * path shares every suffix it was extended from.
+ */
+type Path = { readonly member: Member; readonly rest: Path | undefined; readonly length: number };
+type Write = { site: Node; path: Path };
 type Parameter = import('ts-morph').ParameterDeclaration;
 type ParameterWrite = Write & { parameter: Parameter; order: number };
 type ProjectedWrite = Write & { depth: number; order: number };
-type WriteSink = (binding: Node, path: Member[], site: Node) => void;
-type ParameterSink = (parameter: Parameter, path: Member[], site: Node) => void;
+type WriteSink = (binding: Node, path: Path, site: Node) => void;
+type ParameterSink = (parameter: Parameter, path: Path, site: Node) => void;
 const writeKinds = new Set([
   SyntaxKind.BinaryExpression, SyntaxKind.PrefixUnaryExpression, SyntaxKind.PostfixUnaryExpression,
   SyntaxKind.DeleteExpression, SyntaxKind.ForInStatement, SyntaxKind.ForOfStatement, SyntaxKind.CallExpression
@@ -50,15 +64,66 @@ const writeKinds = new Set([
 const objectMutators = new Set(['assign', 'defineProperty', 'defineProperties', 'setPrototypeOf']);
 const reflectMutators = new Set(['set', 'defineProperty', 'deleteProperty', 'setPrototypeOf']);
 const arrayMutators = new Set(['copyWithin', 'fill', 'pop', 'push', 'reverse', 'shift', 'sort', 'splice', 'unshift']);
+/**
+ * Writes (direct and projected) one CallableWrites instance may record before its projections turn
+ * conservative. Each costs O(1) memory, so this bounds the heap the analysis can use on any project.
+ * NEORION_CALLABLE_WRITE_BUDGET lowers it, so tests can exhaust it on small inputs.
+ */
+const WRITE_BUDGET = Number(process.env.NEORION_CALLABLE_WRITE_BUDGET) || 3_000_000;
 
-function matchingPath(write: Member[], read: readonly Member[]) {
-  return write.length <= read.length && write.every((member, index) =>
-    member === undefined || read[index] === undefined || member === read[index]);
+function matchingPath(write: Path, read: Path) {
+  if (write.length > read.length) return false;
+  for (let w: Path | undefined = write, r: Path | undefined = read; w && r; w = w.rest, r = r.rest) {
+    if (w.member !== undefined && r.member !== undefined && w.member !== r.member) return false;
+  }
+  return true;
 }
 
-function sameWrite(write: Write, path: Member[], site: Node) {
-  return write.site === site && write.path.length === path.length &&
-    write.path.every((member, index) => member === path[index]);
+function hasWildcard(path: Path) {
+  for (let node: Path | undefined = path; node?.length; node = node.rest) if (node.member === undefined) return true;
+  return false;
+}
+
+function lastMember(path: Path) {
+  let node = path;
+  while (node.rest?.length) node = node.rest;
+  return node.member;
+}
+
+/** Interns paths, so a path costs one node per distinct (member, rest) pair. */
+class Paths {
+  readonly empty: Path = { member: undefined, rest: undefined, length: 0 };
+  private nodes = new Map<Member, Map<Path, Path>>();
+
+  /** The path [member, ...rest]. */
+  with(member: Member, rest: Path) {
+    let byRest = this.nodes.get(member);
+    if (!byRest) this.nodes.set(member, byRest = new Map());
+    let path = byRest.get(rest);
+    if (!path) byRest.set(rest, path = { member, rest, length: rest.length + 1 });
+    return path;
+  }
+
+  from(members: readonly Member[]) {
+    let path = this.empty;
+    for (let index = members.length - 1; index >= 0; index--) path = this.with(members[index], path);
+    return path;
+  }
+}
+
+/** Remembers (owner, site, path) once. Interned paths compare by identity. */
+class WriteSet {
+  private owners = new WeakMap<Node, Map<Node, Set<Path>>>();
+
+  add(owner: Node, path: Path, site: Node) {
+    let sites = this.owners.get(owner);
+    if (!sites) this.owners.set(owner, sites = new Map());
+    let paths = sites.get(site);
+    if (!paths) sites.set(site, paths = new Set());
+    if (paths.has(path)) return false;
+    paths.add(path);
+    return true;
+  }
 }
 
 function isWriteOperation(node: ts.Node) {
@@ -106,52 +171,74 @@ export class CallableWrites {
   private readWrites = new WeakMap<Node, Node | null>();
   private arrayReceivers = new WeakMap<Node, Node>();
   private arrayWrites = new WeakMap<Node, boolean>();
+  /** Members whose projection ran out of budget, with the seed write reported for any read it could reach. */
+  private truncated = new Map<Member, Node>();
+  private truncatedSites = new WeakSet<Node>();
+  private paths = new Paths();
 
-  constructor(private files: Set<SourceFile>, private declarations: (node: Node) => Node[], private references: CallableReferences) {}
+  /**
+   * Writes still to record. Direct writes always count; once none are left, every later
+   * projection stops at its first write, so the cut depends only on traversal order.
+   */
+  constructor(private files: Set<SourceFile>, private declarations: (node: Node) => Node[], private references: CallableReferences,
+    private budget = WRITE_BUDGET) {}
+
+  /** The write was reported because its projection was cut short, not because a matching write was found. */
+  budgetExceeded(site: Node) {
+    return this.truncatedSites.has(site);
+  }
 
   private collect() {
     const writes = new WeakMap<Node, Write[]>();
+    const recorded = new WriteSet();
     let order = 0;
     const addParameter: ParameterSink = (parameter, path, site) => {
-      const member = path[path.length - 1];
+      const member = lastMember(path);
+      this.budget--;
       const entries = this.parameterWrites.get(member) ?? [];
       entries.push({ parameter, path, site, order: order++ });
       this.parameterWrites.set(member, entries);
     };
     const addWrite: WriteSink = (binding, path, site) => {
+      if (!recorded.add(binding, path, site)) return;
+      this.budget--;
       const entries = writes.get(binding) ?? [];
-      if (entries.some(entry => sameWrite(entry, path, site))) return;
       entries.push({ path, site });
       writes.set(binding, entries);
       if (path.length && Node.isParameterDeclaration(binding)) addParameter(binding, path, site);
     };
-    const record = (target: Node, path: Member[], site: Node) => this.record(target, path, site, addWrite, addParameter);
+    const record = (target: Node, path: Path, site: Node) => this.record(target, path, site, addWrite, addParameter);
+    const empty = this.paths.empty;
     for (const file of this.files) visitKinds(file, writeKinds, node => {
       if (staticallyUnreachable(node)) return;
-      if (Node.isBinaryExpression(node)) record(node.getLeft(), [], node);
-      else if (Node.isForInStatement(node) || Node.isForOfStatement(node)) record(node.getInitializer(), [], node);
+      if (Node.isBinaryExpression(node)) record(node.getLeft(), empty, node);
+      else if (Node.isForInStatement(node) || Node.isForOfStatement(node)) record(node.getInitializer(), empty, node);
       else if (Node.isCallExpression(node)) this.mutatingCall(node, record);
-      else if (Node.isDeleteExpression(node)) record(node.getExpression(), [], node);
-      else if (Node.isPrefixUnaryExpression(node) || Node.isPostfixUnaryExpression(node)) record(node.getOperand(), [], node);
+      else if (Node.isDeleteExpression(node)) record(node.getExpression(), empty, node);
+      else if (Node.isPrefixUnaryExpression(node) || Node.isPostfixUnaryExpression(node)) record(node.getOperand(), empty, node);
     }, { filterRaw: isWriteOperation });
     return writes;
   }
 
   forBinding(binding: Node, members: readonly Member[]) {
+    const read = this.paths.from(members);
     const direct = (this.writes ??= this.collect()).get(binding)
-      ?.find(write => matchingPath(write.path, members) && this.isWrite(write.site));
+      ?.find(write => matchingPath(write.path, read) && this.isWrite(write.site));
     if (direct || !members.length) return direct?.site;
-    const keys = members.includes(undefined) ?
+    const keys = hasWildcard(read) ?
       new Set([...this.parameterWrites.keys(), ...this.projected.keys()]) : new Set([undefined, ...members]);
     let first: ProjectedWrite | undefined;
+    let truncated: Node | undefined;
     for (const key of keys) {
       if (!this.parameterWrites.has(key) && !this.projected.has(key)) continue;
       for (const write of this.project(key).get(binding) ?? []) {
-        if (!matchingPath(write.path, members) || !this.isWrite(write.site)) continue;
+        if (!matchingPath(write.path, read) || !this.isWrite(write.site)) continue;
         if (!first || write.depth < first.depth || write.depth === first.depth && write.order < first.order) first = write;
       }
+      // An unfinished projection may still reach this binding: answer "may be written".
+      truncated ??= this.truncated.get(key);
     }
-    return first?.site;
+    return first?.site ?? truncated;
   }
 
   private project(member: Member) {
@@ -160,30 +247,29 @@ export class CallableWrites {
     const writes = new WeakMap<Node, ProjectedWrite[]>();
     const seeds = this.parameterWrites.get(member) ?? [];
     let current = seeds.map(write => ({ ...write, depth: 0 }));
-    const seen = new Map<Parameter, Write[]>();
-    for (const { parameter, path, site } of seeds) {
-      const entries = seen.get(parameter) ?? [];
-      entries.push({ path, site });
-      seen.set(parameter, entries);
-    }
+    const seen = new WriteSet();
+    const recorded = new WriteSet();
+    for (const { parameter, path, site } of seeds) seen.add(parameter, path, site);
+    // Recursive or cyclic projection can grow without a useful bound: stop at the budget.
+    let cut = false;
+    const spend = () => this.budget > 0 ? (this.budget--, true) : (cut = true, false);
     // The terminal member survives argument projection, even through destructuring.
     // Resolve only groups that could change a callable read.
-    for (let depth = 1; current.length; depth++) {
+    for (let depth = 1; current.length && !cut; depth++) {
       const next: (ParameterWrite & ProjectedWrite)[] = [];
       for (const { parameter, path, site, order } of current) {
+        if (cut) break;
         const addParameter: ParameterSink = (target, projectedPath, origin) => {
-          const entries = seen.get(target) ?? [];
-          if (entries.some(entry => sameWrite(entry, projectedPath, origin))) return;
           // A recursive projection can keep adding prefixes to the same write.
           // Callable value resolution has a finite member budget.
-          if (projectedPath.length > 64) return;
-          entries.push({ path: projectedPath, site: origin });
-          seen.set(target, entries);
+          if (cut || projectedPath.length > 64 || !seen.add(target, projectedPath, origin)) return;
+          if (!spend()) return;
           next.push({ parameter: target, path: projectedPath, site: origin, depth, order });
         };
         const addWrite: WriteSink = (binding, projectedPath, origin) => {
+          if (cut || !recorded.add(binding, projectedPath, origin)) return;
+          if (!spend()) return;
           const entries = writes.get(binding) ?? [];
-          if (entries.some(entry => sameWrite(entry, projectedPath, origin))) return;
           entries.push({ path: projectedPath, site: origin, depth, order });
           writes.set(binding, entries);
           if (Node.isParameterDeclaration(binding)) addParameter(binding, projectedPath, origin);
@@ -191,6 +277,10 @@ export class CallableWrites {
         for (const argument of this.argumentsAt(parameter)) this.record(argument, path, site, addWrite, addParameter);
       }
       current = next;
+    }
+    if (cut && seeds.length) {
+      this.truncated.set(member, (seeds.find(seed => !this.arrayReceivers.has(seed.site)) ?? seeds[0]).site);
+      for (const { site } of seeds) this.truncatedSites.add(site);
     }
     this.projected.set(member, writes);
     this.parameterWrites.delete(member);
@@ -243,7 +333,7 @@ export class CallableWrites {
     }
   }
 
-  private record(target: Node, path: Member[], site: Node, addWrite: WriteSink, addParameter: ParameterSink,
+  private record(target: Node, path: Path, site: Node, addWrite: WriteSink, addParameter: ParameterSink,
     seen = new Set<Node>()): void {
     if (seen.has(target)) return;
     seen.add(target);
@@ -251,7 +341,7 @@ export class CallableWrites {
     if (inner) return this.record(inner, path, site, addWrite, addParameter, seen);
     if (Node.isPropertyAccessExpression(target) || Node.isElementAccessExpression(target)) {
       const member = Node.isPropertyAccessExpression(target) ? target.getName() : staticMember(target.getArgumentExpression(), false);
-      return this.record(target.getExpression(), [member, ...path], site, addWrite, addParameter, seen);
+      return this.record(target.getExpression(), this.paths.with(member, path), site, addWrite, addParameter, seen);
     }
     if (target.getKind() === SyntaxKind.ThisKeyword && path.length) {
       const method = target.getFirstAncestor(node => Node.isFunctionLikeDeclaration(node) && !Node.isArrowFunction(node));
@@ -273,7 +363,9 @@ export class CallableWrites {
         if (path.length && Node.isBindingElement(binding)) {
           const declaration = binding.getParent().getParent();
           const value = Node.isVariableDeclaration(declaration) ? declaration.getInitializer() : undefined;
-          const selection = bindingSelection(binding, path);
+          const step = selectionStep(binding, path.member, path.length);
+          const rest = step?.drop ? path.rest ?? path : path;
+          const selection = step && (step.name === undefined ? rest : this.paths.with(step.name, rest));
           if (!selection || binding.getDotDotDotToken() && path.length < 2) continue;
           if (value) this.record(value, selection, site, addWrite, addParameter, seen);
           else if (Node.isParameterDeclaration(declaration)) {
@@ -287,14 +379,15 @@ export class CallableWrites {
       this.record(target.getWhenTrue(), path, site, addWrite, addParameter, new Set(seen));
       this.record(target.getWhenFalse(), path, site, addWrite, addParameter, seen);
     } else if (Node.isObjectLiteralExpression(target) || Node.isArrayLiteralExpression(target)) {
-      const [member, ...rest] = path;
+      const { member } = path;
+      const rest = path.rest ?? path;
       if (Node.isObjectLiteralExpression(target)) for (const property of target.getProperties()) {
         const name = Node.isSpreadAssignment(property) ? undefined : staticMember(property.getNameNode());
         const value = Node.isPropertyAssignment(property) ? property.getInitializer() :
           Node.isShorthandPropertyAssignment(property) ? property.getNameNode() :
           Node.isSpreadAssignment(property) ? property.getExpression() : undefined;
         if (!value) continue;
-        if (!path.length) this.record(value, [], site, addWrite, addParameter, new Set(seen));
+        if (!path.length) this.record(value, path, site, addWrite, addParameter, new Set(seen));
         else if (Node.isSpreadAssignment(property) && rest.length) this.record(value, path, site, addWrite, addParameter, new Set(seen));
         else if (rest.length && (member === undefined || name === member)) this.record(value, rest, site, addWrite, addParameter, new Set(seen));
       }
@@ -304,9 +397,9 @@ export class CallableWrites {
         }
       });
     } else if (!path.length && Node.isSpreadElement(target)) {
-      this.record(target.getExpression(), [], site, addWrite, addParameter, seen);
+      this.record(target.getExpression(), path, site, addWrite, addParameter, seen);
     } else if (!path.length && Node.isBinaryExpression(target) && target.getOperatorToken().getKind() === SyntaxKind.EqualsToken) {
-      this.record(target.getLeft(), [], site, addWrite, addParameter, seen);
+      this.record(target.getLeft(), path, site, addWrite, addParameter, seen);
     }
   }
 
@@ -347,21 +440,21 @@ export class CallableWrites {
           decl.getSourceFile().isDeclarationFile())) return;
       if (name === 'assign' || name === 'defineProperties') {
         for (const source of call.getArguments().slice(1)) {
-          if (!Node.isObjectLiteralExpression(source)) record(target, [undefined], call);
+          if (!Node.isObjectLiteralExpression(source)) record(target, this.paths.with(undefined, this.paths.empty), call);
           else for (const property of source.getProperties()) {
             const member = Node.isSpreadAssignment(property) ? undefined : staticMember(property.getNameNode());
-            record(target, [member], call);
+            record(target, this.paths.with(member, this.paths.empty), call);
           }
         }
       } else {
         const member = name === 'setPrototypeOf' ? undefined : staticMember(key, false);
-        record(target, [member], call);
+        record(target, this.paths.with(member, this.paths.empty), call);
       }
     } else if (arrayMutators.has(name)) {
       // A method name alone does not establish an array write. Only ask the
       // checker when a direct or projected path could affect a read.
       this.arrayReceivers.set(call, receiver);
-      record(receiver, [undefined], call);
+      record(receiver, this.paths.with(undefined, this.paths.empty), call);
     }
   }
 }
