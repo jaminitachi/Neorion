@@ -4120,3 +4120,26 @@ test('Gin keeps only app-wide layers when only a catch-all matches beside an unr
   assert.doesNotMatch(output, /^handler |Optional/m);
   assert.match(output, /^1 main.go:\d+ engine-middleware Always /m);
 });
+
+test('Gin keeps a prefixed catch-all as the handler of a resolved group beside adapter-wide hints', t => {
+  const { query, edit } = wasmProject(t, 'gin-cond');
+  edit('main.go', source => source.replace('\t"strings"\n', '\t"net/http"\n\t"strings"\n\t"sync"\n')
+    .replace('var LOG []string', 'var LOG []string\n\nvar once sync.Once\n\nfunc extra(g *gin.Engine) { g.GET("/extra2", Endpoint) }\n\n' +
+      'func walk(g *gin.Engine, n int) {\n\tg.GET("/walk", Endpoint)\n\tif n > 0 {\n\t\twalk(g, n-1)\n\t}\n}')
+    .replace('\tg.GET("/after", Endpoint)\n', '\tg.GET("/after", Endpoint)\n' +
+      '\tproxy := g.Group("/proxy")\n\tproxy.Use(Verbose, Late)\n\tproxy.POST("/*proxyPath", gin.WrapH(http.NotFoundHandler()))\n' +
+      '\tonce.Do(func() { extra(g) })\n\twalk(g, 2)\n'));
+  // Adapter-wide hints: a registration function handed to an unknown call, a recursive registration call.
+  const missing = query('GET /nothing');
+  assert.match(missing, /^# partial: Gin registration function .* passed to once.Do unresolved/m, missing);
+  assert.match(missing, /^# partial: recursive Gin registration call/m, missing);
+  const output = query('POST /proxy/message:send');
+  assert.match(output, /^6 main.go:\d+ group-middleware Late /m, output);
+  assert.match(output, /^# route: main.go:\d+ POST \/proxy\/\*proxyPath$/m, output);
+  assert.match(output, /^handler main.go:\d+ gin.WrapH\(http.NotFoundHandler\(\)\)$/m, output);
+  assert.doesNotMatch(output, /fallback candidate|handler unresolved/, output);
+  // An unresolved registration call on the proxy group itself may add routes the catch-all would shadow.
+  edit('main.go', source => source.replace('var once sync.Once', 'var once sync.Once\n\nvar hook func(*gin.RouterGroup)')
+    .replace('\tproxy.Use(Verbose, Late)\n', '\tproxy.Use(Verbose, Late)\n\thook(proxy)\n'));
+  assert.match(query('POST /proxy/message:send'), /^# fallback candidate: main.go:\d+ gin.WrapH/m);
+});

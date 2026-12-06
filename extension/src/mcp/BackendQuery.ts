@@ -8,9 +8,15 @@ const label = (method: string, path: string) => `${method} ${path}`;
 // A catch-all route (`*`, `*name`, `{*name}`, `(.*)`, a Gin `*name`, a Starlette `{name:path}` or mount) answers
 // only requests no other route takes.
 const catchAll = /(?:^|\/)(?:\*\w*|\{\*\w*\}|:?\w*\(\.\*\)|\{\w+:path\})(?:\/|$)/;
-// Registrations that may add routes not in the index. An issue with an empty endpoint list explains a missing
-// target in every adapter; Nest reports unresolved module and controller lists for the whole app.
-const registrationGap = /^(?:controllers? (?:decorator |metadata )?unresolved|inherited (?:module configuration|controller routes) unresolved|module (?:imports?|metadata) unresolved|(?:module imports|controllers) assume |dynamic module metadata depends on runtime)/;
+// Registrations that leave a part of the route table unknown. Nest reports its controller and module lists for the
+// whole app. A FastAPI include_router or mount target, a Gin router, group or engine handed to an unresolved call, or a
+// RouterModule tree counts when no indexed route carries it (the adapters' "may explain a missing route" marker) or when
+// the catch-all itself does (it sits in the catch-all's own group). Adapter-wide analysis limits (budgets, depth,
+// recursion, call graph failures, a registration function passed to an unknown call) never count: large apps almost
+// always carry some. No adapter records where an unresolved registration adds its routes, so each counted one could add
+// them under any prefix.
+const moduleGap = /^(?:controllers? (?:decorator |metadata )?unresolved|inherited (?:module configuration|controller routes) unresolved|module (?:imports?|metadata) unresolved|(?:module imports|controllers) assume |dynamic module metadata depends on runtime)/;
+const routerGap = /^(?:RouterModule (?:paths?|module) unresolved|unresolved registration call |included router unresolved|router passed to an unresolved call|mounted sub-application not indexed|router constructor arguments unresolved|APIRouter subclass .+ (?:not resolved|call arguments unresolved)$)/;
 
 export function backendWrappers(index: BackendIndex, target: string, expired: () => boolean) {
   const request = /^(\w+)\s+(\/.*)$/.exec(target);
@@ -100,7 +106,8 @@ export function backendWrappers(index: BackendIndex, target: string, expired: ()
   // An issue at an indexed route's own registration (an unresolved path segment) was already matched above.
   const registered = endpoint && (catchAll.test(endpoint.path) || catchAll.test(endpoint.rawPath)) ?
     new Set(index.endpoints.map(other => `${other.site.file}:${other.site.line}`)) : undefined;
-  const gap = registered && index.issues.find(issue => (issue.endpoints?.length === 0 || registrationGap.test(issue.reason)) &&
+  const gap = registered && index.issues.find(issue => (moduleGap.test(issue.reason) ||
+    routerGap.test(issue.reason) && (issue.endpoints?.length === 0 || issue.endpoints?.includes(endpoint!.id))) &&
     !registered.has(`${issue.file}:${issue.line}`));
   const partial = gap ? `handler unresolved: only a catch-all route matched while routes are unresolved (${gap.file}:${gap.line})` :
     endpoint ? issueRows.shift()?.[0] : undefined;
