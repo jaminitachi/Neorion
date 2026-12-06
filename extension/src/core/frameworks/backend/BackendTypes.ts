@@ -29,11 +29,14 @@ export type BackendEndpoint = {
   // Such an endpoint never answers a request a resolved route matches, and an absent one answers none; when it matches
   // and comes earlier in its app's route order, `reason` is a partial of the answer.
   shadow?: Site & { reason: string; absent?: boolean };
+  // Gin: the path of the group a catch-all route was registered on, when not the engine root.
+  group?: string;
   // Nest: the chain for a HEAD request to a GET handler, when it differs.
   // Issues for that request list `head.id` in their endpoints.
   head?: { id: number; chain: number[] };
 };
-export type BackendIssue = Site & { reason: string; endpoints?: number[] };
+// `prefix`: the literal path prefix under which an unresolved registration can add routes, when known.
+export type BackendIssue = Site & { reason: string; endpoints?: number[]; prefix?: string };
 export type BackendIndex = {
   framework: BackendFramework;
   revision: number;

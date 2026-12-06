@@ -318,8 +318,8 @@ export class GroupFlow {
     });
   }
 
-  private issue(frame: Frame, node: Node, reason: string, group?: Group) {
-    const issue = { ...site(frame, node), reason };
+  private issue(frame: Frame, node: Node, reason: string, group?: Group, prefix?: string) {
+    const issue: BackendIssue = { ...site(frame, node), reason, ...prefix ? { prefix } : {} };
     if (group) {
       this.mutable(group, frame);
       this.routerIssues.push(issue);
@@ -1064,7 +1064,13 @@ export class GroupFlow {
       if (typeof value !== 'object' || seen.has(value)) return;
       seen.add(value);
       if (isGroup(value)) {
-        this.issue(frame, node, `unresolved registration call ${callee}`, value);
+        // The literal prefix the call can add routes under: the group's, joined with a literal path argument.
+        const path = args.map(arg => /^(?:interpreted|raw)_string_literal$/.test(arg.node.type) ? literal(arg.node) : undefined)
+          .find(path => path?.startsWith('/'));
+        const known = joinGin(value.path, path ?? '').split('/');
+        const end = known.findIndex(segment => /[<:*{]/.test(segment));
+        const prefix = (end < 0 ? known : known.slice(0, end)).join('/').replace(/\/$/, '');
+        this.issue(frame, node, `unresolved registration call ${callee}`, value, prefix || undefined);
       } else if (isCommand(value) || isUrfave(value)) {
         (value as ObjectValue).opaque = true;
       } else if (value.kind === 'reference' && value.def && value.call === undefined && !value.external && callee !== 'append' &&
@@ -1873,7 +1879,8 @@ export class GroupFlow {
         handler: { name: name ? name + (typeof value === 'object' && value.kind === 'reference' ? value.call ?? '' : '') : '<?>',
           file: def?.file.path ?? binding.file, line: def ? def.node.startPosition.row + 1 : binding.line },
         notes: frame.via.length ? [viaNote(frame.via)] : undefined,
-        flags: routeGuards.size ? ['cond'] : undefined
+        flags: routeGuards.size ? ['cond'] : undefined,
+        ...group.path !== '/' && path.includes('/*') ? { group: group.path } : {}
       };
       this.index.endpoints.push(endpoint);
       group.routes.push(endpoint);

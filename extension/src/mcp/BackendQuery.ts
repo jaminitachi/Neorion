@@ -1,9 +1,31 @@
-import type { BackendIndex } from '../core/frameworks/backend/BackendTypes';
+import type { BackendIndex, BackendIssue } from '../core/frameworks/backend/BackendTypes';
 import { compareGinPaths, matchGinPath, matchPath, matchStarlettePath, starletteUuidDependent } from '../core/frameworks/backend/PathMatch';
 import type { QueryResult, QueryRow } from './Graph';
 
 const row = (text: string, ...files: string[]): QueryRow => ({ text, files });
 const label = (method: string, path: string) => `${method} ${path}`;
+
+// A catch-all route (`*`, `*name`, `{*name}`, `(.*)`, a Gin `*name`, a Starlette `{name:path}` or mount) answers
+// only requests no other route takes.
+const catchAll = /(?:^|\/)(?:\*\w*|\{\*\w*\}|:?\w*\(\.\*\)|\{\w+:path\})(?:\/|$)/;
+// Registrations that leave a part of the route table unknown. Nest reports its controller and module lists for the
+// whole app. A FastAPI include_router or mount target, a Gin router, group or engine handed to an unresolved call, or a
+// RouterModule tree counts when no indexed route carries it (the adapters' "may explain a missing route" marker) or when
+// the catch-all itself does (it sits in the catch-all's own group). Adapter-wide analysis limits (budgets, depth,
+// recursion, call graph failures, a registration function passed to an unknown call) never count: large apps almost
+// always carry some.
+// Only a generic fallback is suspect: a catch-all with no literal segment before its wildcard, or any Nest wildcard
+// route (Nest orders them by module and controller; they are typically not-found handlers). A catch-all under a literal
+// prefix (a Gin `/proxy/*p`, a Starlette `/pools/{name:path}`, a mount at `/auth`) is the handler unless a counted issue
+// can add routes under an overlapping prefix: its recorded literal prefix, or, when none is known, its carrying the
+// catch-all (the same router). A Gin issue without a prefix sits on the engine root (or an unresolved group): it
+// overlaps a catch-all registered on the root itself, not one in a group. Only an issue that can add unknown routes
+// (an unresolved registration call, include or mount target) counts there; one that only leaves the semantics of
+// indexed routes unverified (a router subclass member or constructor arguments) cannot shadow such a route.
+const moduleGap = /^(?:controllers? (?:decorator |metadata )?unresolved|inherited (?:module configuration|controller routes) unresolved|module (?:imports?|metadata) unresolved|(?:module imports|controllers) assume |dynamic module metadata depends on runtime)/;
+const ginCall = /^unresolved registration call /;
+const addsRoutes = /^(?:RouterModule (?:paths?|module) unresolved|unresolved registration call |included router unresolved|router passed to an unresolved call|mounted sub-application not indexed)/;
+const routerGap = /^(?:RouterModule (?:paths?|module) unresolved|unresolved registration call |included router unresolved|router passed to an unresolved call|mounted sub-application not indexed|router constructor arguments unresolved|APIRouter subclass .+ (?:not resolved|call arguments unresolved)$)/;
 
 export function backendWrappers(index: BackendIndex, target: string, expired: () => boolean) {
   const request = /^(\w+)\s+(\/.*)$/.exec(target);
@@ -89,7 +111,23 @@ export function backendWrappers(index: BackendIndex, target: string, expired: ()
     candidate && starletteUuidDependent(entry.rawPath, candidate)))) {
     issueRows.unshift(['uuid path parameter matching depends on the Starlette version', '']);
   }
-  const partial = endpoint ? issueRows.shift()?.[0] : undefined;
+  // While some registrations are unresolved, a request only a catch-all matches most likely belongs to one of them.
+  // An issue at an indexed route's own registration (an unresolved path segment) was already matched above.
+  const registered = endpoint && (catchAll.test(endpoint.path) || catchAll.test(endpoint.rawPath)) ?
+    new Set(index.endpoints.map(other => `${other.site.file}:${other.site.line}`)) : undefined;
+  // The literal segments before the wildcard, `undefined` for a parameter or unresolved segment (it matches any).
+  const segments = (value: string) => value.split('/').filter(Boolean).map(segment => /[<:*{(]/.test(segment) ? undefined : segment);
+  const wildcard = endpoint?.rawPath.search(/\/(?:\*|\{\*|\{\w+:path\}|:?\w*\(\.\*\))/) ?? -1;
+  const literals = registered && segments(endpoint!.rawPath.slice(0, Math.max(wildcard, 0)));
+  const generic = index.framework === 'nestjs' || !literals?.some(Boolean);
+  const overlaps = (issue: BackendIssue) => generic || addsRoutes.test(issue.reason) && (issue.prefix ?
+    segments(issue.prefix).every((segment, position) => position >= literals!.length || !segment || !literals![position] || segment === literals![position]) :
+    ginCall.test(issue.reason) ? !endpoint!.group : !!issue.endpoints?.includes(endpoint!.id));
+  const gap = registered && index.issues.find(issue => (moduleGap.test(issue.reason) ||
+    routerGap.test(issue.reason) && (issue.endpoints?.length === 0 || issue.endpoints?.includes(endpoint!.id))) &&
+    !registered.has(`${issue.file}:${issue.line}`) && overlaps(issue));
+  const partial = gap ? `handler unresolved: only a catch-all route matched while routes are unresolved (${gap.file}:${gap.line})` :
+    endpoint ? issueRows.shift()?.[0] : undefined;
   const notes = [
     row(`# framework: ${index.framework}${index.version.value ? ' ' + index.version.value : ''} (${index.version.basis})`),
     ...index.notes?.map(note => row(note)) ?? [],
@@ -104,19 +142,23 @@ export function backendWrappers(index: BackendIndex, target: string, expired: ()
     notes, limit: 10
   } satisfies QueryResult };
   if (redirects.includes(endpoint)) notes.push(row(`# route accepts a trailing-slash redirect to ${alternate}`));
-  notes.unshift(row(`# route: ${endpoint.site.file}:${endpoint.site.line} ${label(endpoint.method, endpoint.path)}`, endpoint.site.file));
-  const rows = chain.map((id, position) => {
+  const handler = endpoint.handler;
+  if (gap) notes.unshift(row(`# fallback candidate: ${handler.file}:${handler.line} ${handler.name} (registered as catch-all ` +
+    `${label(endpoint.method, endpoint.path)} at ${endpoint.site.file}:${endpoint.site.line}; unresolved routes may match first)`, handler.file));
+  else notes.unshift(row(`# route: ${endpoint.site.file}:${endpoint.site.line} ${label(endpoint.method, endpoint.path)}`, endpoint.site.file));
+  // Without a handler, only app-wide layers every indexed route carries are attributed to the request.
+  const shown = gap ? chain.filter(id => index.layers[id].scope === 'app' && index.endpoints.every(other => other.chain.includes(id))) : chain;
+  const rows = shown.map((id, position) => {
     const layer = index.layers[id];
     const definition = layer.def ? `def ${layer.def.join(':')}` : '';
     const evidence = [layer.scope, ...layer.via ?? [], definition].filter(Boolean).join('; ');
     return row(`${position + 1} ${layer.file}:${layer.line} ${layer.kind} ${layer.name}${layer.call ?? ''} [${evidence}]${layer.flags?.map(flag => ` [${flag}]`).join('') ?? ''}`,
       layer.file, ...layer.def ? [layer.def[0]] : []);
   });
-  const handler = endpoint.handler;
-  rows.push(row(`handler ${handler.file}:${handler.line} ${handler.name}${endpoint.flags?.includes('cond') ? ' [cond]' : ''}`, handler.file));
+  if (!gap) rows.push(row(`handler ${handler.file}:${handler.line} ${handler.name}${endpoint.flags?.includes('cond') ? ' [cond]' : ''}`, handler.file));
   return { result: {
-    rows, notes, title: label(method ?? endpoint.method, endpoint.path), targets: [handler.file],
-    count: `${chain.length} layers, ${new Set(rows.flatMap(entry => entry.files)).size} files`,
+    rows, notes, title: label(method ?? endpoint.method, gap ? path : endpoint.path), ...gap ? {} : { targets: [handler.file] },
+    count: `${shown.length} layers, ${new Set(rows.flatMap(entry => entry.files)).size} files`,
     partial,
     scope: 'indexed backend chains'
   } satisfies QueryResult };
