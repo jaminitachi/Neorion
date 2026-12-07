@@ -1,16 +1,22 @@
 import { classify } from '../VerifiedVersions';
 import { readFileSync, readdirSync, statSync } from 'node:fs';
 import { dirname, join, posix, resolve } from 'node:path';
+import type { Parser } from 'web-tree-sitter';
 import { BACKEND_INDEX_REVISION } from '../../../../mcp/Index';
 import { pythonManifestPaths, readPythonManifest } from '../../BackendProbe';
 import type { BackendEndpoint, BackendIndex, BackendIssue, BackendLayer, Site } from '../BackendTypes';
 import { loadParser } from '../treesitter/Load';
 import { argumentsOf, callee, callText, children, definition, descendants, field, keyword, nameOf, positional, statements, stringLiteral, unwrap, type PyModule, type PyNode } from '../treesitter/PySyntax';
 import { bindFunction, classMember, dependencyList, Depends, type Dependency } from './Depends';
-import { launchCommands, pyprojectEntrypoint, type Launch } from './Launchers';
-import { identity, PyModules, ref, site, type Ref, type Scope, type Value } from './PyModules';
+import { launchCommands, pyprojectEntrypoint, type Launch, type ScriptTarget } from './Launchers';
+import { identity, importDependencies, moduleFileAt, PyModules, ref, site, treeImports, type Ref, type Scope, type Value } from './PyModules';
 
 const ignored = new Set(['node_modules', 'vendor', 'venv', '__pycache__', 'site-packages', 'build', 'dist']);
+const nonRuntimePath = /(?:^|\/)(?:e2e|(?:\w+[_-])?tests?|test[_-]\w+|testing|__tests__|docs?|examples?|demos?|samples?|scripts?|migrations?|alembic|benchmarks?|fixtures?|playgrounds?)(?:\/|$)|(?:^|\/)(?:test_[^/]+|[^/]+_test|conftest)\.py$/i;
+const appText = /\b(?:FastAPI|Starlette)\s*\(|\buvicorn\.run\s*\(|class\s+\w+\([^)]*\b(?:FastAPI|Starlette)\b/;
+const routerText = /\bAPIRouter\s*\(|class\s+\w+\([^)]*\bAPIRouter\b/;
+const scriptText = /\b(?:FastAPI|Starlette)\s*\(|\b(?:uvicorn|gunicorn|hypercorn)\b|class\s+\w+\([^)]*\b(?:FastAPI|Starlette)\b/;
+const envLimit = (name: string, fallback: number) => { const n = Number(process.env[name]); return Number.isFinite(n) && n > 0 ? Math.floor(n) : fallback; };
 const appConstructor = /^(?:fastapi\.(?:applications\.)?FastAPI|starlette\.(?:applications\.)?Starlette)$/;
 const routerConstructor = /^fastapi\.(?:routing\.)?APIRouter$/;
 const httpMethods = ['get', 'post', 'put', 'patch', 'delete', 'options', 'head', 'trace'];
@@ -1895,6 +1901,122 @@ function* docsRoutes(router: Router, prefix = '', path = new Set([router])): Gen
   }
 }
 
+// Reads and parses Python sources entry-first: run-config entrypoints (else FastAPI(/APIRouter( text pre-filter
+// matches) expand breadth-first over imports before unrelated runtime files; non-runtime trees go last.
+function readPythonSources(root: string, parser: Parser, backend: BackendIndex, parsed: PyModule[],
+  launches: Launch[], scripts: ScriptTarget[], entrypoint: string | null | undefined) {
+  const allFileSet = new Set(pythonFiles(root)), allFiles = [...allFileSet];
+  const runtimeFiles = allFiles.filter(file => !nonRuntimePath.test(file));
+  const nonRuntimeFiles = allFiles.filter(file => nonRuntimePath.test(file));
+  const fileLimit = envLimit('NEORION_PYTHON_FILE_BUDGET', 4096);
+  let bytesLeft = envLimit('NEORION_PYTHON_BYTE_BUDGET', 32 * 1024 * 1024), limited = false;
+  const hasFile = (file: string) => allFileSet.has(file);
+  const sizeOf = (file: string) => { try { return statSync(join(root, file)).size; } catch { return -1; } };
+  const readText = (file: string) => { try { return readFileSync(join(root, file), 'utf8'); } catch { return; } };
+  const resolveTarget = (candidates: (string | undefined)[], suffixes: string[], anywhere = false) => {
+    const found = new Set(candidates.filter((file): file is string => !!file && hasFile(file)));
+    const match = (pool: string[]) => pool.filter(file => suffixes.some(s => file === s || file.endsWith('/' + s)));
+    if (!found.size || anywhere) for (const file of (m => m.length ? m : match(nonRuntimeFiles))(match(runtimeFiles))) found.add(file);
+    return [...found];
+  };
+  const resolveModule = (dotted: string, bases: string[], anywhere = false) => /^[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*$/.test(dotted) ?
+    resolveTarget([...new Set([...bases, '', 'src', 'backend'])].map(b => moduleFileAt(hasFile, b ? posix.join(b, dotted.replace(/\./g, '/')) : dotted.replace(/\./g, '/'))),
+      [dotted.replace(/\./g, '/') + '.py', dotted.replace(/\./g, '/') + '/__init__.py'], anywhere) : [];
+  const resolvePath = (target: string, bases: string[], anywhere = false) => {
+    const rel = posix.normalize(target).replace(/^\.\/|\/+$/g, '');
+    return !rel || rel.startsWith('../') || rel.startsWith('/') ? [] : resolveTarget([...new Set(bases)].map(base => {
+      const joined = posix.normalize(base ? posix.join(base, rel) : rel).replace(/\/+$/, '');
+      return joined.endsWith('.py') ? (hasFile(joined) ? joined : undefined) : moduleFileAt(hasFile, joined);
+    }), [rel, rel + '/__init__.py'].filter(path => path.endsWith('.py')), anywhere);
+  };
+
+  const entryMatch = entrypoint && /^([\w.]+):(\w+)$/.exec(entrypoint), explicitSeeds = new Set<string>();
+  let hasUnresolved = false;
+  for (const launch of launches) {
+    const dir = posix.dirname(launch.file), bases = [dir === '.' ? '' : dir, ''];
+    const hits = launch.target ? resolveModule(launch.target.module, bases, launch.chdir) :
+      launch.path ? resolvePath(launch.path, bases, launch.chdir) :
+      launch.server === 'fastapi' && !launch.unresolved ? (entryMatch && !launch.chdir ? resolveModule(entryMatch[1], ['']) :
+        !launch.chdir && dir === '.' ? ['main.py', 'app.py', 'api.py', 'app/main.py', 'app/app.py', 'app/api.py'].filter(hasFile).slice(0, 1) : []) :
+      launch.seed?.module ? resolveModule(launch.seed.module, [launch.seed.base ?? '', ...bases], launch.chdir) :
+      launch.seed?.path ? resolvePath(launch.seed.path, bases, launch.chdir) : [];
+    for (const file of hits) explicitSeeds.add(file);
+    if (launch.unresolved || launch.worker === false || !hits.length) hasUnresolved = true;
+  }
+  if (entryMatch) for (const file of resolveModule(entryMatch[1], [''])) explicitSeeds.add(file);
+
+  const scriptSeeds: string[] = [], otherScripts: string[] = [];
+  for (const script of scripts) {
+    for (const file of resolveModule(script.module, [posix.dirname(script.file) === '.' ? '' : posix.dirname(script.file)])) {
+      if (explicitSeeds.has(file) || scriptSeeds.includes(file)) continue;
+      const text = sizeOf(file) > 0 ? readText(file) : undefined;
+      if (text && scriptText.test(text)) scriptSeeds.push(file);
+      else if (!otherScripts.includes(file)) otherScripts.push(file);
+    }
+  }
+  const preFilter = (files: string[]) => {
+    const apps: string[] = [], routers: string[] = [];
+    for (const file of files) {
+      const text = sizeOf(file) > 0 ? readText(file) : undefined;
+      if (text && appText.test(text)) apps.push(file);
+      else if (text && routerText.test(text)) routers.push(file);
+    }
+    return { apps, routers };
+  };
+
+  let prefiltered: { apps: string[]; routers: string[] } | undefined, seeds = [...explicitSeeds, ...scriptSeeds];
+  if (!seeds.length || hasUnresolved) {
+    prefiltered = preFilter(runtimeFiles);
+    seeds = [...new Set([...seeds, ...(prefiltered.apps.length ? prefiltered.apps : !seeds.length ? prefiltered.routers : [])])];
+    if (!seeds.length) seeds = otherScripts.length ? otherScripts : (({ apps, routers }) => apps.length ? apps : routers)(preFilter(nonRuntimeFiles));
+  }
+
+  const enqueued = new Set<string>(), queue: string[] = [];
+  const enqueue = (file: string) => { if (hasFile(file) && !enqueued.has(file)) { enqueued.add(file); queue.push(file); } };
+  const parseOne = (file: string): PyModule | undefined => {
+    const size = sizeOf(file);
+    if (size < 0) return;
+    bytesLeft -= size;
+    if (parsed.length >= fileLimit || bytesLeft < 0) {
+      backend.issues.unshift({ file, line: 1, reason: 'Python source analysis limit reached' });
+      return void (limited = true);
+    }
+    const source = readText(file), tree = source !== undefined ? parser.parse(source) : undefined;
+    if (source !== undefined && !tree) backend.issues.push({ file, line: 1, reason: 'Python source could not be parsed' });
+    else if (tree) {
+      if (tree.rootNode.hasError) backend.issues.push({ file, line: 1, reason: 'Python syntax incomplete' });
+      return parsed[parsed.push({ file, tree }) - 1];
+    }
+  };
+  const bfs = (initial: string[]) => {
+    let head = queue.length;
+    for (const file of initial) enqueue(file);
+    while (head < queue.length && !limited) {
+      const file = queue[head++], mod = parseOne(file);
+      if (limited || !mod) continue;
+      const { imports, launches: codeLaunches } = treeImports(mod.tree), dir = posix.dirname(file);
+      for (const dep of importDependencies(file, imports, hasFile)) enqueue(dep);
+      for (const dotted of codeLaunches) for (const dep of resolveModule(dotted, [dir === '.' ? '' : dir])) enqueue(dep);
+      const parts = file.split('/');
+      for (let n = 1; n < parts.length; n++) enqueue(parts.slice(0, n).join('/') + '/__init__.py');
+    }
+  };
+
+  bfs(seeds);
+  if (!limited) {
+    const restRuntime = runtimeFiles.filter(file => !enqueued.has(file)), restNonRuntime = nonRuntimeFiles.filter(file => !enqueued.has(file));
+    let sum = 0;
+    if (restRuntime.length && (restRuntime.length + restNonRuntime.length > fileLimit - parsed.length ||
+        [...restRuntime, ...restNonRuntime].some(file => (sum += Math.max(0, sizeOf(file))) > bytesLeft))) {
+      bfs(prefiltered ? prefiltered.routers.filter(file => !enqueued.has(file)) : (({ apps, routers }) => [...apps, ...routers])(preFilter(restRuntime)));
+    }
+    for (const file of [...restRuntime, ...restNonRuntime]) {
+      if (limited) break;
+      if (!enqueued.has(file)) { enqueued.add(file); parseOne(file); }
+    }
+  }
+}
+
 export async function analyzeFastApi(root: string) {
   const parser = await loadParser('python');
   const parsed: PyModule[] = [];
@@ -1905,26 +2027,12 @@ export async function analyzeFastApi(root: string) {
     notes: ['# not shown: ServerErrorMiddleware, ExceptionMiddleware, AsyncExitStackMiddleware (FastAPI), exception handlers']
   };
   try {
-    let bytesLeft = 32 * 1024 * 1024;
-    for (const file of pythonFiles(root)) {
-      const absolute = join(root, file);
-      bytesLeft -= statSync(absolute).size;
-      if (parsed.length >= 4096 || bytesLeft < 0) {
-        backend.issues.push({ file, line: 1, reason: 'Python source analysis limit reached' });
-        break;
-      }
-      const tree = parser.parse(readFileSync(absolute, 'utf8'));
-      if (!tree) backend.issues.push({ file, line: 1, reason: 'Python source could not be parsed' });
-      else {
-        if (tree.rootNode.hasError) backend.issues.push({ file, line: 1, reason: 'Python syntax incomplete' });
-        parsed.push({ file, tree });
-      }
-    }
+    const { launches, scripts, limit } = launchCommands(root);
+    const entrypoint = pyprojectEntrypoint(root);
+    readPythonSources(root, parser, backend, parsed, launches, scripts, entrypoint);
     const modules = new PyModules(parsed);
     const registration = new Registration(modules, root, hasFrontend(backend.version));
     for (const module of modules.modules.values()) registration.module(module);
-    const { launches, limit } = launchCommands(root);
-    const entrypoint = pyprojectEntrypoint(root);
     // A factory a launch command calls with no arguments and the project never calls that way is evaluated through
     // a module holding just that call, placed at the launch file line so call-site partials point at the command.
     const evaluate = (launch: Launch) => (fn: Ref) => {

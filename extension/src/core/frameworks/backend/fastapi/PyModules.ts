@@ -1,9 +1,10 @@
-import { dirname, posix } from 'node:path';
-import { callee, children, definition, field, nameOf, position, statements, type PyModule, type PyNode, unwrap } from '../treesitter/PySyntax';
+import { posix } from 'node:path';
+import type { Tree } from 'web-tree-sitter';
+import { callee, children, definition, field, keyword, nameOf, positional, position, statements, stringLiteral, type PyModule, type PyNode, unwrap } from '../treesitter/PySyntax';
 import type { Site } from '../BackendTypes';
 
 export type Ref = { node: PyNode; scope: Scope };
-type Import = { module: string; member?: string; load?: string };
+export type Import = { module: string; member?: string; load?: string };
 export type Scope = {
   key: string;
   module: PyModule;
@@ -16,6 +17,66 @@ export type Value = Ref | { external: string } | { module: Scope };
 export const ref = (scope: Scope, node: PyNode): Ref => ({ scope, node });
 export const site = ({ scope, node }: Ref): Site => ({ file: scope.module.file, line: position(node) });
 export const identity = ({ scope, node }: Ref) => `${scope.key}:${node.startIndex}`;
+
+export function moduleLocations(fromFile: string, imported: string): string[] {
+  const relative = /^(\.+)(.*)$/.exec(imported);
+  const suffix = (relative?.[2] ?? imported).replace(/\./g, '/');
+  if (relative) {
+    let base = posix.dirname(fromFile);
+    for (let level = 1; level < relative[1].length; level++) base = posix.dirname(base);
+    return [posix.join(base, suffix)];
+  }
+  return [...new Set([suffix, 'src/' + suffix, 'backend/' + suffix, posix.join(posix.dirname(fromFile), suffix)])];
+}
+
+export function moduleFileAt(hasFile: (file: string) => boolean, path: string): string | undefined {
+  return hasFile(path + '.py') ? path + '.py' : hasFile(posix.join(path, '__init__.py')) ? posix.join(path, '__init__.py') : undefined;
+}
+
+export function importDependencies(fromFile: string, imports: Iterable<Import>, hasFile: (file: string) => boolean): string[] {
+  const dependencies = new Set<string>();
+  for (const { module, member, load } of imports) {
+    for (const path of moduleLocations(fromFile, load ?? module)) {
+      const parts = path.split('/');
+      for (let n = 1; n < parts.length; n++) {
+        const pkg = parts[n - 1] !== '.' && parts[n - 1] !== '..' ? parts.slice(0, n).join('/') + '/__init__.py' : '';
+        if (pkg && hasFile(pkg)) dependencies.add(pkg);
+      }
+      const base = moduleFileAt(hasFile, path), child = member ? moduleFileAt(hasFile, posix.join(path, member)) : undefined;
+      if (base) dependencies.add(base);
+      if (child) dependencies.add(child);
+      if (base || child) break;
+    }
+  }
+  return [...dependencies];
+}
+
+const containers = /^(?:import_(?:from_)?statement|expression_statement|block|decorated_definition|function_definition|class_definition|if_statement|elif_clause|else_clause|try_statement|except_clause|finally_clause|with_statement|for_statement|while_statement|match_statement|case_clause)$/;
+
+// Collects every import statement and in-code uvicorn.run("mod:attr") target across a single parsed module without a
+// project-wide AST walk, including imports nested in functions, conditionals and try blocks (excluding TYPE_CHECKING).
+export function treeImports(tree: Tree): { imports: Import[]; launches: string[] } {
+  const imports: Import[] = [], launches: string[] = [], stack: PyNode[] = [tree.rootNode];
+  while (stack.length) {
+    const node = stack.pop()!;
+    if (node.type === 'import_statement' || node.type === 'import_from_statement') {
+      const from = field(node, 'module_name');
+      for (const entry of children(node).filter(entry => !from || entry.id !== from.id)) {
+        if (entry.type === 'wildcard_import') { if (from) imports.push({ module: from.text }); continue; }
+        const name = field(entry, 'name')?.text ?? entry.text;
+        imports.push(from ? { module: from.text, member: name } : { module: field(entry, 'alias') ? name : name.split('.')[0], load: name });
+      }
+    } else if (node.type === 'expression_statement') {
+      const call = children(node)[0], fn = call?.type === 'call' ? callee(call)?.text : undefined;
+      const target = fn === 'uvicorn.run' || fn === 'run' ? stringLiteral(positional(call!) ?? keyword(call!, 'app')) : undefined;
+      const match = target && /^([\w.]+):(\w+)$/.exec(target);
+      if (match) launches.push(match[1]);
+    } else if (node.type === 'if_statement' && /\bTYPE_CHECKING\b/.test(field(node, 'condition')?.text ?? '')) {
+      for (const child of children(node).reverse()) if (/^(?:elif|else)_clause$/.test(child.type)) stack.push(child);
+    } else for (const child of children(node).reverse()) if (containers.test(child.type)) stack.push(child);
+  }
+  return { imports, launches };
+}
 
 export class PyModules {
   readonly modules = new Map<string, Scope>();
@@ -91,23 +152,13 @@ export class PyModules {
     return scope;
   }
 
-  private location(scope: Scope, imported: string): string[] {
-    const relative = /^(\.+)(.*)$/.exec(imported);
-    const suffix = (relative?.[2] ?? imported).replace(/\./g, '/');
-    if (relative) {
-      let base = posix.dirname(scope.module.file);
-      for (let level = 1; level < relative[1].length; level++) base = posix.dirname(base);
-      return [posix.join(base, suffix)];
-    }
-    return [...new Set([suffix, 'src/' + suffix, 'backend/' + suffix, posix.join(dirname(scope.module.file), suffix)])];
-  }
-
   private moduleAt(path: string) {
-    return this.modules.get(path + '.py') ?? this.modules.get(posix.join(path, '__init__.py'));
+    const file = moduleFileAt(file => this.modules.has(file), path);
+    return file ? this.modules.get(file) : undefined;
   }
 
   private imported(scope: Scope, { module, member }: Import, seen: Set<string>): Value | undefined {
-    for (const path of this.location(scope, module)) {
+    for (const path of moduleLocations(scope.module.file, module)) {
       const local = this.moduleAt(path);
       if (local && !member) return { module: local };
       const submodule = member && this.moduleAt(posix.join(path, member));
@@ -122,10 +173,8 @@ export class PyModules {
 
   launchTarget(scope: Scope, target: string): Ref | undefined {
     const match = /^([\w.]+):(\w+)$/.exec(target);
-    if (!match) return;
-    const module = this.location(scope, match[1]).map(path => this.moduleAt(path)).find(Boolean);
-    if (!module) return;
-    return this.assignedAt(module, match[2]);
+    const mod = match && moduleLocations(scope.module.file, match[1]).map(p => this.moduleAt(p)).find(Boolean);
+    return mod ? this.assignedAt(mod, match[2]) : undefined;
   }
 
   // Use the identifier at its binding site so repeated assignments remain visible to registration.
@@ -177,22 +226,8 @@ export class PyModules {
   }
 
   importsOf(scope: Scope): Scope[] {
-    const dependencies = new Set<Scope>();
-    for (const { module, member, load } of scope.imports.values()) {
-      for (const path of this.location(scope, load ?? module)) {
-        const parts = path.split('/');
-        for (let n = 1; n < parts.length; n++) {
-          const pkg = this.modules.get(parts.slice(0, n).join('/') + '/__init__.py');
-          if (pkg) dependencies.add(pkg);
-        }
-        const base = this.moduleAt(path);
-        const child = member && this.moduleAt(posix.join(path, member));
-        if (base) dependencies.add(base);
-        if (child) dependencies.add(child);
-        if (base || child) break;
-      }
-    }
-    return [...dependencies];
+    return importDependencies(scope.module.file, scope.imports.values(), file => this.modules.has(file))
+      .map(file => this.modules.get(file)!);
   }
 
   private lookup(scope: Scope, name: string, seen: Set<string>): Value | undefined {
@@ -221,7 +256,7 @@ export class PyModules {
       const receiver = this.resolve(ref(scope, object), seen);
       if (receiver && 'external' in receiver) {
         const external = receiver.external + '.' + name;
-        const local = this.location(scope, external).map(path => this.moduleAt(path)).find(Boolean);
+        const local = moduleLocations(scope.module.file, external).map(path => this.moduleAt(path)).find(Boolean);
         return local ? { module: local } : { external };
       }
       if (receiver && 'module' in receiver) {
