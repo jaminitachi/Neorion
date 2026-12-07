@@ -1,4 +1,5 @@
-import { Node, SyntaxKind, ts, type Expression } from 'ts-morph';
+import { Node, SyntaxKind, ts, type Expression, type Project } from 'ts-morph';
+import { RunEnv } from '../RunEnv';
 
 export function value(node: Node | undefined, seen = new Set<Node>()): Node | undefined {
   if (!node || seen.has(node)) return;
@@ -59,8 +60,20 @@ export function literal(node: Node | undefined): string | undefined {
   if (Node.isStringLiteral(resolved) || Node.isNoSubstitutionTemplateLiteral(resolved)) return resolved.getLiteralText();
 }
 
+// The run configuration of the project analyzeNest reads (see RunEnv), fresh for each analysis.
+const runEnvs = new WeakMap<Project, RunEnv>();
+export function readRunEnv(project: Project, root: string) {
+  runEnvs.set(project, new RunEnv(root));
+}
+
+// Whether the project's run configuration may set the environment variable `name` that `node` reads.
+export function runSets(name: string, node: Node) {
+  return runEnvs.get(node.getProject())?.sets(name, node.getSourceFile().getFilePath()) ?? false;
+}
+
 // Folds an expression over process.env reads taken as unset (undefined): literals, `!`, `===`, `!==`, `==`, `!=`,
-// `&&`, `||`, `??` and `?:`. `assumed` receives each env read the result depends on.
+// `&&`, `||`, `??` and `?:`. `assumed` receives each env read the result depends on. A read of a variable the
+// project's run configuration may set (RunEnv) is never taken as unset: the expression stays undetermined.
 export function envValue(node: Node | undefined, assumed: (name: string, node: Node) => void): { value: unknown } | undefined {
   const resolved = value(node);
   const text = literal(resolved);
@@ -72,7 +85,8 @@ export function envValue(node: Node | undefined, assumed: (name: string, node: N
   if (Node.isPropertyAccessExpression(resolved) || Node.isElementAccessExpression(resolved)) {
     const env = resolved.getExpression();
     const name = Node.isPropertyAccessExpression(resolved) ? resolved.getName() : literal(resolved.getArgumentExpression());
-    if (!name || !Node.isPropertyAccessExpression(env) || env.getName() !== 'env' || env.getExpression().getText() !== 'process') return;
+    if (!name || !Node.isPropertyAccessExpression(env) || env.getName() !== 'env' || env.getExpression().getText() !== 'process' ||
+      runSets(name, resolved)) return;
     assumed(name, resolved);
     return { value: undefined };
   }

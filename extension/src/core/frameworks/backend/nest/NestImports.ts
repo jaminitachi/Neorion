@@ -1,5 +1,5 @@
 import { Node, SyntaxKind, type Identifier, type Statement } from 'ts-morph';
-import { bindArguments, definition, envValue, functionScope, literal, localFunction, value, type FunctionNode } from './NestSyntax';
+import { bindArguments, definition, envValue, functionScope, literal, localFunction, runSets, value, type FunctionNode } from './NestSyntax';
 
 // An environment variable whose literal fallback decided a static value.
 export type EnvDefault = { name: string; fallback?: string; node: Node };
@@ -179,7 +179,7 @@ function step(statement: Statement, env: Env, defaults: EnvDefault[], depth: num
 }
 
 // A string known before the application runs: a literal, a const holding one, or
-// `process.env.X || 'literal'` / `?? 'literal'` taken at its fallback.
+// `process.env.X || 'literal'` / `?? 'literal'` taken at its fallback when no run configuration sets X (runSets).
 function staticString(node: Node | undefined, defaults: EnvDefault[]): string | undefined {
   const text = literal(node);
   if (text !== undefined) return text;
@@ -192,7 +192,7 @@ function staticString(node: Node | undefined, defaults: EnvDefault[]): string | 
   const env = Node.isPropertyAccessExpression(left) || Node.isElementAccessExpression(left) ? left.getExpression() : undefined;
   const fallback = literal(resolved.getRight());
   if (!name || fallback === undefined || !Node.isPropertyAccessExpression(env) || env.getName() !== 'env' ||
-      env.getExpression().getText() !== 'process') return;
+      env.getExpression().getText() !== 'process' || runSets(name, resolved)) return;
   defaults.push({ name, fallback, node: resolved });
   return fallback;
 }

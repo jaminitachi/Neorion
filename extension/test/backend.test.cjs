@@ -3370,6 +3370,13 @@ test('Gin keeps a route gated on an unset environment variable partial when its 
   assert.match(fromFile, /^# ambiguous wrappers GET \/ops\/metrics/m, fromFile);
   assert.doesNotMatch(fromFile, /ENABLE_METRICS=""|^# complete:/m, fromFile);
   assert.match(dotenv.query('GET /ops/debug'), /not registered at default ENABLE_DEBUG=""/);
+  // So does a Dockerfile ENV.
+  const docker = wasmProject(t, 'gin-env-prefix');
+  fs.writeFileSync(path.join(docker.cwd, 'Dockerfile'), 'FROM golang\nENV GIN_MODE=release \\\n    ENABLE_DEBUG=true\n');
+  const fromDocker = docker.query('GET /ops/debug');
+  assert.match(fromDocker, /\[cond\]/, fromDocker);
+  assert.doesNotMatch(fromDocker, /ENABLE_DEBUG=""|settings default assumed|^# complete:/m, fromDocker);
+  assert.match(docker.query('GET /ops/metrics'), /not registered at default ENABLE_METRICS=""/);
   // A parameter after a literal prefix inside a segment (`/v:version`) is a parameter to Gin: it overlaps the absent route.
   const versioned = wasmProject(t, 'gin-env-prefix');
   versioned.edit('main.go', source => source.replace('r.GET("/health", page)', 'r.GET("/api/v:version/debug", page)')
@@ -4347,6 +4354,47 @@ test('A catch-all under a literal prefix keeps its handler beside unrelated unre
   const root = fastapi.query('GET /elsewhere');
   assert.match(root, /^# fallback candidate: app\/main.py:\d+ spa /m, root);
   assert.match(root, /^# partial: handler unresolved: .* \(app\/routing.py:\d+\)$/m, root);
+});
+
+test('Nest does not assume an environment variable unset when the run configuration sets it', t => {
+  const { edit, query } = project(t, path.join(__dirname, 'fixtures/nest-catchall'));
+  edit('main.ts', () => `import { Controller, Get, MiddlewareConsumer, Module, NestModule } from '@nestjs/common';
+import { NestFactory } from '@nestjs/core';
+
+class DevLogger { use(req: any, res: any, next: () => void) { next(); } }
+
+@Controller('items')
+class ItemsController {
+  @Get()
+  list() { return []; }
+}
+
+@Module({})
+class DevModule implements NestModule {
+  configure(consumer: MiddlewareConsumer) { consumer.apply(DevLogger).forRoutes(ItemsController); }
+}
+
+@Module({
+  imports: [...(process.env.NODE_ENV === 'development' ? [DevModule] : [])],
+  controllers: [ItemsController],
+})
+class AppModule {}
+
+async function bootstrap() {
+  const app = await NestFactory.create(AppModule);
+  await app.listen(3000);
+}
+bootstrap();
+`);
+  // Without run configuration NODE_ENV is taken as unset: DevModule is dropped, partial.
+  const plain = query('GET /items');
+  assert.doesNotMatch(plain, /DevLogger/, plain);
+  assert.match(plain, /^# partial: module imports assume process.env.NODE_ENV unset \(main.ts:\d+\)$/m, plain);
+  // The documented run sets NODE_ENV: the spread stays unresolved, never folded away.
+  edit('package.json', content => content.replace('{"name"', '{"scripts":{"start":"cross-env NODE_ENV=development nest start"},"name"'));
+  const scripted = query('GET /items');
+  assert.doesNotMatch(scripted, /assume process.env.NODE_ENV unset|^# complete:/m, scripted);
+  assert.match(scripted, /^# partial: module imports unresolved/m, scripted);
 });
 
 test('Nest 11 runs middleware of @Global() modules first, whether the module is folded from a spread or imported', t => {
