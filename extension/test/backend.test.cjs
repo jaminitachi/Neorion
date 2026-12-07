@@ -4771,3 +4771,121 @@ test('FastAPI orders analysis entry-first across run configs, pre-filter, large 
   assert.match(multi, /^route z_one\/main\.py:\d+ GET \/ping \(app z_one\/main\.py:\d+\)$/m);
   assert.match(multi, /^route z_two\/main\.py:\d+ GET \/ping \(app z_two\/main\.py:\d+\)$/m);
 });
+
+test('FastAPI preserves split-router, circular-middleware and unanalysed-budget semantics under entry-first analysis', t => {
+  const mkProject = (name, files) => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), `neorion-fastapi-${name}-`));
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+    const cwd = path.join(root, 'repo');
+    for (const [rel, content] of Object.entries(files)) {
+      const full = path.join(cwd, rel);
+      fs.mkdirSync(path.dirname(full), { recursive: true });
+      fs.writeFileSync(full, content);
+    }
+    const env = { ...process.env, XDG_CACHE_HOME: path.join(root, 'cache') };
+    const run = (args, extraEnv = {}) => execFileSync(process.execPath, [cli, ...args], {
+      cwd, env: { ...env, ...extraEnv }, encoding: 'utf8'
+    });
+    return { cwd, run };
+  };
+
+  const baseRepro = {
+    'pyproject.toml': '[project]\nname = "demo"\nversion = "0.1.0"\ndependencies = ["fastapi==0.79.1"]\n',
+    'app/__init__.py': '',
+    'app/deps.py': 'def require_current_user():\n    return "user"\n',
+    'app/api/__init__.py': 'from fastapi import APIRouter\n\nrouter = APIRouter(prefix="/api")\n\nimport app.api.health\nimport app.api.profile\n',
+    'app/api/health.py': 'from app.api import router\n\n@router.get("/health")\ndef health():\n    return {"ok": True}\n',
+    'app/api/profile.py': 'from fastapi import Depends\nfrom app.api import router\nfrom app.deps import require_current_user\n\n' +
+      '@router.get("/users/me", dependencies=[Depends(require_current_user)])\ndef get_me():\n    return {"me": True}\n',
+    'app/public.py': 'from fastapi import APIRouter\n\nusers_router = APIRouter(prefix="/api/users")\n\n' +
+      '@users_router.get("/{user_id}")\ndef get_public_user(user_id: str):\n    return {"id": user_id}\n',
+    'app/main.py': 'from fastapi import FastAPI\nfrom fastapi.middleware.cors import CORSMiddleware\n' +
+      'from app.api import router\nfrom app.public import users_router\n\n' +
+      'app = FastAPI()\napp.add_middleware(CORSMiddleware)\napp.include_router(router)\napp.include_router(users_router)\n'
+  };
+
+  // 1. Router split across colliding submodule imports + later parameterized route.
+  const paramProj = mkProject('split-param', baseRepro);
+  const paramOut = paramProj.run(['query', 'wrappers', 'GET /api/users/me']);
+  assert.match(paramOut, /^# route: app\/api\/profile\.py:5 GET \/api\/users\/me$/m, paramOut);
+  assert.match(paramOut, /^1 app\/main\.py:7 middleware CORSMiddleware /m, paramOut);
+  assert.match(paramOut, /^2 app\/api\/profile\.py:5 dependency require_current_user /m, paramOut);
+  assert.match(paramOut, /^handler app\/api\/profile\.py:6 get_me$/m, paramOut);
+  assert.match(paramOut, /^# partial: registration order across modules unresolved \(app\/api\/profile\.py:5\)$/m, paramOut);
+  assert.doesNotMatch(paramOut, /^# complete:/m, paramOut);
+
+  // 2. Same split router + mount("/") StaticFiles.
+  const mountFiles = {
+    ...baseRepro,
+    'app/main.py': 'from fastapi import FastAPI\nfrom fastapi.middleware.cors import CORSMiddleware\nfrom fastapi.staticfiles import StaticFiles\n' +
+      'from app.api import router\n\napp = FastAPI()\napp.add_middleware(CORSMiddleware)\napp.include_router(router)\n' +
+      'app.mount("/", StaticFiles(directory="static"), name="static")\n'
+  };
+  delete mountFiles['app/public.py'];
+  const mountProj = mkProject('split-mount', mountFiles);
+  const mountOut = mountProj.run(['query', 'wrappers', 'GET /api/users/me']);
+  assert.match(mountOut, /^# route: app\/api\/profile\.py:5 GET \/api\/users\/me$/m, mountOut);
+  assert.match(mountOut, /^1 app\/main\.py:7 middleware CORSMiddleware /m, mountOut);
+  assert.match(mountOut, /^2 app\/api\/profile\.py:5 dependency require_current_user /m, mountOut);
+  assert.match(mountOut, /^handler app\/api\/profile\.py:6 get_me$/m, mountOut);
+  assert.match(mountOut, /^# partial: registration order across modules unresolved \(app\/api\/profile\.py:5\)$/m, mountOut);
+  assert.doesNotMatch(mountOut, /^# complete:|mount StaticFiles/m, mountOut);
+
+  // 3. Budget skips a submodule mutating the router: partial (never # complete) across both fallback forms.
+  for (const [label, files, budget] of [
+    ['budget-param', baseRepro, '5'],
+    ['budget-mount', mountFiles, '4']
+  ]) {
+    const res = mkProject(label, files).run(['query', 'wrappers', 'GET /api/users/me'], { NEORION_PYTHON_FILE_BUDGET: budget });
+    assert.doesNotMatch(res, /^# complete:/m, `${label}\n${res}`);
+    assert.match(res, /^# partial: Python source analysis limit reached \(app\/api\/profile\.py:1\)$/m, `${label}\n${res}`);
+  }
+
+  // 4. Colliding `from ... import routes`, try/except, zero-arg helper side-effect imports, and single-submodule complete.
+  for (const [label, initBody] of [
+    ['from-alias', 'from fastapi import APIRouter\nrouter = APIRouter(prefix="/api")\nfrom app.api.health import health as _r\nfrom app.api.profile import get_me as _r\n'],
+    ['try-import', 'from fastapi import APIRouter\nrouter = APIRouter(prefix="/api")\ntry:\n    import app.api.health\n    import app.api.profile\nexcept ImportError:\n    pass\n'],
+    ['helper-import', 'from fastapi import APIRouter\nrouter = APIRouter(prefix="/api")\ndef load():\n    import app.api.health\n    import app.api.profile\nload()\n']
+  ]) {
+    const res = mkProject(label, { ...mountFiles, 'app/api/__init__.py': initBody }).run(['query', 'wrappers', 'GET /api/users/me']);
+    assert.match(res, /^handler app\/api\/profile\.py:6 get_me$/m, `${label}\n${res}`);
+    assert.match(res, /^2 app\/api\/profile\.py:5 dependency require_current_user /m, `${label}\n${res}`);
+    assert.doesNotMatch(res, /^# complete:|mount StaticFiles/m, `${label}\n${res}`);
+  }
+  const singleSub = mkProject('single-sub', {
+    ...mountFiles,
+    'app/api/__init__.py': 'from fastapi import APIRouter\nrouter = APIRouter(prefix="/api")\nimport app.api.health\n'
+  });
+  fs.rmSync(path.join(singleSub.cwd, 'app/api/profile.py'), { force: true });
+  const singleOut = singleSub.run(['query', 'wrappers', 'GET /api/health']);
+  assert.match(singleOut, /^handler app\/api\/health\.py:4 health$/m, singleOut);
+  assert.match(singleOut, /^# complete: indexed backend chains$/m, singleOut);
+
+  // 5. Dynamically loaded submodule mutating router after main.py runs + same-file post-include mutation excluded.
+  const dynamicProj = mkProject('dynamic-late', {
+    ...mountFiles,
+    'app/api/__init__.py': 'import importlib\nfrom fastapi import APIRouter\nrouter = APIRouter(prefix="/api")\nimportlib.import_module("app.api.profile")\n',
+    'app/main.py': 'from fastapi import APIRouter, FastAPI\nfrom fastapi.middleware.cors import CORSMiddleware\nfrom fastapi.staticfiles import StaticFiles\n' +
+      'from app.api import router\n\nlocal_r = APIRouter()\n@local_r.get("/before")\ndef before():\n    return {}\n\n' +
+      'app = FastAPI()\napp.add_middleware(CORSMiddleware)\napp.include_router(router)\napp.include_router(local_r)\n' +
+      '@local_r.get("/after")\ndef after():\n    return {}\napp.mount("/", StaticFiles(directory="static"), name="static")\n'
+  });
+  const dynMe = dynamicProj.run(['query', 'wrappers', 'GET /api/users/me']);
+  assert.match(dynMe, /^handler app\/api\/profile\.py:6 get_me$/m, dynMe);
+  assert.match(dynMe, /^# partial: registration order across modules unresolved /m, dynMe);
+  assert.doesNotMatch(dynMe, /^# complete:|mount StaticFiles/m, dynMe);
+  assert.match(dynamicProj.run(['query', 'wrappers', 'GET /before']), /^handler app\/main\.py:8 before$/m);
+  assert.match(dynamicProj.run(['query', 'wrappers', 'GET /after']), /^handler app\/main\.py:18 mount StaticFiles$/m);
+
+  // 6. Bottom-of-main circular middleware import keeps Python execution middleware order (outermost first).
+  const mwProj = mkProject('bottom-mw', {
+    'pyproject.toml': baseRepro['pyproject.toml'],
+    'app/__init__.py': '',
+    'app/auth_middleware.py': 'from app.main import app\n\n@app.middleware("http")\nasync def verify_token(request, call_next):\n    return await call_next(request)\n',
+    'app/main.py': 'from fastapi import FastAPI\nfrom fastapi.middleware.cors import CORSMiddleware\n\n' +
+      'app = FastAPI()\napp.add_middleware(CORSMiddleware)\n\n@app.get("/ping")\ndef ping():\n    return {}\n\nfrom app import auth_middleware\n'
+  });
+  const mwOut = mwProj.run(['query', 'wrappers', 'GET /ping']);
+  assert.match(mwOut, /^1 app\/auth_middleware\.py:3 middleware verify_token .*\n2 app\/main\.py:5 middleware CORSMiddleware /m, mwOut);
+  assert.match(mwOut, /^# partial: registration order across modules unresolved \(app\/auth_middleware\.py:3\)$/m, mwOut);
+});
