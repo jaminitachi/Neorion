@@ -30,12 +30,12 @@ type Group = {
 // analysis could change them (an unresolved AddCommand argument, or the command escaping to an unknown call).
 type ObjectValue = {
   kind: 'object'; type: string; members: Map<string, Value>; pointer?: boolean;
-  commands?: ObjectValue[]; opaque?: boolean;
+  commands?: ObjectValue[]; opaque?: boolean; zeroed?: boolean; constructed?: boolean; flagged?: boolean;
 };
 // `external` names a package member of a module outside the analyzed source, such as a library registry variable.
 type Reference = {
   kind: 'reference'; name: string; def?: Declaration; receiver?: Value; call?: string;
-  closure?: Map<string, Value>; external?: string;
+  closure?: Map<string, Value>; closureParams?: Set<string>; external?: string;
 };
 // The result of a library getter read before its setter ran. Only a nil check that guards the setter may consume it.
 type Unset = { kind: 'unset'; cell: string; receiver: string; suffix: string; checked: boolean };
@@ -43,23 +43,24 @@ type Cell = { value?: Group; poisoned?: boolean; reads: Unset[] };
 type Package = { kind: 'package'; path: string; name: string };
 type Sequence = { kind: 'sequence'; values: Value[] };
 type Address = { kind: 'address'; target: Node; frame: Frame };
-type Value = string | Group | ObjectValue | Reference | Package | Sequence | Address | Unset | undefined;
+type Nil = { kind: 'nil' };
+type Value = string | boolean | number | Group | ObjectValue | Reference | Package | Sequence | Address | Unset | Nil | undefined;
 type GroupState = Pick<Group, 'layers' | 'issues'>;
 type Frame = {
-  file: GoFile; locals: Map<string, Value>; declared: Set<string>; calls: Declaration[];
+  file: GoFile; locals: Map<string, Value>; declared: Set<string>; params: Set<string>; calls: Declaration[];
   via: string[]; conditional: boolean; mutations?: Map<Group, GroupState>;
   guards: Guard[]; invocations: number[];
   // Values a caller can still observe when this invocation returns: receiver, arguments and captured variables.
   roots: Value[]; captured: string[];
   // Set when a return of this invocation may hand back something other than an engine (nil, an error path, unknown).
-  returns?: { other: boolean };
+  returns?: { other: boolean; slots: Value[][] };
   // Set inside a followed hook of a CLI that declares flags. Flag parsing may write any variable before the hook runs.
   flagged?: boolean;
   // Set inside a call followed only for its result (it cannot reach Gin): calls it makes that cannot reach Gin either are
   // not followed.
   idle?: boolean;
 };
-type Result = { value: Value; leaks?: Set<Origin> };
+type Result = { value: Value; values?: Value[]; leaks?: Set<Origin>; continued?: boolean };
 // A runnable CLI command: its hooks in run order, and whether it runs without arguments (the root).
 type CliCommand = {
   command: ObjectValue; name?: string; root: boolean;
@@ -173,7 +174,16 @@ export class GroupFlow {
   private readonly routerIssues: BackendIssue[] = [];
   private cobraExecuted = false;
   // Engines returned by a call that has another return path which may yield nil or a non-engine value.
-  private readonly maybeNil = new Set<Group>();
+  private readonly maybeNil = new Set<Group | ObjectValue>();
+  private readonly writeChecks = new Map<string, boolean>();
+  private writeSteps = 0;
+  private writeExhausted = false;
+  private writeIndex = 0;
+  private readonly writeIndices = new Map<string, number>();
+  private readonly writeStack: string[] = [];
+  private readonly writeActive = new Set<string>();
+  private multiValues: Value[] | undefined;
+  private callValues?: Map<number, Value>;
   // Router issues that reached at least one endpoint.
   private readonly reported = new Set<BackendIssue>();
   private readonly gates: ConfigGates;
@@ -283,8 +293,8 @@ export class GroupFlow {
   }
 
   private frame(file: GoFile): Frame {
-    return { file, locals: new Map(), declared: new Set(), calls: [], via: [], conditional: false, guards: [], invocations: [],
-      roots: [], captured: [] };
+    return { file, locals: new Map(), declared: new Set(), params: new Set(), calls: [], via: [], conditional: false, guards: [],
+      invocations: [], roots: [], captured: [] };
   }
 
   private guard(kind: Guard['kind'], frame: Frame): Guard {
@@ -369,6 +379,33 @@ export class GroupFlow {
     if (this.packages.types.has(key)) return { kind: 'object', type: key, members: new Map() };
   }
 
+  private scalarZero(type: string): string | boolean | number | undefined {
+    if (this.packages.typeNodes.has(type)) return;
+    const name = type.slice(type.indexOf('#') + 1);
+    if (name === 'bool') return false;
+    if (name === 'string') return '';
+    if (/^(?:int(?:8|16|32|64)?|uint(?:8|16|32|64)?|uintptr|byte|rune|float(?:32|64))$/.test(name)) return 0;
+  }
+
+  private clearObject(object: ObjectValue) {
+    object.members.clear();
+    object.zeroed = false;
+    object.opaque = true;
+  }
+
+  private compare(operator: string, left: Value, right: Value): boolean | undefined {
+    if (operator === '==' || operator === '!=') {
+      if (typeof left === 'object' && left.kind === 'nil' && typeof right === 'object' && right.kind === 'nil') return operator === '==';
+      if ((typeof left === 'string' || typeof left === 'boolean' || typeof left === 'number') && typeof left === typeof right) {
+        return operator === '==' ? left === right : left !== right;
+      }
+      return;
+    }
+    if (typeof left !== 'number' || typeof right !== 'number') return;
+    return operator === '<' ? left < right : operator === '<=' ? left <= right : operator === '>' ? left > right :
+      operator === '>=' ? left >= right : undefined;
+  }
+
   private member(object: ObjectValue, name: string, seen = new Set<string>()): Value {
     if (seen.has(object.type)) return;
     const definition = this.packages.types.get(object.type);
@@ -377,7 +414,22 @@ export class GroupFlow {
     if (object.members.has(name)) return object.members.get(name);
     const declared = definition?.fields.get(name);
     if (declared) {
+      if (object.zeroed && !object.opaque && object.constructed && !declared.pointer) {
+        const scalar = this.scalarZero(this.packages.resolveType(declared.type));
+        if (scalar !== undefined) return scalar;
+      }
       const child = this.object(declared.type);
+      if (child) {
+        if (declared.pointer) {
+          child.pointer = true;
+          child.opaque = true;
+        } else {
+          child.zeroed = object.zeroed && !object.opaque;
+          child.constructed = object.constructed;
+          child.opaque = object.opaque;
+          child.flagged = object.flagged;
+        }
+      }
       object.members.set(name, child);
       return child;
     }
@@ -421,15 +473,32 @@ export class GroupFlow {
     switch (node.type) {
       case 'interpreted_string_literal':
       case 'raw_string_literal': return goString(node.text);
+      case 'true':
+      case 'false': return this.shadowed(node.text, node, frame, frame.file.pkg) ? undefined : node.type === 'true';
+      case 'nil': return this.shadowed('nil', node, frame, frame.file.pkg) ? undefined : { kind: 'nil' };
+      case 'int_literal': return /^\d+$/.test(node.text) ? Number(node.text) : undefined;
       case 'parenthesized_expression':
       case 'literal_element': {
         const inner = children(node)[0];
         return inner && this.evaluate(inner, frame);
       }
+      case 'index_expression': {
+        const operand = this.dereference(this.evaluate(field(node, 'operand')!, frame));
+        const index = this.evaluate(field(node, 'index')!, frame);
+        if (typeof operand === 'object' && operand.kind === 'sequence' && typeof index === 'number' &&
+          Number.isInteger(index) && index >= 0 && index < operand.values.length) {
+          return operand.values[index];
+        }
+        return;
+      }
       case 'unary_expression': {
         const operand = field(node, 'operand');
         if (!operand) return;
         const operator = goOperator(node);
+        if (operator === '!') {
+          const value = this.evaluate(operand, frame);
+          return typeof value === 'boolean' ? !value : undefined;
+        }
         if (operator === '&') {
           if (['identifier', 'selector_expression', 'index_expression'].includes(operand.type)) {
             return { kind: 'address', target: operand, frame };
@@ -443,16 +512,23 @@ export class GroupFlow {
       }
       case 'binary_expression': {
         const operator = field(node, 'operator')?.text;
-        const left = this.evaluate(field(node, 'left')!, frame);
+        const leftNode = field(node, 'left')!, rightNode = field(node, 'right')!;
+        const left = this.evaluate(leftNode, frame);
         if (operator === '&&' || operator === '||') {
           // Go evaluates the right operand only when the left one does not decide the result.
-          const decided = this.truth(field(node, 'left')!, frame);
-          if (decided === (operator === '||')) return;
-          this.evaluate(field(node, 'right')!, decided === undefined ?
+          const decided = this.truth(leftNode, frame);
+          if (decided === (operator === '||')) return decided;
+          const right = this.evaluate(rightNode, decided === undefined ?
             { ...frame, conditional: true, guards: [...frame.guards, this.guard('branch', frame)] } : frame);
-          return;
+          return decided !== undefined && typeof right === 'boolean' ? right : undefined;
         }
-        const right = this.evaluate(field(node, 'right')!, frame);
+        const right = this.evaluate(rightNode, frame);
+        if (operator === '==' || operator === '!=') {
+          if (leftNode.type === 'interpreted_string_literal' && leftNode.text.includes('\\') ||
+            rightNode.type === 'interpreted_string_literal' && rightNode.text.includes('\\')) return;
+          return this.compare(operator, left, right);
+        }
+        if (typeof left === 'number' && typeof right === 'number') return this.compare(operator ?? '', left, right);
         if (operator !== '+') return;
         if (typeof left === 'string' && typeof right === 'string') return left + right;
         if (typeof left === 'string' && left.endsWith('/')) return left + '<?>';
@@ -480,7 +556,7 @@ export class GroupFlow {
       }
       case 'func_literal': return {
         kind: 'reference', name: `func literal at ${frame.file.path}:${site(frame, node).line}`,
-        def: { file: frame.file, node }, closure: frame.locals
+        def: { file: frame.file, node }, closure: frame.locals, closureParams: new Set(frame.params)
       };
       case 'composite_literal': {
         const type = field(node, 'type');
@@ -498,7 +574,11 @@ export class GroupFlow {
         }
         return type && this.literal(type, members, frame);
       }
-      case 'call_expression': return this.call(node, frame);
+      case 'call_expression': {
+        const result = this.call(node, frame);
+        this.callValues?.set(node.id, result);
+        return result;
+      }
       case 'type_assertion_expression': {
         const value = this.evaluate(field(node, 'operand')!, frame);
         // Only an engine held as itself passes an assertion to *gin.Engine. Any other assertion stays opaque.
@@ -524,6 +604,8 @@ export class GroupFlow {
     }
     const object = this.object(typeKey);
     if (!object) return;
+    object.zeroed = true;
+    if (frame.flagged) object.flagged = true;
     const keys = [...this.packages.types.get(object.type)!.fields.keys()];
     members.forEach((member, index) => {
       const key = children(field(member, 'key'))[0]?.text ?? keys[index];
@@ -562,6 +644,7 @@ export class GroupFlow {
       const spread = arg.type === 'variadic_argument';
       return { node: arg, spread, value: this.assignmentValue(spread ? children(arg)[0] : arg, frame) };
     });
+    this.multiValues = undefined;
     let target: Value;
     let method = '';
     if (callee.type === 'selector_expression') {
@@ -636,9 +719,17 @@ export class GroupFlow {
         const slice = this.sliceBuiltin(callee.text, args, node, frame);
         if (slice) return slice;
       }
+      if (builtin && callee.text === 'len' && args.length === 1) {
+        const arg = this.dereference(args[0].value);
+        return typeof arg === 'object' && arg.kind === 'sequence' ? arg.values.length : typeof arg === 'string' ? arg.length : undefined;
+      }
       if (callee.type === 'identifier' && callee.text === 'new' && args.length === 1) {
         const object = this.object(this.packages.typeKey(frame.file, args[0].node));
-        if (object) object.pointer = true;
+        if (object) {
+          object.pointer = true;
+          object.zeroed = true;
+          if (frame.flagged) object.flagged = true;
+        }
         return object;
       }
     }
@@ -653,8 +744,11 @@ export class GroupFlow {
         // its declared type.
         const follow = this.legacy || this.follows(def, target, args);
         const unused = ['expression_statement', 'go_statement', 'defer_statement'].includes(node.parent?.type ?? '');
-        if (follow || !frame.idle && !unused) return this.invoke(def, args, target.receiver, { ...frame, via, idle: !follow }, target.closure);
-        this.forget([target.receiver, ...args.map(arg => arg.value)], frame);
+        if (follow || !frame.idle && !unused) {
+          return this.invoke(def, args, target.receiver, { ...frame, via, idle: !follow }, target.closure, target.closureParams);
+        }
+        const safe = this.legacy ? [] : this.objectArgNames(def, target.receiver, args).values;
+        this.forget([target.receiver, ...args.map(arg => arg.value)].filter(value => !safe.includes(value)), frame);
         this.forgetWrites(def, target, frame);
         return this.declaredResult(def) ?? { ...target, call: field(node, 'arguments') && text(field(node, 'arguments')!) };
       }
@@ -1084,11 +1178,13 @@ export class GroupFlow {
         // `once.Do(func() { r.Use(m) })`). It may run at any time, so every answer is partial, matched or not.
         this.issue(frame, node, `Gin registration function ${value.name} passed to ${callee} unresolved`);
       } else if (value.kind === 'address') {
-        escape(this.evaluate(value.target, value.frame));
-        this.assign(value.target, undefined, { ...value.frame, conditional: frame.conditional }, false);
+        const target = this.evaluate(value.target, value.frame);
+        escape(target);
+        if (typeof target === 'object' && target.kind === 'object' && !isCommand(target) && !isUrfave(target)) this.clearObject(target);
+        else this.assign(value.target, undefined, { ...value.frame, conditional: frame.conditional }, false);
       } else if (value.kind === 'object') {
         for (const member of value.members.values()) escape(member);
-        if (value.pointer) value.members.clear();
+        if (value.pointer) this.clearObject(value);
       } else if (value.kind === 'sequence') {
         for (const item of value.values) escape(item);
         value.values.fill(undefined);
@@ -1176,15 +1272,154 @@ export class GroupFlow {
   }
 
   // Whether a call is followed for what it may register: its code reaches Gin or writes a package-level value that
-  // registration reads, it is handed something that may register, or its result is a CLI command or a string (a route
-  // prefix) whose value matters to registration.
+  // registration reads, it is handed something that may register, it writes a tracked struct object, or its result is
+  // a CLI command, module struct, option function, string or boolean whose value matters to registration.
   private follows(def: Declaration, target: Reference, args: Argument[]) {
     if (this.reach.invokes(def) || this.carriesRelevant([target.receiver, ...args.map(arg => arg.value)])) return true;
+    if (this.writesObjectArgs(def, target.receiver, args)) return true;
     if (def.node.type === 'func_literal') return this.mayRegister(target);
     const result = field(def.node, 'result');
     const types = result?.type === 'parameter_list' ? children(result).map(param => field(param, 'type')) : [result];
-    return types.some(type => type?.type === 'type_identifier' && type.text === 'string' && !this.declaredIn(def.file.pkg, 'string') ||
-      !!type && isCliType(this.packages.resolveType(this.packages.typeKey(def.file, type))));
+    return types.some(type => this.relevantReturnType(def.file, type));
+  }
+
+  private relevantReturnType(file: GoFile, type?: Node | null): boolean {
+    if (!type) return false;
+    if (type.type === 'function_type') return true;
+    if (type.type === 'slice_type' || type.type === 'array_type') return this.relevantReturnType(file, field(type, 'element'));
+    if (type.type === 'type_identifier' && (type.text === 'string' || type.text === 'bool') && !this.declaredIn(file.pkg, type.text)) {
+      return true;
+    }
+    const resolved = this.packages.resolveType(this.packages.typeKey(file, type));
+    if (this.packages.types.has(resolved) || isCliType(resolved)) return true;
+    const node = this.packages.typeNodes.get(resolved)?.node;
+    return node?.type === 'function_type' || node?.type === 'interface_type' &&
+      (this.packages.typeRefs.get(resolved)?.some(ref => this.packages.types.has(this.packages.resolveType(ref))) ?? false);
+  }
+
+  private objectArgNames(def: Declaration, receiver: Value, args: Argument[]) {
+    const isObj = (v: Value) => typeof v === 'object' && v.kind === 'object' && !isCommand(v) && !isUrfave(v);
+    const names: string[] = [];
+    const values: Value[] = [];
+    const recv = children(field(def.node, 'receiver'))[0];
+    if (recv && isObj(receiver) && this.packages.isPointer(def.file, field(recv, 'type'))) {
+      for (const n of fields(recv, 'name')) names.push(n.text);
+      values.push(receiver);
+    }
+    let index = 0;
+    for (const param of children(field(def.node, 'parameters'))) {
+      for (const name of fields(param, 'name')) {
+        const val = param.type === 'variadic_parameter_declaration' ? undefined : args[index++]?.value;
+        if (isObj(this.dereference(val)) && typeof val === 'object' && (val.kind === 'address' || val.kind === 'object' && val.pointer)) {
+          names.push(name.text);
+          values.push(val);
+        }
+      }
+    }
+    return { names, values };
+  }
+
+  private writesObjectArgs(def: Declaration, receiver: Value, args: Argument[]) {
+    const { names } = this.objectArgNames(def, receiver, args);
+    return names.length > 0 && this.writesTargets(def, names);
+  }
+
+  // Whether `def` writes a field of any name in `names`, takes an address of one, aliases one, or passes one to a call that may.
+  private writesTargets(def: Declaration, names: string[]): boolean {
+    return this.scanWrites(def, names).writes;
+  }
+
+  private scanWrites(def: Declaration, names: string[]): { writes: boolean; low: number } {
+    const body = field(def.node, 'body');
+    if (!body || !names.length) return { writes: false, low: Infinity };
+    if (this.writeExhausted) return { writes: true, low: Infinity };
+    const sorted = [...new Set(names)].sort();
+    const cacheKey = `${def.file.path}:${def.node.startIndex}:${sorted.join(',')}`;
+    const cached = this.writeChecks.get(cacheKey);
+    if (cached !== undefined) return { writes: cached, low: Infinity };
+    if (this.writeActive.has(cacheKey)) return { writes: false, low: this.writeIndices.get(cacheKey)! };
+    const myIndex = this.writeIndex++;
+    let myLow = myIndex;
+    this.writeIndices.set(cacheKey, myIndex);
+    this.writeStack.push(cacheKey);
+    this.writeActive.add(cacheKey);
+    const paramTypes = new Map<string, string>();
+    for (const list of [field(def.node, 'receiver'), field(def.node, 'parameters')]) {
+      for (const param of children(list)) {
+        const typeKey = this.packages.resolveType(this.packages.typeKey(def.file, field(param, 'type')));
+        for (const n of fields(param, 'name')) paramTypes.set(n.text, typeKey);
+      }
+    }
+    const wanted = new Set(sorted);
+    const stack = [body];
+    let writes = false;
+    while (stack.length && !writes) {
+      if (++this.writeSteps > 100_000) {
+        this.writeExhausted = true;
+        this.writeStack.length = 0;
+        this.writeActive.clear();
+        this.unmatched.push({ file: def.file.path, line: def.node.startPosition.row + 1, reason: 'Gin pointer write analysis limit exceeded' });
+        return { writes: true, low: Infinity };
+      }
+      const current = stack.pop()!;
+      if (current.type === 'identifier' && wanted.has(current.text)) {
+        let path = current;
+        while (path.parent && (['selector_expression', 'index_expression'].includes(path.parent.type) &&
+          field(path.parent, 'operand')?.equals(path) || path.parent.type === 'parenthesized_expression')) path = path.parent;
+        const parent = path.parent;
+        const left = parent?.type === 'expression_list' && parent.parent &&
+          ['assignment_statement', 'short_var_declaration'].includes(parent.parent.type) && field(parent.parent, 'left')?.equals(parent);
+        const fieldKey = parent?.type === 'selector_expression' && field(parent, 'field')?.equals(current) ||
+          parent?.type === 'keyed_element' && field(parent, 'key')?.equals(current) ||
+          parent?.type === 'literal_element' && parent.parent?.type === 'keyed_element' && field(parent.parent, 'key')?.equals(parent);
+        if (left || parent?.type === 'inc_statement' || parent?.type === 'dec_statement' ||
+          parent?.type === 'unary_expression' && goOperator(parent) === '&') {
+          writes = true;
+        } else if (path !== current && parent?.type === 'call_expression' && field(parent, 'function')?.equals(path)) {
+          const baseType = path.type === 'selector_expression' && field(path, 'operand')?.equals(current) ?
+            paramTypes.get(current.text) : undefined;
+          const targetDef = baseType ? this.packages.functions.get(`${baseType}.${field(path, 'field')?.text}`) : undefined;
+          const recv = targetDef && children(field(targetDef.node, 'receiver'))[0];
+          const res = !targetDef ? { writes: true, low: Infinity } :
+            !!recv && this.packages.isPointer(targetDef.file, field(recv, 'type')) ?
+              this.scanWrites(targetDef, fields(recv, 'name').map(n => n.text)) : { writes: false, low: Infinity };
+          if (res.writes) writes = true;
+          else if (res.low < myLow) myLow = res.low;
+        } else if (path === current && parent?.type === 'argument_list' && parent.parent?.type === 'call_expression') {
+          const idx = children(parent).findIndex(arg => arg.equals(current));
+          const callee = field(parent.parent, 'function');
+          const imp = callee?.type === 'selector_expression' && field(callee, 'operand')?.type === 'identifier' ?
+            def.file.imports.get(field(callee, 'operand')!.text) : undefined;
+          const targetDef = callee?.type === 'identifier' ? this.packages.functions.get(`${def.file.pkg}#${callee.text}`) :
+            imp ? this.packages.functions.get(`${imp}#${field(callee!, 'field')?.text}`) : undefined;
+          const paramName = targetDef && idx >= 0 ?
+            children(field(targetDef.node, 'parameters')).flatMap(p => fields(p, 'name'))[idx]?.text : undefined;
+          const res = !targetDef || !paramName ? { writes: true, low: Infinity } : this.scanWrites(targetDef, [paramName]);
+          if (res.writes) writes = true;
+          else if (res.low < myLow) myLow = res.low;
+        } else if (path !== current && parent?.type === 'argument_list') {
+          const baseType = paramTypes.get(current.text);
+          const fieldName = path.type === 'selector_expression' && field(path, 'operand')?.equals(current) ? field(path, 'field')?.text : undefined;
+          const fieldInfo = baseType && fieldName ? this.packages.types.get(baseType)?.fields.get(fieldName) : undefined;
+          if (!fieldInfo || fieldInfo.pointer || this.scalarZero(this.packages.resolveType(fieldInfo.type)) === undefined) writes = true;
+        } else if (path === current && !fieldKey &&
+          !(parent?.type === 'binary_expression' && ['==', '!='].includes(field(parent, 'operator')?.text ?? ''))) {
+          writes = true;
+        }
+      }
+      append(stack, children(current));
+    }
+    if (this.writeExhausted) return { writes: true, low: Infinity };
+    if (writes || myLow === myIndex) {
+      while (this.writeStack.length) {
+        const popped = this.writeStack.pop()!;
+        this.writeActive.delete(popped);
+        this.writeChecks.set(popped, writes);
+        if (popped === cacheKey) break;
+      }
+      return { writes, low: Infinity };
+    }
+    return { writes: false, low: myLow };
   }
 
   // A call that was not followed may write through pointers it was handed: those values become unknown. Engines,
@@ -1196,10 +1431,17 @@ export class GroupFlow {
       const value = stack.pop();
       if (typeof value !== 'object' || seen.has(value)) continue;
       seen.add(value);
-      if (value.kind === 'address') this.assign(value.target, undefined, { ...value.frame, conditional: frame.conditional }, false);
-      else if (value.kind === 'object' && !isCommand(value) && !isUrfave(value)) {
+      if (value.kind === 'address') {
+        const target = this.evaluate(value.target, value.frame);
+        if (typeof target === 'object' && target.kind === 'object' && !isCommand(target) && !isUrfave(target)) {
+          append(stack, target.members.values());
+          this.clearObject(target);
+        } else this.assign(value.target, undefined, { ...value.frame, conditional: frame.conditional }, false);
+      } else if (value.kind === 'object' && !isCommand(value) && !isUrfave(value)) {
         append(stack, value.members.values());
-        if (value.pointer) value.members.clear();
+        if (value.pointer) this.clearObject(value);
+      } else if (value.kind === 'sequence') {
+        value.values.fill(undefined);
       }
     }
   }
@@ -1214,7 +1456,7 @@ export class GroupFlow {
       const object = this.dereference(value);
       if (typeof object !== 'object' || object.kind !== 'object' || isCommand(object) || isUrfave(object)) return false;
       this.forget([object], frame);
-      object.members.clear();
+      this.clearObject(object);
       return true;
     };
     const recv = children(field(def.node, 'receiver'))[0];
@@ -1267,7 +1509,10 @@ export class GroupFlow {
     const result = field(def.node, 'result');
     const type = result?.type === 'parameter_list' ? field(children(result)[0], 'type') : result;
     const object = type ? this.object(this.packages.typeKey(def.file, type)) : undefined;
-    if (object) object.pointer = this.packages.isPointer(def.file, type);
+    if (object) {
+      object.pointer = this.packages.isPointer(def.file, type);
+      object.opaque = true;
+    }
     return object;
   }
 
@@ -1288,7 +1533,8 @@ export class GroupFlow {
     return true;
   }
 
-  private invoke(def: Declaration, args: Argument[], receiver: Value, caller: Frame, closure?: Map<string, Value>): Value {
+  private invoke(def: Declaration, args: Argument[], receiver: Value, caller: Frame, closure?: Map<string, Value>,
+    closureParams?: Set<string>): Value {
     const groups = args.map(arg => arg.value).filter(isGroup);
     if (caller.calls.length >= maxDepth || caller.calls.includes(def)) {
       const reason = caller.calls.includes(def) ? 'recursive Gin registration call' : 'Gin registration call depth exceeded';
@@ -1301,27 +1547,41 @@ export class GroupFlow {
         closure && this.mayRegister({ kind: 'reference', name: '', def, closure }) ||
         children(field(def.node, 'parameters')).some((param, index) => field(param, 'type')?.type === 'function_type' &&
           args[index]?.value === undefined)) this.issue(this.frame(def.file), def.node, reason);
+      if (this.writesObjectArgs(def, receiver, args)) {
+        this.forget([receiver, ...args.map(arg => arg.value)], caller);
+        this.forgetWrites(def, { kind: 'reference', name: '', def, receiver, closure }, caller);
+      }
       return;
     }
-    const frame: Frame = { ...caller, file: def.file, locals: new Map(closure), declared: new Set(), calls: [...caller.calls, def],
+    const frame: Frame = { ...caller, file: def.file, locals: new Map(closure), declared: new Set(),
+      params: new Set(closureParams), calls: [...caller.calls, def],
       invocations: [...caller.invocations, ++this.invocationCount], roots: [receiver, ...args.map(arg => arg.value)],
-      captured: [...closure?.keys() ?? []], returns: { other: false } };
+      captured: [...closure?.keys() ?? []], returns: { other: false, slots: [] } };
     this.visited.add(def);
     const recv = children(field(def.node, 'receiver'))[0];
     if (recv) for (const name of fields(recv, 'name')) {
       const byValue = !this.packages.isPointer(def.file, field(recv, 'type'));
-      frame.locals.set(name.text, byValue && typeof receiver === 'object' && receiver.kind === 'object' ?
-        this.copyObject(receiver) : receiver);
+      const bound = byValue && typeof receiver === 'object' && receiver.kind === 'object' ? this.copyObject(receiver) : receiver;
+      const obj = this.dereference(bound);
+      if (typeof obj === 'object' && obj.kind === 'object' && !isCommand(obj) && !isUrfave(obj)) obj.constructed = true;
+      frame.locals.set(name.text, bound);
       frame.declared.add(name.text);
     }
     let index = 0;
     for (const param of children(field(def.node, 'parameters'))) {
       for (const name of fields(param, 'name')) {
         frame.declared.add(name.text);
+        frame.params.add(name.text);
         if (param.type === 'variadic_parameter_declaration') {
           const rest = args.slice(index);
-          const forwarded = rest.length === 1 && rest[0].spread ? rest[0].value : undefined;
-          frame.locals.set(name.text, rest.some(arg => arg.spread) ? forwarded : { kind: 'sequence', values: rest.map(arg => arg.value) });
+          const flat: Value[] = [];
+          let known = true;
+          for (const arg of rest) {
+            if (!arg.spread) flat.push(arg.value);
+            else if (typeof arg.value === 'object' && arg.value.kind === 'sequence') append(flat, arg.value.values);
+            else known = false;
+          }
+          frame.locals.set(name.text, known ? { kind: 'sequence', values: flat } : undefined);
         } else {
           const value = args[index++]?.value;
           const type = field(param, 'type');
@@ -1330,21 +1590,70 @@ export class GroupFlow {
           // A parameter whose value is unknown (an entry followed without its caller, a library provider's result) still
           // has its declared struct type: methods called on it, such as a router struct's Register methods, resolve by
           // that type. Its fields are unknown values of their declared types.
-          const opaque = value === undefined || typeof value === 'string' || value.kind === 'reference' || value.kind === 'unset';
+          const opaque = typeof value !== 'object' || value.kind === 'reference' || value.kind === 'unset';
           const typed = opaque ? this.object(this.packages.typeKey(def.file, type)) : undefined;
-          if (typed) typed.pointer = this.packages.isPointer(def.file, type);
+          if (typed) {
+            typed.pointer = this.packages.isPointer(def.file, type);
+            typed.opaque = true;
+          }
           frame.locals.set(name.text, byValue && isGroup(value) ? copyGroup(value) : typed ?? value);
         }
       }
     }
     const body = field(def.node, 'body');
-    const result = body && this.statements(body, frame)?.value;
+    const res = body && this.statements(body, frame);
+    const values = this.mergeReturns(def, frame.returns!.slots, res?.values ?? [res?.value]);
+    const result = values[0];
+    for (const v of values) {
+      const obj = this.dereference(v);
+      if (typeof obj === 'object' && obj.kind === 'object' && !isCommand(obj) && !isUrfave(obj)) obj.constructed = true;
+    }
     // An engine returned on one path does not prove the call never returns nil when another path returns something else.
     if (isGroup(result) && frame.returns!.other) this.maybeNil.add(result);
+    if (frame.returns!.other) {
+      const deref = this.dereference(result);
+      if (typeof deref === 'object' && deref.kind === 'object') this.maybeNil.add(deref);
+    }
     for (const key of closure?.keys() ?? []) {
       if (!frame.declared.has(key)) closure!.set(key, frame.locals.get(key));
     }
+    this.multiValues = values;
     return result;
+  }
+
+  private mergeReturns(def: Declaration, slots: Value[][], fallback: Value[]): Value[] {
+    if (!slots.length) return fallback;
+    if (slots.length === 1) return slots[0];
+    const isNil = (v: Value) => typeof v === 'object' && v.kind === 'nil';
+    const width = Math.max(...slots.map(s => s.length));
+    return Array.from({ length: width }, (_, i) => {
+      const all = slots.map(s => s[i]);
+      if (all.every(isNil)) return { kind: 'nil' } as Nil;
+      const nonNil = all.filter(v => !isNil(v));
+      if (nonNil[0] !== undefined && nonNil.every(v => v === nonNil[0])) {
+        const v = nonNil[0];
+        if (nonNil.length === all.length) return v;
+        const deref = this.dereference(v);
+        if (isGroup(v) || typeof deref === 'object' && deref.kind === 'object' &&
+          typeof v === 'object' && (v.kind === 'address' || v.kind === 'object' && v.pointer)) {
+          this.maybeNil.add(isGroup(v) ? v : deref as ObjectValue);
+          return v;
+        }
+      }
+      return i === 0 ? this.declaredResult(def) : undefined;
+    });
+  }
+
+  private assignedValues(list: Node | undefined, count: number, frame: Frame): Value[] {
+    const nodes = children(list);
+    if (nodes.length === 1 && count > 1 && nodes[0].type === 'call_expression') {
+      this.multiValues = undefined;
+      const first = this.assignmentValue(nodes[0], frame);
+      const multi = this.multiValues as Value[] | undefined;
+      this.multiValues = undefined;
+      return multi && multi.length > 1 ? multi : [first];
+    }
+    return nodes.map(value => this.assignmentValue(value, frame));
   }
 
   private statements(node: Node, frame: Frame): Result | undefined {
@@ -1355,7 +1664,7 @@ export class GroupFlow {
     }
     switch (node.type) {
       case 'block': {
-        const inner = { ...frame, locals: new Map(frame.locals), declared: new Set<string>() };
+        const inner: Frame = { ...frame, locals: new Map(frame.locals), declared: new Set<string>(), params: new Set(frame.params) };
         const body = children(node)[0];
         const result = body && this.statements(body, inner);
         frame.conditional ||= inner.conditional;
@@ -1367,39 +1676,53 @@ export class GroupFlow {
       }
       case 'short_var_declaration':
       case 'assignment_statement': {
-        const values = children(field(node, 'right')).map(value => this.assignmentValue(value, frame));
-        children(field(node, 'left')).forEach((left, index) => {
+        const lefts = children(field(node, 'left'));
+        const values = this.assignedValues(field(node, 'right'), lefts.length, frame);
+        lefts.forEach((left, index) => {
           const right = children(field(node, 'right'))[index];
           if (left.type !== 'selector_expression' || !right) return;
           const base = this.dereference(this.evaluate(field(left, 'operand')!, frame));
           if (isCommand(base) || isUrfave(base)) this.unfollowedField(field(left, 'field')!.text, right, frame);
         });
-        children(field(node, 'left')).forEach((left, index) => this.assign(left, values[index], frame, node.type === 'short_var_declaration'));
+        lefts.forEach((left, index) => this.assign(left, values[index], frame, node.type === 'short_var_declaration'));
         return;
       }
       case 'var_spec':
       case 'const_spec': {
-        const values = children(field(node, 'value')).map(value => this.assignmentValue(value, frame));
+        const names = fields(node, 'name');
+        const values = this.assignedValues(field(node, 'value'), names.length, frame);
         const type = this.packages.typeKey(frame.file, field(node, 'type'));
-        fields(node, 'name').forEach((name, index) => {
+        names.forEach((name, index) => {
           frame.declared.add(name.text);
-          frame.locals.set(name.text, values[index] ?? this.object(type));
+          frame.params.delete(name.text);
+          const fallback = values[index] === undefined ? this.object(type) : undefined;
+          if (fallback && node.type === 'var_spec') {
+            if (this.packages.isPointer(frame.file, field(node, 'type'))) {
+              fallback.pointer = true;
+              fallback.opaque = true;
+            } else fallback.zeroed = true;
+            if (frame.flagged) fallback.flagged = true;
+          }
+          frame.locals.set(name.text, values[index] ?? fallback);
         });
         return;
       }
       case 'expression_statement':
         for (const expression of children(node)) this.evaluate(expression, frame);
         return;
+      case 'continue_statement':
+        return { value: undefined, continued: true };
       case 'return_statement': {
-        const values = children(children(node)[0]).map(value => this.assignmentValue(value, frame));
+        const values = this.assignedValues(children(node)[0], 2, frame);
         const call = frame.invocations.at(-1);
         const first = values[0];
         if (frame.returns && (!isGroup(first) || first.byValue || this.maybeNil.has(first))) frame.returns.other = true;
+        frame.returns?.slots.push(values);
         // Only a return inside a branch of this invocation is early. Record what its caller could receive.
-        if (!frame.guards.some(guard => guard.kind === 'branch' && guard.call === call)) return { value: values[0] };
+        if (!frame.guards.some(guard => guard.kind === 'branch' && guard.call === call)) return { value: values[0], values };
         const named = values.length ? [] : [...frame.locals.values()];
         const captured = frame.captured.map(name => frame.locals.get(name));
-        return { value: values[0], leaks: this.reachable([...values, ...named, ...frame.roots, ...captured, ...this.global.values()]) };
+        return { value: values[0], values, leaks: this.reachable([...values, ...named, ...frame.roots, ...captured, ...this.global.values()]) };
       }
       case 'for_statement': {
         const unrolled = this.unroll(node, frame);
@@ -1439,76 +1762,78 @@ export class GroupFlow {
       const imported = frame.file.imports.get(field(right, 'operand')!.text);
       if (imported) key = `${imported}#${field(right, 'field')?.text}`;
     }
-    const binding = key && this.packages.globals.get(key);
-    if (!key || !binding || binding.node.type !== 'var_spec') return;
-    const value = this.globalValue(key);
-    const type = field(binding.node, 'type');
-    const tracked = type?.type === 'slice_type' || binding.value?.type === 'call_expression' &&
-      field(binding.value, 'function')?.text === 'make' || binding.value?.type === 'composite_literal';
-    if (!tracked) return;
     const body = field(node, 'body');
     const left = children(field(clause, 'left'));
-    const elements = typeof value === 'object' && value.kind === 'sequence' ? value.values : undefined;
-    const resolved = elements?.every(element => typeof element === 'object' && element.kind === 'reference' && element.def &&
-      field(element.def.node, 'body'));
-    let exiting = false;
-    const stack = body ? [body] : [];
-    while (stack.length) {
-      const current = stack.pop()!;
-      if (exits.has(current.type)) exiting = true;
-      if (current.type !== 'func_literal') stack.push(...children(current));
-    }
     const leftList = field(clause, 'left');
     const declared = !leftList || clause.text.slice(leftList.endIndex - clause.startIndex).trimStart().startsWith(':=');
-    if (!elements || !resolved || !this.sliceSafe(key) || exiting || !body || left.length > 2 ||
-      !declared) {
-      // The slice holds functions that may register routes, but its contents or the loop are not modeled.
-      // Elements that can neither take a router nor be a function (strings, structs of plain values) register nothing.
-      const element = this.sliceElement(binding);
-      const reach = element !== 'inert' && (!elements || !resolved ? this.sliceReaches(key) : elements.some(element =>
-        typeof element === 'object' && element.kind === 'reference' && element.def && this.reachesGin(element.def))) ||
-        (body && this.reachesGin({ file: frame.file, node: body }));
-      if (reach) this.issue(frame, node, `router function slice ${right.text} unresolved`);
-      return;
+    const binding = key && this.packages.globals.get(key);
+    const globalSlice = !!(key && binding && binding.node.type === 'var_spec');
+    let elements: Value[] | undefined;
+    if (globalSlice) {
+      const value = this.globalValue(key!);
+      const type = field(binding!.node, 'type');
+      const tracked = type?.type === 'slice_type' || binding!.value?.type === 'call_expression' &&
+        field(binding!.value, 'function')?.text === 'make' || binding!.value?.type === 'composite_literal';
+      if (!tracked) return;
+      elements = typeof value === 'object' && value.kind === 'sequence' ? value.values : undefined;
+      const resolved = elements?.every(element => typeof element === 'object' && element.kind === 'reference' && element.def &&
+        field(element.def.node, 'body'));
+      const hasExit = (n: Node): boolean => exits.has(n.type) || n.type !== 'func_literal' && children(n).some(hasExit);
+      if (!elements || !resolved || !this.sliceSafe(key!) || !body || hasExit(body) || left.length > 2 || !declared) {
+        const element = this.sliceElement(binding!);
+        const reach = element !== 'inert' && (!elements || !resolved ? this.sliceReaches(key!) : elements.some(el =>
+          typeof el === 'object' && el.kind === 'reference' && el.def && this.reachesGin(el.def))) ||
+          (body && this.reachesGin({ file: frame.file, node: body }));
+        if (reach) this.issue(frame, node, `router function slice ${right.text} unresolved`);
+        return;
+      }
+    } else {
+      const seq = this.dereference(this.evaluate(right, frame));
+      const jumps = new Set(['break_statement', 'goto_statement', 'labeled_statement']);
+      const hasJump = (n: Node): boolean => jumps.has(n.type) || n.type !== 'func_literal' && children(n).some(hasJump);
+      if (typeof seq !== 'object' || seq.kind !== 'sequence' || !body || left.length > 2 ||
+        seq.values.some(el => el === undefined) || hasJump(body)) return;
+      elements = seq.values;
     }
     let result: Result | undefined;
-    for (const element of elements) {
-      const inner: Frame = { ...frame, locals: new Map(frame.locals), declared: new Set() };
+    for (let i = 0; i < elements.length; i++) {
+      const inner: Frame = { ...frame, locals: new Map(frame.locals), declared: new Set(), params: new Set(frame.params) };
       left.forEach((name, index) => {
         if (name.text === '_') return;
-        inner.declared.add(name.text);
-        inner.locals.set(name.text, index === 1 ? element : undefined);
+        if (declared) inner.declared.add(name.text);
+        else inner.params.delete(name.text);
+        inner.locals.set(name.text, index === 0 ? (globalSlice ? undefined : i) : elements![i]);
       });
       result = this.statements(body, inner);
       frame.conditional ||= inner.conditional;
       frame.guards = inner.guards;
-      for (const name of frame.locals.keys()) {
-        if (!inner.declared.has(name)) frame.locals.set(name, inner.locals.get(name));
-      }
-      if (result) break;
+      for (const name of frame.locals.keys()) if (!inner.declared.has(name)) frame.locals.set(name, inner.locals.get(name));
+      if (result?.continued) result = undefined;
+      else if (result) break;
     }
     return { result };
   }
 
-  // Only the keywords true and false, and constants with one literal declaration in a file without build constraints,
+  // Only the keywords true and false, unshadowed constants, function/closure parameters, call results and struct fields
   // are decided, and only when nothing in the enclosing function or package redeclares the name. Everything else is a branch.
-  private truth(node: Node, frame: Frame): boolean | undefined {
+  private truth(node: Node, frame: Frame, calls?: Map<number, Value>): boolean | undefined {
     switch (node.type) {
       case 'true':
       case 'false':
         return this.shadowed(node.text, node, frame, frame.file.pkg) ? undefined : node.type === 'true';
       case 'parenthesized_expression': {
         const inner = children(node)[0];
-        return inner && this.truth(inner, frame);
+        return inner && this.truth(inner, frame, calls);
       }
       case 'unary_expression': {
         const operand = field(node, 'operand');
-        const value = goOperator(node) === '!' && operand ? this.truth(operand, frame) : undefined;
+        const value = goOperator(node) === '!' && operand ? this.truth(operand, frame, calls) : undefined;
         return value === undefined ? undefined : !value;
       }
       case 'identifier':
-      case 'selector_expression': {
-        const value = this.constant(node, frame);
+      case 'selector_expression':
+      case 'call_expression': {
+        const value = this.truthValue(node, frame, calls);
         return typeof value === 'boolean' ? value : undefined;
       }
       case 'binary_expression': {
@@ -1517,30 +1842,48 @@ export class GroupFlow {
         const right = field(node, 'right');
         if (!left || !right) return;
         if (operator === '&&' || operator === '||') {
-          const a = this.truth(left, frame);
-          const b = this.truth(right, frame);
+          const a = this.truth(left, frame, calls);
+          const b = this.truth(right, frame, calls);
           if (operator === '&&') return a === false || b === false ? false : a && b ? true : undefined;
           return a === true || b === true ? true : a === false && b === false ? false : undefined;
         }
-        if (operator !== '==' && operator !== '!=') return;
-        const isNil = this.nilCheck(left, right, node, frame) ?? this.nilCheck(right, left, node, frame);
-        if (isNil !== undefined) return operator === '==' ? isNil : !isNil;
-        const a = this.constant(left, frame);
-        const b = this.constant(right, frame);
-        if (typeof a !== 'string' || typeof b !== 'string') return;
-        return operator === '==' ? a === b : a !== b;
+        if (operator === '==' || operator === '!=') {
+          const isNil = this.nilCheck(left, right, node, frame) ?? this.nilCheck(right, left, node, frame);
+          if (isNil !== undefined) return operator === '==' ? isNil : !isNil;
+        }
+        return this.compare(operator ?? '', this.truthValue(left, frame, calls), this.truthValue(right, frame, calls));
       }
     }
   }
 
-  // `x == nil` for a local holding an engine (never nil), or holding a library getter's first read when the if
-  // statement it guards calls the matching setter: the registry is assumed empty until its setter first runs.
+  private truthValue(node: Node, frame: Frame, calls?: Map<number, Value>): Value {
+    if (node.type === 'parenthesized_expression') return children(node)[0] && this.truthValue(children(node)[0]!, frame, calls);
+    if (node.type === 'interpreted_string_literal' || node.type === 'raw_string_literal') return literal(node);
+    if (node.type === 'call_expression') return calls?.get(node.id);
+    const fixed = this.constant(node, frame);
+    if (fixed !== undefined) return fixed;
+    if (node.type === 'identifier' && !frame.params.has(node.text)) return undefined;
+    return this.evaluate(node, frame);
+  }
+
+  // `x == nil` for a local holding an engine (never nil), a resolved nil, non-opaque object/function, or a library
+  // getter's first read when the if statement it guards calls the matching setter.
   private nilCheck(operand: Node, other: Node, condition: Node, frame: Frame): boolean | undefined {
-    if (other.type !== 'nil' || operand.type !== 'identifier' || !frame.locals.has(operand.text) ||
-      this.shadowed('nil', other, { ...frame, locals: new Map() }, frame.file.pkg)) return;
-    const value = frame.locals.get(operand.text);
+    if (other.type !== 'nil' || this.shadowed('nil', other, { ...frame, locals: new Map() }, frame.file.pkg)) return;
+    if (operand.type === 'nil') return true;
+    const value = operand.type === 'identifier' && frame.locals.has(operand.text) ? frame.locals.get(operand.text) :
+      operand.type === 'selector_expression' ? this.evaluate(operand, frame) : undefined;
+    if (typeof value !== 'object') return;
+    if (value.kind === 'nil') return true;
     if (isGroup(value) && !value.byValue) return this.maybeNil.has(value) ? undefined : false;
-    if (typeof value !== 'object' || value.kind !== 'unset') return;
+    if (value.kind === 'object' && value.pointer && !value.opaque) return this.maybeNil.has(value) ? undefined : false;
+    if (value.kind === 'address') {
+      const target = this.dereference(value);
+      return typeof target === 'object' && (isGroup(target) || target.kind === 'object') &&
+        (this.maybeNil.has(target) || target.kind === 'object' && target.opaque) ? undefined : false;
+    }
+    if (value.kind === 'reference' && value.def && value.call === undefined) return false;
+    if (value.kind !== 'unset' || operand.type !== 'identifier') return;
     const statement = condition.parent;
     if (statement?.type !== 'if_statement' || !field(statement, 'condition')?.equals(condition)) return;
     // The nil branch is the consequence of `== nil` and the alternative of `!= nil`.
@@ -1607,16 +1950,22 @@ export class GroupFlow {
   }
 
   private conditional(node: Node, frame: Frame): Result | undefined {
-    const outer: Frame = { ...frame, locals: new Map(frame.locals), declared: new Set() };
+    const outer: Frame = { ...frame, locals: new Map(frame.locals), declared: new Set(), params: new Set(frame.params) };
     const initializer = field(node, 'initializer');
     if (initializer) this.statements(initializer, outer);
     const condition = field(node, 'condition') ?? field(node, 'value');
-    if (condition) this.evaluate(condition, outer);
-    const decided = node.type === 'if_statement' && condition ? this.truth(condition, outer) : undefined;
+    const prevCalls = this.callValues;
+    const calls = this.callValues = new Map<number, Value>();
+    try {
+      if (condition) this.evaluate(condition, outer);
+    } finally {
+      this.callValues = prevCalls;
+    }
+    const decided = node.type === 'if_statement' && condition ? this.truth(condition, outer, calls) : undefined;
     const switched = node.type === 'type_switch_statement' && condition ? this.engineCase(node, condition, outer) : undefined;
     if (switched) {
       // A type switch on a tracked engine whose first case is *gin.Engine runs that case and never the others.
-      const branch: Frame = { ...outer, locals: new Map(outer.locals), declared: new Set() };
+      const branch: Frame = { ...outer, locals: new Map(outer.locals), declared: new Set(), params: new Set(outer.params) };
       for (const alias of children(field(node, 'alias'))) {
         branch.declared.add(alias.text);
         branch.locals.set(alias.text, this.evaluate(condition!, outer));
@@ -1651,13 +2000,15 @@ export class GroupFlow {
       if (initializer?.equals(child) || condition?.equals(child)) continue;
       const runs = gate && (consequence?.equals(child) ? gate.taken : !gate.taken);
       const branch: Frame = {
-        ...outer, locals: new Map(outer.locals), declared: new Set(), conditional: true, mutations: new Map(),
+        ...outer, locals: new Map(outer.locals), declared: new Set(), params: new Set(outer.params),
+        conditional: true, mutations: new Map(),
         guards: [...outer.guards, { ...this.guard('branch', outer), gate: gate && { runs: runs!, issue: gateIssue!, notes: gate.notes } }]
       };
       const result = this.statements(child, branch);
       // A nested conditional that may return leaves its return guard on the branch.
       const nested = branch.guards.filter(guard => guard.kind === 'return' && !outer.guards.includes(guard));
-      if (result || nested.length) mayReturn = true;
+      if (result?.continued) frame.conditional = true;
+      else if (result || nested.length) mayReturn = true;
       for (const origin of [result?.leaks ?? [], ...nested.map(guard => guard.leaks ?? [])].flatMap(set => [...set])) leaks.add(origin);
       for (const [group, previous] of branch.mutations!) {
         const changes = alternatives.get(group) ?? [];
@@ -1669,7 +2020,10 @@ export class GroupFlow {
         if (branch.declared.has(name) || branch.locals.get(name) === value) continue;
         if (isGroup(value)) this.issue(frame, child, 'conditional reassignment of Gin router', value);
         else if (isGroup(branch.locals.get(name))) this.issue(frame, child, 'conditional assignment of Gin router');
-        else frame.locals.set(name, undefined);
+        else if (typeof value === 'object' && value.kind === 'object' && !isCommand(value) && !isUrfave(value)) {
+          if (this.reachable([value]).size) this.issue(frame, child, 'conditional reassignment of Gin router');
+          frame.locals.set(name, { kind: 'object', type: value.type, pointer: value.pointer, members: new Map(), opaque: true });
+        } else frame.locals.set(name, undefined);
       }
     }
     frame.conditional ||= mayReturn;
@@ -1702,7 +2056,10 @@ export class GroupFlow {
     if (left.type === 'identifier') {
       if (left.text === '_') return;
       const key = `${frame.file.pkg}#${left.text}`;
-      if (declare && !frame.declared.has(left.text)) frame.declared.add(left.text);
+      if (declare) {
+        if (!frame.declared.has(left.text)) frame.declared.add(left.text);
+        frame.params.delete(left.text);
+      }
       if (declare || frame.locals.has(left.text) || !this.packages.globals.has(key)) {
         frame.locals.set(left.text, value);
       } else {
@@ -1722,10 +2079,12 @@ export class GroupFlow {
         }
       }
       if (typeof base === 'object' && base.kind === 'object') {
-        const previous = this.member(base, name);
+        const target = this.embeddedOwner(base, name) ?? base;
+        target.constructed = true;
+        const previous = this.member(target, name);
         if (frame.conditional && (isGroup(previous) || isGroup(value))) {
           this.issue(frame, left, 'conditional assignment of Gin router field', isGroup(previous) ? previous : undefined);
-        } else base.members.set(name, frame.conditional ? undefined : value);
+        } else target.members.set(name, frame.conditional ? undefined : value);
       }
       if (isGroup(base) && name === 'Handlers') this.issue(frame, left, 'Gin handler slice mutation unresolved', base);
     } else if (left.type === 'unary_expression' && goOperator(left) === '*') {
@@ -1926,6 +2285,18 @@ export class GroupFlow {
   }
 
   // A path expression with every piece that is not a string literal or constant replaced by an unknown segment.
+  private embeddedOwner(object: ObjectValue, name: string, seen = new Set<string>()): ObjectValue | undefined {
+    if (seen.has(object.type)) return;
+    const def = this.packages.types.get(object.type);
+    if (!def || def.fields.has(name)) return def?.fields.has(name) ? object : undefined;
+    const owners = [...def.fields].filter(([, f]) => f.embedded).map(([key]) => {
+      const child = this.member(object, key, seen);
+      return typeof child === 'object' && child.kind === 'object' ?
+        this.embeddedOwner(child, name, new Set([...seen, object.type])) : undefined;
+    }).filter((o): o is ObjectValue => o !== undefined);
+    return owners.length === 1 ? owners[0] : undefined;
+  }
+
   private flaggedPath(node: Node, frame: Frame): string {
     if (node.type === 'parenthesized_expression') {
       const inner = children(node)[0];
@@ -1935,7 +2306,15 @@ export class GroupFlow {
       return this.flaggedPath(field(node, 'left')!, frame) + this.flaggedPath(field(node, 'right')!, frame);
     }
     const value = this.constant(node, frame);
-    return typeof value === 'string' && !value.includes('<?>') ? value : '<?>';
+    if (typeof value === 'string' && !value.includes('<?>')) return value;
+    if (node.type === 'selector_expression') {
+      const base = this.dereference(this.evaluate(field(node, 'operand')!, frame));
+      if (typeof base === 'object' && base.kind === 'object' && base.flagged) {
+        const fieldVal = this.evaluate(node, frame);
+        if (typeof fieldVal === 'string' && !fieldVal.includes('<?>')) return fieldVal;
+      }
+    }
+    return '<?>';
   }
 
   private constantPath(node: Node, frame: Frame): { path: string; fields: ConfigField[] } | undefined {

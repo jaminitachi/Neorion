@@ -7,7 +7,7 @@ export type GoFile = { path: string; pkg: string; packageName: string; imports: 
 export type Declaration = { file: GoFile; node: Node };
 export type Binding = Declaration & { value?: Node };
 type GoType = { fields: Map<string, GoTypeField> };
-type GoTypeField = { type: string; embedded: boolean };
+type GoTypeField = { type: string; embedded: boolean; pointer: boolean };
 
 export class GoPackages {
   readonly files: GoFile[] = [];
@@ -150,7 +150,7 @@ export class GoPackages {
           const names = fields(member, 'name');
           const key = this.typeKey(file, field(member, 'type'));
           for (const name of names.length ? names.map(node => node.text) : [key.split('#').at(-1)!]) {
-            members.set(name, { type: key, embedded: !names.length });
+            members.set(name, { type: key, embedded: !names.length, pointer: this.isPointer(file, field(member, 'type')) });
           }
         }
         this.types.set(key, { fields: members });

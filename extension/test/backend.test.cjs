@@ -4612,3 +4612,292 @@ test('Routes matched through an unresolved prefix are ranked per server instance
   // Under one prefix value Express keeps registration order: session/:id is registered before session/latest.
   assert.match(query('GET /api/session/latest'), /^handler main.ts:\d+ SessionController.one$/m);
 });
+
+test('Gin folds functional options, setter methods and struct literals and keeps dynamic inputs partial', t => {
+  // Options, constructor defaults (last write wins), option-controlled boolean flags (true vs default false),
+  // plain setters, read-only pointer methods, and separate instances.
+  const base = goProject(t, `package main
+
+import "github.com/gin-gonic/gin"
+
+type Option func(*Server)
+
+type Server struct {
+	prefix     string
+	adminOn    bool
+	metricsOn  bool
+}
+
+func NewServer(opts ...Option) *Server {
+	s := &Server{prefix: "/default"}
+	for _, o := range opts {
+		if o != nil {
+			o(s)
+		}
+	}
+	return s
+}
+
+func WithPrefix(p string) Option { return func(s *Server) { s.prefix = p } }
+func WithAdmin(on bool) Option   { return func(s *Server) { s.adminOn = on } }
+func (s *Server) SetPrefix(p string) { s.prefix = p }
+func (s *Server) Log()               { _ = s.prefix }
+
+func auth(c *gin.Context)    { c.Next() }
+func show(c *gin.Context)    {}
+func admin(c *gin.Context)   {}
+func metrics(c *gin.Context) {}
+
+func (s *Server) Register(r *gin.Engine) {
+	s.Log()
+	g := r.Group(s.prefix, auth)
+	g.GET("/:id", show)
+	if s.adminOn {
+		r.GET(s.prefix+"/admin/panel", admin)
+	}
+	if s.metricsOn {
+		r.GET(s.prefix+"/metrics/check", metrics)
+	}
+}
+
+func main() {
+	r := gin.New()
+	s1 := NewServer(WithPrefix("/old"), WithPrefix("/sub"), WithAdmin(true))
+	s1.Register(r)
+	s2 := NewServer()
+	s2.SetPrefix("/v2")
+	s2.Register(r)
+	s3 := &Server{prefix: "/lit"}
+	r.GET(s3.prefix+"/ping", show)
+	r.Run()
+}
+`);
+  const sub = base('GET /sub/42');
+  assert.match(sub, /^# route: main\.go:\d+ GET \/sub\/:id$/m, sub);
+  assert.match(sub, /^1 main\.go:\d+ group-middleware auth /m, sub);
+  assert.match(sub, /^handler main\.go:\d+ show$/m, sub);
+  assert.match(sub, /^# complete:/m, sub);
+
+  const adm = base('GET /sub/admin/panel');
+  assert.match(adm, /^# route: main\.go:\d+ GET \/sub\/admin\/panel$/m, adm);
+  assert.match(adm, /^handler main\.go:\d+ admin$/m, adm);
+  assert.match(adm, /^# complete:/m, adm);
+
+  assert.match(base('GET /sub/metrics/check'), /0 results/);
+  assert.match(base('GET /old/42'), /0 results/);
+
+  const v2 = base('GET /v2/42');
+  assert.match(v2, /^# route: main\.go:\d+ GET \/v2\/:id$/m, v2);
+  assert.match(v2, /^# complete:/m, v2);
+
+  const lit = base('GET /lit/ping');
+  assert.match(lit, /^# route: main\.go:\d+ GET \/lit\/ping$/m, lit);
+  assert.match(lit, /^# complete:/m, lit);
+
+  // Runtime env option, dynamic option slice, conditional instance merge and deep mutation stay partial (never # complete).
+  const envOpt = goProject(t, `package main
+
+import (
+	"os"
+
+	"github.com/gin-gonic/gin"
+)
+
+type Option func(*Server)
+type Server struct{ prefix string }
+
+func NewServer(opts ...Option) *Server {
+	s := &Server{prefix: "/default"}
+	for _, o := range opts {
+		o(s)
+	}
+	return s
+}
+
+func WithPrefix(p string) Option { return func(s *Server) { s.prefix = p } }
+func show(c *gin.Context)        {}
+
+func main() {
+	r := gin.New()
+	s := NewServer(WithPrefix(os.Getenv("SUB_PREFIX")))
+	r.GET(s.prefix+"/:id", show)
+	r.Run()
+}
+`);
+  const envRes = envOpt('GET /sub/1');
+  assert.match(envRes, /^# route: main\.go:\d+ GET \/<\?>\/:id$/m, envRes);
+  assert.match(envRes, /^# partial: route path unresolved/m, envRes);
+  assert.doesNotMatch(envRes, /^# complete:/m, envRes);
+
+  const dynSlice = goProject(t, `package main
+
+import (
+	"os"
+
+	"github.com/gin-gonic/gin"
+)
+
+type Option func(*Server)
+type Server struct{ prefix string }
+
+func NewServer(opts ...Option) *Server {
+	s := &Server{prefix: "/default"}
+	for _, o := range opts {
+		o(s)
+	}
+	return s
+}
+
+func WithPrefix(p string) Option { return func(s *Server) { s.prefix = p } }
+func show(c *gin.Context)        {}
+
+func main() {
+	r := gin.New()
+	opts := []Option{WithPrefix("/sub")}
+	if os.Getenv("EXTRA") != "" {
+		opts = append(opts, WithPrefix("/extra"))
+	}
+	s := NewServer(opts...)
+	r.GET(s.prefix+"/:id", show)
+	r.Run()
+}
+`);
+  const dynRes = dynSlice('GET /sub/1');
+  assert.match(dynRes, /^# partial: /m, dynRes);
+  assert.doesNotMatch(dynRes, /^# complete:|GET \/sub\/:id/m, dynRes);
+
+  const merged = goProject(t, `package main
+
+import (
+	"os"
+
+	"github.com/gin-gonic/gin"
+)
+
+type Option func(*Server)
+type Server struct{ prefix string }
+
+func NewServer(opts ...Option) *Server {
+	s := &Server{prefix: "/default"}
+	for _, o := range opts {
+		o(s)
+	}
+	return s
+}
+
+func WithPrefix(p string) Option { return func(s *Server) { s.prefix = p } }
+func show(c *gin.Context)        {}
+
+func main() {
+	r := gin.New()
+	var s *Server
+	if os.Getenv("ALT") != "" {
+		s = NewServer(WithPrefix("/a"))
+	} else {
+		s = NewServer(WithPrefix("/b"))
+	}
+	r.GET(s.prefix+"/:id", show)
+	r.Run()
+}
+`);
+  const mergedRes = merged('GET /a/1');
+  assert.match(mergedRes, /^# partial: /m, mergedRes);
+  assert.doesNotMatch(mergedRes, /^# complete:/m, mergedRes);
+
+  const branchReturn = goProject(t, `package main
+
+import (
+	"os"
+
+	"github.com/gin-gonic/gin"
+)
+
+type Server struct{ prefix string }
+
+func NewServer() *Server {
+	if os.Getenv("ALT") != "" {
+		return &Server{prefix: "/a"}
+	}
+	return &Server{prefix: "/b"}
+}
+
+func show(c *gin.Context) {}
+
+func main() {
+	r := gin.New()
+	s := NewServer()
+	r.GET(s.prefix+"/:id", show)
+	r.Run()
+}
+`);
+  const branchRes = branchReturn('GET /b/1');
+  assert.match(branchRes, /^# partial: route path unresolved/m, branchRes);
+  assert.doesNotMatch(branchRes, /^# complete:|GET \/b\/:id/m, branchRes);
+});
+
+test('Gin completes pointer write analysis on a deep branching call graph within timeout', { timeout: 15_000 }, t => {
+  const mkDag = (leafBody) => {
+    const funcs = [];
+    for (let i = 0; i < 29; i++) {
+      const nextB = i < 28 ? `step${i + 2}(s)` : `step29(s)`;
+      funcs.push(`func step${i}(s *Server) {\n\tstep${i + 1}(s)\n\t${nextB}\n}`);
+    }
+    funcs.push(`func step29(s *Server) {\n\t${leafBody}\n}`);
+    return `package main
+
+import "github.com/gin-gonic/gin"
+
+type Server struct{ prefix string }
+
+${funcs.join('\n\n')}
+
+func show(c *gin.Context) {}
+
+func main() {
+	r := gin.New()
+	s := &Server{prefix: "/sub"}
+	step0(s)
+	r.GET(s.prefix+"/:id", show)
+	r.Run()
+}
+`;
+  };
+  const readOnly = goProject(t, mkDag('_ = s.prefix'));
+  const resolved = readOnly('GET /sub/1');
+  assert.match(resolved, /^# route: main\.go:\d+ GET \/sub\/:id$/m, resolved);
+  assert.match(resolved, /^# complete:/m, resolved);
+
+  // A deep write past call depth keeps the field unresolved (never # complete with stale value).
+  const mutating = goProject(t, mkDag('s.prefix = "/mutated"'));
+  const unresolved = mutating('GET /sub/1');
+  assert.doesNotMatch(unresolved, /^# complete:/m, unresolved);
+  assert.match(unresolved, /^# partial: route path unresolved/m, unresolved);
+
+  // Global write-check step budget exhaustion stays partial and finishes quickly.
+  const expr = Array.from({ length: 12 }, (_, k) => k + 1).join(' + ');
+  const padding = Array.from({ length: 50 }, () => `\t_ = ${expr}`).join('\n');
+  const heavyFuncs = Array.from({ length: 90 }, (_, i) =>
+    `func heavy${i}(s *Server) {\n${padding}\n\t${i < 89 ? `heavy${i + 1}(s)` : '_ = s.prefix'}\n}`
+  ).join('\n\n');
+  const budgeted = goProject(t, `package main
+
+import "github.com/gin-gonic/gin"
+
+type Server struct{ prefix string }
+
+${heavyFuncs}
+
+func show(c *gin.Context) {}
+
+func main() {
+	r := gin.New()
+	s := &Server{prefix: "/sub"}
+	heavy0(s)
+	r.GET(s.prefix+"/:id", show)
+	r.Run()
+}
+`);
+  const capped = budgeted('GET /sub/1');
+  assert.doesNotMatch(capped, /^# complete:/m, capped);
+  assert.match(capped, /^# partial: .*limit exceeded/m, capped);
+});
