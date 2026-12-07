@@ -1,5 +1,5 @@
-import { CanActivate, Controller, DynamicModule, Get, Injectable, Module, Provider, UseGuards } from '@nestjs/common';
-import { APP_GUARD, NestFactory } from '@nestjs/core';
+import { CanActivate, Controller, DynamicModule, Get, Injectable, MiddlewareConsumer, Module, Provider, UseGuards } from '@nestjs/common';
+import { APP_FILTER, APP_GUARD, APP_INTERCEPTOR, NestFactory } from '@nestjs/core';
 
 @Injectable()
 export class AuthGuard implements CanActivate {
@@ -107,11 +107,67 @@ export class AppController {
   index() { return 'app'; }
 }
 
+@Controller('feature')
+class FeatureController {
+  @Get()
+  read() {}
+}
+
+class FeatureGuard { canActivate() { return true; } }
+class FeatureInterceptor { intercept(_context, next) { return next.handle(); } }
+class FeatureFilter { catch(_error, _host) {} }
+class RootInterceptor { intercept(_context, next) { return next.handle(); } }
+class DynamicMiddleware { use(_req, _res, next) { next(); } }
+class RootMiddleware { use(_req, _res, next) { next(); } }
+
+@Module({})
+class FeatureModule {
+  static register() {
+    const controllers = [FeatureController];
+    const guards = [{ provide: APP_GUARD, useClass: FeatureGuard }];
+    const providers = [...guards].concat([
+      FeatureInterceptor,
+      { provide: APP_INTERCEPTOR, useExisting: FeatureInterceptor },
+      { provide: APP_FILTER, useFactory: () => new FeatureFilter() },
+    ]);
+    const metadata = { module: FeatureModule, controllers, providers };
+    return metadata;
+  }
+
+  static async custom() {
+    const registered = await Promise.resolve(this.register());
+    return { ...registered, exports: [] };
+  }
+}
+
+@Module({ controllers: [HealthController] })
+class SubModule {}
+
+@Module({})
+class AsyncModule {
+  static async forRootAsync() {
+    const imports = [SubModule];
+    return { module: AsyncModule, imports, global: true };
+  }
+
+  static promised() {
+    return Promise.resolve(this.forRootAsync());
+  }
+
+  configure(consumer: MiddlewareConsumer) {
+    consumer.apply(DynamicMiddleware).forRoutes(FeatureController);
+  }
+}
+
 @Module({
   imports: [AuthModule.register(), SettingsModule.forRoot(), OtherModule.register()],
   controllers: [AppController],
 })
-export class AppModule {}
+export class AppModule {
+  configure(consumer: MiddlewareConsumer) {
+    consumer.apply(RootMiddleware).forRoutes('feature');
+  }
+}
 
 async function bootstrap() {
   const app = await NestFactory.create(AppModule);

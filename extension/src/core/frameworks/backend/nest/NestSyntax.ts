@@ -101,6 +101,19 @@ export function envValue(node: Node | undefined, assumed: (name: string, node: N
 
 const metadataKeys = new Set(['controllers', 'imports', 'providers', 'exports']);
 
+function concatAccess(node: Node | undefined) {
+  const access = Node.isCallExpression(node) ? node.getExpression() : undefined;
+  if (Node.isPropertyAccessExpression(access) && access.getName() === 'concat') return access;
+}
+
+function arrayConcat(node: Node | undefined, seen = new Set<Node>()): boolean {
+  const access = concatAccess(node);
+  if (!access || seen.has(access)) return false;
+  seen.add(access);
+  const receiver = value(access.getExpression());
+  return Node.isArrayLiteralExpression(receiver) || arrayConcat(receiver, seen);
+}
+
 // True when every const a value resolves through (`providers`, `const extra = base`, spreads of an
 // array literal) is only read where `allowed` says. Any other use (`providers.push(...)`,
 // `providers[0] = X`, an alias, a call argument, `Object.assign(mod, ...)`) may change it out of sight.
@@ -109,6 +122,11 @@ export function unmutated(node: Node | undefined, allowed: (reference: Node) => 
          Node.isNonNullExpression(node) || Node.isAwaitExpression(node)) node = node.getExpression();
   if (Node.isArrayLiteralExpression(node)) {
     return node.getElements().every(element => !Node.isSpreadElement(element) || unmutated(element.getExpression(), listRead, seen));
+  }
+  const concat = concatAccess(node);
+  if (concat && Node.isCallExpression(node)) {
+    return unmutated(concat.getExpression(), listRead, seen) &&
+      node.getArguments().every(argument => unmutated(Node.isSpreadElement(argument) ? argument.getExpression() : argument, listRead, seen));
   }
   if (Node.isConditionalExpression(node)) {
     return unmutated(node.getWhenTrue(), allowed, seen) && unmutated(node.getWhenFalse(), allowed, seen);
@@ -132,7 +150,13 @@ export function listRead(reference: Node) {
     node = parent;
     parent = parent.getParent();
   }
-  if (Node.isSpreadElement(parent)) return Node.isArrayLiteralExpression(parent.getParent());
+  if (Node.isSpreadElement(parent)) {
+    node = parent;
+    parent = node.getParent();
+    if (Node.isArrayLiteralExpression(parent)) return true;
+  }
+  if (Node.isCallExpression(parent) && arrayConcat(parent) && parent.getArguments().some(argument => argument === node) ||
+      Node.isPropertyAccessExpression(parent) && parent.getExpression() === node && concatAccess(parent.getParent()) === parent && arrayConcat(parent.getParent())) return true;
   if (Node.isShorthandPropertyAssignment(parent)) return metadataKeys.has(parent.getName());
   return Node.isPropertyAssignment(parent) && parent.getInitializer() === node && metadataKeys.has(parent.getName());
 }
@@ -155,9 +179,9 @@ function unmutatedContainer(node: Node): boolean {
 
 // `assumed` enables spreads of a conditional on process.env reads (`...(cond ? [A] : [])`, see envValue).
 export function elements(nodes: readonly Node[], unknown: (node: Node) => void, flatten = false,
-  assumed?: (name: string, node: Node) => void): Node[] {
+  assumed?: (name: string, node: Node) => void, allowConcat = false): Node[] {
   const result: Node[] = [];
-  const visit = (node: Node, active: Set<Node>, spread = Node.isSpreadElement(node)): void => {
+  const visit = (node: Node, active: Set<Node>, spread = Node.isSpreadElement(node) || allowConcat && flatten && active.size === 0): void => {
     const resolved = value(Node.isSpreadElement(node) ? node.getExpression() : node);
     const test = spread && assumed && Node.isConditionalExpression(resolved) ? envValue(resolved.getCondition(), assumed) : undefined;
     if (test && Node.isConditionalExpression(resolved)) {
@@ -165,7 +189,19 @@ export function elements(nodes: readonly Node[], unknown: (node: Node) => void, 
       if (!unmutated(Node.isSpreadElement(node) ? node.getExpression() : node, listRead) || !unmutatedContainer(node)) return unknown(node);
       return visit(test.value ? resolved.getWhenTrue() : resolved.getWhenFalse(), active, true);
     }
-    if (Node.isArrayLiteralExpression(resolved) && (spread || flatten)) {
+    const concat = allowConcat && spread ? concatAccess(resolved) : undefined;
+    if (concat && Node.isCallExpression(resolved)) {
+      if (active.has(resolved)) return unknown(node);
+      const next = new Set(active).add(resolved);
+      visit(concat.getExpression(), next, true);
+      for (const argument of resolved.getArguments()) {
+        // concat flattens array arguments by one level.
+        const item = value(argument);
+        visit(argument, next, Node.isSpreadElement(argument) || Node.isArrayLiteralExpression(item) || !!concatAccess(item));
+      }
+      return;
+    }
+    if (Node.isArrayLiteralExpression(resolved) && (spread || flatten && !allowConcat)) {
       if (active.has(resolved)) return unknown(node);
       const next = new Set(active).add(resolved);
       resolved.getElements().forEach(element => visit(element, next));
@@ -180,6 +216,19 @@ export function array(node: Node | undefined, unknown: (node: Node) => void, ass
   if (!node) return [];
   const resolved = value(node);
   if (Node.isArrayLiteralExpression(resolved)) return elements(resolved.getElements(), unknown, false, assumed);
+  unknown(node);
+  return [];
+}
+
+export function metadataArray(node: Node, unknown: (node: Node) => void) {
+  if (!unmutated(node, listRead)) {
+    unknown(node);
+    return [];
+  }
+  const resolved = Node.isShorthandPropertyAssignment(node) ? prop(node.getParent(), node.getName()) : node;
+  const list = value(resolved);
+  if (Node.isArrayLiteralExpression(list)) return elements(list.getElements(), unknown, false, undefined, true);
+  if (concatAccess(list)) return elements([list!], unknown, true, undefined, true);
   unknown(node);
   return [];
 }

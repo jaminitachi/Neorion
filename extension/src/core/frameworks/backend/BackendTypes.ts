@@ -2,7 +2,7 @@ import type { BackendFramework } from '../BackendProbe';
 
 export type Site = { file: string; line: number };
 export type BackendLayer = Site & {
-  kind: 'middleware' | 'engine-middleware' | 'group-middleware' | 'route-middleware' | 'guard' | 'interceptor' | 'pipe' | 'dependency';
+  kind: 'middleware' | 'engine-middleware' | 'group-middleware' | 'route-middleware' | 'guard' | 'interceptor' | 'pipe' | 'filter' | 'dependency';
   name: string;
   call?: string;
   def?: [string, number];

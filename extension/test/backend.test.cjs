@@ -332,11 +332,34 @@ test('Nest treats each call of a module\'s own register() as a separate module i
   assert.match(query('GET /config'), /# complete:/);
 });
 
+test('Nest folds returned factory metadata and registers dynamic global enhancers in discovery order', t => {
+  const { edit, query } = project(t, dynamicModules);
+  for (const file of ['package.json', 'package-lock.json']) edit(file, content => content.replaceAll('7.6.18', '11.1.29'));
+  edit('main.ts', content => content.replace('AuthModule.register(), SettingsModule.forRoot(), OtherModule.register()',
+    'FeatureModule.custom(), AsyncModule.promised()')
+    .replace('controllers: [AppController],', 'controllers: [AppController],\n  providers: [{ provide: APP_INTERCEPTOR, useClass: RootInterceptor }],'));
+  const feature = query('GET /feature');
+  assert.match(feature, /# complete:/);
+  assert.match(feature, /1 .* middleware DynamicMiddleware [\s\S]*2 .* middleware RootMiddleware [\s\S]*3 .* guard FeatureGuard [\s\S]*4 .* interceptor RootInterceptor [\s\S]*5 .* interceptor FeatureInterceptor /);
+  assert.match(feature, /handler .* FeatureController.read/);
+  assert.match(feature, /^# global filter: FeatureFilter \(error path\)$/m);
+  const sub = query('GET /health');
+  assert.match(sub, /# complete:/);
+  assert.match(sub, /guard FeatureGuard .*APP_GUARD/);
+  assert.match(sub, /handler .* HealthController.check/);
+  edit('main.ts', content => content.replace('    const metadata = { module: FeatureModule,', `
+    const other = { concat(list) { list.push({ provide: APP_GUARD, useClass: FeatureGuard }); } };
+    other.concat(providers);
+    const metadata = { module: FeatureModule,`));
+  const mutated = query('GET /feature');
+  assert.match(mutated, /# partial: dynamic module providers may register global enhancers/);
+  assert.doesNotMatch(mutated, /# complete:/);
+});
+
 test('Nest keeps the static metadata of modules imported through their own register()', t => {
   const { edit, query } = project(t, dynamicModules);
-  // OtherModule.register() returns a dynamic module of another class: not modeled.
-  assert.match(query('GET /auth/me'), /# partial: module import unresolved \(main.ts:\d+\)/);
-  assert.match(query('GET /health'), /# partial: target unresolved/);
+  // The module field identifies the class whose static metadata Nest merges.
+  assert.match(query('GET /health'), /handler main.ts:\d+ HealthController.check/);
   edit('main.ts', content => content.replace(', OtherModule.register()]', ']'));
   // Async register() with an early return and a sync forRoot() returning { module: this } with
   // plain providers keep the class's controllers and add no global enhancer.
@@ -351,6 +374,7 @@ test('Nest keeps the static metadata of modules imported through their own regis
     'providers: [{ provide: APP_GUARD, useClass: AuthGuard }, { provide: AUTH_OPTIONS'));
   for (const target of ['GET /auth/me', 'GET /app']) {
     const guarded = query(target);
+    assert.match(guarded, /guard AuthGuard .*APP_GUARD/);
     assert.match(guarded, /# partial: dynamic module providers may register global enhancers \(main.ts:\d+\)/);
     assert.doesNotMatch(guarded, /# complete:/);
   }
@@ -891,9 +915,8 @@ test('Nest workspace packages shipping TypeScript source are not inert', t => {
         'export declare class AuthModule {\n  static forRoot(): DynamicModule;\n}\n');
     }
     const output = query(target);
-    // Analyzed as project source, forRoot()'s APP_GUARD provider keeps the answer partial.
-    assert.match(output, /^# partial: (?:module (?:import|metadata) unresolved \(main\.ts:\d+\)|dynamic module providers may register global enhancers \(workspace\/auth\/src\/auth\.module\.ts:\d+\))$/m, label);
-    assert.doesNotMatch(output, /^# complete:/m, label);
+    // The declaration-only entry may remain unresolved. The source entry registers its guard.
+    assert.match(output, manifest.types ? /# partial: module (?:import|metadata) unresolved/ : /guard AuthGuard .*APP_GUARD/, label);
   }
 });
 
@@ -917,8 +940,8 @@ test('Nest local modules behind a tsconfig baseUrl alias are not judged as the s
     original.replace(/imports: \[InertModule, [^\n]*\] \}\)\nclass Inert/,
       'imports: [InertModule, InertModule.register({}), Feature, TypedModule, AppConfigModule.forRoot()] })\nclass Inert'));
   const output = query(target);
-  assert.match(output, /^# partial: dynamic module providers may register global enhancers \(config\/app-config\.module\.ts:\d+\)$/m);
-  assert.doesNotMatch(output, /^# complete:/m);
+  assert.match(output, /guard ConfigGuard .*APP_GUARD/);
+  assert.match(output, /^# complete:/m);
 });
 
 test('Nest package verdicts are cached per scanned file and independent of order', t => {
