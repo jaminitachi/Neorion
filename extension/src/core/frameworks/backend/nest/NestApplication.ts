@@ -433,8 +433,8 @@ export function nestApplication(projectRoot: string, files: SourceFile[], model:
     }
   }
   const express = (!Node.isNewExpression(adapter) || adapterName === 'ExpressAdapter') &&
-    (instance || files.some(file => file.getImportDeclarations().some(entry => entry.getModuleSpecifierValue() === 'express')) ||
-      calls.some(call => call.getExpression().getText() === 'require' && requiredPackage(call) === 'express')) ?
+    (instance || files.some(file => file.getImportStringLiterals().some(entry => entry.getLiteralText() === 'express')) ||
+      calls.some(call => requiredPackage(call) === 'express')) ?
     expressMounts(calls, files, model, factory, instance) : undefined;
   let optionCors: Node | undefined;
   const options = value(third ?? (Node.isNewExpression(adapter) ? undefined : second));
@@ -582,7 +582,11 @@ export function nestApplication(projectRoot: string, files: SourceFile[], model:
         }
         continue;
       }
-      if (express?.instanceCall(call) && access && ['getHttpAdapter', 'getInstance'].includes(access.getName())) continue;
+      if (express && access && (access.getName() === 'getHttpAdapter' && appLike(access.getExpression()) ||
+          access.getName() === 'getInstance' && (() => {
+            const inner = appCall(access.getExpression());
+            return !!inner && member(inner.getExpression())?.getName() === 'getHttpAdapter';
+          })())) continue;
       const receiver = access && appCall(access.getExpression());
       // On Fastify, getHttpAdapter() results are checked by instanceUses.
       const receiverName = receiver && member(receiver.getExpression())!.getName();

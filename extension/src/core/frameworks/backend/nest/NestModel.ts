@@ -126,22 +126,21 @@ export class NestModel {
       const decl = definition(callee);
       // A binding imported from a package (not a relative or path-mapped project file) is shown
       // as a library-provided layer.
-      const library = callee?.getSymbol()?.getDeclarations().map(entry => {
-        if (!Node.isImportSpecifier(entry) && !Node.isImportClause(entry) && !Node.isNamespaceImport(entry)) return;
-        const path = entry.getFirstAncestorByKind(SyntaxKind.ImportDeclaration)?.getModuleSpecifierValue() ?? "";
-        const target = definition(Node.isPropertyAccessExpression(callee) ? callee.getExpression() : callee);
-        const local = target && !target.getSourceFile().isDeclarationFile() &&
-          !/[\\/]node_modules[\\/]/.test(target.getSourceFile().getFilePath());
-        return path.startsWith('.') || path.startsWith('/') || local ? undefined :
-          /^(?:@[\w.-]+\/)?[\w.-]+(?:\/.*)?$/.test(path) ? `library ${path}` : `import ${path}`;
-      }).find(Boolean);
+      const root = Node.isPropertyAccessExpression(callee) ? callee.getExpression() : callee;
+      const importDecl = [callee, root].flatMap(part => part?.getSymbol()?.getDeclarations() ?? [])
+        .find(entry => Node.isImportSpecifier(entry) || Node.isImportClause(entry) || Node.isNamespaceImport(entry))
+        ?.getFirstAncestorByKind(SyntaxKind.ImportDeclaration);
+      const importPath = importDecl?.getModuleSpecifierValue() ?? '';
+      const target = definition(root);
+      const local = target && !target.getSourceFile().isDeclarationFile() &&
+        !/[\\/]node_modules[\\/]/.test(target.getSourceFile().getFilePath());
+      const library = importDecl && !importPath.startsWith('.') && !importPath.startsWith('/') && !local
+        ? (/^(?:@[\w.-]+\/)?[\w.-]+(?:\/.*)?$/.test(importPath) ? `library ${importPath}` : `import ${importPath}`)
+        : undefined;
       const external = !!library;
       // A package-looking specifier that neither resolves nor names a declared or installed package is a project
       // import (typically a path alias) that could not be followed, not a library.
-      if (library) {
-        const importNode = callee?.getSymbol()?.getDeclarations()[0]?.getFirstAncestorByKind(SyntaxKind.ImportDeclaration);
-        if (importNode && unresolvedImport(importNode)) this.issue(`${kind} import unresolved`, importNode, context.ids);
-      }
+      if (library && importDecl && unresolvedImport(importDecl)) this.issue(`${kind} import unresolved`, importDecl, context.ids);
       const callable = Node.isFunctionDeclaration(decl) || Node.isClassDeclaration(decl) ||
         Node.isFunctionExpression(resolved) || Node.isArrowFunction(resolved);
       if (!callee || !(callable || external || invocation && decl && !Node.isParameterDeclaration(decl))) {

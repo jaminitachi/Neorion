@@ -61,37 +61,46 @@ export function literal(node: Node | undefined): string | undefined {
 
 // Folds an expression over process.env reads taken as unset (undefined): literals, `!`, `===`, `!==`, `==`, `!=`,
 // `&&`, `||`, `??` and `?:`. `assumed` receives each env read the result depends on.
-export function envValue(node: Node | undefined, assumed: (name: string, node: Node) => void): { value: unknown } | undefined {
-  const resolved = value(node);
+export function envValue(node: Node | undefined, assumed: (name: string, node: Node) => void,
+    resolveNode: (node: Node | undefined) => Node | undefined = value,
+    memberValue?: (node: Node, recurse: (node: Node | undefined) => { value: unknown } | undefined) => { value: unknown } | undefined): { value: unknown } | undefined {
+  const recurse = (target: Node | undefined) => envValue(target, assumed, resolveNode, memberValue);
+  const resolved = resolveNode(node);
   const text = literal(resolved);
   if (text !== undefined) return { value: text };
   if (Node.isNumericLiteral(resolved)) return { value: resolved.getLiteralValue() };
   if (Node.isTrueLiteral(resolved) || Node.isFalseLiteral(resolved)) return { value: Node.isTrueLiteral(resolved) };
   if (Node.isNullLiteral(resolved)) return { value: null };
   if (Node.isIdentifier(resolved) && resolved.getText() === 'undefined' && !definition(resolved)) return { value: undefined };
+  if (Node.isCallExpression(resolved) && resolved.getExpression().getText() === 'Boolean' && resolved.getArguments().length === 1) {
+    const operand = recurse(resolved.getArguments()[0]);
+    return operand && { value: Boolean(operand.value) };
+  }
   if (Node.isPropertyAccessExpression(resolved) || Node.isElementAccessExpression(resolved)) {
     const env = resolved.getExpression();
     const name = Node.isPropertyAccessExpression(resolved) ? resolved.getName() : literal(resolved.getArgumentExpression());
-    if (!name || !Node.isPropertyAccessExpression(env) || env.getName() !== 'env' || env.getExpression().getText() !== 'process') return;
+    if (!name || !Node.isPropertyAccessExpression(env) || env.getName() !== 'env' || env.getExpression().getText() !== 'process') {
+      return memberValue?.(resolved, recurse);
+    }
     assumed(name, resolved);
     return { value: undefined };
   }
   if (Node.isPrefixUnaryExpression(resolved) && resolved.getOperatorToken() === SyntaxKind.ExclamationToken) {
-    const operand = envValue(resolved.getOperand(), assumed);
+    const operand = recurse(resolved.getOperand());
     return operand && { value: !operand.value };
   }
   if (Node.isConditionalExpression(resolved)) {
-    const test = envValue(resolved.getCondition(), assumed);
-    return test && envValue(test.value ? resolved.getWhenTrue() : resolved.getWhenFalse(), assumed);
+    const test = recurse(resolved.getCondition());
+    return test && recurse(test.value ? resolved.getWhenTrue() : resolved.getWhenFalse());
   }
   if (!Node.isBinaryExpression(resolved)) return;
-  const left = envValue(resolved.getLeft(), assumed);
+  const left = recurse(resolved.getLeft());
   if (!left) return;
   const operator = resolved.getOperatorToken().getKind();
-  if (operator === SyntaxKind.AmpersandAmpersandToken) return left.value ? envValue(resolved.getRight(), assumed) : left;
-  if (operator === SyntaxKind.BarBarToken) return left.value ? left : envValue(resolved.getRight(), assumed);
-  if (operator === SyntaxKind.QuestionQuestionToken) return left.value != null ? left : envValue(resolved.getRight(), assumed);
-  const right = envValue(resolved.getRight(), assumed);
+  if (operator === SyntaxKind.AmpersandAmpersandToken) return left.value ? recurse(resolved.getRight()) : left;
+  if (operator === SyntaxKind.BarBarToken) return left.value ? left : recurse(resolved.getRight());
+  if (operator === SyntaxKind.QuestionQuestionToken) return left.value != null ? left : recurse(resolved.getRight());
+  const right = recurse(resolved.getRight());
   if (!right) return;
   if (operator === SyntaxKind.EqualsEqualsEqualsToken) return { value: left.value === right.value };
   if (operator === SyntaxKind.ExclamationEqualsEqualsToken) return { value: left.value !== right.value };
@@ -200,7 +209,7 @@ export function conditional(node: Node, boundary: Node) {
   return false;
 }
 
-export function member(node: Expression | undefined) {
+export function member(node: Node | undefined) {
   return Node.isPropertyAccessExpression(node) ? node : undefined;
 }
 

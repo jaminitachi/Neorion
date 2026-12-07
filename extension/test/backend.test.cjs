@@ -180,6 +180,170 @@ start();`));
   assert.doesNotMatch(result, /bootstrap execution unresolved|application call chain unresolved|unrecognized app call getHttpAdapter/);
 });
 
+test('Express mounts resolve CommonJS, default exports, try/catch exit guards, and fall-through boundaries', t => {
+  const { cwd, query, edit } = project(t);
+  fs.writeFileSync(path.join(cwd, 'package.json'), '{"dependencies":{"express":"4.21.2","helmet":"8.0.0"}}');
+  fs.unlinkSync(path.join(cwd, 'package-lock.json'));
+  fs.rmSync(path.join(cwd, 'main.ts'));
+  fs.rmSync(path.join(cwd, 'tsconfig.json'));
+  fs.writeFileSync(path.join(cwd, 'mw.js'), 'exports.auth = (req, res, next) => next();\n');
+  fs.writeFileSync(path.join(cwd, 'routes.js'), `
+const { Router } = require('express');
+const inner = Router();
+inner.get('/done', (req, res) => res.status(200).json({ ok: true }));
+inner.get('/fall', (req, res, next) => { next(); });
+module.exports = inner;
+`);
+  fs.writeFileSync(path.join(cwd, 'index.js'), `
+const express = require('express');
+const helmet = require('helmet');
+const { auth } = require('./mw');
+const sub = require('./routes');
+const outer = express();
+const late = (req, res, next) => next();
+
+outer.use(helmet(), express.json());
+outer.use('/api', [auth, sub]);
+outer.use(late);
+outer.listen(3000);
+`);
+  const done = query('GET /api/done');
+  assert.match(done, /# complete: indexed backend chains/);
+  assert.match(done, /1 index\.js:9 middleware helmet\(\) \[app; app\.use; library helmet\]\n2 index\.js:9 middleware express\.json\(\) \[app; app\.use; library express\]\n3 index\.js:10 middleware \(req, res, next\) => next\(\) \[app; app\.use; def mw\.js:1\]/);
+  assert.doesNotMatch(done, /late|index\.js:11/);
+  const fall = query('GET /api/fall');
+  assert.match(fall, /# partial: Express route fall-through unresolved \(routes\.js:5\)/);
+  assert.doesNotMatch(fall, /# complete:/);
+
+  for (const f of ['mw.js', 'routes.js', 'index.js']) fs.rmSync(path.join(cwd, f));
+  fs.writeFileSync(path.join(cwd, 'sub.ts'), `
+import { Router } from 'express';
+const sub = Router();
+const innerMw = (req, res, next) => next();
+sub.use(innerMw);
+sub.get('/ok', (req, res) => res.send('ok'));
+export default sub;
+`);
+  fs.writeFileSync(path.join(cwd, 'main.ts'), `
+import express from 'express';
+import helmet from 'helmet';
+import sub from './sub';
+let server;
+try {
+  server = express();
+} catch (err) {
+  process.exit(1);
+}
+const boot = async () => sub;
+const late = (req, res, next) => next();
+server.use(helmet());
+boot().then(router => {
+  server.use('/v1', router);
+  server.use(late);
+});
+server.listen(3000);
+`);
+  const esm = query('GET /v1/ok');
+  assert.match(esm, /# complete: indexed backend chains/);
+  assert.match(esm, /1 main.ts:13 middleware helmet\(\) \[app; app.use; library helmet\]\n2 sub.ts:5 middleware \(req, res, next\) => next\(\) \[app; app.use; def sub\.ts:4\]/);
+  assert.doesNotMatch(esm, /late/);
+  edit('main.ts', text => text.replace("server.use('/v1', router);", "server.use('/v1', router); server.use(getExtra());"));
+  const partialMount = query('GET /v1/ok');
+  assert.match(partialMount, /# partial: Express mount path or value unresolved \(main\.ts:15\)/);
+  assert.match(partialMount, /middleware helmet\(\)/);
+  assert.doesNotMatch(partialMount, /# complete:/);
+});
+
+test('Express mounts follow [cond] and env/config default rules', t => {
+  const { cwd, query } = project(t);
+  fs.writeFileSync(path.join(cwd, 'package.json'), '{"dependencies":{"express":"4.21.2","helmet":"8.0.0"}}');
+  fs.unlinkSync(path.join(cwd, 'package-lock.json'));
+  fs.writeFileSync(path.join(cwd, 'main.ts'), `
+import express, { Router } from 'express';
+import helmet from 'helmet';
+const cfg = { audit: true, prefix: '/public', admin: process.env.ENABLE_ADMIN === 'true' };
+const outer = express();
+const pub = Router();
+const admin = Router();
+const metrics = Router();
+const auditMw = (req, res, next) => next();
+const featMw = (req, res, next) => next();
+let activeMw = (req, res, next) => next();
+if (process.env.NOPE) activeMw = (req, res, next) => next();
+
+outer.use(helmet());
+if (cfg.audit) outer.use(auditMw);
+if (Boolean(process.env.USE_FEAT)) {
+  outer.use(featMw);
+} else {
+  outer.use(cfg.prefix, pub);
+}
+if (cfg.admin) outer.use('/admin', admin);
+if (Math.random() > 0.5) outer.use('/metrics', metrics);
+
+outer.use(activeMw);
+pub.get('/info', (req, res) => res.send('ok'));
+admin.get('/panel', (req, res) => res.send('admin'));
+metrics.get('/stats', (req, res) => res.send('stats'));
+outer.get('/ok', (req, res) => res.send('ok'));
+`);
+  const pubOut = query('GET /public/info');
+  assert.match(pubOut, /1 main\.ts:14 middleware helmet\(\) .*\n2 main\.ts:15 middleware .*def main\.ts:9/);
+  assert.match(pubOut, /Express registration assumes cfg\.audit="true" \(config may override\)/);
+  assert.match(pubOut, /Express mount path assumes cfg\.prefix="\/public" \(config may override\)/);
+  assert.match(pubOut, /Express registration assumes process\.env\.USE_FEAT unset/);
+  assert.doesNotMatch(pubOut, /\[cond\]|# complete:/);
+
+  const adminOut = query('GET /admin/panel');
+  assert.match(adminOut, /0 results/);
+  assert.match(adminOut, /Express registration assumes process\.env\.ENABLE_ADMIN unset/);
+  assert.doesNotMatch(adminOut, /# complete:/);
+
+  const metricsOut = query('GET /metrics/stats');
+  assert.match(metricsOut, /handler main\.ts:27 .* \[cond\]/);
+  assert.match(metricsOut, /conditional Express registration \(main\.ts:22\)/);
+  assert.doesNotMatch(metricsOut, /# complete:/);
+
+  const okOut = query('GET /ok');
+  assert.match(okOut, /3 main\.ts:24 middleware .*def main\.ts:11/);
+  assert.match(okOut, /Express registration assumes process\.env\.NOPE unset/);
+  assert.doesNotMatch(okOut, /# complete:/);
+});
+
+test('Nest ExpressAdapter servers returned by helpers can be mounted with sibling Express routes', t => {
+  const { edit, query } = project(t);
+  edit('main.ts', text => `import express from 'express';\nimport { ExpressAdapter } from '@nestjs/platform-express';\n${text}`
+    .replace('const app = await NestFactory.create(Root, appOptions);',
+      'const srv = express();\n  srv.use(startup);\n  const app = await NestFactory.create(Root, new ExpressAdapter(srv), appOptions);')
+    .replace('  app.use(startup);\n', '')
+    .replace('await app.listen(3000);', 'await app.init();\n  return srv;')
+    .replace(/bootstrap\(\);/, `const outer = express();
+const outerPre = (req, res, next) => next();
+const outerLate = (req, res, next) => next();
+outer.use(outerPre);
+async function start() {
+  outer.use('/sub', await bootstrap());
+  outer.use(outerLate);
+  outer.get('/health', (req, res) => res.send('ok'));
+  outer.listen(3000);
+}
+start();`));
+  const nestRoute = query('GET /sub/api/records/member/read');
+  assert.match(nestRoute, /# complete: indexed backend chains/);
+  assert.match(nestRoute, /1 main\.ts:\d+ middleware \(req, res, next\) => next\(\) \[app; app\.use; def main\.ts:\d+\]\n2 main\.ts:\d+ middleware startup/);
+  assert.doesNotMatch(nestRoute, /outerLate/);
+  const healthRoute = query('GET /health');
+  assert.match(healthRoute, /# complete: indexed backend chains/);
+  assert.match(healthRoute, /1 main\.ts:\d+ middleware \(req, res, next\) => next\(\) \[app; app\.use; def main\.ts:\d+\]\n2 main\.ts:\d+ middleware \(req, res, next\) => next\(\) \[app; app\.use; def main\.ts:\d+\]/);
+
+  edit('main.ts', text => text.replace('  srv.use(startup);\n', '')
+    .replace('const app = await NestFactory.create(Root, new ExpressAdapter(srv), appOptions);',
+      'const app = await NestFactory.create(Root, new ExpressAdapter(srv), appOptions);\n  srv.use(startup);'));
+  const postCreate = query('GET /sub/api/records/member/read');
+  assert.match(postCreate, /# partial: Express middleware order relative to Nest initialization unresolved/);
+  assert.doesNotMatch(postCreate, /# complete:/);
+});
+
 test('Nest reports unresolved fluent consumer calls and configure properties', t => {
   const { edit, query } = project(t);
   edit('main.ts', content => content.replace(".forRoutes('records/wild/*');",
