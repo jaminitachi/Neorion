@@ -4,6 +4,8 @@ import { bindArguments, definition, envValue, functionScope, literal, localFunct
 
 // An environment variable whose literal fallback decided a static value.
 export type EnvDefault = { name: string; fallback?: string; assignment?: Assignment; node: Node };
+export type UndeterminedSpread = { node: Node; name: string };
+type ImportEntry = { node: Node; spreads?: UndeterminedSpread[] };
 type ListNote = EnvDefault | { node: Node };
 
 const failed = Symbol('unresolved');
@@ -13,7 +15,7 @@ const failed = Symbol('unresolved');
 // literal or on `process.env.X || 'default'` (evaluated for the default and reported through
 // `defaults`, so callers mark the answer partial). Anything else is reported through `unknown`
 // and may contribute entries from multiple branches.
-export function staticModules(node: Node | undefined, unknown: (node: Node) => void, defaults: EnvDefault[]): Node[] {
+export function staticModules(node: Node | undefined, unknown: (node: Node) => void, defaults: EnvDefault[]): ImportEntry[] {
   if (!node) return [];
   const notes: ListNote[] = [];
   const result = list(node, new Map(), notes, 0);
@@ -28,9 +30,9 @@ export function staticModules(node: Node | undefined, unknown: (node: Node) => v
   return result;
 }
 
-type Env = Map<Node, Node[]>;
+type Env = Map<Node, ImportEntry[]>;
 
-function list(node: Node, env: Env, defaults: ListNote[], depth: number, branch = false): Node[] | typeof failed {
+function list(node: Node, env: Env, defaults: ListNote[], depth: number, branch = false): ImportEntry[] | typeof failed {
   if (depth > 8) return failed;
   const spread = Node.isSpreadElement(node) ? node.getExpression() : node;
   if (Node.isIdentifier(spread) && !unshared(spread, env)) return failed;
@@ -38,31 +40,34 @@ function list(node: Node, env: Env, defaults: ListNote[], depth: number, branch 
   if (decl && env.has(decl)) return [...env.get(decl)!];
   const resolved = value(spread);
   if (Node.isArrayLiteralExpression(resolved)) {
-    const out: Node[] = [];
+    const out: ImportEntry[] = [];
     for (const element of resolved.getElements()) {
       if (Node.isSpreadElement(element)) {
         const inner = list(element, env, defaults, depth + 1, branch);
         if (inner !== failed) out.push(...inner);
         else if (branch) defaults.push({ node: element });
         else return failed;
-      } else out.push(element);
+      } else out.push({ node: element });
     }
     return out;
   }
   if (Node.isConditionalExpression(resolved)) {
     const assumptions: EnvDefault[] = [];
-    const test = envValue(resolved.getCondition(), (name, site, assignment) => assumptions.push({ name, node: site, assignment }));
+    let undetermined: UndeterminedSpread | undefined;
+    const test = envValue(resolved.getCondition(), (name, site, assignment) => assumptions.push({ name, node: site, assignment }),
+      name => { undetermined = { node, name }; });
     if (test) {
       defaults.push(...assumptions);
       return list(test.value ? resolved.getWhenTrue() : resolved.getWhenFalse(), env, defaults, depth + 1, branch);
     }
     defaults.push({ node });
+    const spreadSite = undetermined;
     return [resolved.getWhenTrue(), resolved.getWhenFalse()].flatMap(branch => {
       const notes: ListNote[] = [];
       const entries = list(branch, env, notes, depth + 1, true);
       if (entries === failed) return [];
       defaults.push(...notes);
-      return entries;
+      return spreadSite ? entries.map(entry => ({ ...entry, spreads: [...entry.spreads ?? [], spreadSite] })) : entries;
     });
   }
   if (Node.isCallExpression(resolved)) {
@@ -111,7 +116,7 @@ function unshared(node: Identifier, env: Env): boolean {
   return true;
 }
 
-function run(fn: FunctionNode, defaults: ListNote[], depth: number): Node[] | typeof failed {
+function run(fn: FunctionNode, defaults: ListNote[], depth: number): ImportEntry[] | typeof failed {
   // A generator's spread yields its `yield`ed values, not the array it returns.
   if (fn.isAsync() || fn.getParameters().length || !Node.isArrowFunction(fn) && fn.isGenerator()) return failed;
   const body = fn.getBody();
@@ -125,7 +130,7 @@ function run(fn: FunctionNode, defaults: ListNote[], depth: number): Node[] | ty
   return outcome.value;
 }
 
-type Outcome = { kind: 'next' } | { kind: 'break' } | { kind: 'return'; value: Node[] } | { kind: 'fail' };
+type Outcome = { kind: 'next' } | { kind: 'break' } | { kind: 'return'; value: ImportEntry[] } | { kind: 'fail' };
 
 function execute(statements: Statement[], env: Env, defaults: ListNote[], depth: number): Outcome {
   for (const statement of statements) {
@@ -159,7 +164,7 @@ function step(statement: Statement, env: Env, defaults: ListNote[], depth: numbe
     if (!Node.isCallExpression(call) || !Node.isPropertyAccessExpression(access) || access.getName() !== 'push' ||
         !decl || !env.has(decl)) return { kind: 'fail' };
     for (const arg of call.getArguments()) {
-      const entries = Node.isSpreadElement(arg) ? list(arg, env, defaults, depth + 1) : [arg];
+      const entries = Node.isSpreadElement(arg) ? list(arg, env, defaults, depth + 1) : [{ node: arg }];
       if (entries === failed) return { kind: 'fail' };
       env.get(decl)!.push(...entries);
     }

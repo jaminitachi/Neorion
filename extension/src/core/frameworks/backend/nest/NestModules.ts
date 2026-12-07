@@ -4,7 +4,7 @@ import { classValue, NestModel, type Enhancer } from './NestModel';
 import { array, common, core, definition, functionScope, imported, listRead, literal, localFunction, opaqueObject, prop, returned, unmutated,
   value, type FunctionNode } from './NestSyntax';
 import { joinPath } from '../PathMatch';
-import { staticModules, type EnvDefault } from './NestImports';
+import { staticModules, type EnvDefault, type UndeterminedSpread } from './NestImports';
 import { inertPackage, packageName } from './NestPackages';
 
 const providerKinds: Record<string, Enhancer> = { APP_GUARD: 'guard', APP_INTERCEPTOR: 'interceptor', APP_PIPE: 'pipe' };
@@ -119,13 +119,16 @@ function sameExpression(a: Node, b: Node) {
 export function nestModules(root: Node | undefined, model: NestModel) {
   // `runtime` lists controllers a dynamic module's returned metadata adds on some branches only.
   // `global` is undefined when a dynamic module return may set it (`{ module: X, global: ... }`).
-  const modules: { type: ClassDeclaration; controllers: ClassDeclaration[]; runtime?: Map<ClassDeclaration, Node>; global?: boolean }[] = [];
+  const modules: { type: ClassDeclaration; controllers: ClassDeclaration[]; runtime?: Map<ClassDeclaration, Node>; global?: boolean; unordered?: boolean; enhancers: number[] }[] = [];
   // How each module class was imported: as the class itself or through a call of its own static method.
   const reached = new Map<ClassDeclaration, string>();
   const paths = new Map<ClassDeclaration, string>();
   const globals: Record<Enhancer, number[]> = { guard: [], interceptor: [], pipe: [] };
   const scoped: Record<Enhancer, number[]> = { guard: [], interceptor: [], pipe: [] };
   const visited = new Set<ClassDeclaration>();
+  type ImportEdge = { type: ClassDeclaration; spreads: UndeterminedSpread[] };
+  const edges = new Map<ClassDeclaration | undefined, ImportEdge[]>();
+  const spreadStarts = new Map<UndeterminedSpread, number>();
 
   const routerPaths = (routes: Node | undefined, prefix = '', nested = false) => {
     for (const node of array(routes, node => model.issue('RouterModule paths unresolved', node))) {
@@ -176,11 +179,11 @@ export function nestModules(root: Node | undefined, model: NestModel) {
     };
     // A named list goes through staticModules, which rejects lists mutated or aliased anywhere.
     if (!Node.isArrayLiteralExpression(node)) return evaluated(node);
-    return node.getElements().flatMap(element => Node.isSpreadElement(element) ? evaluated(element) : [element]);
+    return node.getElements().flatMap(element => Node.isSpreadElement(element) ? evaluated(element) : [{ node: element }]);
   };
 
   // A module from an installed package whose JavaScript cannot bind HTTP layers adds none.
-  const installedInert = (resolved: Node | undefined) => {
+  const installedInert = (resolved: Node | undefined, follow: (entry: Node) => void) => {
     const pkg = packageModule(resolved);
     if (!pkg || !inertPackage(pkg.from, pkg.specifier, model.packageInputs)) return false;
     if (Node.isCallExpression(resolved)) {
@@ -192,13 +195,21 @@ export function nestModules(root: Node | undefined, model: NestModel) {
         const object = Node.isObjectLiteralExpression(options) && !opaqueObject(options) ? options : undefined;
         if (object && object.getProperties().every(field => plainData(fieldValue(object, field)))) continue;
         model.issue('dynamic module options unresolved', argument);
-        if (object) for (const dependency of array(prop(object, 'imports'), () => {})) visit(dependency);
+        if (object) for (const dependency of array(prop(object, 'imports'), () => {})) follow(dependency);
       }
     }
     return true;
   };
 
-  const visit = (entry: Node): void => {
+  const visit = (entry: Node, parent?: ClassDeclaration, spreads: UndeterminedSpread[] = []): void => {
+    const follow = (entry: Node) => visit(entry, parent, spreads);
+    const register = (type: ClassDeclaration, via: string, returns?: ObjectLiteralExpression[]) => {
+      const imports = edges.get(parent) ?? [];
+      imports.push({ type, spreads });
+      edges.set(parent, imports);
+      for (const spread of spreads) if (!spreadStarts.has(spread)) spreadStarts.set(spread, modules.length);
+      visitModule(type, entry, via, returns);
+    };
     const resolved = value(entry);
     const type = classValue(resolved);
     if (!type) {
@@ -207,7 +218,7 @@ export function nestModules(root: Node | undefined, model: NestModel) {
         if (common(callee) === 'forwardRef') {
           const fn = resolved.getArguments()[0];
           const body = Node.isArrowFunction(fn) ? fn.getBody() : undefined;
-          if (body && !Node.isBlock(body) && classValue(body)) return visit(body);
+          if (body && !Node.isBlock(body) && classValue(body)) return follow(body);
         }
         if (Node.isPropertyAccessExpression(callee)) {
           if (core(callee.getExpression()) === 'RouterModule' && callee.getName() === 'register') {
@@ -225,13 +236,13 @@ export function nestModules(root: Node | undefined, model: NestModel) {
       // Each evaluated call returns a fresh object, and Nest 11's default by-reference module key gives each its own
       // instance (injector/opaque-key-factory/by-reference-module-opaque-key-factory, 11.1.29), so two calls with the
       // same text are still two instances; a call reached through one shared binding is one.
-      if (dynamic) return visitModule(dynamic.type, entry, `${resolved!.getSourceFile().getFilePath()}:${resolved!.getStart()}`, dynamic.returns);
-      if (installedInert(resolved)) return;
+      if (dynamic) return register(dynamic.type, `${resolved!.getSourceFile().getFilePath()}:${resolved!.getStart()}`, dynamic.returns);
+      if (installedInert(resolved, follow)) return;
       model.issue('module import unresolved', entry);
       return;
     }
-    if (type.getSourceFile().isDeclarationFile() && installedInert(resolved)) return;
-    visitModule(type, entry, 'static');
+    if (type.getSourceFile().isDeclarationFile() && installedInert(resolved, follow)) return;
+    register(type, 'static');
   };
 
   // Nest merges a dynamic module's returned metadata after the class's static @Module metadata
@@ -293,7 +304,8 @@ export function nestModules(root: Node | undefined, model: NestModel) {
     }
     const global = type.getDecorators().some(decorator => common(decorator.getCallExpression()?.getExpression()) === 'Global') ||
       (returns?.some(result => opaqueObject(result) || result.getProperty('global')) ? undefined : false);
-    modules.push({ type, controllers, global, ...runtime.size ? { runtime } : {} });
+    const enhancers: number[] = [];
+    modules.push({ type, controllers, global, enhancers, ...runtime.size ? { runtime } : {} });
     // Nest scans modules depth-first and scans each module's providers in declaration order.
     for (const node of array(prop(metadata, 'providers'), node => model.issue('providers unresolved', node), assumed('providers'))) {
       const provider = value(node);
@@ -323,14 +335,44 @@ export function nestModules(root: Node | undefined, model: NestModel) {
             classScope && !isScoped(classScope) && classScope.getText() !== 'Scope.DEFAULT') {
           model.issue('global enhancer scope unresolved', node);
         }
-        if (implementation) (isScoped(scope) || !scope && isScoped(classScope) ? scoped : globals)[kind]
-          .push(...model.bind([implementation], kind, 'module', node, [name, ...implementation === produced ? ['useFactory'] : []], {}, false));
-        else model.issue(`${name} implementation unresolved`, node);
+        if (implementation) {
+          const ids = model.bind([implementation], kind, 'module', node, [name, ...implementation === produced ? ['useFactory'] : []], {}, false);
+          (isScoped(scope) || !scope && isScoped(classScope) ? scoped : globals)[kind].push(...ids);
+          enhancers.push(...ids);
+        } else model.issue(`${name} implementation unresolved`, node);
       } else if (!classValue(provider)) model.issue('provider unresolved', node);
     }
-    for (const dependency of imports(prop(metadata, 'imports'))) visit(dependency);
-    for (const dependency of dynamicImports) visit(dependency);
+    for (const { node, spreads } of imports(prop(metadata, 'imports'))) visit(node, type, spreads);
+    for (const dependency of dynamicImports) visit(dependency, type);
   };
   if (root) visit(root);
+  // A branch can pull a shared module ahead of its position on another import path.
+  // Find the first such module in the union's traversal and downgrade its suffix.
+  let unorderedFrom = modules.length;
+  for (const [spread, start] of spreadStarts) {
+    const walk = (pending: ImportEdge[], skipSpread: boolean, seen = new Set<ClassDeclaration>()) => {
+      while (pending.length) {
+        const edge = pending.pop()!;
+        if (seen.has(edge.type) || skipSpread && edge.spreads.includes(spread)) continue;
+        seen.add(edge.type);
+        for (const child of edges.get(edge.type) ?? []) pending.push(child);
+      }
+      return seen;
+    };
+    const outside = walk([...(edges.get(undefined) ?? [])], true);
+    const inside = walk([...edges.values()].flat().filter(edge => edge.spreads.includes(spread)), false,
+      new Set(modules.slice(0, start).map(module => module.type)));
+    const first = modules.findIndex(({ type }, index) => index >= start && inside.has(type) && outside.has(type));
+    if (first === -1) continue;
+    model.issue(`order depends on undetermined process.env.${spread.name}`, spread.node);
+    unorderedFrom = Math.min(unorderedFrom, first);
+  }
+  for (const module of modules.slice(unorderedFrom)) {
+    module.unordered = true;
+    for (const id of module.enhancers) {
+      const layer = model.layers[id];
+      if (!layer.flags?.includes('unordered')) layer.flags = [...layer.flags ?? [], 'unordered'];
+    }
+  }
   return { modules, paths, globals, scoped };
 }

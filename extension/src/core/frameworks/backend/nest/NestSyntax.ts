@@ -69,7 +69,7 @@ export function readRunEnv(project: Project, root: string) {
 export type EnvAssumption = (name: string, node: Node, assignment?: Assignment) => void;
 
 // Folds expressions over assumed environment values and reports each environment read.
-export function envValue(node: Node | undefined, assumed: EnvAssumption): { value: unknown } | undefined {
+export function envValue(node: Node | undefined, assumed: EnvAssumption, undetermined?: (name: string) => void): { value: unknown } | undefined {
   const resolved = value(node);
   const text = literal(resolved);
   if (text !== undefined) return { value: text };
@@ -84,26 +84,29 @@ export function envValue(node: Node | undefined, assumed: EnvAssumption): { valu
     const runEnv = runEnvs.get(resolved.getProject());
     const file = resolved.getSourceFile().getFilePath();
     const assignment = runEnv?.get(name, file);
-    if (assignment === null) return;
+    if (assignment === null) {
+      undetermined?.(name);
+      return;
+    }
     assumed(name, resolved, assignment);
     return { value: assignment?.value };
   }
   if (Node.isPrefixUnaryExpression(resolved) && resolved.getOperatorToken() === SyntaxKind.ExclamationToken) {
-    const operand = envValue(resolved.getOperand(), assumed);
+    const operand = envValue(resolved.getOperand(), assumed, undetermined);
     return operand && { value: !operand.value };
   }
   if (Node.isConditionalExpression(resolved)) {
-    const test = envValue(resolved.getCondition(), assumed);
-    return test && envValue(test.value ? resolved.getWhenTrue() : resolved.getWhenFalse(), assumed);
+    const test = envValue(resolved.getCondition(), assumed, undetermined);
+    return test && envValue(test.value ? resolved.getWhenTrue() : resolved.getWhenFalse(), assumed, undetermined);
   }
   if (!Node.isBinaryExpression(resolved)) return;
-  const left = envValue(resolved.getLeft(), assumed);
+  const left = envValue(resolved.getLeft(), assumed, undetermined);
   if (!left) return;
   const operator = resolved.getOperatorToken().getKind();
-  if (operator === SyntaxKind.AmpersandAmpersandToken) return left.value ? envValue(resolved.getRight(), assumed) : left;
-  if (operator === SyntaxKind.BarBarToken) return left.value ? left : envValue(resolved.getRight(), assumed);
-  if (operator === SyntaxKind.QuestionQuestionToken) return left.value != null ? left : envValue(resolved.getRight(), assumed);
-  const right = envValue(resolved.getRight(), assumed);
+  if (operator === SyntaxKind.AmpersandAmpersandToken) return left.value ? envValue(resolved.getRight(), assumed, undetermined) : left;
+  if (operator === SyntaxKind.BarBarToken) return left.value ? left : envValue(resolved.getRight(), assumed, undetermined);
+  if (operator === SyntaxKind.QuestionQuestionToken) return left.value != null ? left : envValue(resolved.getRight(), assumed, undetermined);
+  const right = envValue(resolved.getRight(), assumed, undetermined);
   if (!right) return;
   if (operator === SyntaxKind.EqualsEqualsEqualsToken) return { value: left.value === right.value };
   if (operator === SyntaxKind.ExclamationEqualsEqualsToken) return { value: left.value !== right.value };

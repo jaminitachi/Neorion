@@ -4437,6 +4437,8 @@ async function bootstrap() {
 bootstrap();
 `);
   const scripts = scripts => edit('package.json', text => JSON.stringify({ ...JSON.parse(text), scripts }));
+  const unordered = output => [...output.matchAll(/^\d+ .* guard (\w+).* \[unordered\]$/gm)].map(match => match[1]);
+  const orderIssue = /^# partial: order depends on undetermined process\.env\.NODE_ENV \(main\.ts:\d+\)$/m;
   const guards = output => [...output.matchAll(/^\d+ .* guard (\w+)/gm)].map(match => match[1]);
   scripts({ start: 'NODE_ENV=development nest start', 'start:prod': 'NODE_ENV=production nest start' });
   const scripted = query('GET /items');
@@ -4451,11 +4453,30 @@ bootstrap();
   assert.deepEqual(guards(dotenv), ['DevGuard', 'AuthGuard', 'PermissionsGuard'], dotenv);
   assert.match(dotenv, /^# assumes NODE_ENV=development \(\.env; env may override\)$/m, dotenv);
 
+  fs.renameSync(path.join(cwd, '.env'), path.join(cwd, '.env.development'));
   fs.writeFileSync(path.join(cwd, 'Dockerfile'), 'ENV NODE_ENV=production\n');
   const conflicting = query('GET /items');
-  assert.deepEqual(guards(conflicting), ['DevGuard', 'AuthGuard', 'ProductionGuard', 'PermissionsGuard'], conflicting);
+  assert.deepEqual(guards(conflicting).sort(), ['AuthGuard', 'DevGuard', 'PermissionsGuard', 'ProductionGuard'], conflicting);
+  assert.deepEqual(unordered(conflicting).sort(), ['AuthGuard', 'PermissionsGuard', 'ProductionGuard'], conflicting);
+  assert.match(conflicting, orderIssue, conflicting);
   assert.match(conflicting, /^# partial: module imports unresolved/m, conflicting);
   assert.doesNotMatch(conflicting, /^# (?:assumes|complete):?/m, conflicting);
+
+  edit('main.ts', content => content.replace("!== 'production'", "=== 'development'").replace(': [ProductionModule]', ': []')
+    .replace(/Permissions/g, 'Tenant').replace(', providers: [{ provide: APP_GUARD, useClass: DevGuard }]', '')
+    .replace('class TenantGuard', 'class Audit { use(req, res, next) { next(); } }\nclass TenantGuard')
+    .replace('class TenantModule {}', "class TenantModule { configure(consumer) { consumer.apply(Audit).forRoutes(ItemsController); } }"));
+  const repro = query('GET /items');
+  assert.deepEqual(unordered(repro).sort(), ['AuthGuard', 'TenantGuard'], repro);
+  assert.match(repro, /^\d+ .* middleware Audit .* \[unordered\]$/m, repro);
+  assert.match(repro, orderIssue, repro);
+  assert.doesNotMatch(repro, /^# complete:/m, repro);
+
+  edit('main.ts', content => content.replace('@Module({ imports: [AuthModule] })',
+    '@Module({ providers: [{ provide: APP_GUARD, useClass: DevGuard }] })'));
+  const disjoint = query('GET /items');
+  assert.deepEqual(guards(disjoint), ['DevGuard', 'TenantGuard', 'AuthGuard'], disjoint);
+  assert.doesNotMatch(disjoint, /\[unordered\]|order depends on undetermined|^# complete:/m, disjoint);
 });
 
 test('Nest 11 runs middleware of @Global() modules first, whether the module is folded from a spread or imported', t => {
