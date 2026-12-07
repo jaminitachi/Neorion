@@ -4,6 +4,7 @@ import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 
 import { pythonManifestPaths } from './frameworks/BackendProbe';
 import { launchFile } from './frameworks/backend/LaunchFiles';
+import { runEnvFile } from './frameworks/backend/RunEnv';
 import { nestPackages, packageCandidates } from './frameworks/backend/nest/NestVersion';
 import { workspaceDirectories } from './FindProject';
 
@@ -30,8 +31,7 @@ export function projectSnapshot(root: string, backend?: import('./frameworks/Bac
             } else if (inputs.test(file) || entry.name === 'pnpm-workspace.yaml' ||
                 backend === 'gin' && /(?:\.go|\bgo\.(?:mod|sum))$/.test(file) ||
                 backend === 'fastapi' && (entry.name === '.env' || launchFile(entry.name) || /(?:\.pyi?|\.toml|\.cfg|\.lock|Pipfile)$/.test(file)) ||
-                // Run configuration may set the environment the analysis otherwise assumes unset (see RunEnv).
-                (backend === 'nestjs' || backend === 'gin') && (entry.name.startsWith('.env') || launchFile(entry.name) || /\.mk$/i.test(entry.name))) {
+                (backend === 'nestjs' || backend === 'gin') && runEnvFile(entry.name)) {
                 const info = statSync(join(root, file), { throwIfNoEntry: false });
                 if (info?.isFile()) hash.update(JSON.stringify([file, info.size, info.mtimeMs, info.ctimeMs]));
             }

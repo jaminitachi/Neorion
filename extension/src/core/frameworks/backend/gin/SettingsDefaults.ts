@@ -100,10 +100,7 @@ export class SettingsDefaults {
   private runEnv?: RunEnv;
   private constructor(private readonly packages: GoPackages) {}
 
-  // Whether the environment may come from the repository, so an unset variable is no default: the project imports a
-  // dotenv loader (or viper and names a `.env` file), or its run configuration (RunEnv: `.env*` files, run scripts,
-  // Dockerfile, compose, Procfile, Makefile) around `file` sets `variable`.
-  private envFromFile(variable: string, file: GoFile): boolean {
+  private hasRunEnv(variable: string, file: GoFile): boolean {
     if (this.envLoader === undefined) {
       this.envLoader = false;
       for (const source of this.packages.files) {
@@ -113,7 +110,7 @@ export class SettingsDefaults {
         if (this.envLoader) break;
       }
     }
-    return this.envLoader || (this.runEnv ??= new RunEnv(this.packages.root)).sets(variable, file.path);
+    return this.envLoader || (this.runEnv ??= new RunEnv(this.packages.root)).get(variable, file.path) !== undefined;
   }
 
   // One per source set, so the anchored and forward searches share the caches.
@@ -573,7 +570,7 @@ export class SettingsDefaults {
     const imported = operand?.type === 'identifier' && !env.has(operand.text) ? file.imports.get(operand.text) : undefined;
     if (imported === 'os' && name === 'Getenv' && args.length === 1) {
       const variable = goString(args[0].text);
-      if (variable === undefined || this.envFromFile(variable, file)) return;
+      if (variable === undefined || this.hasRunEnv(variable, file)) return;
       this.reached++;
       notes.push(`# assumes default ${variable}="" (${at(file, node)}; env may override)`);
       return '';

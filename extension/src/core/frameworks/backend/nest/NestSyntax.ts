@@ -1,5 +1,5 @@
 import { Node, SyntaxKind, ts, type Expression, type Project } from 'ts-morph';
-import { RunEnv, type RunAssignment } from '../RunEnv';
+import { RunEnv, type Assignment } from '../RunEnv';
 
 export function value(node: Node | undefined, seen = new Set<Node>()): Node | undefined {
   if (!node || seen.has(node)) return;
@@ -66,7 +66,7 @@ export function readRunEnv(project: Project, root: string) {
   runEnvs.set(project, new RunEnv(root));
 }
 
-export type EnvAssumption = (name: string, node: Node, assignment?: RunAssignment) => void;
+export type EnvAssumption = (name: string, node: Node, assignment?: Assignment) => void;
 
 // Folds expressions over assumed environment values and reports each environment read.
 export function envValue(node: Node | undefined, assumed: EnvAssumption): { value: unknown } | undefined {
@@ -83,8 +83,8 @@ export function envValue(node: Node | undefined, assumed: EnvAssumption): { valu
     if (!name || !Node.isPropertyAccessExpression(env) || env.getName() !== 'env' || env.getExpression().getText() !== 'process') return;
     const runEnv = runEnvs.get(resolved.getProject());
     const file = resolved.getSourceFile().getFilePath();
-    const assignment = runEnv?.literal(name, file);
-    if (!assignment && runEnv?.sets(name, file)) return;
+    const assignment = runEnv?.get(name, file);
+    if (assignment === null) return;
     assumed(name, resolved, assignment);
     return { value: assignment?.value };
   }

@@ -1,9 +1,9 @@
 import { Node, SyntaxKind, type Identifier, type Statement } from 'ts-morph';
-import type { RunAssignment } from '../RunEnv';
+import type { Assignment } from '../RunEnv';
 import { bindArguments, definition, envValue, functionScope, literal, localFunction, value, type FunctionNode } from './NestSyntax';
 
 // An environment variable whose literal fallback decided a static value.
-export type EnvDefault = { name: string; fallback?: string; assignment?: RunAssignment; node: Node };
+export type EnvDefault = { name: string; fallback?: string; assignment?: Assignment; node: Node };
 type ListNote = EnvDefault | { node: Node };
 
 const failed = Symbol('unresolved');
