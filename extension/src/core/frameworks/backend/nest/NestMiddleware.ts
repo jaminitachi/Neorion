@@ -2,8 +2,9 @@ import { Node, SyntaxKind, type CallExpression, type ClassDeclaration } from 'ts
 import type { BackendEndpoint, BackendIndex } from '../BackendTypes';
 import { joinPath, matchPath } from '../PathMatch';
 import type { NestApplication } from './NestApplication';
+import type { MiddlewareModule } from './NestModules';
 import { classValue, NestModel } from './NestModel';
-import { common, conditional, definition, elements, functionScope, literal, member, opaqueObject, prop, value } from './NestSyntax';
+import { common, conditional, definition, elements, functionScope, listRead, literal, member, opaqueObject, prop, unmutated, value } from './NestSyntax';
 
 // `string` routes use the default request method, which Nest registers with
 // `use`. `object` routes carry a RequestMethod. `controller` routes come from a
@@ -27,7 +28,7 @@ export function routeInfo(node: Node): Route | undefined {
 }
 
 type Registration = {
-  module: ClassDeclaration; global?: boolean; apply: CallExpression; applySite: Node; routes: { route: Route; node: Node }[]; excludes: Route[];
+  module: MiddlewareModule; mayWait: boolean; args: Node[]; applySite: Node; routes: { route: Route; node: Node }[]; excludes: Route[];
   uncertainExclude: boolean; cond: boolean;
 };
 
@@ -56,7 +57,89 @@ const parameterOverlap = (target: Target, path: string) => {
   return through;
 };
 
-export function nestMiddleware(modules: { type: ClassDeclaration; global?: boolean }[], controllers: Map<ClassDeclaration, BackendEndpoint[]>,
+// Nest 11.1.29 scanner.calculateModulesDistance uses TopologyTree: visit imports
+// depth first, moving a previously linked subtree under a deeper parent if acyclic.
+function moduleDistances(modules: MiddlewareModule[], major: number, topology: boolean, model: NestModel) {
+  const distances = new Map<MiddlewareModule, number>();
+  // In 7.6.18 scanner.calculateModulesDistance seeds its stack with the root
+  // and immediately skips it. Every middleware configuration keeps distance 0.
+  if (major === 7 || !modules.length) return distances;
+  const root = modules[0];
+  if (major === 11 && !topology) {
+    // 11.0.x revisits shared imports along each acyclic path. Bound the work for
+    // graphs with many overlapping paths and report a partial if it runs out.
+    const path = new Set<MiddlewareModule>();
+    let budget = modules.reduce((sum, module) => sum + module.imports.size, 1) * 8;
+    const visit = (module: MiddlewareModule, depth: number) => {
+      if (path.has(module) || budget-- <= 0) return;
+      path.add(module);
+      for (const child of module.imports) {
+        if (depth > (distances.get(child) ?? 0)) distances.set(child, depth);
+        visit(child, depth + 1);
+      }
+      path.delete(module);
+    };
+    visit(root, 1);
+    if (budget < 0) model.issue('middleware module distance unresolved', root.type);
+    return distances;
+  }
+  if (!topology) {
+    // Nest 8–10 scanner.calculateModulesDistance visits each module's children once,
+    // but still updates a previously visited child's distance at each incoming edge.
+    const seen = new Set<MiddlewareModule>();
+    const visit = (module: MiddlewareModule, depth: number) => {
+      if (seen.has(module)) return;
+      seen.add(module);
+      for (const child of module.imports) {
+        if (major === 8 || depth > (distances.get(child) ?? 0)) distances.set(child, depth);
+        visit(child, depth + 1);
+      }
+    };
+    visit(root, 1);
+    return distances;
+  }
+  const parents = new Map<MiddlewareModule, MiddlewareModule | undefined>([[root, undefined]]);
+  const ancestors = (module: MiddlewareModule) => {
+    const chain: MiddlewareModule[] = [];
+    for (let next: MiddlewareModule | undefined = module; next; next = parents.get(next)) chain.push(next);
+    return chain;
+  };
+  const visit = (module: MiddlewareModule, depth: number) => {
+    for (const child of module.imports) {
+      if (!parents.has(child)) {
+        parents.set(child, module);
+        visit(child, depth + 1);
+      } else if (!ancestors(module).includes(child) && ancestors(child).length < depth) {
+        parents.set(child, module);
+      }
+    }
+  };
+  visit(root, 1);
+  for (const module of modules) distances.set(module, ancestors(module).length);
+  return distances;
+}
+
+// injector/container.js setModule/addDynamicModules inserts dynamic metadata imports
+// concurrently before scanner.scanForModules walks the static and dynamic imports.
+function moduleRegistrationOrder(root: MiddlewareModule) {
+  const rank = new Map<MiddlewareModule, number>();
+  const scanned = new Set<MiddlewareModule>();
+  const visit = (module: MiddlewareModule) => {
+    if (scanned.has(module)) return;
+    scanned.add(module);
+    const queue = [module];
+    for (const entry of queue) {
+      if (rank.has(entry)) continue;
+      rank.set(entry, rank.size);
+      for (const dependency of entry.dynamicImports ?? []) queue.push(dependency);
+    }
+    for (const dependency of module.imports) visit(dependency);
+  };
+  visit(root);
+  return rank;
+}
+
+export function nestMiddleware(modules: MiddlewareModule[], controllers: Map<ClassDeclaration, BackendEndpoint[]>,
                                routeMeta: Map<number, RouteMeta>, prefixExcludes: Route[],
                                app: NestApplication, version: BackendIndex['version'], model: NestModel) {
   const registrations: Registration[] = [];
@@ -123,7 +206,8 @@ export function nestMiddleware(modules: { type: ClassDeclaration; global?: boole
     if (wildcardRoot(route.path)) return route.path;
     return joinPath(prefixExcluded(route.path, route.method) ? '' : app.prefix, route.path);
   };
-  for (const { type, global } of modules) {
+  for (const module of modules) {
+    const { type } = module;
     const configure = type.getInstanceMethod('configure');
     if (!configure) {
       const property = type.getInstanceProperty('configure');
@@ -153,6 +237,9 @@ export function nestMiddleware(modules: { type: ClassDeclaration; global?: boole
       node.getFirstAncestor(parent => parent === body || functionScope(parent)) === body);
     // A receiver call evaluates before the call that uses its result.
     const calls = body.getDescendantsOfKind(SyntaxKind.CallExpression).sort((a, b) => a.getEnd() - b.getEnd());
+    const mayWait = configure.isAsync() && body.getDescendantsOfKind(SyntaxKind.AwaitExpression).some(node =>
+      node.getFirstAncestor(parent => functionScope(parent)) === configure) ||
+      exits.some(exit => Node.isReturnStatement(exit) && !!exit.getExpression());
     const read = (node: Node, allowClass: boolean, unresolved: (node: Node) => void): Route[] => {
       const info = routeInfo(node);
       if (info) return [info];
@@ -162,6 +249,20 @@ export function nestMiddleware(modules: { type: ClassDeclaration; global?: boole
       unresolved(node);
       return [];
     };
+    // A const containing an array can still be mutated. Fold its value only when its
+    // references are other array reads or arguments to the consumer being analyzed.
+    const stableArgs = (call: CallExpression, unknown: (node: Node) => void) => call.getArguments().filter(node => {
+      const argument = Node.isSpreadElement(node) ? node.getExpression() : node;
+      if (!Node.isArrayLiteralExpression(value(argument)) || unmutated(argument, reference => {
+        const spread = reference.getParent();
+        const use = Node.isSpreadElement(spread) ? spread.getParent() : spread;
+        const access = Node.isCallExpression(use) ? member(use.getExpression()) : undefined;
+        return listRead(reference) || !!access && ['apply', 'exclude', 'forRoutes'].includes(access.getName()) &&
+          rootedInConsumer(access.getExpression());
+      })) return true;
+      unknown(node);
+      return false;
+    });
     for (const call of calls) {
       const terminal = member(call.getExpression());
       if (terminal?.getName() !== 'forRoutes') continue;
@@ -187,15 +288,17 @@ export function nestMiddleware(modules: { type: ClassDeclaration; global?: boole
         exits.some(exit => exit.getStart() < call.getStart());
       if (cond) model.issue('conditional middleware registration', call);
       const unknownRoute = (node: Node) => model.issue('middleware forRoutes unresolved', node);
-      const routes = removeOverlapped(elements(call.getArguments(), unknownRoute)
+      const routes = removeOverlapped(elements(stableArgs(call, unknownRoute), unknownRoute)
         .flatMap(node => read(node, true, unknownRoute).map(route => ({ route, node }))));
       let uncertainExclude = false;
       const unknownExclude = (node: Node) => {
         uncertainExclude = true;
         model.issue('middleware exclude unresolved', node);
       };
-      const excludes = elements(exclude?.getArguments() ?? [], unknownExclude).flatMap(node => read(node, true, unknownExclude));
-      registrations.push({ module: type, global, apply: previous, applySite: access.getNameNode(), routes, excludes, uncertainExclude, cond });
+      const excludes = elements(exclude ? stableArgs(exclude, unknownExclude) : [], unknownExclude).flatMap(node => read(node, true, unknownExclude));
+      const unknownBinding = (node: Node) => model.issue('middleware binding unresolved', node);
+      const args = elements(stableArgs(previous, unknownBinding), unknownBinding, true);
+      registrations.push({ module, mayWait, args, applySite: access.getNameNode(), routes, excludes, uncertainExclude, cond });
     }
     for (const call of calls) {
       if (recognized.has(call)) continue;
@@ -213,7 +316,16 @@ export function nestMiddleware(modules: { type: ClassDeclaration; global?: boole
   // A range is read by its lower bound, with missing parts as 0 (`~11.1` is 11.1.0).
   const [, vMinor = '0', vPatch = '0'] = /^\D*\d+(?:\.(\d+))?(?:\.(\d+))?/.exec(version.value ?? '') ?? [];
   const globalFirst = Number.isFinite(major) && (major > 11 || major === 11 && (Number(vMinor) > 0 || Number(vPatch) >= 5));
-  if (globalFirst) registrations.sort((a, b) => Number(b.global === true) - Number(a.global === true));
+  const distances = new Set(registrations.map(registration => registration.module)).size > 1
+    ? moduleDistances(modules, major, major > 11 || major === 11 && Number(vMinor) > 0, model) : undefined;
+  const order = (module: MiddlewareModule) => major >= 11 && module.global === true
+    ? globalFirst ? -1 : Number.MAX_VALUE : distances?.get(module) ?? 0;
+  // registerMiddleware sorts stably. loadConfiguration inserts after awaiting configure(),
+  // so synchronous configure methods at the same distance retain discovery order.
+  if (distances) {
+    const rank = moduleRegistrationOrder(modules[0]);
+    registrations.sort((a, b) => order(a.module) - order(b.module) || rank.get(a.module)! - rank.get(b.module)!);
+  }
   return {
     // `request` is the HTTP method of the request. A HEAD request reaches a GET
     // handler, but middleware registered for GET runs on it only in Nest 7
@@ -221,7 +333,7 @@ export function nestMiddleware(modules: { type: ClassDeclaration; global?: boole
     // exactly in every version.
     forEndpoint(endpoint: BackendEndpoint, request = endpoint.method, ids = [endpoint.id]) {
       const result: number[] = [];
-      const matchingModules = new Map<ClassDeclaration, boolean | undefined>();
+      const matchingModules = new Map<MiddlewareModule, boolean>();
       const prefix = app.prefix;
       const methodMatches = (route: Route) => endpoint.method === '*' || route.method === '*' || route.method === request ||
         request === 'HEAD' && route.method === 'GET' && (nest7 || profile === 'nest11');
@@ -307,11 +419,11 @@ export function nestMiddleware(modules: { type: ClassDeclaration; global?: boole
           if (excluded || exclusionUncertain) continue;
           const site = model.site(node);
           const prefixSite = app.prefixSite && model.site(app.prefixSite);
-          matchingModules.set(registration.module, registration.global);
-          const mounts = Array.from({ length: runs }, () => model.bind(registration.apply.getArguments(), 'middleware', 'module',
+          matchingModules.set(registration.module, registration.mayWait);
+          const mounts = Array.from({ length: runs }, () => model.bind(registration.args, 'middleware', 'module',
             registration.applySite, [`forRoutes ${node.getText()} at ${site.file}:${site.line}`,
               ...prefixSite ? [`prefix ${JSON.stringify(prefix)} at ${prefixSite.file}:${prefixSite.line}`] : []],
-            { ids, conditional: registration.cond }));
+            { ids, conditional: registration.cond, library: registration.module.library }, false));
           // Nest registers each middleware of apply() on every mount before the
           // next middleware, so a path under two mounts runs A, A, B, B. Only a
           // single mount is reported as complete.
@@ -319,11 +431,15 @@ export function nestMiddleware(modules: { type: ClassDeclaration; global?: boole
           mounts[0].forEach((_, index) => mounts.forEach(layers => { if (index < layers.length) result.push(layers[index]); }));
         }
       }
-      // Only the global/non-global split is ordered; modules within each class order by import distance, not modelled.
-      const kinds = [...matchingModules.values()];
-      const count = (kind: boolean | undefined) => kinds.filter(global => global === kind).length;
-      if (globalFirst ? kinds.length > 1 && count(undefined) > 0 || count(true) > 1 || count(false) > 1 : kinds.length > 1) {
-        model.issue('middleware order across modules uncertain', endpoint.site, ids);
+      const waitsAtDistance = new Map<number, boolean>();
+      for (const [module, mayWait] of matchingModules) {
+        const distance = order(module);
+        if (matchingModules.size > 1 && (!Number.isFinite(major) || module.global === undefined ||
+            waitsAtDistance.has(distance) && (mayWait || waitsAtDistance.get(distance)))) {
+          model.issue('middleware order across modules uncertain', endpoint.site, ids);
+          break;
+        }
+        waitsAtDistance.set(distance, mayWait);
       }
       return result;
     }

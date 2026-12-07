@@ -244,7 +244,7 @@ export function analyzeNest(root: string, project: Project, config?: EntryConfig
       controllerRoutes.set(controller, [...controllerRoutes.get(controller) ?? [], ...ownRoutes]);
     }
   }
-  const middlewareBindings = nestMiddleware(modules.modules, controllerRoutes, routeMeta, prefixExcludes, app, version, model);
+  const middlewareBindings = nestMiddleware(modules.middleware, controllerRoutes, routeMeta, prefixExcludes, app, version, model);
   for (const endpoint of endpoints) {
     const method = methods.get(endpoint.id)!;
     const controller = classes.get(endpoint.id)!;

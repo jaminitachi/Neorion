@@ -419,6 +419,8 @@ export function nestApplication(projectRoot: string, files: SourceFile[], model:
   const adapter = value(second);
   const adapterName = Node.isNewExpression(adapter) && imported(adapter.getExpression(), '@nestjs/platform-express');
   const fastify = Node.isNewExpression(adapter) ? fastifyAdapter(adapter.getExpression()) : undefined;
+  const expressInstance = Node.isNewExpression(adapter) && adapterName === 'ExpressAdapter' ? adapter.getArguments()[0] : undefined;
+
   if (third || Node.isNewExpression(adapter)) {
     if (adapterName !== 'ExpressAdapter') model.issue('custom or Fastify HTTP adapter', second ?? factory);
     if (Node.isNewExpression(adapter) && fastify) {
@@ -426,7 +428,7 @@ export function nestApplication(projectRoot: string, files: SourceFile[], model:
     } else if (Node.isNewExpression(adapter)) {
       const instance = adapter.getArguments()[0];
       // A separately constructed adapter may already have middleware on its instance.
-      if (instance || second !== adapter && !adapter.getAncestors().some(ancestor => ancestor === second)) {
+      if (!expressInstance && (instance || second !== adapter && !adapter.getAncestors().some(ancestor => ancestor === second))) {
         model.issue('pre-configured HTTP server unresolved', instance ?? second ?? factory);
       }
     }
@@ -449,14 +451,90 @@ export function nestApplication(projectRoot: string, files: SourceFile[], model:
       value(variable.getInitializer()) !== factory) model.issue('application receiver unresolved', factory);
   if (conditional(factory, body)) model.issue('conditional application creation', factory);
   const bootstrap = body.getParent();
+  let bootstrapCall: CallExpression | undefined;
   if (Node.isFunctionDeclaration(bootstrap)) {
     const invocations = calls.filter(call => definition(call.getExpression()) === bootstrap);
     if (invocations.length !== 1 || conditional(invocations[0], invocations[0].getSourceFile())) {
       model.issue('bootstrap execution unresolved', factory);
-    }
+    } else bootstrapCall = invocations[0];
   } else if (!Node.isSourceFile(body)) model.issue('bootstrap execution unresolved', factory);
 
   const onApp = (expression: Node) => !!variable && value(expression) === factory;
+  // NestApplication.use and enableCors delegate immediately to the HTTP adapter.
+  // In core nest-application.js, init applies the CORS option and registerRouter mounts
+  // module middleware ahead of the router, where useGlobal* enhancers are evaluated.
+  const mountUse = (call: CallExpression, via: string, cond: boolean) => {
+    const args = call.getArguments();
+    const mount = literal(args[0]);
+    const first = value(args[0]);
+    if (Node.isArrayLiteralExpression(first) && first.getElements().some(element => literal(element) !== undefined) ||
+        Node.isRegularExpressionLiteral(first) || mount && /[+*?()[\]{}]/.test(mount)) {
+      model.issue('app.use path binding unresolved', call);
+    } else {
+      mounted.push({ path: mount, ids: model.bind(mount === undefined ? args : args.slice(1), 'middleware', 'app', call,
+        [via, ...mount ? [JSON.stringify(mount)] : []], { conditional: cond }) });
+    }
+  };
+  // Check aliases and escapes of an adapter instance before trusting its visible use() calls.
+  const followInstance = (node: Node, seen: Set<Node>, method: (call: CallExpression, name: string) => boolean | undefined, label: string) => {
+    const use = unwrapUp(node);
+    const parent = use.getParent();
+    if (use === expressInstance || Node.isExpressionStatement(parent)) return;
+    const name = Node.isVariableDeclaration(parent) && parent.getInitializer() === use &&
+      parent.getVariableStatement()?.getDeclarationKind() === 'const' ? parent.getNameNode() : undefined;
+    if (Node.isIdentifier(name)) {
+      if (seen.has(name)) return;
+      seen.add(name);
+      for (const reference of name.findReferencesAsNodes()) if (reference !== name) followInstance(reference, seen, method, label);
+      return;
+    }
+    const call = parent?.getParent();
+    if (Node.isPropertyAccessExpression(parent) && parent.getExpression() === use && Node.isCallExpression(call) &&
+        call.getExpression() === parent) {
+      const follows = method(call, parent.getName());
+      if (follows) followInstance(call, seen, method, label);
+      if (follows !== undefined) return;
+    }
+    model.issue(`${label} instance use unresolved`, use);
+  };
+  const expressCalls = new Set<CallExpression>();
+  if (expressInstance) {
+    let server = value(expressInstance);
+    const seen = new Set<Node>();
+    while (Node.isCallExpression(server) && !seen.has(server)) {
+      const access = member(server.getExpression());
+      if (access?.getName() !== 'use') break;
+      seen.add(server);
+      server = value(access.getExpression());
+    }
+    const callee = Node.isCallExpression(server) ? server.getExpression() : undefined;
+    const binding = callee?.getSymbol()?.getDeclarations()[0];
+    if (Node.isCallExpression(server) && binding?.getFirstAncestorByKind(SyntaxKind.ImportDeclaration)?.getModuleSpecifierValue() === 'express' &&
+        (Node.isImportClause(binding) || Node.isNamespaceImport(binding)) && !server.getArguments().length) {
+      const early = new Map<CallExpression, Node>();
+      const frame = factory.getFirstAncestor(parent => functionScope(parent));
+      const file = factory.getSourceFile();
+      followInstance(server, new Set(), (call, name) => {
+        if (name !== 'use') return undefined;
+        const callFrame = call.getFirstAncestor(parent => functionScope(parent));
+        if (callFrame === frame && call.getAncestors().includes(body)) {
+          if (call.getStart() < factory.getStart()) early.set(call, body);
+          else expressCalls.add(call);
+        } else if (!callFrame && bootstrapCall && call.getSourceFile() === file &&
+            bootstrapCall.getSourceFile() === file && call.getEnd() <= bootstrapCall.getStart()) {
+          early.set(call, file);
+        } else model.issue('Express instance registration outside bootstrap unresolved', call);
+        return true;
+      }, 'Express');
+      const exited = new Set(afterExit(body, frame, [...early.keys()]));
+      for (const [call, boundary] of [...early].sort(([a, aFrame], [b, bFrame]) =>
+        Number(aFrame === body) - Number(bFrame === body) || a.getEnd() - b.getEnd())) {
+        const cond = conditional(call, boundary) || exited.has(call);
+        if (cond) model.issue('conditional registration', call);
+        mountUse(call, 'Express instance.use', cond);
+      }
+    } else model.issue('pre-configured HTTP server unresolved', expressInstance);
+  }
   let initialized = false;
   // Walks application calls in source order. A local setup helper that receives the
   // application (`setupApp(app)`, sync or awaited) is walked in place with its parameter
@@ -494,14 +572,14 @@ export function nestApplication(projectRoot: string, files: SourceFile[], model:
       const call = appCall(node);
       return !!call && fluentCalls.has(member(call.getExpression())!.getName());
     };
-    // The Fastify instance behind the application: `app.getHttpAdapter().getInstance()`, a const
+    // The HTTP instance behind the application: `app.getHttpAdapter().getInstance()`, a const
     // holding it, or the result of an instance method that returns it.
-    const fastifyInstance = (node: Node, seen = new Set<Node>()): boolean => {
+    const adapterInstance = (node: Node, seen = new Set<Node>()): boolean => {
       const call = value(node);
       const access = Node.isCallExpression(call) ? member(call.getExpression()) : undefined;
       if (!access || seen.has(call!)) return false;
       seen.add(call!);
-      if (access.getName() !== 'getInstance') return instanceMethods.has(access.getName()) && fastifyInstance(access.getExpression(), seen);
+      if (access.getName() !== 'getInstance') return (fastify ? instanceMethods.has(access.getName()) : access.getName() === 'use') && adapterInstance(access.getExpression(), seen);
       const inner = value(access.getExpression());
       const adapterAccess = Node.isCallExpression(inner) ? member(inner.getExpression()) : undefined;
       return !(call as CallExpression).getArguments().length && adapterAccess?.getName() === 'getHttpAdapter' &&
@@ -517,29 +595,12 @@ export function nestApplication(projectRoot: string, files: SourceFile[], model:
         model.issue('unrecognized app call getHttpAdapter', adapterCall);
         return;
       }
-      const follow = (node: Node, seen: Set<Node>) => {
-        const use = unwrapUp(node);
-        const parent = use.getParent();
-        if (Node.isExpressionStatement(parent)) return;
-        const name = Node.isVariableDeclaration(parent) && parent.getInitializer() === use &&
-          parent.getVariableStatement()?.getDeclarationKind() === 'const' ? parent.getNameNode() : undefined;
-        if (Node.isIdentifier(name)) {
-          if (seen.has(name)) return;
-          seen.add(name);
-          for (const reference of name.findReferencesAsNodes()) if (reference !== name) follow(reference, seen);
-          return;
-        }
-        const call = parent?.getParent();
-        if (Node.isPropertyAccessExpression(parent) && parent.getExpression() === use && Node.isCallExpression(call) &&
-            call.getExpression() === parent) {
-          if (instanceMethods.has(parent.getName())) follow(call, seen);
-          else model.issue(parent.getName() === 'register' ? 'Fastify plugin registration unresolved' :
-            `Fastify instance call ${parent.getName()} unresolved`, call);
-          return;
-        }
-        model.issue('Fastify instance use unresolved', use);
-      };
-      follow(getInstance, new Set());
+      followInstance(getInstance, new Set(), (call, name) => {
+        if (fastify ? instanceMethods.has(name) : name === 'use') return true;
+        model.issue(fastify && name === 'register' ? 'Fastify plugin registration unresolved' :
+          `${fastify ? 'Fastify' : 'Express'} instance call ${name} unresolved`, call);
+        return false;
+      }, fastify ? 'Fastify' : 'Express');
     };
     const involves = (call: CallExpression) => {
       const access = member(call.getExpression());
@@ -566,7 +627,16 @@ export function nestApplication(projectRoot: string, files: SourceFile[], model:
       const access = member(call.getExpression());
       // Hooks on the Fastify instance after NestFactory.create. Other instance methods are
       // checked where the instance is obtained (instanceUses).
-      if (fastify && access && fastifyInstance(access.getExpression())) {
+      if (!fastify && access?.getName() === 'use' && (expressCalls.has(call) || adapterInstance(access.getExpression()))) {
+        if (initialized) model.issue('application registration after listen/init: use', call);
+        else {
+          const cond = outer || conditional(call, boundary);
+          if (cond) model.issue('conditional registration', call);
+          mountUse(call, 'Express instance.use', cond);
+        }
+        continue;
+      }
+      if (fastify && access && adapterInstance(access.getExpression())) {
         const method = access.getName();
         if (method === 'addHook' && initialized) model.issue('application registration after listen/init: addHook', call);
         else if (method === 'addHook') {
@@ -580,7 +650,7 @@ export function nestApplication(projectRoot: string, files: SourceFile[], model:
       const receiver = access && appCall(access.getExpression());
       // On Fastify, getHttpAdapter() results are checked by instanceUses.
       const receiverName = receiver && member(receiver.getExpression())!.getName();
-      if (receiver && !appLike(access.getExpression()) && !otherResults.has(receiverName!) && !(fastify && receiverName === 'getHttpAdapter')) {
+      if (receiver && !appLike(access.getExpression()) && !otherResults.has(receiverName!) && receiverName !== 'getHttpAdapter') {
         model.issue('application call chain unresolved', call);
         continue;
       }
@@ -659,19 +729,11 @@ export function nestApplication(projectRoot: string, files: SourceFile[], model:
         if (fastify) fastifyCors.push({ id: cors, call, direct: boundary === body && !outer, stage: corsHook(args[0], model, call) });
         else mounted.push({ ids: [cors] });
       } else if (name === 'use') {
-        const mount = literal(args[0]);
-        const first = value(args[0]);
-        if (Node.isArrayLiteralExpression(first) && first.getElements().some(element => literal(element) !== undefined) ||
-            Node.isRegularExpressionLiteral(first) || mount && /[+*?()[\]{}]/.test(mount)) {
-          model.issue('app.use path binding unresolved', call);
-        } else {
-          mounted.push({ path: mount, ids: model.bind(mount === undefined ? args : args.slice(1), 'middleware', 'app', call,
-            ['app.use', ...mount ? [JSON.stringify(mount)] : []], { conditional: cond }) });
-        }
+        mountUse(call, 'app.use', cond);
       } else if (globalKinds[name]) {
         const kind = globalKinds[name];
         globals[kind].push(...model.bind(args, kind, 'app', call, [name], { conditional: cond }, false));
-      } else if (name === 'getHttpAdapter' && fastify) instanceUses(call);
+      } else if (name === 'getHttpAdapter' && (fastify || adapterName === 'ExpressAdapter' || !third && !Node.isNewExpression(adapter))) instanceUses(call);
       else if (name === 'useGlobalFilters') model.notes.add('# not shown: exception filters (error path)');
       else model.issue(`unrecognized app call ${name}`, call);
     }

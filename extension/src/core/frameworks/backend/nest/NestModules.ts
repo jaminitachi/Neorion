@@ -1,5 +1,7 @@
+import { createRequire } from 'node:module';
+import { statSync } from 'node:fs';
 import { dirname } from 'node:path';
-import { Node, SyntaxKind, ts, type ClassDeclaration, type Statement } from 'ts-morph';
+import { Node, Project, SyntaxKind, ts, type ClassDeclaration, type ClassExpression, type Statement } from 'ts-morph';
 import { classValue, NestModel, type Enhancer } from './NestModel';
 import { array, common, core, definition, functionScope, imported, literal, metadataArray, localFunction, opaqueObject, prop, returned, unmutated,
   value, type FunctionNode } from './NestSyntax';
@@ -26,7 +28,11 @@ function packageModule(node: Node | undefined) {
   const file = root.getSourceFile();
   const resolved = ts.resolveModuleName(specifier, file.getFilePath(), file.getProject().getCompilerOptions(), ts.sys).resolvedModule;
   if (resolved && !/[\\/]node_modules[\\/]/.test(resolved.resolvedFileName)) return;
-  return { specifier, from: dirname(file.getFilePath()) };
+  const reference = Node.isCallExpression(node) && Node.isPropertyAccessExpression(node.getExpression())
+    ? (node.getExpression() as import('ts-morph').PropertyAccessExpression).getExpression() : node;
+  const exported = Node.isImportSpecifier(declaration) ? declaration.getName()
+    : Node.isPropertyAccessExpression(reference) ? reference.getName() : undefined;
+  return { specifier, from: dirname(file.getFilePath()), file, exported };
 }
 
 function fieldValue(object: Node, field: Node) {
@@ -182,6 +188,14 @@ function sameImport(a: Node, b: Node) {
   return type ? type === classValue(b) : value(a) === value(b);
 }
 
+export type MiddlewareModule = {
+  type: ClassDeclaration | ClassExpression;
+  imports: Set<MiddlewareModule>;
+  dynamicImports?: Set<MiddlewareModule>;
+  global?: boolean;
+  library?: string;
+};
+
 export function nestModules(root: Node | undefined, model: NestModel) {
   // `runtime` lists controllers a dynamic module's returned metadata adds on some branches only.
   // `global` is undefined when a dynamic module return may set it (`{ module: X, global: ... }`).
@@ -192,7 +206,23 @@ export function nestModules(root: Node | undefined, model: NestModel) {
   const paths = new Map<ClassDeclaration, string>();
   const globals: Record<Enhancer, number[]> = { guard: [], interceptor: [], pipe: [] };
   const scoped: Record<Enhancer, number[]> = { guard: [], interceptor: [], pipe: [] };
-  const visited = new Map<ClassDeclaration, Set<string>>();
+  const visited = new Map<MiddlewareModule['type'], Map<string, MiddlewareModule>>();
+  const middleware: MiddlewareModule[] = [];
+  let packageProject: Project | undefined;
+  const link = (type: MiddlewareModule['type'], via: string, parent?: MiddlewareModule, eager = false) => {
+    const instances = visited.get(type) ?? new Map<string, MiddlewareModule>();
+    let instance = instances.get(via);
+    const seen = !!instance;
+    if (!instance) {
+      instance = { type, imports: new Set() };
+      instances.set(via, instance);
+      visited.set(type, instances);
+      middleware.push(instance);
+    }
+    parent?.imports.add(instance);
+    if (parent && eager) (parent.dynamicImports ??= new Set()).add(instance);
+    return { instance, seen };
+  };
   const readFactory = factoryReader();
 
   const routerPaths = (routes: Node | undefined, prefix = '', nested = false) => {
@@ -240,9 +270,12 @@ export function nestModules(root: Node | undefined, model: NestModel) {
   };
 
   // A module from an installed package whose JavaScript cannot bind HTTP layers adds none.
-  const installedInert = (resolved: Node | undefined) => {
+  const installed = (resolved: Node | undefined, entry: Node, parent?: MiddlewareModule, eager = false) => {
     const pkg = packageModule(resolved);
-    if (!pkg || !inertPackage(pkg.from, pkg.specifier, model.packageInputs)) return false;
+    if (!pkg) return false;
+    if (!inertPackage(pkg.from, pkg.specifier, model.packageInputs)) {
+      return !Node.isCallExpression(resolved) && installedMiddleware(pkg, entry, parent, eager);
+    }
     if (Node.isCallExpression(resolved)) {
       for (const argument of resolved.getArguments()) {
         const options = value(argument);
@@ -252,13 +285,46 @@ export function nestModules(root: Node | undefined, model: NestModel) {
         const object = Node.isObjectLiteralExpression(options) && !opaqueObject(options) ? options : undefined;
         if (object && object.getProperties().every(field => plainData(fieldValue(object, field)))) continue;
         model.issue('dynamic module options unresolved', argument);
-        if (object) for (const dependency of array(prop(object, 'imports'), () => {})) visit(dependency);
+        if (object) for (const dependency of array(prop(object, 'imports'), () => {})) visit(dependency, parent);
       }
     }
     return true;
   };
 
-  const visit = (entry: Node): void => {
+  // Read only the resolved runtime entry, and never load or execute a package to inspect it.
+  const installedMiddleware = (pkg: NonNullable<ReturnType<typeof packageModule>>, entry: Node,
+    parent: MiddlewareModule | undefined, eager: boolean) => {
+    if (!pkg.exported) return false;
+    let source;
+    try {
+      const file = createRequire(pkg.file.getFilePath()).resolve(pkg.specifier);
+      if (!/\.[cm]?js$/.test(file) || statSync(file).size > 512_000) return false;
+      model.packageInputs.add(file);
+      const project = packageProject ??= new Project({ compilerOptions: { allowJs: true, noResolve: true, noLib: true } });
+      source = project.getSourceFile(file) ?? project.addSourceFileAtPath(file);
+    } catch {
+      return false;
+    }
+    const classAt = (node: Node) => {
+      const declaration = definition(node);
+      const initializer = Node.isVariableDeclaration(declaration) ? declaration.getInitializer() : node;
+      return Node.isClassExpression(initializer) ? initializer : classValue(node);
+    };
+    const assignments = source.getStatements().filter(Node.isExpressionStatement).map(statement => statement.getExpression())
+      .filter(Node.isBinaryExpression).filter(expression => expression.getOperatorToken().getKind() === SyntaxKind.EqualsToken &&
+        ['exports.' + pkg.exported, 'module.exports.' + pkg.exported].includes(expression.getLeft().getText()));
+    const exported = source.getExportedDeclarations().get(pkg.exported)?.find(Node.isClassDeclaration);
+    const classes = new Set(assignments.map(assignment => classAt(assignment.getRight())).filter(type => type !== undefined));
+    const type = classes.size === 1 ? [...classes][0] : classes.size === 0 ? exported : undefined;
+    if (!type?.getInstanceMethod('configure')) return false;
+    const { instance } = link(type, 'static', parent, eager);
+    instance.library = pkg.specifier;
+    // Reading configure does not establish the compiled module's decorators, imports or other bindings.
+    model.issue('module import unresolved', entry);
+    return true;
+  };
+
+  const visit = (entry: Node, parent?: MiddlewareModule, eager = false): void => {
     const initial = value(entry);
     const resolved = value(promiseValue(initial) ?? initial);
     const type = classValue(resolved);
@@ -268,7 +334,7 @@ export function nestModules(root: Node | undefined, model: NestModel) {
         if (common(callee) === 'forwardRef') {
           const fn = resolved.getArguments()[0];
           const body = Node.isArrowFunction(fn) ? fn.getBody() : undefined;
-          if (body && !Node.isBlock(body) && classValue(body)) return visit(body);
+          if (body && !Node.isBlock(body) && classValue(body)) return visit(body, parent, eager);
         }
         if (Node.isPropertyAccessExpression(callee)) {
           if (core(callee.getExpression()) === 'RouterModule' && callee.getName() === 'register') {
@@ -302,30 +368,28 @@ export function nestModules(root: Node | undefined, model: NestModel) {
         }
         if (partial || byType.size !== 1) model.issue('module import unresolved', entry);
         const via = `${resolved!.getSourceFile().getFilePath()}:${resolved!.getStart()}`;
-        for (const [module, returns] of byType) visitModule(module, entry, via, returns);
+        for (const [module, returns] of byType) visitModule(module, entry, via, parent, eager, returns);
         return;
       }
-      if (installedInert(resolved)) return;
+      if (installed(resolved, entry, parent, eager)) return;
       model.issue('module import unresolved', entry);
       return;
     }
-    if (type.getSourceFile().isDeclarationFile() && installedInert(resolved)) return;
-    visitModule(type, entry, 'static');
+    if (type.getSourceFile().isDeclarationFile() && installed(resolved, entry, parent, eager)) return;
+    visitModule(type, entry, 'static', parent, eager);
   };
 
   // Nest merges a dynamic module's returned metadata after the class's static @Module metadata
   // (core scanner.js reflectImports/reflectProviders/reflectControllers, 11.1.29:113-137), and awaits
   // a Promise of one (scanner.js:47, injector/compiler.js:12).
-  const visitModule = (type: ClassDeclaration, entry: Node, via: string, returns?: Metadata[]) => {
+  const visitModule = (type: ClassDeclaration, entry: Node, via: string, parent: MiddlewareModule | undefined, eager: boolean, returns?: Metadata[]) => {
     // The class itself and each distinct dynamic module of it are separate module instances, each
     // registering the class's controllers and middleware.
     const previous = reached.get(type);
     if (previous !== undefined && previous !== via) model.issue('module imported as more than one module instance', entry);
     if (previous === undefined) reached.set(type, via);
-    const instances = visited.get(type) ?? new Set<string>();
-    if (instances.has(via)) return;
-    instances.add(via);
-    visited.set(type, instances);
+    const { instance, seen } = link(type, via, parent, eager);
+    if (seen) return;
     const decorator = type.getDecorators().find(decorator => common(decorator.getCallExpression()?.getExpression()) === 'Module');
     const metadata = value(decorator?.getArguments()[0]);
     if (!metadata || opaqueObject(metadata)) model.issue('module metadata unresolved', decorator ?? entry);
@@ -399,6 +463,7 @@ export function nestModules(root: Node | undefined, model: NestModel) {
       if (returnedGlobal === undefined) unresolved(entry);
       global ||= returnedGlobal;
     }
+    instance.global = global;
     const existing = moduleEntries.get(type);
     if (existing) {
       for (const controller of controllers) if (!existing.controllers.includes(controller)) {
@@ -458,9 +523,9 @@ export function nestModules(root: Node | undefined, model: NestModel) {
         } else (isScoped(scope) || !scope && isScoped(classScope) ? scoped : globals)[kind].push(...bindings);
       } else if (!classValue(provider)) model.issue('provider unresolved', node);
     }
-    for (const dependency of imports(prop(metadata, 'imports'))) visit(dependency);
-    for (const dependency of dynamicImports) visit(dependency);
+    for (const dependency of imports(prop(metadata, 'imports'))) visit(dependency, instance);
+    for (const dependency of dynamicImports) visit(dependency, instance, true);
   };
   if (root) visit(root);
-  return { modules, paths, globals, scoped };
+  return { modules, middleware, paths, globals, scoped };
 }

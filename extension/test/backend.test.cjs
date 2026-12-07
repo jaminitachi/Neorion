@@ -110,7 +110,7 @@ test('Nest preserves plain fluent registrations and applies object CORS options 
   golden('nest-fluent', query('GET /api/records/member/read'));
 });
 
-test('Nest reports middleware on a supplied HTTP instance as unresolved', t => {
+test('Nest reads middleware on a supplied Express instance', t => {
   const { edit, query } = project(t);
   edit('main.ts', content => content
     .replace('import {', "import express from 'express';\nimport { ExpressAdapter } from '@nestjs/platform-express';\nimport {")
@@ -313,6 +313,84 @@ test('Nest computed imports stay partial when a list they read is changed or ali
 
 const dynamicModules = path.join(__dirname, 'fixtures/nest-dynamic-modules');
 
+test('Nest orders bootstrap, adapter and reached module middleware before guards', t => {
+  const { edit, query } = project(t, dynamicModules);
+  for (const file of ['package.json', 'package-lock.json']) edit(file, content => content.replaceAll('7.6.18', '11.1.29'));
+  edit('main.ts', () => `import { Controller, Get, Global, MiddlewareConsumer, Module } from '@nestjs/common';
+import { NestFactory } from '@nestjs/core';
+function first(req, res, next) { next(); }
+function second(req, res, next) { next(); }
+function third(req, res, next) { next(); }
+function fourth(req, res, next) { next(); }
+function fifth(req, res, next) { next(); }
+function sixth(req, res, next) { next(); }
+function seventh(req, res, next) { next(); }
+class Guard { canActivate() { return true; } }
+@Controller('items')
+class Items { @Get() read() {} }
+@Module({})
+class Leaf { configure(c: MiddlewareConsumer) { c.apply(seventh).forRoutes('*'); } }
+@Module({ imports: [Leaf] })
+class Bridge {}
+@Global()
+@Module({})
+class GlobalModule { configure(c: MiddlewareConsumer) { c.apply(fourth, fifth).forRoutes('*'); } }
+@Module({})
+class FeatureModule {
+  static register() { return { module: FeatureModule, imports: [Bridge] }; }
+  configure(c: MiddlewareConsumer) { c.apply(sixth).exclude('elsewhere').forRoutes('*'); }
+}
+@Module({ imports: [Leaf, FeatureModule.register(), GlobalModule], controllers: [Items] })
+class Root {}
+function setup(app) {
+  app.enableCors();
+  app.use(second);
+  const instance = app.getHttpAdapter().getInstance();
+  instance.use(third);
+}
+async function bootstrap() {
+  const app = await NestFactory.create(Root, { cors: true });
+  app.use(first);
+  setup(app);
+  app.useGlobalGuards(new Guard());
+  await app.listen(3000);
+}
+bootstrap();`);
+  const result = query('GET /items');
+  assert.deepEqual([...result.matchAll(/^\d+ \S+ (?:middleware|guard) (\w+)/gm)].map(match => match[1]),
+    ['first', 'cors', 'second', 'third', 'cors', 'fourth', 'fifth', 'sixth', 'seventh', 'Guard'], result);
+  assert.match(result, /^# complete:/m);
+  edit('main.ts', content => content.replace('c.apply(sixth)', 'c.apply(...choose())'));
+  const computed = query('GET /items');
+  assert.match(computed, /^# partial: middleware binding unresolved/m);
+  assert.doesNotMatch(computed, /^# complete:/m);
+  edit('main.ts', content => content.replace(".exclude('elsewhere').forRoutes('*')", ".forRoutes(choose() ? '*' : 'elsewhere')"));
+  assert.match(query('GET /items'), /^# partial: middleware forRoutes unresolved/m);
+});
+
+test('Nest lists named middleware from a compiled module in node_modules', t => {
+  const { cwd, edit, query } = packagesProject(t);
+  const dir = path.join(cwd, 'node_modules', 'request-module');
+  fs.mkdirSync(dir);
+  fs.writeFileSync(path.join(dir, 'index.js'), `const { Module } = require('@nestjs/common');
+function namedMiddleware(req, res, next) { next(); }
+let RequestModule = class RequestModule {
+  configure(consumer) { consumer.apply(namedMiddleware).forRoutes('*'); }
+};
+exports.RequestModule = RequestModule;
+exports.RequestModule = RequestModule = Module({})(RequestModule) || RequestModule;
+`);
+  edit('main.ts', content => "import { RequestModule } from 'request-module';\n" +
+    content.replace('imports: [InertModule,', 'imports: [RequestModule, InertModule,'));
+  const result = query('GET /items/read');
+  assert.match(result, /^1 node_modules\/request-module\/index.js:\d+ middleware namedMiddleware .*\[lib\]/m);
+  assert.doesNotMatch(result, /^# complete:/m);
+  edit('node_modules/request-module/index.js', content => content.replace('apply(namedMiddleware)', 'apply(...choose())'));
+  const unknown = query('GET /items/read');
+  assert.match(unknown, /^# partial: middleware binding unresolved/m);
+  assert.doesNotMatch(unknown, /middleware namedMiddleware/);
+});
+
 test('Nest treats each call of a module\'s own register() as a separate module instance', t => {
   // Nest 11.1.29 (by-reference module keys): AuditModule.register() imported from two feature modules ran its
   // APP_INTERCEPTOR twice per request. One shared binding of the call is one instance.
@@ -475,7 +553,7 @@ test('Nest follows fluent application calls in setup helpers and the bootstrap b
   // A link whose result is not known to be the application hides the rest of the chain.
   edit('main.ts', content => content.replace('app.use(helmet()).useGlobalGuards', 'app.use(helmet()).getHttpAdapter().useGlobalGuards'));
   const opaque = query('GET /items/:id');
-  assert.match(opaque, /# partial: application call chain unresolved \(main.ts:\d+\)/);
+  assert.match(opaque, /# partial: unrecognized app call getHttpAdapter \(main.ts:\d+\)/);
   assert.doesNotMatch(opaque, /# complete:/);
 });
 
@@ -4419,22 +4497,22 @@ bootstrap();
   const direct = query('GET /items');
   assert.deepEqual(layers(direct), ['RequestId', 'Audit'], direct);
   assert.match(direct, /^# complete:/m, direct);
-  // Global-first shipped in 11.0.5: 11.0.4 keeps the distance order, left partial.
+  // Global-first shipped in 11.0.5.
   for (const file of ['package.json', 'package-lock.json']) edit(file, content => content.replace(/11\.1\.29/g, '11.0.4'));
   const early = query('GET /items');
   assert.deepEqual(layers(early), ['Audit', 'RequestId'], early);
-  assert.match(early, /^# partial: middleware order across modules uncertain/m, early);
+  assert.doesNotMatch(early, /middleware order across modules uncertain/, early);
   // A range read by its lower bound: ~11.1 is 11.1.0, after 11.0.5.
   edit('package.json', content => content.replace(/"@nestjs\/core":\s*"[^"]*"/, '"@nestjs/core":"~11.1"'));
   edit('package-lock.json', () => '{"lockfileVersion":3,"packages":{}}');
   const ranged = query('GET /items');
   assert.deepEqual(layers(ranged), ['RequestId', 'Audit'], ranged);
   for (const file of ['package.json', 'package-lock.json']) edit(file, () => fs.readFileSync(path.join(__dirname, 'fixtures/nest-catchall', file), 'utf8').replace(/7\.6\.18/g, '11.0.4'));
-  // Before Nest 11 every module orders by import distance: AppModule first, still left partial.
+  // Before Nest 11 every module orders by import distance.
   for (const file of ['package.json', 'package-lock.json']) edit(file, content => content.replace(/11\.0\.4/g, '10.4.22'));
   const nest10 = query('GET /items');
   assert.deepEqual(layers(nest10), ['Audit', 'RequestId'], nest10);
-  assert.match(nest10, /^# partial: middleware order across modules uncertain/m, nest10);
+  assert.match(nest10, /^# complete:/m, nest10);
   // An unknown version claims no order across modules.
   for (const file of ['package.json', 'package-lock.json']) edit(file, content => content.replace(/"version":"10\.4\.22"/g, '"version":"x"').replace(/\^10\.4\.22/g, '*'));
   const unknown = query('GET /items');

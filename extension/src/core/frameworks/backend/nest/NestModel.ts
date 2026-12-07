@@ -5,7 +5,7 @@ import { bindArguments, common, core, definition, elements, imported, literal, l
   substitute, value, type Arguments } from './NestSyntax';
 
 export type Enhancer = 'guard' | 'interceptor' | 'pipe';
-export type Binding = { conditional?: boolean; ids?: number[] };
+export type Binding = { conditional?: boolean; ids?: number[]; library?: string };
 
 const enhancerKinds: Record<string, Enhancer> = { UseGuards: 'guard', UseInterceptors: 'interceptor', UsePipes: 'pipe' };
 // @nestjs/common decorators that only define reflect metadata. SerializeOptions returns
@@ -158,8 +158,8 @@ export class NestModel {
       output.push(this.add({
         ...this.site(site), kind, scope, name: callee.getText(),
         call: args !== undefined ? `(${Node.isNewExpression(resolved) ? 'new' + (args ? ' ' : '') : ''}${args})` : undefined,
-        def: defSite && [defSite.file, defSite.line], via: library ? [...via, library] : via,
-        flags: context.conditional ? ['cond'] : undefined
+        def: defSite && [defSite.file, defSite.line], via: library || context.library ? [...via, library ?? `library ${context.library}`] : via,
+        flags: context.library ? context.conditional ? ['lib', 'cond'] : ['lib'] : context.conditional ? ['cond'] : undefined
       }));
     }
     return output;
