@@ -1,4 +1,5 @@
-import { Node, SyntaxKind, ts, type Expression } from 'ts-morph';
+import { Node, SyntaxKind, ts, type Expression, type Project } from 'ts-morph';
+import { RunEnv, type Assignment } from '../RunEnv';
 
 export function value(node: Node | undefined, seen = new Set<Node>()): Node | undefined {
   if (!node || seen.has(node)) return;
@@ -59,9 +60,16 @@ export function literal(node: Node | undefined): string | undefined {
   if (Node.isStringLiteral(resolved) || Node.isNoSubstitutionTemplateLiteral(resolved)) return resolved.getLiteralText();
 }
 
-// Folds an expression over process.env reads taken as unset (undefined): literals, `!`, `===`, `!==`, `==`, `!=`,
-// `&&`, `||`, `??` and `?:`. `assumed` receives each env read the result depends on.
-export function envValue(node: Node | undefined, assumed: (name: string, node: Node) => void): { value: unknown } | undefined {
+// The run configuration of the project analyzeNest reads (see RunEnv), fresh for each analysis.
+const runEnvs = new WeakMap<Project, RunEnv>();
+export function readRunEnv(project: Project, root: string) {
+  runEnvs.set(project, new RunEnv(root));
+}
+
+export type EnvAssumption = (name: string, node: Node, assignment?: Assignment) => void;
+
+// Folds expressions over assumed environment values and reports each environment read.
+export function envValue(node: Node | undefined, assumed: EnvAssumption, undetermined?: (name: string) => void): { value: unknown } | undefined {
   const resolved = value(node);
   const text = literal(resolved);
   if (text !== undefined) return { value: text };
@@ -73,25 +81,32 @@ export function envValue(node: Node | undefined, assumed: (name: string, node: N
     const env = resolved.getExpression();
     const name = Node.isPropertyAccessExpression(resolved) ? resolved.getName() : literal(resolved.getArgumentExpression());
     if (!name || !Node.isPropertyAccessExpression(env) || env.getName() !== 'env' || env.getExpression().getText() !== 'process') return;
-    assumed(name, resolved);
-    return { value: undefined };
+    const runEnv = runEnvs.get(resolved.getProject());
+    const file = resolved.getSourceFile().getFilePath();
+    const assignment = runEnv?.get(name, file);
+    if (assignment === null) {
+      undetermined?.(name);
+      return;
+    }
+    assumed(name, resolved, assignment);
+    return { value: assignment?.value };
   }
   if (Node.isPrefixUnaryExpression(resolved) && resolved.getOperatorToken() === SyntaxKind.ExclamationToken) {
-    const operand = envValue(resolved.getOperand(), assumed);
+    const operand = envValue(resolved.getOperand(), assumed, undetermined);
     return operand && { value: !operand.value };
   }
   if (Node.isConditionalExpression(resolved)) {
-    const test = envValue(resolved.getCondition(), assumed);
-    return test && envValue(test.value ? resolved.getWhenTrue() : resolved.getWhenFalse(), assumed);
+    const test = envValue(resolved.getCondition(), assumed, undetermined);
+    return test && envValue(test.value ? resolved.getWhenTrue() : resolved.getWhenFalse(), assumed, undetermined);
   }
   if (!Node.isBinaryExpression(resolved)) return;
-  const left = envValue(resolved.getLeft(), assumed);
+  const left = envValue(resolved.getLeft(), assumed, undetermined);
   if (!left) return;
   const operator = resolved.getOperatorToken().getKind();
-  if (operator === SyntaxKind.AmpersandAmpersandToken) return left.value ? envValue(resolved.getRight(), assumed) : left;
-  if (operator === SyntaxKind.BarBarToken) return left.value ? left : envValue(resolved.getRight(), assumed);
-  if (operator === SyntaxKind.QuestionQuestionToken) return left.value != null ? left : envValue(resolved.getRight(), assumed);
-  const right = envValue(resolved.getRight(), assumed);
+  if (operator === SyntaxKind.AmpersandAmpersandToken) return left.value ? envValue(resolved.getRight(), assumed, undetermined) : left;
+  if (operator === SyntaxKind.BarBarToken) return left.value ? left : envValue(resolved.getRight(), assumed, undetermined);
+  if (operator === SyntaxKind.QuestionQuestionToken) return left.value != null ? left : envValue(resolved.getRight(), assumed, undetermined);
+  const right = envValue(resolved.getRight(), assumed, undetermined);
   if (!right) return;
   if (operator === SyntaxKind.EqualsEqualsEqualsToken) return { value: left.value === right.value };
   if (operator === SyntaxKind.ExclamationEqualsEqualsToken) return { value: left.value !== right.value };
@@ -155,7 +170,7 @@ function unmutatedContainer(node: Node): boolean {
 
 // `assumed` enables spreads of a conditional on process.env reads (`...(cond ? [A] : [])`, see envValue).
 export function elements(nodes: readonly Node[], unknown: (node: Node) => void, flatten = false,
-  assumed?: (name: string, node: Node) => void): Node[] {
+  assumed?: EnvAssumption): Node[] {
   const result: Node[] = [];
   const visit = (node: Node, active: Set<Node>, spread = Node.isSpreadElement(node)): void => {
     const resolved = value(Node.isSpreadElement(node) ? node.getExpression() : node);
@@ -176,7 +191,7 @@ export function elements(nodes: readonly Node[], unknown: (node: Node) => void, 
   return result;
 }
 
-export function array(node: Node | undefined, unknown: (node: Node) => void, assumed?: (name: string, node: Node) => void) {
+export function array(node: Node | undefined, unknown: (node: Node) => void, assumed?: EnvAssumption) {
   if (!node) return [];
   const resolved = value(node);
   if (Node.isArrayLiteralExpression(resolved)) return elements(resolved.getElements(), unknown, false, assumed);

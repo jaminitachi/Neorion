@@ -5,7 +5,7 @@ import { bindArguments, common, core, definition, elements, imported, literal, l
   substitute, value, type Arguments } from './NestSyntax';
 
 export type Enhancer = 'guard' | 'interceptor' | 'pipe';
-export type Binding = { conditional?: boolean; ids?: number[] };
+export type Binding = { conditional?: boolean; unordered?: boolean; ids?: number[] };
 
 const enhancerKinds: Record<string, Enhancer> = { UseGuards: 'guard', UseInterceptors: 'interceptor', UsePipes: 'pipe' };
 // @nestjs/common decorators that only define reflect metadata. SerializeOptions returns
@@ -119,6 +119,9 @@ export class NestModel {
        site: Node, via: string[], context: Binding = {}, flatten = true) {
     const unresolved = (node: Node) => this.issue(`${kind} binding unresolved`, node, context.ids);
     const output: number[] = [];
+    const flags: NonNullable<BackendLayer['flags']> = [];
+    if (context.conditional) flags.push('cond');
+    if (context.unordered) flags.push('unordered');
     for (const node of elements(nodes, unresolved, flatten)) {
       const resolved = value(node);
       const invocation = Node.isCallExpression(resolved) || Node.isNewExpression(resolved);
@@ -159,7 +162,7 @@ export class NestModel {
         ...this.site(site), kind, scope, name: callee.getText(),
         call: args !== undefined ? `(${Node.isNewExpression(resolved) ? 'new' + (args ? ' ' : '') : ''}${args})` : undefined,
         def: defSite && [defSite.file, defSite.line], via: library ? [...via, library] : via,
-        flags: context.conditional ? ['cond'] : undefined
+        flags: flags.length ? flags : undefined
       }));
     }
     return output;

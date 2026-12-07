@@ -3370,6 +3370,13 @@ test('Gin keeps a route gated on an unset environment variable partial when its 
   assert.match(fromFile, /^# ambiguous wrappers GET \/ops\/metrics/m, fromFile);
   assert.doesNotMatch(fromFile, /ENABLE_METRICS=""|^# complete:/m, fromFile);
   assert.match(dotenv.query('GET /ops/debug'), /not registered at default ENABLE_DEBUG=""/);
+  // So does a Dockerfile ENV.
+  const docker = wasmProject(t, 'gin-env-prefix');
+  fs.writeFileSync(path.join(docker.cwd, 'Dockerfile'), 'FROM golang\nENV GIN_MODE=release \\\n    ENABLE_DEBUG=true\n');
+  const fromDocker = docker.query('GET /ops/debug');
+  assert.match(fromDocker, /\[cond\]/, fromDocker);
+  assert.doesNotMatch(fromDocker, /ENABLE_DEBUG=""|settings default assumed|^# complete:/m, fromDocker);
+  assert.match(docker.query('GET /ops/metrics'), /not registered at default ENABLE_METRICS=""/);
   // A parameter after a literal prefix inside a segment (`/v:version`) is a parameter to Gin: it overlaps the absent route.
   const versioned = wasmProject(t, 'gin-env-prefix');
   versioned.edit('main.go', source => source.replace('r.GET("/health", page)', 'r.GET("/api/v:version/debug", page)')
@@ -4347,6 +4354,129 @@ test('A catch-all under a literal prefix keeps its handler beside unrelated unre
   const root = fastapi.query('GET /elsewhere');
   assert.match(root, /^# fallback candidate: app\/main.py:\d+ spa /m, root);
   assert.match(root, /^# partial: handler unresolved: .* \(app\/routing.py:\d+\)$/m, root);
+});
+
+test('Nest does not assume an environment variable unset when the run configuration sets it', t => {
+  const { edit, query } = project(t, path.join(__dirname, 'fixtures/nest-catchall'));
+  edit('main.ts', () => `import { Controller, Get, MiddlewareConsumer, Module, NestModule } from '@nestjs/common';
+import { NestFactory } from '@nestjs/core';
+
+class DevLogger { use(req: any, res: any, next: () => void) { next(); } }
+
+@Controller('items')
+class ItemsController {
+  @Get()
+  list() { return []; }
+}
+
+@Module({})
+class DevModule implements NestModule {
+  configure(consumer: MiddlewareConsumer) { consumer.apply(DevLogger).forRoutes(ItemsController); }
+}
+
+@Module({
+  imports: [...(process.env.NODE_ENV === 'development' ? [DevModule] : [])],
+  controllers: [ItemsController],
+})
+class AppModule {}
+
+async function bootstrap() {
+  const app = await NestFactory.create(AppModule);
+  await app.listen(3000);
+}
+bootstrap();
+`);
+  // Without run configuration NODE_ENV is taken as unset: DevModule is dropped, partial.
+  const plain = query('GET /items');
+  assert.doesNotMatch(plain, /DevLogger/, plain);
+  assert.match(plain, /^# partial: module imports assume process.env.NODE_ENV unset \(main.ts:\d+\)$/m, plain);
+  // The documented run sets NODE_ENV: include DevModule under a partial assumption.
+  edit('package.json', content => content.replace('{"name"', '{"scripts":{"start":"cross-env NODE_ENV=development nest start"},"name"'));
+  const scripted = query('GET /items');
+  assert.doesNotMatch(scripted, /assume process.env.NODE_ENV unset|^# complete:/m, scripted);
+  assert.match(scripted, /middleware DevLogger/, scripted);
+  assert.match(scripted, /^# assumes NODE_ENV=development \(package.json start script; env may override\)$/m, scripted);
+  assert.match(scripted, /^# partial: module imports assume run environment/m, scripted);
+});
+
+test('Nest discovers shared global guards at the position of an environment-dependent spread', t => {
+  const { cwd, edit, query } = project(t, path.join(__dirname, 'fixtures/nest-catchall'));
+  for (const file of ['package.json', 'package-lock.json']) edit(file, content => content.replace(/7\.6\.18/g, '11.1.29'));
+  edit('main.ts', () => `import { Controller, Get, Module } from '@nestjs/common';
+import { APP_GUARD, NestFactory } from '@nestjs/core';
+
+class AuthGuard { canActivate() { return true; } }
+class PermissionsGuard { canActivate() { return true; } }
+class DevGuard { canActivate() { return true; } }
+class ProductionGuard { canActivate() { return true; } }
+@Module({ providers: [{ provide: APP_GUARD, useClass: AuthGuard }] })
+class AuthModule {}
+@Module({ providers: [{ provide: APP_GUARD, useClass: PermissionsGuard }] })
+class PermissionsModule {}
+@Module({ imports: [AuthModule], providers: [{ provide: APP_GUARD, useClass: DevGuard }] })
+class DevToolsModule {}
+@Module({ imports: [AuthModule], providers: [{ provide: APP_GUARD, useClass: ProductionGuard }] })
+class ProductionModule {}
+
+@Controller('items')
+class ItemsController {
+  @Get()
+  list() { return []; }
+}
+
+@Module({
+  imports: [...(process.env.NODE_ENV !== 'production' ? [DevToolsModule] : [ProductionModule]), PermissionsModule, AuthModule],
+  controllers: [ItemsController],
+})
+class AppModule {}
+
+async function bootstrap() {
+  const app = await NestFactory.create(AppModule);
+  await app.listen(3000);
+}
+bootstrap();
+`);
+  const scripts = scripts => edit('package.json', text => JSON.stringify({ ...JSON.parse(text), scripts }));
+  const unordered = output => [...output.matchAll(/^\d+ .* guard (\w+).* \[unordered\]$/gm)].map(match => match[1]);
+  const orderIssue = /^# partial: order depends on undetermined process\.env\.NODE_ENV \(main\.ts:\d+\)$/m;
+  const guards = output => [...output.matchAll(/^\d+ .* guard (\w+)/gm)].map(match => match[1]);
+  scripts({ start: 'NODE_ENV=development nest start', 'start:prod': 'NODE_ENV=production nest start' });
+  const scripted = query('GET /items');
+  assert.deepEqual(guards(scripted), ['DevGuard', 'AuthGuard', 'PermissionsGuard'], scripted);
+  assert.match(scripted, /^# assumes NODE_ENV=development \(package.json start script; env may override\)$/m, scripted);
+  assert.match(scripted, /^# partial:/m, scripted);
+  assert.doesNotMatch(scripted, /^# complete:/m, scripted);
+
+  scripts({ start: 'nest start' });
+  fs.writeFileSync(path.join(cwd, '.env'), 'NODE_ENV=development\n');
+  const dotenv = query('GET /items');
+  assert.deepEqual(guards(dotenv), ['DevGuard', 'AuthGuard', 'PermissionsGuard'], dotenv);
+  assert.match(dotenv, /^# assumes NODE_ENV=development \(\.env; env may override\)$/m, dotenv);
+
+  fs.renameSync(path.join(cwd, '.env'), path.join(cwd, '.env.development'));
+  fs.writeFileSync(path.join(cwd, 'Dockerfile'), 'ENV NODE_ENV=production\n');
+  const conflicting = query('GET /items');
+  assert.deepEqual(guards(conflicting).sort(), ['AuthGuard', 'DevGuard', 'PermissionsGuard', 'ProductionGuard'], conflicting);
+  assert.deepEqual(unordered(conflicting).sort(), ['AuthGuard', 'PermissionsGuard', 'ProductionGuard'], conflicting);
+  assert.match(conflicting, orderIssue, conflicting);
+  assert.match(conflicting, /^# partial: module imports unresolved/m, conflicting);
+  assert.doesNotMatch(conflicting, /^# (?:assumes|complete):?/m, conflicting);
+
+  edit('main.ts', content => content.replace("!== 'production'", "=== 'development'").replace(': [ProductionModule]', ': []')
+    .replace(/Permissions/g, 'Tenant').replace(', providers: [{ provide: APP_GUARD, useClass: DevGuard }]', '')
+    .replace('class TenantGuard', 'class Audit { use(req, res, next) { next(); } }\nclass TenantGuard')
+    .replace('class TenantModule {}', "class TenantModule { configure(consumer) { consumer.apply(Audit).forRoutes(ItemsController); } }"));
+  const repro = query('GET /items');
+  assert.deepEqual(unordered(repro).sort(), ['AuthGuard', 'TenantGuard'], repro);
+  assert.match(repro, /^\d+ .* middleware Audit .* \[unordered\]$/m, repro);
+  assert.match(repro, orderIssue, repro);
+  assert.doesNotMatch(repro, /^# complete:/m, repro);
+
+  edit('main.ts', content => content.replace('@Module({ imports: [AuthModule] })',
+    '@Module({ providers: [{ provide: APP_GUARD, useClass: DevGuard }] })'));
+  const disjoint = query('GET /items');
+  assert.deepEqual(guards(disjoint), ['DevGuard', 'TenantGuard', 'AuthGuard'], disjoint);
+  assert.doesNotMatch(disjoint, /\[unordered\]|order depends on undetermined|^# complete:/m, disjoint);
 });
 
 test('Nest 11 runs middleware of @Global() modules first, whether the module is folded from a spread or imported', t => {

@@ -27,7 +27,7 @@ export function routeInfo(node: Node): Route | undefined {
 }
 
 type Registration = {
-  module: ClassDeclaration; global?: boolean; apply: CallExpression; applySite: Node; routes: { route: Route; node: Node }[]; excludes: Route[];
+  module: ClassDeclaration; global?: boolean; unordered?: boolean; apply: CallExpression; applySite: Node; routes: { route: Route; node: Node }[]; excludes: Route[];
   uncertainExclude: boolean; cond: boolean;
 };
 
@@ -56,7 +56,7 @@ const parameterOverlap = (target: Target, path: string) => {
   return through;
 };
 
-export function nestMiddleware(modules: { type: ClassDeclaration; global?: boolean }[], controllers: Map<ClassDeclaration, BackendEndpoint[]>,
+export function nestMiddleware(modules: { type: ClassDeclaration; global?: boolean; unordered?: boolean }[], controllers: Map<ClassDeclaration, BackendEndpoint[]>,
                                routeMeta: Map<number, RouteMeta>, prefixExcludes: Route[],
                                app: NestApplication, version: BackendIndex['version'], model: NestModel) {
   const registrations: Registration[] = [];
@@ -123,7 +123,7 @@ export function nestMiddleware(modules: { type: ClassDeclaration; global?: boole
     if (wildcardRoot(route.path)) return route.path;
     return joinPath(prefixExcluded(route.path, route.method) ? '' : app.prefix, route.path);
   };
-  for (const { type, global } of modules) {
+  for (const { type, global, unordered } of modules) {
     const configure = type.getInstanceMethod('configure');
     if (!configure) {
       const property = type.getInstanceProperty('configure');
@@ -195,7 +195,7 @@ export function nestMiddleware(modules: { type: ClassDeclaration; global?: boole
         model.issue('middleware exclude unresolved', node);
       };
       const excludes = elements(exclude?.getArguments() ?? [], unknownExclude).flatMap(node => read(node, true, unknownExclude));
-      registrations.push({ module: type, global, apply: previous, applySite: access.getNameNode(), routes, excludes, uncertainExclude, cond });
+      registrations.push({ module: type, global, unordered, apply: previous, applySite: access.getNameNode(), routes, excludes, uncertainExclude, cond });
     }
     for (const call of calls) {
       if (recognized.has(call)) continue;
@@ -311,7 +311,7 @@ export function nestMiddleware(modules: { type: ClassDeclaration; global?: boole
           const mounts = Array.from({ length: runs }, () => model.bind(registration.apply.getArguments(), 'middleware', 'module',
             registration.applySite, [`forRoutes ${node.getText()} at ${site.file}:${site.line}`,
               ...prefixSite ? [`prefix ${JSON.stringify(prefix)} at ${prefixSite.file}:${prefixSite.line}`] : []],
-            { ids, conditional: registration.cond }));
+            { ids, conditional: registration.cond, unordered: registration.unordered }));
           // Nest registers each middleware of apply() on every mount before the
           // next middleware, so a path under two mounts runs A, A, B, B. Only a
           // single mount is reported as complete.
