@@ -1622,6 +1622,10 @@ export class QueryEngine {
         result.targets ??= routes.flatMap(route => route.files);
       }
     }
+    if (this.index.backend && (tool === 'search' || tool === 'impact')) {
+      const limit = this.index.backend.issues.find(issue => issue.reason === 'Python source analysis limit reached');
+      if (limit) result.partial = [result.partial, `${limit.reason} (${limit.file}:${limit.line})`].filter(Boolean).join('; ');
+    }
     if (this.index.router) result.partial = this.frameworkCoverage(args, result);
 
     const legacy = !this.index.coverage || this.index.queryRevision !== undefined && this.index.queryRevision < QUERY_INDEX_REVISION ||

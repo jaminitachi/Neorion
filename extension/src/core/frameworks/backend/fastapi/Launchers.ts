@@ -17,8 +17,11 @@ export type Launch = {
   // The command may run in a directory other than the launch file's or the project root (a `cd`, a Dockerfile COPY of
   // a subdirectory or a WORKDIR away from the copied context, compose `working_dir:`/`build:`), which is not followed.
   chdir?: true;
+  // Target extracted for entry-first ordering when the command itself stays unresolved (e.g. --app-dir, compose list).
+  seed?: { module?: string; path?: string; base?: string };
   text: string;
 };
+export type ScriptTarget = { file: string; module: string };
 
 const ignored = new Set(['node_modules', 'vendor', 'venv', '__pycache__', 'site-packages', 'build', 'dist']);
 const maxFiles = 256;
@@ -145,11 +148,16 @@ function parse(server: Launch['server'], args: string[], file: string, line: num
   const base = options.get('--app-dir') ?? options.get('--chdir') ?? options.get('--pythonpath');
   // A positional built from a variable may be the app or more options (`uvicorn $APP`, `uvicorn app:app $ARGS`).
   if (!target || dynamic) launch.unresolved = `${server} target unresolved`;
-  else if (base !== undefined && !['.', './'].includes(posix.normalize(base))) launch.unresolved = `${server} app directory not followed`;
+  else if (base !== undefined && !['.', './'].includes(posix.normalize(base))) {
+    launch.unresolved = `${server} app directory not followed`;
+    launch.seed = { module: target[1], base };
+  }
   // uvicorn builds the app by calling attr only with --factory, and never calls a `attr()` token; gunicorn and
   // hypercorn call it when the token ends in `()`.
-  else if (server === 'uvicorn' ? !!target[3] : factory) launch.unresolved = `${server} target unresolved`;
-  else launch.target = { module: target[1], attr: target[2], call: server === 'uvicorn' ? factory : !!target[3] };
+  else if (server === 'uvicorn' ? !!target[3] : factory) {
+    launch.unresolved = `${server} target unresolved`;
+    launch.seed = { module: target[1] };
+  } else launch.target = { module: target[1], attr: target[2], call: server === 'uvicorn' ? factory : !!target[3] };
   return launch;
 }
 
@@ -164,6 +172,7 @@ function commandAt(segment: string[], first: boolean) {
   let at = 0;
   if (first && /^-$/.test(segment[at] ?? '')) at++;
   if (first && /^[\w.-]+:$/.test(segment[at] ?? '')) at++;
+  else if (first && /^[\w.-]+=$/.test(segment[at] ?? '')) at++;
   else if (first && /^[\w.-]+$/.test(segment[at] ?? '') && segment[at + 1] === '=') at += 2;
   while (at < segment.length) {
     const word = segment[at];
@@ -239,7 +248,7 @@ function composeChdir(content: string) {
   return false;
 }
 
-function commands(root: string, content: string, file: string) {
+function commands(root: string, content: string, file: string, inBlock = false) {
   const found: Launch[] = [];
   const shell = /\.sh$/.test(file);
   const composeMoved = composeFile(file) && composeChdir(content);
@@ -247,10 +256,21 @@ function commands(root: string, content: string, file: string) {
     : logicalLines(content).map(([line, text]) => [line, text, composeMoved]);
   // A compose `command:`/`entrypoint:` written as a block list or block scalar overrides the image's CMD but is not
   // read line by line: it counts as a launch whose target is unknown.
-  if (composeFile(file)) {
+  if (!inBlock && composeFile(file)) {
     for (const match of content.matchAll(/^([^\S\n]*)(command|entrypoint):[^\S\n]*(?:[>|][-+]?)?[^\S\n]*(?:#[^\n]*)?$/gm)) {
       const line = content.slice(0, match.index).split('\n').length;
-      found.push({ file, line, server: 'uvicorn', unresolved: `compose ${match[2]} list not read`, text: match[0].trim() });
+      const indent = match[1].length;
+      const block: string[] = [];
+      for (const row of content.slice(match.index + match[0].length).split(/\r?\n/).slice(1)) {
+        if (!row.trim() || /^\s*#/.test(row)) continue;
+        const rowIndent = /^\s*/.exec(row)![0].length;
+        if (rowIndent < indent || rowIndent === indent && !row.trimStart().startsWith('-')) break;
+        block.push(row.replace(/^\s*-\s*/, ''));
+      }
+      const parsed = block.length ? commands(root, block.join(' '), file, true)[0] : undefined;
+      const seed = parsed?.target ? { module: parsed.target.module } : parsed?.path ? { path: parsed.path } : parsed?.seed;
+      found.push({ file, line, server: 'uvicorn', unresolved: `compose ${match[2]} list not read`, text: match[0].trim(),
+        ...composeMoved ? { chdir: true as const } : {}, ...seed ? { seed } : {} });
     }
   }
   // A `cd` in a shell script holds for the lines after it.
@@ -286,10 +306,24 @@ function commands(root: string, content: string, file: string) {
   return found;
 }
 
+function pyprojectScripts(file: string, content: string): ScriptTarget[] {
+  const found: ScriptTarget[] = [];
+  for (const section of content.matchAll(/^\[(?:project|tool\.poetry)\.scripts\][^\S\n]*$([\s\S]*?)(?=^\[|(?![\s\S]))/gm)) {
+    for (const line of section[1].split(/\r?\n/)) {
+      const entry = /^\s*[\w.-]+\s*=\s*(?:"([^"\n]*)"|'([^'\n]*)'|\{[^}\n]*\bcallable\s*=\s*(?:"([^"\n]*)"|'([^'\n]*)'))/.exec(line);
+      const raw = entry?.[1] ?? entry?.[2] ?? entry?.[3] ?? entry?.[4];
+      const match = raw && appToken.exec(raw.trim());
+      if (match) found.push({ file, module: match[1] });
+    }
+  }
+  return found;
+}
+
 // Server launch commands in the project's launch files, with the file at `limit` when the scan stopped early (some
 // launch files were not read, so a disagreeing one may be missing).
-export function launchCommands(root: string): { launches: Launch[]; limit?: string } {
+export function launchCommands(root: string): { launches: Launch[]; scripts: ScriptTarget[]; limit?: string } {
   const launches: Launch[] = [];
+  const scripts: ScriptTarget[] = [];
   let count = 0;
   for (const file of candidates(root)) {
     let size;
@@ -298,7 +332,7 @@ export function launchCommands(root: string): { launches: Launch[]; limit?: stri
     } catch {
       continue;
     }
-    if (++count > maxFiles || size > maxBytes) return { launches, limit: file };
+    if (++count > maxFiles || size > maxBytes) return { launches, scripts, limit: file };
     let content;
     try {
       content = readFileSync(join(root, file), 'utf8');
@@ -306,8 +340,9 @@ export function launchCommands(root: string): { launches: Launch[]; limit?: stri
       continue;
     }
     launches.push(...commands(root, content, file));
+    if (posix.basename(file) === 'pyproject.toml') scripts.push(...pyprojectScripts(file, content));
   }
-  return { launches };
+  return { launches, scripts };
 }
 
 // `[tool.fastapi] entrypoint = "module:attr"` in pyproject.toml (fastapi-cli 0.0.34 config.py), read by `fastapi run|dev`

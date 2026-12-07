@@ -1,16 +1,22 @@
 import { classify } from '../VerifiedVersions';
 import { readFileSync, readdirSync, statSync } from 'node:fs';
 import { dirname, join, posix, resolve } from 'node:path';
+import type { Parser } from 'web-tree-sitter';
 import { BACKEND_INDEX_REVISION } from '../../../../mcp/Index';
 import { pythonManifestPaths, readPythonManifest } from '../../BackendProbe';
 import type { BackendEndpoint, BackendIndex, BackendIssue, BackendLayer, Site } from '../BackendTypes';
 import { loadParser } from '../treesitter/Load';
 import { argumentsOf, callee, callText, children, definition, descendants, field, keyword, nameOf, positional, statements, stringLiteral, unwrap, type PyModule, type PyNode } from '../treesitter/PySyntax';
 import { bindFunction, classMember, dependencyList, Depends, type Dependency } from './Depends';
-import { launchCommands, pyprojectEntrypoint, type Launch } from './Launchers';
-import { identity, PyModules, ref, site, type Ref, type Scope, type Value } from './PyModules';
+import { launchCommands, pyprojectEntrypoint, type Launch, type ScriptTarget } from './Launchers';
+import { identity, importDependencies, moduleFileAt, PyModules, ref, site, statementImports, treeImports, type Ref, type Scope, type Value } from './PyModules';
 
 const ignored = new Set(['node_modules', 'vendor', 'venv', '__pycache__', 'site-packages', 'build', 'dist']);
+const nonRuntimePath = /(?:^|\/)(?:e2e|(?:\w+[_-])?tests?|test[_-]\w+|testing|__tests__|docs?|examples?|demos?|samples?|scripts?|migrations?|alembic|benchmarks?|fixtures?|playgrounds?)(?:\/|$)|(?:^|\/)(?:test_[^/]+|[^/]+_test|conftest)\.py$/i;
+const appText = /\b(?:FastAPI|Starlette)\s*\(|\buvicorn\.run\s*\(|class\s+\w+\([^)]*\b(?:FastAPI|Starlette)\b/;
+const routerText = /\bAPIRouter\s*\(|class\s+\w+\([^)]*\bAPIRouter\b/;
+const scriptText = /\b(?:FastAPI|Starlette)\s*\(|\b(?:uvicorn|gunicorn|hypercorn)\b|class\s+\w+\([^)]*\b(?:FastAPI|Starlette)\b/;
+const envLimit = (name: string, fallback: number) => { const n = Number(process.env[name]); return Number.isFinite(n) && n > 0 ? Math.floor(n) : fallback; };
 const appConstructor = /^(?:fastapi\.(?:applications\.)?FastAPI|starlette\.(?:applications\.)?Starlette)$/;
 const routerConstructor = /^fastapi\.(?:routing\.)?APIRouter$/;
 const httpMethods = ['get', 'post', 'put', 'patch', 'delete', 'options', 'head', 'trace'];
@@ -43,9 +49,26 @@ type Mount = {
 };
 // A settings flag condition that is off at the default config, and the registrations it keeps out.
 type Gate = { at: Site; text: string; env: boolean };
+type Include = {
+  included: Router; binding: Ref; conditional: boolean; path: string; override?: Override;
+  dependencies: Dependency[]; issues: BackendIssue[]; notes: string[];
+  at: number; issuesAt: number; callerModule: string;
+};
+type RouterStep =
+  | { kind: 'route'; route: Route; module: string }
+  | { kind: 'mount'; mount: Mount }
+  | { kind: 'include'; include: Include; module: string };
+type MaterializedItem =
+  | { kind: 'route'; route: Route; stepIndex: number; module: string }
+  | { kind: 'mount'; mount: Mount };
+type MaterializedRouter = {
+  items: MaterializedItem[];
+  ownCount: number;
+  emptyIssues: { stepIndex: number; module: string; issues: BackendIssue[] }[];
+};
 type Router = {
   app: boolean; starlette: boolean; binding: Ref; prefix: string; override?: Override; dependencies: Dependency[];
-  routes: Route[]; mounts: Mount[]; middleware: BackendLayer[]; issues: BackendIssue[]; notes: string[];
+  routes: Route[]; mounts: Mount[]; steps: RouterStep[]; middleware: BackendLayer[]; issues: BackendIssue[]; notes: string[];
   // FastAPI built-in docs routes, relative to the app (see docsPaths).
   docs: string[];
   // Handler wrappers of the router's route_class, given to every APIRoute it registers (see routeClass).
@@ -336,6 +359,10 @@ class Registration {
   // The innermost-first settings gate that is off at the default config around the statements being scanned, carried
   // into the helpers they call (a helper body runs only when its call does). Factory and module bodies start without.
   private gate?: Gate;
+  // The module file currently running top-level statements (preserved across helper/factory calls made from it).
+  private activeModule?: string;
+  // Parallel per-issue source module tracking for Router.issues so same-file post-include issues stay excluded.
+  private readonly issueModules = new WeakMap<BackendIssue[], string[]>();
   // applications() selected the served app from launch targets that all agree.
   launchResolved = false;
   // Launch sites whose targets are unresolved or disagree, reported when no single route answers.
@@ -347,8 +374,18 @@ class Registration {
     return this.modules.local(value);
   }
 
+  private pushIssues(target: BackendIssue[], items: BackendIssue[], module = this.activeModule) {
+    if (!items.length) return;
+    const modules = this.issueModules.get(target) ?? [];
+    for (const item of items) {
+      const index = target.push(item) - 1;
+      if (module) modules[index] = module;
+    }
+    this.issueModules.set(target, modules);
+  }
+
   private issue(issues: BackendIssue[], reason: string, binding: Ref) {
-    issues.push({ ...site(binding), reason });
+    this.pushIssues(issues, [{ ...site(binding), reason }], this.activeModule ?? binding.scope.module.file);
   }
 
   private cutoff(reason: string, binding: Ref) {
@@ -735,6 +772,7 @@ class Registration {
       }
     }
     router.mounts.push(entry);
+    router.steps.push({ kind: 'mount', mount: entry });
   }
 
   // A function whose only exit returns a list literal built in its own body: `return [Middleware(...)]`, or a local
@@ -812,7 +850,7 @@ class Registration {
       return false;
     }
     const cut = { hit: false };
-    const registers = targets.length > 0 || this.registers(local, body, new Set(), cut, new Set([key]));
+    const registers = targets.length > 0 || this.registers(local, body, new Set(), cut, new Set([key]), true);
     if (this.activeHelpers.has(key) || this.activeFactories.has(key) || this.activeHelpers.size >= 8) {
       // Callers report routers passed as arguments. A helper reaching a module-level app is reported here.
       if (!targets.length && (registers || cut.hit)) this.cutoff('FastAPI registration helper depth exceeded', binding);
@@ -827,7 +865,6 @@ class Registration {
     this.evaluatedCalls.add(callSite);
     this.activeHelpers.add(key);
     try {
-      for (const dependency of this.modules.importsOf(local)) this.module(dependency);
       this.scan(local, body, conditional, main);
     } finally {
       this.activeHelpers.delete(key);
@@ -839,8 +876,10 @@ class Registration {
   // Each call site binds its own arguments, so a helper called twice is searched once per call; a helper already on
   // the search path (recursion) is not searched again. Searches at most 64 calls. Sets cut.hit when the search stops
   // at that limit without an answer.
-  private registers(scope: Scope, body: PyNode, seen: Set<string>, cut: { hit: boolean }, path: Set<string>): boolean {
+  private registers(scope: Scope, body: PyNode, seen: Set<string>, cut: { hit: boolean }, path: Set<string>, allowImports = false): boolean {
     return [...executed(body)].some(node => {
+      if (allowImports && (node.type === 'import_statement' || node.type === 'import_from_statement') &&
+          importDependencies(scope.module.file, statementImports(node), file => this.modules.modules.has(file)).length) return true;
       if (node.type !== 'call') return false;
       const fn = callee(node);
       const object = field(fn, 'object');
@@ -858,7 +897,7 @@ class Registration {
       // Arguments that cannot be bound (*args/**kwargs) leave every parameter unknown.
       const local = bindFunction(this.modules, target, call) ?? bindFunction(this.modules, target, call, true);
       const inner = field(target.node, 'body');
-      return !!local && !!inner && this.registers(local, inner, seen, cut, new Set(path).add(identity(target)));
+      return !!local && !!inner && this.registers(local, inner, seen, cut, new Set(path).add(identity(target)), allowImports);
     });
   }
 
@@ -958,6 +997,7 @@ class Registration {
       this.activeFactories.add(factory);
       this.calledFactories.add(factory);
       try {
+        if (target.node.type === 'function_definition' && !target.scope.parent) this.module(target.scope);
         const returnedValue = returned && ref(local, returned);
         const result = this.router(returnedValue);
         if (!result && !branches.length && returned?.type === 'identifier' &&
@@ -966,7 +1006,6 @@ class Registration {
         if (target.node.type !== 'lambda' && !this.evaluatedCalls.has(key)) {
           this.evaluatedCalls.add(key);
           this.factoryScopes.add(local);
-          for (const dependency of this.modules.importsOf(local)) this.module(dependency);
           const gate = this.gate;
           this.gate = undefined;
           try {
@@ -1018,7 +1057,7 @@ class Registration {
       this.dependencies(resolved, app ? 'app' : 'router', issues);
     const router: Router = { app, starlette: name.startsWith('starlette.'), binding: resolved, prefix,
       override: this.settingsPrefix(notes, 0, resolved),
-      dependencies, routes: [], mounts: [], middleware: [], issues, notes, docs: [] };
+      dependencies, routes: [], mounts: [], steps: [], middleware: [], issues, notes, docs: [] };
     this.routers.set(key, router);
     // The constructor's own routes belong to the router wherever it is first read, not to the caller's gate.
     const gate = this.gate;
@@ -1240,26 +1279,25 @@ class Registration {
         return;
       }
       const prefix = keyword(node, 'prefix');
-      const issues: BackendIssue[] = [...registrationIssues, ...included.issues];
-      const notes: string[] = [...included.notes];
+      const issues: BackendIssue[] = [...registrationIssues];
+      const notes: string[] = [];
       const path = this.path(prefix && ref(scope, prefix), issues, notes, 'prefix');
-      const override = this.settingsPrefix(notes, included.notes.length, binding);
+      const override = this.settingsPrefix(notes, 0, binding);
       const dependencies = this.dependencies(binding, 'router', issues);
       if (argumentsOf(node).some(arg => arg.type.endsWith('_splat'))) this.issue(issues, 'include_router arguments unresolved', binding);
-      for (const route of included.routes) router.routes.push({
-        ...route, path: router.prefix + path + route.path, conditional: conditional || route.conditional,
-        ...looseRoute(router, override ? '\0' : path, route.loose ?? route.path, [override, ...route.overrides ?? []]),
-        dependencies: [...route.inject ? [...router.dependencies, ...dependencies, ...route.dependencies] : []],
-        issues: [...issues, ...route.issues], notes: [...notes, ...route.notes]
+      const callerModule = this.activeModule ?? scope.module.file;
+      router.steps.push({
+        kind: 'include', module: callerModule,
+        include: { included, binding, conditional, path, override, dependencies, issues, notes,
+          at: included.steps.length, issuesAt: included.issues.length, callerModule }
       });
-      if (!included.routes.length) router.issues.push(...issues);
       return;
     }
     if (operation === 'mount' && router.app) {
       this.mount(router, binding, positional(node) ?? keyword(node, 'path'), positional(node, 1) ?? keyword(node, 'app'), conditional, registrationIssues);
       return;
     }
-    if (['mount', 'add_middleware', 'middleware'].includes(operation)) router.issues.push(...registrationIssues);
+    if (['mount', 'add_middleware', 'middleware'].includes(operation)) this.pushIssues(router.issues, registrationIssues);
     // APIRouter.mount: whether include_router keeps the mount depends on the fastapi version.
     if (operation === 'mount') return this.issue(router.issues, 'mounted sub-application not indexed', binding);
     if (operation === 'add_middleware') {
@@ -1320,9 +1358,11 @@ class Registration {
     // add_api_route / api_route build the route with `route_class_override or self.route_class`.
     const override = inject ? keyword(node, 'route_class_override') : undefined;
     const wrappers = !inject ? undefined : override ? this.routeClass(ref(scope, override), 'route', issues) : router.routeClass;
-    router.routes.push({ path: router.prefix + raw, ...looseRoute(router, '', raw, []), methods: methods.map(method => method ?? '*'), handler, binding,
+    const route: Route = { path: router.prefix + raw, ...looseRoute(router, '', raw, []), methods: methods.map(method => method ?? '*'), handler, binding,
       dependencies: inject ? [...router.dependencies, ...this.dependencies(binding, 'route', issues)] : [], inject, opaqueHandler: !!unknownDecorators.length, conditional, issues, notes,
-      ...wrappers?.length ? { wrappers } : {} });
+      ...wrappers?.length ? { wrappers } : {} };
+    router.routes.push(route);
+    router.steps.push({ kind: 'route', route, module: this.activeModule ?? scope.module.file });
   }
 
   private mutation(binding: Ref, target: PyNode | undefined) {
@@ -1358,7 +1398,11 @@ class Registration {
       // Statements after one that may return (an early return in a helper or factory) run only on some paths.
       if (returned) conditional = true;
       returned ||= !returns(entry).next().done;
-      if (entry.type === 'decorated_definition') {
+      if (entry.type === 'import_statement' || entry.type === 'import_from_statement') {
+        for (const dep of importDependencies(scope.module.file, statementImports(entry), file => this.modules.modules.has(file))) {
+          this.module(this.modules.modules.get(dep)!);
+        }
+      } else if (entry.type === 'decorated_definition') {
         const handler = definition(entry);
         const unknown: PyNode[] = [];
         for (const decorator of children(entry).filter(node => node.type === 'decorator').reverse()) {
@@ -1408,12 +1452,15 @@ class Registration {
         }
         const mainGuard = entry.type === 'if_statement' &&
           /^(?:__name__\s*==\s*['"]__main__['"]|['"]__main__['"]\s*==\s*__name__)$/.test(field(entry, 'condition')?.text ?? '');
+        const typeChecking = entry.type === 'if_statement' &&
+          /^(?:\w+\.)?TYPE_CHECKING$/.test(unwrap(field(entry, 'condition'))?.text ?? '');
         const primary = field(entry, 'consequence');
-        const gated = entry.type === 'if_statement' && !mainGuard;
+        const gated = entry.type === 'if_statement' && !mainGuard && !typeChecking;
         // `if <flag>:` whose flag is off at the default config: its body does not run there.
         const off = gated ? this.gateOf(scope, field(entry, 'condition'), false) : undefined;
         for (const child of children(entry)) {
           if (child.type === 'block') {
+            if (typeChecking && child.id === primary?.id) continue;
             const outer = this.gate;
             if (child.id === primary?.id && off) this.gate ??= off;
             try {
@@ -1713,6 +1760,7 @@ class Registration {
       const { target } = launch;
       const module = target && this.modules.commandModule(target.module, bases, launch.chdir);
       if (!target || !module) return;
+      this.module(module);
       if (target.call) {
         const fn = this.modules.commandFunction(module, target.attr);
         const factory = fn && this.factoryApp(fn);
@@ -1746,6 +1794,7 @@ class Registration {
       const match = entrypoint && /^([\w.]+):(\w+)$/.exec(entrypoint);
       // fastapi-cli reads pyproject.toml from the working directory, which a directory change moves.
       const target = match && !launch.chdir && this.modules.commandModule(match[1], ['']);
+      if (target) this.module(target);
       return target ? fastapi(this.modules.commandBinding(target, match[2])) : undefined;
     } else {
       // The working directory is taken to be the project root, so only a root launch file is followed.
@@ -1755,6 +1804,7 @@ class Registration {
       module = file ? this.modules.onlyModule([file]) : undefined;
     }
     if (!module) return;
+    this.module(module);
     if (launch.app !== undefined) return fastapi(this.modules.commandBinding(module, launch.app));
     for (const name of ['app', 'api']) {
       if (!module.locals.has(name) && !module.imports.has(name)) continue;
@@ -1808,13 +1858,93 @@ class Registration {
     if (this.visited.has(scope)) return;
     this.visited.add(scope);
     const gate = this.gate;
+    const prevModule = this.activeModule;
     this.gate = undefined;
+    this.activeModule = scope.module.file;
     try {
-      for (const dependency of this.modules.importsOf(scope)) this.module(dependency);
       this.scan(scope, scope.module.tree.rootNode, false);
     } finally {
       this.gate = gate;
+      this.activeModule = prevModule;
     }
+  }
+
+  // Materializes deferred include_router calls in registration order after all modules that may mutate an included
+  // router have been processed, excluding routes/issues added later in the same caller module and marking late
+  // cross-module mutations as order-unresolved.
+  finalize() {
+    const materialized = new Map<Router, MaterializedRouter>();
+    const visiting = new Set<Router>();
+    const materialize = (router: Router): MaterializedRouter => {
+      const cached = materialized.get(router);
+      if (cached) return cached;
+      if (visiting.has(router)) return { items: [], ownCount: 0, emptyIssues: [] };
+      visiting.add(router);
+      const items: MaterializedItem[] = [];
+      const routes: Route[] = [];
+      const mounts: Mount[] = [];
+      const emptyIssues: MaterializedRouter['emptyIssues'] = [];
+      const ownCount = router.issues.length;
+      for (let stepIndex = 0; stepIndex < router.steps.length; stepIndex++) {
+        const step = router.steps[stepIndex];
+        if (step.kind === 'route') {
+          routes.push(step.route);
+          items.push({ kind: 'route', route: step.route, stepIndex, module: step.module });
+        } else if (step.kind === 'mount') {
+          step.mount.index = routes.length;
+          mounts.push(step.mount);
+          items.push({ kind: 'mount', mount: step.mount });
+        } else {
+          const { include } = step;
+          const { included } = include;
+          if (visiting.has(included)) {
+            this.issue(router.issues, 'included router unresolved', include.binding);
+            continue;
+          }
+          const child = materialize(included);
+          const childRoutes = child.items.filter((item): item is Extract<MaterializedItem, { kind: 'route' }> =>
+            item.kind === 'route' && !(item.stepIndex >= include.at && item.module === include.callerModule));
+          const includedModules = this.issueModules.get(included.issues) ?? [];
+          const includedOwn = included.issues.slice(0, child.ownCount).filter((_, i) => i < include.issuesAt || includedModules[i] !== include.callerModule);
+          const inheritedEmpty = child.emptyIssues.flatMap(entry =>
+            entry.stepIndex >= include.at && entry.module === include.callerModule ? [] : entry.issues);
+          const issues: BackendIssue[] = [...include.issues, ...includedOwn, ...inheritedEmpty];
+          const late = childRoutes.find(item => item.stepIndex >= include.at);
+          if (late && !issues.some(issue => issue.reason === 'registration order across modules unresolved')) {
+            const issue = { ...site(late.route.binding), reason: 'registration order across modules unresolved' };
+            issues.push(issue);
+            if (!included.issues.some(other => other.reason === 'registration order across modules unresolved')) {
+              this.pushIssues(included.issues, [issue], late.module);
+            }
+          }
+          const notes: string[] = [...included.notes, ...include.notes];
+          for (const { route } of childRoutes) {
+            const expanded: Route = {
+              ...route, path: router.prefix + include.path + route.path, conditional: include.conditional || route.conditional,
+              ...looseRoute(router, include.override ? '\0' : include.path, route.loose ?? route.path, [include.override, ...route.overrides ?? []]),
+              dependencies: [...route.inject ? [...router.dependencies, ...include.dependencies, ...route.dependencies] : []],
+              issues: [...issues, ...route.issues], notes: [...notes, ...route.notes]
+            };
+            routes.push(expanded);
+            items.push({ kind: 'route', route: expanded, stepIndex, module: step.module });
+          }
+          if (!childRoutes.length) {
+            this.pushIssues(router.issues, issues, step.module);
+            emptyIssues.push({ stepIndex, module: step.module, issues });
+          }
+        }
+      }
+      visiting.delete(router);
+      router.routes = routes;
+      router.mounts = mounts;
+      router.steps = items.map(item => item.kind === 'route'
+        ? { kind: 'route', route: item.route, module: item.module }
+        : { kind: 'mount', mount: item.mount });
+      const result: MaterializedRouter = { items, ownCount, emptyIssues };
+      materialized.set(router, result);
+      return result;
+    };
+    for (const router of this.routers.values()) materialize(router);
   }
 }
 
@@ -1895,6 +2025,122 @@ function* docsRoutes(router: Router, prefix = '', path = new Set([router])): Gen
   }
 }
 
+// Reads and parses Python sources entry-first: run-config entrypoints (else FastAPI(/APIRouter( text pre-filter
+// matches) expand breadth-first over imports before unrelated runtime files; non-runtime trees go last.
+function readPythonSources(root: string, parser: Parser, backend: BackendIndex, parsed: PyModule[],
+  launches: Launch[], scripts: ScriptTarget[], entrypoint: string | null | undefined) {
+  const allFileSet = new Set(pythonFiles(root)), allFiles = [...allFileSet];
+  const runtimeFiles = allFiles.filter(file => !nonRuntimePath.test(file));
+  const nonRuntimeFiles = allFiles.filter(file => nonRuntimePath.test(file));
+  const fileLimit = envLimit('NEORION_PYTHON_FILE_BUDGET', 4096);
+  let bytesLeft = envLimit('NEORION_PYTHON_BYTE_BUDGET', 32 * 1024 * 1024), limited = false;
+  const hasFile = (file: string) => allFileSet.has(file);
+  const sizeOf = (file: string) => { try { return statSync(join(root, file)).size; } catch { return -1; } };
+  const readText = (file: string) => { try { return readFileSync(join(root, file), 'utf8'); } catch { return; } };
+  const resolveTarget = (candidates: (string | undefined)[], suffixes: string[], anywhere = false) => {
+    const found = new Set(candidates.filter((file): file is string => !!file && hasFile(file)));
+    const match = (pool: string[]) => pool.filter(file => suffixes.some(s => file === s || file.endsWith('/' + s)));
+    if (!found.size || anywhere) for (const file of (m => m.length ? m : match(nonRuntimeFiles))(match(runtimeFiles))) found.add(file);
+    return [...found];
+  };
+  const resolveModule = (dotted: string, bases: string[], anywhere = false) => /^[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*$/.test(dotted) ?
+    resolveTarget([...new Set([...bases, '', 'src', 'backend'])].map(b => moduleFileAt(hasFile, b ? posix.join(b, dotted.replace(/\./g, '/')) : dotted.replace(/\./g, '/'))),
+      [dotted.replace(/\./g, '/') + '.py', dotted.replace(/\./g, '/') + '/__init__.py'], anywhere) : [];
+  const resolvePath = (target: string, bases: string[], anywhere = false) => {
+    const rel = posix.normalize(target).replace(/^\.\/|\/+$/g, '');
+    return !rel || rel.startsWith('../') || rel.startsWith('/') ? [] : resolveTarget([...new Set(bases)].map(base => {
+      const joined = posix.normalize(base ? posix.join(base, rel) : rel).replace(/\/+$/, '');
+      return joined.endsWith('.py') ? (hasFile(joined) ? joined : undefined) : moduleFileAt(hasFile, joined);
+    }), [rel, rel + '/__init__.py'].filter(path => path.endsWith('.py')), anywhere);
+  };
+
+  const entryMatch = entrypoint && /^([\w.]+):(\w+)$/.exec(entrypoint), explicitSeeds = new Set<string>();
+  let hasUnresolved = false;
+  for (const launch of launches) {
+    const dir = posix.dirname(launch.file), bases = [dir === '.' ? '' : dir, ''];
+    const hits = launch.target ? resolveModule(launch.target.module, bases, launch.chdir) :
+      launch.path ? resolvePath(launch.path, bases, launch.chdir) :
+      launch.server === 'fastapi' && !launch.unresolved ? (entryMatch && !launch.chdir ? resolveModule(entryMatch[1], ['']) :
+        !launch.chdir && dir === '.' ? ['main.py', 'app.py', 'api.py', 'app/main.py', 'app/app.py', 'app/api.py'].filter(hasFile).slice(0, 1) : []) :
+      launch.seed?.module ? resolveModule(launch.seed.module, [launch.seed.base ?? '', ...bases], launch.chdir) :
+      launch.seed?.path ? resolvePath(launch.seed.path, bases, launch.chdir) : [];
+    for (const file of hits) explicitSeeds.add(file);
+    if (launch.unresolved || launch.worker === false || !hits.length) hasUnresolved = true;
+  }
+  if (entryMatch) for (const file of resolveModule(entryMatch[1], [''])) explicitSeeds.add(file);
+
+  const scriptSeeds: string[] = [], otherScripts: string[] = [];
+  for (const script of scripts) {
+    for (const file of resolveModule(script.module, [posix.dirname(script.file) === '.' ? '' : posix.dirname(script.file)])) {
+      if (explicitSeeds.has(file) || scriptSeeds.includes(file)) continue;
+      const text = sizeOf(file) > 0 ? readText(file) : undefined;
+      if (text && scriptText.test(text)) scriptSeeds.push(file);
+      else if (!otherScripts.includes(file)) otherScripts.push(file);
+    }
+  }
+  const preFilter = (files: string[]) => {
+    const apps: string[] = [], routers: string[] = [];
+    for (const file of files) {
+      const text = sizeOf(file) > 0 ? readText(file) : undefined;
+      if (text && appText.test(text)) apps.push(file);
+      else if (text && routerText.test(text)) routers.push(file);
+    }
+    return { apps, routers };
+  };
+
+  let prefiltered: { apps: string[]; routers: string[] } | undefined, seeds = [...explicitSeeds, ...scriptSeeds];
+  if (!seeds.length || hasUnresolved) {
+    prefiltered = preFilter(runtimeFiles);
+    seeds = [...new Set([...seeds, ...(prefiltered.apps.length ? prefiltered.apps : !seeds.length ? prefiltered.routers : [])])];
+    if (!seeds.length) seeds = otherScripts.length ? otherScripts : (({ apps, routers }) => apps.length ? apps : routers)(preFilter(nonRuntimeFiles));
+  }
+
+  const enqueued = new Set<string>(), queue: string[] = [];
+  const enqueue = (file: string) => { if (hasFile(file) && !enqueued.has(file)) { enqueued.add(file); queue.push(file); } };
+  const parseOne = (file: string): PyModule | undefined => {
+    const size = sizeOf(file);
+    if (size < 0) return;
+    bytesLeft -= size;
+    if (parsed.length >= fileLimit || bytesLeft < 0) {
+      backend.issues.unshift({ file, line: 1, reason: 'Python source analysis limit reached' });
+      return void (limited = true);
+    }
+    const source = readText(file), tree = source !== undefined ? parser.parse(source) : undefined;
+    if (source !== undefined && !tree) backend.issues.push({ file, line: 1, reason: 'Python source could not be parsed' });
+    else if (tree) {
+      if (tree.rootNode.hasError) backend.issues.push({ file, line: 1, reason: 'Python syntax incomplete' });
+      return parsed[parsed.push({ file, tree }) - 1];
+    }
+  };
+  const bfs = (initial: string[]) => {
+    let head = queue.length;
+    for (const file of initial) enqueue(file);
+    while (head < queue.length && !limited) {
+      const file = queue[head++], mod = parseOne(file);
+      if (limited || !mod) continue;
+      const { imports, launches: codeLaunches } = treeImports(mod.tree), dir = posix.dirname(file);
+      for (const dep of importDependencies(file, imports, hasFile)) enqueue(dep);
+      for (const dotted of codeLaunches) for (const dep of resolveModule(dotted, [dir === '.' ? '' : dir])) enqueue(dep);
+      const parts = file.split('/');
+      for (let n = 1; n < parts.length; n++) enqueue(parts.slice(0, n).join('/') + '/__init__.py');
+    }
+  };
+
+  bfs(seeds);
+  if (!limited) {
+    const restRuntime = runtimeFiles.filter(file => !enqueued.has(file)), restNonRuntime = nonRuntimeFiles.filter(file => !enqueued.has(file));
+    let sum = 0;
+    if (restRuntime.length && (restRuntime.length + restNonRuntime.length > fileLimit - parsed.length ||
+        [...restRuntime, ...restNonRuntime].some(file => (sum += Math.max(0, sizeOf(file))) > bytesLeft))) {
+      bfs(prefiltered ? prefiltered.routers.filter(file => !enqueued.has(file)) : (({ apps, routers }) => [...apps, ...routers])(preFilter(restRuntime)));
+    }
+    for (const file of [...restRuntime, ...restNonRuntime]) {
+      if (limited) break;
+      if (!enqueued.has(file)) { enqueued.add(file); parseOne(file); }
+    }
+  }
+}
+
 export async function analyzeFastApi(root: string) {
   const parser = await loadParser('python');
   const parsed: PyModule[] = [];
@@ -1905,26 +2151,14 @@ export async function analyzeFastApi(root: string) {
     notes: ['# not shown: ServerErrorMiddleware, ExceptionMiddleware, AsyncExitStackMiddleware (FastAPI), exception handlers']
   };
   try {
-    let bytesLeft = 32 * 1024 * 1024;
-    for (const file of pythonFiles(root)) {
-      const absolute = join(root, file);
-      bytesLeft -= statSync(absolute).size;
-      if (parsed.length >= 4096 || bytesLeft < 0) {
-        backend.issues.push({ file, line: 1, reason: 'Python source analysis limit reached' });
-        break;
-      }
-      const tree = parser.parse(readFileSync(absolute, 'utf8'));
-      if (!tree) backend.issues.push({ file, line: 1, reason: 'Python source could not be parsed' });
-      else {
-        if (tree.rootNode.hasError) backend.issues.push({ file, line: 1, reason: 'Python syntax incomplete' });
-        parsed.push({ file, tree });
-      }
-    }
+    const { launches, scripts, limit } = launchCommands(root);
+    const entrypoint = pyprojectEntrypoint(root);
+    readPythonSources(root, parser, backend, parsed, launches, scripts, entrypoint);
     const modules = new PyModules(parsed);
     const registration = new Registration(modules, root, hasFrontend(backend.version));
-    for (const module of modules.modules.values()) registration.module(module);
-    const { launches, limit } = launchCommands(root);
-    const entrypoint = pyprojectEntrypoint(root);
+    const allModules = [...modules.modules.values()];
+    for (const module of allModules) if (!nonRuntimePath.test(module.module.file)) registration.module(module);
+    registration.finalize();
     // A factory a launch command calls with no arguments and the project never calls that way is evaluated through
     // a module holding just that call, placed at the launch file line so call-site partials point at the command.
     const evaluate = (launch: Launch) => (fn: Ref) => {
@@ -1938,6 +2172,7 @@ export async function analyzeFastApi(root: string) {
       synthetic.push(module);
       const scope = modules.scope(module, tree.rootNode, `${launch.file}:${launch.line}#launch`);
       registration.module(scope);
+      registration.finalize();
       return { scope, name: binding };
     };
     const external: { site: Site; app?: Router; text?: string }[] = launches.flatMap(launch => {
@@ -1948,6 +2183,8 @@ export async function analyzeFastApi(root: string) {
       if (launch.worker === false) return app ? [at] : [];
       return [{ ...at, app }];
     });
+    for (const module of allModules) if (nonRuntimePath.test(module.module.file)) registration.module(module);
+    registration.finalize();
     // Launch files past the scan limit were not read: one of them may serve another app.
     if (limit) external.push({ site: { file: limit, line: 1 } });
     const apps = registration.applications(external);
