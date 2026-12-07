@@ -154,6 +154,16 @@ export function nestModules(root: Node | undefined, model: NestModel) {
     }
   };
 
+  const assumeRunEnv = (key: string, { name, fallback, assignment, node }: EnvDefault) => {
+    if (assignment) {
+      const value = /^[\w.-]+$/.test(assignment.value) ? assignment.value : JSON.stringify(assignment.value);
+      model.notes.add(`# assumes ${name}=${value} (${assignment.source}; env may override)`);
+      model.issue(`${key} assume run environment`, node);
+    } else {
+      model.issue(`${key} assume process.env.${name} unset${fallback === undefined ? '' : ` (default ${JSON.stringify(fallback)})`}`, node);
+    }
+  };
+
   // Module imports, including spreads of local functions that build the list (see NestImports).
   const imports = (node: Node | undefined) => {
     if (!node) return [];
@@ -161,9 +171,7 @@ export function nestModules(root: Node | undefined, model: NestModel) {
     const evaluated = (entry: Node) => {
       const defaults: EnvDefault[] = [];
       const result = staticModules(entry, unknown, defaults);
-      // Deploy-time environments are never visible here, so the default-taking answer stays partial.
-      for (const { name, fallback, node: site } of defaults)
-        model.issue(`module imports assume process.env.${name} unset${fallback === undefined ? '' : ` (default ${JSON.stringify(fallback)})`}`, site);
+      for (const assumption of defaults) assumeRunEnv('module imports', assumption);
       return result;
     };
     // A named list goes through staticModules, which rejects lists mutated or aliased anywhere.
@@ -241,8 +249,8 @@ export function nestModules(root: Node | undefined, model: NestModel) {
     const metadata = value(decorator?.getArguments()[0]);
     if (!metadata || opaqueObject(metadata)) model.issue('module metadata unresolved', decorator ?? entry);
     if (type.getExtends()) model.issue('inherited module configuration unresolved', type);
-    // Deploy-time environments are never visible here, so an answer taking the unset default stays partial.
-    const assumed = (key: string) => (name: string, node: Node) => model.issue(`${key} assume process.env.${name} unset`, node);
+    const assumed = (key: string) => (name: string, node: Node, assignment?: EnvDefault['assignment']) =>
+      assumeRunEnv(key, { name, node, assignment });
     const controllers = array(prop(metadata, 'controllers'), node => model.issue('controllers unresolved', node), assumed('controllers')).flatMap(node => {
       const controller = classValue(node);
       if (!controller) model.issue('controller unresolved', node);

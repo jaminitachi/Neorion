@@ -4390,11 +4390,72 @@ bootstrap();
   const plain = query('GET /items');
   assert.doesNotMatch(plain, /DevLogger/, plain);
   assert.match(plain, /^# partial: module imports assume process.env.NODE_ENV unset \(main.ts:\d+\)$/m, plain);
-  // The documented run sets NODE_ENV: the spread stays unresolved, never folded away.
+  // The documented run sets NODE_ENV: include DevModule under a partial assumption.
   edit('package.json', content => content.replace('{"name"', '{"scripts":{"start":"cross-env NODE_ENV=development nest start"},"name"'));
   const scripted = query('GET /items');
   assert.doesNotMatch(scripted, /assume process.env.NODE_ENV unset|^# complete:/m, scripted);
-  assert.match(scripted, /^# partial: module imports unresolved/m, scripted);
+  assert.match(scripted, /middleware DevLogger/, scripted);
+  assert.match(scripted, /^# assumes NODE_ENV=development \(package.json start script; env may override\)$/m, scripted);
+  assert.match(scripted, /^# partial: module imports assume run environment/m, scripted);
+});
+
+test('Nest discovers shared global guards at the position of an environment-dependent spread', t => {
+  const { cwd, edit, query } = project(t, path.join(__dirname, 'fixtures/nest-catchall'));
+  for (const file of ['package.json', 'package-lock.json']) edit(file, content => content.replace(/7\.6\.18/g, '11.1.29'));
+  edit('main.ts', () => `import { Controller, Get, Module } from '@nestjs/common';
+import { APP_GUARD, NestFactory } from '@nestjs/core';
+
+class AuthGuard { canActivate() { return true; } }
+class PermissionsGuard { canActivate() { return true; } }
+class DevGuard { canActivate() { return true; } }
+class ProductionGuard { canActivate() { return true; } }
+@Module({ providers: [{ provide: APP_GUARD, useClass: AuthGuard }] })
+class AuthModule {}
+@Module({ providers: [{ provide: APP_GUARD, useClass: PermissionsGuard }] })
+class PermissionsModule {}
+@Module({ imports: [AuthModule], providers: [{ provide: APP_GUARD, useClass: DevGuard }] })
+class DevToolsModule {}
+@Module({ imports: [AuthModule], providers: [{ provide: APP_GUARD, useClass: ProductionGuard }] })
+class ProductionModule {}
+
+@Controller('items')
+class ItemsController {
+  @Get()
+  list() { return []; }
+}
+
+@Module({
+  imports: [...(process.env.NODE_ENV !== 'production' ? [DevToolsModule] : [ProductionModule]), PermissionsModule, AuthModule],
+  controllers: [ItemsController],
+})
+class AppModule {}
+
+async function bootstrap() {
+  const app = await NestFactory.create(AppModule);
+  await app.listen(3000);
+}
+bootstrap();
+`);
+  const scripts = scripts => edit('package.json', text => JSON.stringify({ ...JSON.parse(text), scripts }));
+  const guards = output => [...output.matchAll(/^\d+ .* guard (\w+)/gm)].map(match => match[1]);
+  scripts({ start: 'NODE_ENV=development nest start', 'start:prod': 'NODE_ENV=production nest start' });
+  const scripted = query('GET /items');
+  assert.deepEqual(guards(scripted), ['DevGuard', 'AuthGuard', 'PermissionsGuard'], scripted);
+  assert.match(scripted, /^# assumes NODE_ENV=development \(package.json start script; env may override\)$/m, scripted);
+  assert.match(scripted, /^# partial:/m, scripted);
+  assert.doesNotMatch(scripted, /^# complete:/m, scripted);
+
+  scripts({ start: 'nest start' });
+  fs.writeFileSync(path.join(cwd, '.env'), 'NODE_ENV=development\n');
+  const dotenv = query('GET /items');
+  assert.deepEqual(guards(dotenv), ['DevGuard', 'AuthGuard', 'PermissionsGuard'], dotenv);
+  assert.match(dotenv, /^# assumes NODE_ENV=development \(\.env; env may override\)$/m, dotenv);
+
+  fs.writeFileSync(path.join(cwd, 'Dockerfile'), 'ENV NODE_ENV=production\n');
+  const conflicting = query('GET /items');
+  assert.deepEqual(guards(conflicting), ['DevGuard', 'AuthGuard', 'ProductionGuard', 'PermissionsGuard'], conflicting);
+  assert.match(conflicting, /^# partial: module imports unresolved/m, conflicting);
+  assert.doesNotMatch(conflicting, /^# (?:assumes|complete):?/m, conflicting);
 });
 
 test('Nest 11 runs middleware of @Global() modules first, whether the module is folded from a spread or imported', t => {

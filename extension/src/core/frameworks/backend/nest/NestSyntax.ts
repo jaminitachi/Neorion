@@ -1,5 +1,5 @@
 import { Node, SyntaxKind, ts, type Expression, type Project } from 'ts-morph';
-import { RunEnv } from '../RunEnv';
+import { RunEnv, type RunAssignment } from '../RunEnv';
 
 export function value(node: Node | undefined, seen = new Set<Node>()): Node | undefined {
   if (!node || seen.has(node)) return;
@@ -66,15 +66,10 @@ export function readRunEnv(project: Project, root: string) {
   runEnvs.set(project, new RunEnv(root));
 }
 
-// Whether the project's run configuration may set the environment variable `name` that `node` reads.
-export function runSets(name: string, node: Node) {
-  return runEnvs.get(node.getProject())?.sets(name, node.getSourceFile().getFilePath()) ?? false;
-}
+export type EnvAssumption = (name: string, node: Node, assignment?: RunAssignment) => void;
 
-// Folds an expression over process.env reads taken as unset (undefined): literals, `!`, `===`, `!==`, `==`, `!=`,
-// `&&`, `||`, `??` and `?:`. `assumed` receives each env read the result depends on. A read of a variable the
-// project's run configuration may set (RunEnv) is never taken as unset: the expression stays undetermined.
-export function envValue(node: Node | undefined, assumed: (name: string, node: Node) => void): { value: unknown } | undefined {
+// Folds expressions over assumed environment values and reports each environment read.
+export function envValue(node: Node | undefined, assumed: EnvAssumption): { value: unknown } | undefined {
   const resolved = value(node);
   const text = literal(resolved);
   if (text !== undefined) return { value: text };
@@ -85,10 +80,13 @@ export function envValue(node: Node | undefined, assumed: (name: string, node: N
   if (Node.isPropertyAccessExpression(resolved) || Node.isElementAccessExpression(resolved)) {
     const env = resolved.getExpression();
     const name = Node.isPropertyAccessExpression(resolved) ? resolved.getName() : literal(resolved.getArgumentExpression());
-    if (!name || !Node.isPropertyAccessExpression(env) || env.getName() !== 'env' || env.getExpression().getText() !== 'process' ||
-      runSets(name, resolved)) return;
-    assumed(name, resolved);
-    return { value: undefined };
+    if (!name || !Node.isPropertyAccessExpression(env) || env.getName() !== 'env' || env.getExpression().getText() !== 'process') return;
+    const runEnv = runEnvs.get(resolved.getProject());
+    const file = resolved.getSourceFile().getFilePath();
+    const assignment = runEnv?.literal(name, file);
+    if (!assignment && runEnv?.sets(name, file)) return;
+    assumed(name, resolved, assignment);
+    return { value: assignment?.value };
   }
   if (Node.isPrefixUnaryExpression(resolved) && resolved.getOperatorToken() === SyntaxKind.ExclamationToken) {
     const operand = envValue(resolved.getOperand(), assumed);
@@ -169,7 +167,7 @@ function unmutatedContainer(node: Node): boolean {
 
 // `assumed` enables spreads of a conditional on process.env reads (`...(cond ? [A] : [])`, see envValue).
 export function elements(nodes: readonly Node[], unknown: (node: Node) => void, flatten = false,
-  assumed?: (name: string, node: Node) => void): Node[] {
+  assumed?: EnvAssumption): Node[] {
   const result: Node[] = [];
   const visit = (node: Node, active: Set<Node>, spread = Node.isSpreadElement(node)): void => {
     const resolved = value(Node.isSpreadElement(node) ? node.getExpression() : node);
@@ -190,7 +188,7 @@ export function elements(nodes: readonly Node[], unknown: (node: Node) => void, 
   return result;
 }
 
-export function array(node: Node | undefined, unknown: (node: Node) => void, assumed?: (name: string, node: Node) => void) {
+export function array(node: Node | undefined, unknown: (node: Node) => void, assumed?: EnvAssumption) {
   if (!node) return [];
   const resolved = value(node);
   if (Node.isArrayLiteralExpression(resolved)) return elements(resolved.getElements(), unknown, false, assumed);

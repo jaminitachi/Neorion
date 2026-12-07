@@ -1,8 +1,10 @@
 import { Node, SyntaxKind, type Identifier, type Statement } from 'ts-morph';
-import { bindArguments, definition, envValue, functionScope, literal, localFunction, runSets, value, type FunctionNode } from './NestSyntax';
+import type { RunAssignment } from '../RunEnv';
+import { bindArguments, definition, envValue, functionScope, literal, localFunction, value, type FunctionNode } from './NestSyntax';
 
 // An environment variable whose literal fallback decided a static value.
-export type EnvDefault = { name: string; fallback?: string; node: Node };
+export type EnvDefault = { name: string; fallback?: string; assignment?: RunAssignment; node: Node };
+type ListNote = EnvDefault | { node: Node };
 
 const failed = Symbol('unresolved');
 
@@ -10,20 +12,25 @@ const failed = Symbol('unresolved');
 // of local functions that build an array from const/let arrays, `push` calls and a `switch` on a
 // literal or on `process.env.X || 'default'` (evaluated for the default and reported through
 // `defaults`, so callers mark the answer partial). Anything else is reported through `unknown`
-// and contributes no entries.
+// and may contribute entries from multiple branches.
 export function staticModules(node: Node | undefined, unknown: (node: Node) => void, defaults: EnvDefault[]): Node[] {
   if (!node) return [];
-  const result = list(node, new Map(), defaults, 0);
+  const notes: ListNote[] = [];
+  const result = list(node, new Map(), notes, 0);
   if (result === failed) {
     unknown(node);
     return [];
+  }
+  for (const note of notes) {
+    if ('name' in note) defaults.push(note);
+    else unknown(note.node);
   }
   return result;
 }
 
 type Env = Map<Node, Node[]>;
 
-function list(node: Node, env: Env, defaults: EnvDefault[], depth: number): Node[] | typeof failed {
+function list(node: Node, env: Env, defaults: ListNote[], depth: number, branch = false): Node[] | typeof failed {
   if (depth > 8) return failed;
   const spread = Node.isSpreadElement(node) ? node.getExpression() : node;
   if (Node.isIdentifier(spread) && !unshared(spread, env)) return failed;
@@ -34,17 +41,29 @@ function list(node: Node, env: Env, defaults: EnvDefault[], depth: number): Node
     const out: Node[] = [];
     for (const element of resolved.getElements()) {
       if (Node.isSpreadElement(element)) {
-        const inner = list(element, env, defaults, depth + 1);
-        if (inner === failed) return failed;
-        out.push(...inner);
+        const inner = list(element, env, defaults, depth + 1, branch);
+        if (inner !== failed) out.push(...inner);
+        else if (branch) defaults.push({ node: element });
+        else return failed;
       } else out.push(element);
     }
     return out;
   }
-  // `...(cond ? [A] : [])` on process.env reads, taken as unset.
   if (Node.isConditionalExpression(resolved)) {
-    const test = envValue(resolved.getCondition(), (name, site) => defaults.push({ name, node: site }));
-    return test ? list(test.value ? resolved.getWhenTrue() : resolved.getWhenFalse(), env, defaults, depth + 1) : failed;
+    const assumptions: EnvDefault[] = [];
+    const test = envValue(resolved.getCondition(), (name, site, assignment) => assumptions.push({ name, node: site, assignment }));
+    if (test) {
+      defaults.push(...assumptions);
+      return list(test.value ? resolved.getWhenTrue() : resolved.getWhenFalse(), env, defaults, depth + 1, branch);
+    }
+    defaults.push({ node });
+    return [resolved.getWhenTrue(), resolved.getWhenFalse()].flatMap(branch => {
+      const notes: ListNote[] = [];
+      const entries = list(branch, env, notes, depth + 1, true);
+      if (entries === failed) return [];
+      defaults.push(...notes);
+      return entries;
+    });
   }
   if (Node.isCallExpression(resolved)) {
     const fn = localFunction(resolved.getExpression());
@@ -92,14 +111,14 @@ function unshared(node: Identifier, env: Env): boolean {
   return true;
 }
 
-function run(fn: FunctionNode, defaults: EnvDefault[], depth: number): Node[] | typeof failed {
+function run(fn: FunctionNode, defaults: ListNote[], depth: number): Node[] | typeof failed {
   // A generator's spread yields its `yield`ed values, not the array it returns.
   if (fn.isAsync() || fn.getParameters().length || !Node.isArrowFunction(fn) && fn.isGenerator()) return failed;
   const body = fn.getBody();
   if (!body) return failed;
   if (!Node.isBlock(body)) return list(body, new Map(), defaults, depth);
   const env: Env = new Map();
-  const found: EnvDefault[] = [];
+  const found: ListNote[] = [];
   const outcome = execute(body.getStatements(), env, found, depth);
   if (outcome.kind !== 'return') return failed;
   defaults.push(...found);
@@ -108,7 +127,7 @@ function run(fn: FunctionNode, defaults: EnvDefault[], depth: number): Node[] | 
 
 type Outcome = { kind: 'next' } | { kind: 'break' } | { kind: 'return'; value: Node[] } | { kind: 'fail' };
 
-function execute(statements: Statement[], env: Env, defaults: EnvDefault[], depth: number): Outcome {
+function execute(statements: Statement[], env: Env, defaults: ListNote[], depth: number): Outcome {
   for (const statement of statements) {
     const outcome = step(statement, env, defaults, depth);
     if (outcome.kind !== 'next') return outcome;
@@ -116,7 +135,7 @@ function execute(statements: Statement[], env: Env, defaults: EnvDefault[], dept
   return { kind: 'next' };
 }
 
-function step(statement: Statement, env: Env, defaults: EnvDefault[], depth: number): Outcome {
+function step(statement: Statement, env: Env, defaults: ListNote[], depth: number): Outcome {
   if (Node.isVariableStatement(statement)) {
     for (const decl of statement.getDeclarations()) {
       const init = decl.getInitializer();
@@ -179,8 +198,8 @@ function step(statement: Statement, env: Env, defaults: EnvDefault[], depth: num
 }
 
 // A string known before the application runs: a literal, a const holding one, or
-// `process.env.X || 'literal'` / `?? 'literal'` taken at its fallback when no run configuration sets X (runSets).
-function staticString(node: Node | undefined, defaults: EnvDefault[]): string | undefined {
+// `process.env.X || 'literal'` / `?? 'literal'` evaluated under the run environment assumption.
+function staticString(node: Node | undefined, defaults: ListNote[]): string | undefined {
   const text = literal(node);
   if (text !== undefined) return text;
   const resolved = value(node);
@@ -192,7 +211,9 @@ function staticString(node: Node | undefined, defaults: EnvDefault[]): string | 
   const env = Node.isPropertyAccessExpression(left) || Node.isElementAccessExpression(left) ? left.getExpression() : undefined;
   const fallback = literal(resolved.getRight());
   if (!name || fallback === undefined || !Node.isPropertyAccessExpression(env) || env.getName() !== 'env' ||
-      env.getExpression().getText() !== 'process' || runSets(name, resolved)) return;
-  defaults.push({ name, fallback, node: resolved });
-  return fallback;
+      env.getExpression().getText() !== 'process') return;
+  const assumed = envValue(left, (key, _site, assignment) => defaults.push({ name: key, fallback, assignment, node: resolved }));
+  if (!assumed) return;
+  return typeof assumed.value === 'string' && (assumed.value || resolved.getOperatorToken().getKind() === SyntaxKind.QuestionQuestionToken)
+    ? assumed.value : fallback;
 }
