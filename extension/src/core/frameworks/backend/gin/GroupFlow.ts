@@ -23,6 +23,8 @@ type RawLayer = { layer: BackendLayer; guards: Guard[] };
 type Group = {
   kind: 'group'; path: string; engine: boolean; layers: number[]; issues: BackendIssue[]; routes: BackendEndpoint[];
   origin: Origin; byValue?: boolean;
+  // Where its engine was created (gin.New() or gin.Default()): routes of different engines never compete for a request.
+  server?: Site;
 };
 // A cobra.Command literal keeps its hook fields as members, the commands added to it, and whether anything outside the
 // analysis could change them (an unresolved AddCommand argument, or the command escaping to an unknown call).
@@ -599,7 +601,7 @@ export class GroupFlow {
       }
       if (typeof receiver === 'object' && receiver.kind === 'package' && receiver.path === ginModule) {
         if (method === 'New' || method === 'Default') {
-          const group: Group = { kind: 'group', path: '/', engine: true, layers: [], issues: [], routes: [],
+          const group: Group = { kind: 'group', path: '/', engine: true, layers: [], issues: [], routes: [], server: site(frame, node),
             origin: { guards: new Set(frame.guards.map(guard => guard.id)), calls: new Set(frame.invocations) } };
           this.registries.push(group.routes);
           this.engines.push(group);
@@ -1893,7 +1895,8 @@ export class GroupFlow {
         // Not registered at the default settings: it never answers, but a request it matches names the assumption.
         shadow: absent && { ...absent.issue, absent: true, reason: `${endpointLabel(candidate, path)} not registered at default ` +
           `${absent.notes!.map(note => /^# assumes default (\S+)/.exec(note)![1]).join(', ')}: settings default assumed` },
-        ...group.path !== '/' && path.includes('/*') ? { group: group.path } : {}
+        ...group.path !== '/' && path.includes('/*') ? { group: group.path } : {},
+        app: current.server
       };
       this.index.endpoints.push(endpoint);
       group.routes.push(endpoint);

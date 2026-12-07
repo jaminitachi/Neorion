@@ -21,6 +21,7 @@ export type BackendEndpoint = {
   notes?: string[];
   flags?: ('cond')[];
   // FastAPI: the application serving this endpoint, when several are candidates (no launch target selects one).
+  // Gin: the engine (its gin.New() or gin.Default() site), when routes of several engines are indexed.
   app?: Site;
   // Gin: the CLI command whose hooks registered this endpoint, when several commands may register routes. `preferred`
   // marks the default command (a runnable root) or the only one named like a server command.

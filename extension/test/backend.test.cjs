@@ -4447,3 +4447,38 @@ test('Nest does not fold an env-conditional spread of a list mutated anywhere', 
   assert.match(reversed, /^# partial: providers unresolved \(main.ts:\d+\)$/m, reversed);
   assert.doesNotMatch(reversed, /^# complete|guard First|guard Second/m, reversed);
 });
+
+test('Routes matched through an unresolved prefix are ranked per server instance and never made complete', t => {
+  // Two engines on two listeners: engine B's parameter-only route never displaces engine A's literal match.
+  const gin = goProject(t, 'package main\n\nimport (\n\t"net/http"\n\t"os"\n\n\t"github.com/gin-gonic/gin"\n)\n\n' +
+    'func items(c *gin.Context) {}\nfunc show(c *gin.Context) {}\nfunc user(c *gin.Context) {}\nfunc fresh(c *gin.Context) {}\n\n' +
+    'func main() {\n\ta := gin.New()\n\tpa := a.Group(os.Getenv("PANEL_PREFIX"))\n\tpa.GET("/panel/items", items)\n\tpa.GET("/panel/:id", show)\n' +
+    '\ta.GET("/users/:id", user)\n\ta.GET("/users/new", fresh)\n' +
+    '\tb := gin.Default()\n\tb.Group(os.Getenv("PUBLIC_PREFIX")).GET("/:id", show)\n\tb.GET("/panel/:id", show)\n' +
+    '\tgo a.Run(":8080")\n\tsrv := &http.Server{Addr: ":9090", Handler: b}\n\tsrv.ListenAndServe()\n}\n');
+  const panel = gin('GET /x/panel/items');
+  assert.match(panel, /^handler main.go:\d+ items$/m, panel);
+  assert.match(panel, /^# partial: chosen over 2 routes matched through an unresolved path/m, panel);
+  assert.doesNotMatch(panel, /^# complete/m, panel);
+  const fresh = gin('GET /users/new');
+  assert.match(fresh, /^handler main.go:\d+ fresh$/m, fresh);
+  // Both engines match with a literal segment: each answers on its own.
+  const other = gin('GET /panel/7');
+  assert.match(other, /^# ambiguous wrappers /m, other);
+  assert.match(other, /^route main.go:\d+ GET \/<\?>\/panel\/:id \(app main.go:\d+\)$/m, other);
+  assert.match(other, /^route main.go:\d+ GET \/panel\/:id \(app main.go:\d+\)$/m, other);
+
+  // Nest: one unresolved global prefix is one value for every route.
+  const { edit, query } = project(t, path.join(__dirname, 'fixtures/nest-catchall'));
+  edit('main.ts', () => "import { Controller, Get, Module } from '@nestjs/common';\nimport { NestFactory } from '@nestjs/core';\n\n" +
+    "@Controller()\nclass AppController {\n  @Get('/')\n  root() { return 'ok'; }\n}\n\n" +
+    "@Controller()\nclass SessionController {\n  @Get('session/:id')\n  one() { return {}; }\n  @Get('session/latest')\n  latest() { return {}; }\n  @Get('session')\n  session() { return {}; }\n}\n\n" +
+    '@Module({ controllers: [AppController, SessionController] })\nclass AppModule {}\n\n' +
+    'async function bootstrap() {\n  const app = await NestFactory.create(AppModule);\n  app.setGlobalPrefix(process.env.API_PREFIX);\n  await app.listen(3000);\n}\nbootstrap();\n');
+  const session = query('GET /api/session');
+  assert.match(session, /^handler main.ts:\d+ SessionController.session$/m, session);
+  assert.match(session, /^# partial: /m, session);
+  assert.doesNotMatch(session, /^# complete/m, session);
+  // Under one prefix value Express keeps registration order: session/:id is registered before session/latest.
+  assert.match(query('GET /api/session/latest'), /^handler main.ts:\d+ SessionController.one$/m);
+});

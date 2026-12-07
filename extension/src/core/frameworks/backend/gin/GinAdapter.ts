@@ -63,6 +63,10 @@ function anchoredOrForward(packages: GoPackages, backend: BackendIndex) {
   backend.layers = result.layers;
   backend.endpoints = result.endpoints;
   backend.issues = result.issues;
+  // The engine of each route is kept only when routes of several engines are indexed.
+  if (new Set(result.endpoints.map(endpoint => endpoint.app && `${endpoint.app.file}:${endpoint.app.line}`)).size < 2) {
+    for (const endpoint of result.endpoints) delete endpoint.app;
+  }
   // A route absent at the default settings (a shadow, see GroupFlow) never answers, whatever the registration order: every
   // route a request to it could reach names the assumption.
   // Routes go into a trie of path segments (':' for a parameter); catch-all routes are always compared.

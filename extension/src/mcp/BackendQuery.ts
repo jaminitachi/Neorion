@@ -76,6 +76,7 @@ export function backendWrappers(index: BackendIndex, target: string, expired: ()
         `the server command "${name}"`} (${[...commands.keys()].filter(other => other !== name).sort().map(other => `"${other}"`).join(', ')} not shown)`;
     } else commandsAmbiguous = true;
   }
+  const ranked = method && !patternQuery ? rankUnresolved(index, endpoints, appOf) : [];
   const exact = endpoints.filter(endpoint => gin ? endpoint.path === ginTarget : endpoint.path === path ||
     /[:{}\[\]]/.test(path) && matchPath(path, endpoint.path));
   const matches = method && exact.length ? exact : endpoints;
@@ -126,6 +127,9 @@ export function backendWrappers(index: BackendIndex, target: string, expired: ()
   const gap = registered && index.issues.find(issue => (moduleGap.test(issue.reason) ||
     routerGap.test(issue.reason) && (issue.endpoints?.length === 0 || issue.endpoints?.includes(endpoint!.id))) &&
     !registered.has(`${issue.file}:${issue.line}`) && overlaps(issue));
+  // A ranking that set aside routes matched through an unresolved path piece never makes the answer complete.
+  if (endpoint && ranked.length) issueRows.push([`chosen over ${ranked.length} route${ranked.length > 1 ? 's' : ''} matched ` +
+    `through an unresolved path (${ranked.slice(0, 3).map(other => `${other.site.file}:${other.site.line}`).join(', ')})`, ranked[0].site.file]);
   const partial = gap ? `handler unresolved: only a catch-all route matched while routes are unresolved (${gap.file}:${gap.line})` :
     endpoint ? issueRows.shift()?.[0] : undefined;
   const notes = [
@@ -136,8 +140,8 @@ export function backendWrappers(index: BackendIndex, target: string, expired: ()
   ];
   if (!endpoint) return { ambiguous, result: {
     rows: (method && apps || matches).map(match => row(`route ${match.site.file}:${match.site.line} ${label(match.method, match.path)}` +
-      (match.app ? ` (app ${match.app.file}:${match.app.line})` : '') +
-      (commandsAmbiguous && match.command ? ` (command ${match.command.name === '(default)' ? 'default' : `"${match.command.name}"`})` : ''),
+      (commandsAmbiguous && match.command ? ` (command ${match.command.name === '(default)' ? 'default' : `"${match.command.name}"`})` :
+        match.app ? ` (app ${match.app.file}:${match.app.line})` : ''),
     match.site.file)),
     notes, limit: 10
   } satisfies QueryResult };
@@ -162,6 +166,55 @@ export function backendWrappers(index: BackendIndex, target: string, expired: ()
     partial,
     scope: 'indexed backend chains'
   } satisfies QueryResult };
+}
+
+// Candidates of a concrete request that matched through an unresolved path piece (`<?>`) are ranked before the
+// framework's own order applies, and removed from `endpoints` (returned) when they lose:
+// - a route whose segments are all unresolved or parameters loses to any candidate with a literal segment (on any
+//   server instance: a literal match is never displaced by another instance's route);
+// - on one instance (FastAPI app, Gin engine), a fully literal route beats every route matched through `<?>`;
+// - routes of one instance under the same unresolved prefix (same text up to the `<?>`, same unresolved-path issue
+//   sites) share one prefix value. Routes with as many segments after it compete as the framework orders them (Gin by
+//   specificity, Starlette and Express by registration); across lengths the one with the most literal segments wins.
+//   Ties, and routes under different unknown prefixes, stay ambiguous.
+function rankUnresolved(index: BackendIndex, endpoints: BackendIndex['endpoints'], appOf: (endpoint: BackendIndex['endpoints'][number]) => string) {
+  type Endpoint = typeof endpoints[number];
+  const unknown = (endpoint: Endpoint) => endpoint.path.includes('<?>');
+  if (endpoints.length < 2 || !endpoints.some(unknown)) return [];
+  const segments = (endpoint: Endpoint) => endpoint.path.split('/').filter(Boolean);
+  const literals = (endpoint: Endpoint) => segments(endpoint).filter(segment => !/[<:*{(]/.test(segment)).length;
+  const anyLiteral = endpoints.some(literals);
+  const literalApps = new Set(endpoints.filter(endpoint => literals(endpoint) === segments(endpoint).length).map(appOf));
+  let kept = endpoints.filter(endpoint => !unknown(endpoint) || (!anyLiteral || literals(endpoint) > 0) && !literalApps.has(appOf(endpoint)));
+  const pending = kept.filter(unknown);
+  if (pending.length > 1) {
+    const ids = new Set(pending.map(endpoint => endpoint.id));
+    const sites = new Map(pending.map(endpoint => [endpoint.id, [] as string[]]));
+    for (const issue of index.issues) {
+      if (!/\b(?:prefix|path)\b.*unresolved/.test(issue.reason)) continue;
+      for (const id of issue.endpoints ?? []) if (ids.has(id)) sites.get(id)!.push(`${issue.file}:${issue.line}`);
+    }
+    const groups = new Map<string, Endpoint[]>();
+    for (const endpoint of pending) {
+      const key = `${appOf(endpoint)}|${endpoint.path.slice(0, endpoint.path.lastIndexOf('<?>'))}|${sites.get(endpoint.id)!.sort().join()}`;
+      groups.set(key, [...groups.get(key) ?? [], endpoint]);
+    }
+    const after = (endpoint: Endpoint) => endpoint.path.slice(endpoint.path.lastIndexOf('<?>')).split('/').length;
+    for (const group of groups.values()) {
+      if (group.length < 2) continue;
+      // Gin candidates are already in specificity order; the others in registration order.
+      const first = new Map<number, Endpoint>();
+      for (const endpoint of group) if (!first.has(after(endpoint))) first.set(after(endpoint), endpoint);
+      const best = Math.max(...[...first.values()].map(literals));
+      const winners = [...first.values()].filter(endpoint => literals(endpoint) === best);
+      const tie = index.framework === 'gin' && group.some(other => other !== winners[0] && after(other) === after(winners[0]) &&
+        compareGinPaths(other.path, winners[0].path) === 0);
+      if (winners.length === 1 && !tie) kept = kept.filter(endpoint => !group.includes(endpoint) || endpoint === winners[0]);
+    }
+  }
+  const dropped = endpoints.filter(endpoint => !kept.includes(endpoint));
+  endpoints.splice(0, endpoints.length, ...kept);
+  return dropped;
 }
 
 export function backendSearch(index: BackendIndex, target: string, expired: () => boolean) {
