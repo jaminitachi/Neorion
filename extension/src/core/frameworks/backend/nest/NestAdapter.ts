@@ -1,8 +1,9 @@
 import { relative } from 'node:path';
-import { Node, type ClassDeclaration, type Decorator, type Project } from 'ts-morph';
+import { Node, SyntaxKind, type ClassDeclaration, type Decorator, type Project } from 'ts-morph';
 import { BACKEND_INDEX_REVISION } from '../../../../mcp/Index';
 import type { BackendEndpoint, BackendIndex, BackendIssue } from '../BackendTypes';
 import { joinPath, matchPath } from '../PathMatch';
+import { expressMounts } from './ExpressMounts';
 import { nestApplication } from './NestApplication';
 import { NestModel, type Enhancer } from './NestModel';
 import { nestModules } from './NestModules';
@@ -52,12 +53,17 @@ function parameterTarget(decorator: Decorator) {
 
 const complexPath = (path: string) => /[()+?*{}\[\]]/.test(path);
 
-export function analyzeNest(root: string, project: Project, config?: EntryConfig): BackendIndex {
+export function analyzeNest(root: string, project: Project, config?: EntryConfig, framework: 'nestjs' | 'express' = 'nestjs'): BackendIndex {
   const files = project.getSourceFiles().filter(file => {
     const name = relative(root, file.getFilePath());
     return !file.isDeclarationFile() && !name.startsWith('..') && !/(?:^|[\\/])node_modules[\\/]|\.(?:spec|test)\.[cm]?tsx?$/.test(name);
   });
   const model = new NestModel(node => ({ file: relative(root, node.getSourceFile().getFilePath()).split('\\').join('/'), line: node.getStartLineNumber() }));
+  if (framework === 'express') {
+    const { endpoints } = expressMounts(files.flatMap(file => file.getDescendantsOfKind(SyntaxKind.CallExpression)), files, model);
+    return { framework, revision: BACKEND_INDEX_REVISION, version: { basis: 'unknown', verified: false },
+      layers: model.layers, endpoints, issues: model.issues };
+  }
   const version = nestVersion(root);
   const verified = version.verified;
   const nest7 = version.profile === 'nest7';
@@ -290,7 +296,7 @@ export function analyzeNest(root: string, project: Project, config?: EntryConfig
     }
   }
   return { framework: 'nestjs', revision: BACKEND_INDEX_REVISION, version,
-    layers: model.layers, endpoints, issues: model.issues, notes: [...model.notes],
+    layers: model.layers, endpoints: app.express?.nest(endpoints) ?? endpoints, issues: model.issues, notes: [...model.notes],
     packageInputs: model.packageInputs.size ?
       [...model.packageInputs].map(file => relative(root, file).split('\\').join('/')).sort() : undefined };
 

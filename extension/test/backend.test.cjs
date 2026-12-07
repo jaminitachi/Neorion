@@ -110,7 +110,7 @@ test('Nest preserves plain fluent registrations and applies object CORS options 
   golden('nest-fluent', query('GET /api/records/member/read'));
 });
 
-test('Nest reports middleware on a supplied HTTP instance as unresolved', t => {
+test('Nest prepends middleware registered on a supplied Express instance', t => {
   const { edit, query } = project(t);
   edit('main.ts', content => content
     .replace('import {', "import express from 'express';\nimport { ExpressAdapter } from '@nestjs/platform-express';\nimport {")
@@ -123,6 +123,61 @@ test('Nest reports middleware on a supplied HTTP instance as unresolved', t => {
   edit('main.ts', content => content.replace('const server = express();', 'const server = new ExpressAdapter();')
     .replace('new ExpressAdapter(), appOptions', 'server, appOptions'));
   assert.match(query(target), /# partial: pre-configured HTTP server unresolved/);
+});
+
+test('Express mounts use startup registration order and match the outer path', t => {
+  const { cwd, query, edit } = project(t);
+  fs.writeFileSync(path.join(cwd, 'package.json'), '{"dependencies":{"express":"4.21.2","helmet":"8.0.0"}}');
+  fs.unlinkSync(path.join(cwd, 'package-lock.json'));
+  fs.writeFileSync(path.join(cwd, 'main.ts'), `
+import express, { Router } from 'express';
+import helmet from 'helmet';
+const outer = express();
+const inner = Router();
+const pass = (req, res, next) => next();
+const skip = (req, res, next) => next();
+const late = (req, res, next) => next();
+outer.use(helmet());
+outer.use('/api/items', pass);
+outer.use('/elsewhere', skip);
+inner.use(pass);
+inner.get('/items', (req, res) => res.send('ok'));
+async function build() { return Promise.resolve(inner); }
+async function start() {
+  outer.use('/api', await build());
+  outer.use(late);
+}
+start();
+`);
+  const mounted = query('GET /api/items');
+  assert.match(mounted, /# complete:/);
+  assert.match(mounted, /1 .* middleware helmet\(\).*\n2 main.ts:10 middleware .*\n3 main.ts:12 middleware /);
+  assert.doesNotMatch(mounted, /middleware (skip|late)/);
+  edit('main.ts', text => text.replace("outer.use('/api', await build());", 'outer.use(inner);'));
+  assert.match(query('GET /items'), /1 .* middleware helmet\(\).*\n2 main.ts:12 middleware /);
+  edit('main.ts', text => text.replace('outer.use(inner);', 'outer.use(process.env.PREFIX, inner);'));
+  assert.match(query('GET /items'), /# partial: Express mount path or value unresolved \(main.ts:16\)/);
+  edit('main.ts', text => text.replace('process.env.PREFIX, inner', 'process.env.MOUNT'));
+  const unresolved = query('GET /items');
+  assert.match(unresolved, /# partial: Express mount path or value unresolved \(main.ts:16\)/);
+  assert.match(unresolved, /middleware .*def main.ts:6/);
+  assert.doesNotMatch(unresolved, /# complete:/);
+});
+
+test('Nest HTTP instances returned by an async factory can be mounted at startup', t => {
+  const { edit, query } = project(t);
+  edit('main.ts', text => `import express from 'express';\n${text}`
+    .replace('await app.listen(3000);', 'await app.init();\n  return app.getHttpAdapter().getInstance();')
+    .replace(/bootstrap\(\);/, `const outer = express();
+outer.use(startup);
+async function start() {
+  outer.use('/mount', await bootstrap());
+}
+start();`));
+  const result = query('GET /mount/api/records/member/read');
+  assert.match(result, /handler main.ts:\d+ Records.read/);
+  assert.match(result, /1 .* middleware startup .*app.use/);
+  assert.doesNotMatch(result, /bootstrap execution unresolved|application call chain unresolved|unrecognized app call getHttpAdapter/);
 });
 
 test('Nest reports unresolved fluent consumer calls and configure properties', t => {

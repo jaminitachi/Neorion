@@ -3,6 +3,7 @@ import { join, relative } from 'node:path';
 import { Node, SyntaxKind, type CallExpression, type SourceFile } from 'ts-morph';
 import { array, common, conditional, core, definition, functionScope, imported, literal, localFunction, member, opaqueObject, prop,
   value } from './NestSyntax';
+import { expressMounts, requiredPackage } from './ExpressMounts';
 import { NestModel, type Enhancer } from './NestModel';
 
 const globalKinds: Record<string, Enhancer> = { useGlobalGuards: 'guard', useGlobalInterceptors: 'interceptor', useGlobalPipes: 'pipe' };
@@ -419,18 +420,22 @@ export function nestApplication(projectRoot: string, files: SourceFile[], model:
   const adapter = value(second);
   const adapterName = Node.isNewExpression(adapter) && imported(adapter.getExpression(), '@nestjs/platform-express');
   const fastify = Node.isNewExpression(adapter) ? fastifyAdapter(adapter.getExpression()) : undefined;
+  const instance = Node.isNewExpression(adapter) ? adapter.getArguments()[0] : undefined;
   if (third || Node.isNewExpression(adapter)) {
     if (adapterName !== 'ExpressAdapter') model.issue('custom or Fastify HTTP adapter', second ?? factory);
     if (Node.isNewExpression(adapter) && fastify) {
       fastifyHooks(adapter, fastify, second!, model, hookEntries);
     } else if (Node.isNewExpression(adapter)) {
-      const instance = adapter.getArguments()[0];
       // A separately constructed adapter may already have middleware on its instance.
-      if (instance || second !== adapter && !adapter.getAncestors().some(ancestor => ancestor === second)) {
+      if (instance && adapterName !== 'ExpressAdapter' || !instance && second !== adapter && !adapter.getAncestors().some(ancestor => ancestor === second)) {
         model.issue('pre-configured HTTP server unresolved', instance ?? second ?? factory);
       }
     }
   }
+  const express = (!Node.isNewExpression(adapter) || adapterName === 'ExpressAdapter') &&
+    (instance || files.some(file => file.getImportDeclarations().some(entry => entry.getModuleSpecifierValue() === 'express')) ||
+      calls.some(call => call.getExpression().getText() === 'require' && requiredPackage(call) === 'express')) ?
+    expressMounts(calls, files, model, factory, instance) : undefined;
   let optionCors: Node | undefined;
   const options = value(third ?? (Node.isNewExpression(adapter) ? undefined : second));
   if (options && options.getKind() !== SyntaxKind.UndefinedKeyword && options.getText() !== 'undefined') {
@@ -451,10 +456,10 @@ export function nestApplication(projectRoot: string, files: SourceFile[], model:
   const bootstrap = body.getParent();
   if (Node.isFunctionDeclaration(bootstrap)) {
     const invocations = calls.filter(call => definition(call.getExpression()) === bootstrap);
-    if (invocations.length !== 1 || conditional(invocations[0], invocations[0].getSourceFile())) {
+    if (!express?.factoryReached && (invocations.length !== 1 || conditional(invocations[0], invocations[0].getSourceFile()))) {
       model.issue('bootstrap execution unresolved', factory);
     }
-  } else if (!Node.isSourceFile(body)) model.issue('bootstrap execution unresolved', factory);
+  } else if (!Node.isSourceFile(body) && !express?.factoryReached) model.issue('bootstrap execution unresolved', factory);
 
   const onApp = (expression: Node) => !!variable && value(expression) === factory;
   let initialized = false;
@@ -577,6 +582,7 @@ export function nestApplication(projectRoot: string, files: SourceFile[], model:
         }
         continue;
       }
+      if (express?.instanceCall(call) && access && ['getHttpAdapter', 'getInstance'].includes(access.getName())) continue;
       const receiver = access && appCall(access.getExpression());
       // On Fastify, getHttpAdapter() results are checked by instanceUses.
       const receiverName = receiver && member(receiver.getExpression())!.getName();
@@ -715,7 +721,7 @@ export function nestApplication(projectRoot: string, files: SourceFile[], model:
     hooks.post.push(...stageIds(-1));
     hooks.late.push(...lateHooks.flatMap((_, stage) => stageIds(stage)));
   } else if (corsOption !== undefined) mounted.push({ ids: [corsOption] });
-  return { root, globals, mounted, hooks, excludes, prefix, prefixSite, versioning, defaultVersion, versionPrefix, uriVersioning };
+  return { root, express, globals, mounted, hooks, excludes, prefix, prefixSite, versioning, defaultVersion, versionPrefix, uriVersioning };
 }
 
 export type NestApplication = ReturnType<typeof nestApplication>;

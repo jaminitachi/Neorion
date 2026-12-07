@@ -85,9 +85,9 @@ function analyzeGraph(projectPath: string, options: GenerateOptions): CodebaseGr
 
     if (analysis.index) {
         analysis.index.projectSnapshot = snapshot;
-        if (backend === 'nestjs') {
+        if (backend === 'nestjs' || backend === 'express') {
             analysis.index.backend = (require('./frameworks/backend/nest/NestAdapter') as typeof import('./frameworks/backend/nest/NestAdapter'))
-                .analyzeNest(projectPath, project, entryConfig);
+                .analyzeNest(projectPath, project, entryConfig, backend);
             analysis.index.backend.dependencies = backendDependencySnapshot(projectPath, undefined,
                 analysis.index.backend.packageInputs);
         }

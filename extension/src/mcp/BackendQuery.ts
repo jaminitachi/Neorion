@@ -42,7 +42,7 @@ export function backendWrappers(index: BackendIndex, target: string, expired: ()
   for (const endpoint of index.endpoints) {
     if (expired()) break;
     const eligible = !method || endpoint.method === method || endpoint.method === '*' ||
-      index.framework === 'nestjs' && method === 'HEAD' && endpoint.method === 'GET';
+      (index.framework === 'nestjs' || index.framework === 'express') && method === 'HEAD' && endpoint.method === 'GET';
     if (starlette) {
       if (matchStarlettePath(endpoint.rawPath, path)) {
         if (eligible) endpoints.push(endpoint);
@@ -50,7 +50,7 @@ export function backendWrappers(index: BackendIndex, target: string, expired: ()
       } else if (eligible && alternate && matchStarlettePath(endpoint.rawPath, alternate)) redirects.push(endpoint);
     } else if (gin) {
       if (eligible && matchGinPath(endpoint.path, ginTarget)) endpoints.push(endpoint);
-    } else if (eligible && matchPath(endpoint.path, path, false, index.framework === 'nestjs')) endpoints.push(endpoint);
+    } else if (eligible && matchPath(endpoint.path, path, false, (index.framework === 'nestjs' || index.framework === 'express'))) endpoints.push(endpoint);
   }
   if (!endpoints.length && !wrongMethod) endpoints.push(...redirects);
   // FastAPI shadow endpoints (see BackendEndpoint.shadow) leave the candidates whenever a resolved one of the same app
@@ -94,7 +94,7 @@ export function backendWrappers(index: BackendIndex, target: string, expired: ()
     endpoints.some(endpoint => endpoint.path.includes('<?>')) ||
     gin && compareGinPaths(matches[0].path, matches[1].path) === 0);
   const endpoint = (ambiguous ? undefined : (method && !/[:{}\[\]]/.test(path) ? endpoints : matches)[0]);
-  const head = index.framework === 'nestjs' && method === 'HEAD' && endpoint?.method === 'GET' ? endpoint.head : undefined;
+  const head = (index.framework === 'nestjs' || index.framework === 'express') && method === 'HEAD' && endpoint?.method === 'GET' ? endpoint.head : undefined;
   const chain = head?.chain ?? endpoint?.chain ?? [];
   // An issue with an empty endpoint list explains why a target may be missing; it is shown only when nothing matched.
   const issues = index.issues.filter(issue => !issue.endpoints || (endpoint ? issue.endpoints.includes(endpoint.id) ||
@@ -120,7 +120,7 @@ export function backendWrappers(index: BackendIndex, target: string, expired: ()
   const segments = (value: string) => value.split('/').filter(Boolean).map(segment => /[<:*{(]/.test(segment) ? undefined : segment);
   const wildcard = endpoint?.rawPath.search(/\/(?:\*|\{\*|\{\w+:path\}|:?\w*\(\.\*\))/) ?? -1;
   const literals = registered && segments(endpoint!.rawPath.slice(0, Math.max(wildcard, 0)));
-  const generic = index.framework === 'nestjs' || !literals?.some(Boolean);
+  const generic = (index.framework === 'nestjs' || index.framework === 'express') || !literals?.some(Boolean);
   const overlaps = (issue: BackendIssue) => generic || addsRoutes.test(issue.reason) && (issue.prefix ?
     segments(issue.prefix).every((segment, position) => position >= literals!.length || !segment || !literals![position] || segment === literals![position]) :
     ginCall.test(issue.reason) ? !endpoint!.group : !!issue.endpoints?.includes(endpoint!.id));

@@ -2,7 +2,7 @@ import { readFileSync, readdirSync, realpathSync, statSync } from 'node:fs';
 import { dirname, join, relative, resolve, sep } from 'node:path';
 import type { FrameworkManifest } from './RouterProbe';
 
-export type BackendFramework = 'nestjs' | 'fastapi' | 'gin';
+export type BackendFramework = 'nestjs' | 'express' | 'fastapi' | 'gin';
 
 const manifests = ['pyproject.toml', 'requirements.txt', 'Pipfile', 'setup.cfg', 'poetry.lock', 'uv.lock', 'Pipfile.lock'];
 
@@ -88,6 +88,7 @@ export function ginRequirement(content: string) {
 
 export function backendFramework(directory: string, pkg?: FrameworkManifest | null): BackendFramework | undefined {
   if (typeof (pkg?.dependencies?.['@nestjs/core'] ?? pkg?.devDependencies?.['@nestjs/core']) === 'string') return 'nestjs';
+  if (typeof (pkg?.dependencies?.express ?? pkg?.devDependencies?.express) === 'string') return 'express';
   if (ginRequirement(readPythonManifest(directory, 'go.mod') ?? '')) return 'gin';
   for (const file of pythonManifests(directory)) {
     const content = readPythonManifest(directory, file) ?? '';
