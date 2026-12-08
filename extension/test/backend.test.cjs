@@ -2707,20 +2707,35 @@ test('Gin never reports a silent 0 results when a cobra selection, registry or h
     assert.match(output.match(/^# partial: .*/m)?.[0] ?? '', reason, output);
     restore(file);
   };
+  // When main cannot be followed to the engine, the router helpers that take it still register their routes: found, on
+  // an engine of unresolved origin, never complete.
+  const found = (reasons, file) => {
+    const output = query('GET /api/v1/sys-user');
+    assert.match(output, /^# route: app\/admin\/router\/sys_user.go:\d+ GET \/api\/v1\/sys-user$/m, output);
+    for (const reason of reasons) assert.match(output, reason, output);
+    assert.doesNotMatch(output, /^# complete/m, output);
+    restore(file);
+  };
+  const origin = /^# partial: engine origin unresolved \(app\/admin\/router\/init_router.go:\d+\)$/m;
+  const entry = /^# partial: entry unresolved: router.initRouter followed without a caller from main \(app\/admin\/router\/init_router.go:\d+\)$/m;
   // The root command comes from a library wrapper: Execute is not a resolved cobra.Command.
   edit('cmd/cobra.go', source => source.replace('var rootCmd = &cobra.Command{', 'var rootCmd = cli.Root(&cobra.Command{')
     .replace('\t},\n}\n\nfunc tip', '\t},\n})\n\nfunc tip').replace('import (', 'import (\n\t"github.com/acme/cli"'));
-  missing(/# partial: cobra command selection unresolved: rootCmd.Execute is not a resolved cobra.Command \(cmd\/cobra.go:\d+\)/, 'cmd/cobra.go');
+  found([/^# partial: cobra command selection unresolved: rootCmd.Execute is not a resolved cobra.Command \(cmd\/cobra.go:\d+\)$/m, origin, entry],
+    'cmd/cobra.go');
   // Execute runs through a library: no root command Execute call is reached from main.
   edit('cmd/cobra.go', source => source.replace('if err := rootCmd.Execute(); err != nil {', 'if err := cli.Run(rootCmd.Execute); err != nil {')
     .replace('import (', 'import (\n\t"github.com/acme/cli"'));
-  missing(/# partial: cobra command selection unresolved: no root command Execute call reached \(main.go:5\)/, 'cmd/cobra.go');
+  found([origin, entry], 'cmd/cobra.go');
   // No command's hooks reach Gin (the server starts inside a library).
   edit('cmd/api/server.go', source => source.replace('return run()', 'return lib.Start()').replace('import (', 'import (\n\t"github.com/acme/lib"'));
-  missing(/# partial: cobra command selection unresolved: no command of rootCmd.Execute reaches Gin \(cmd\/cobra.go:\d+\)/, 'cmd/api/server.go');
-  // The registration function is handed to a library callback.
+  found([origin, entry], 'cmd/api/server.go');
+  // The registration function is handed to a library callback: followed as possibly called there, so its routes are
+  // conditional and name the call.
   edit('cmd/api/server.go', source => source.replace('return run()', 'return lib.Serve(run)').replace('import (', 'import (\n\t"github.com/acme/lib"'));
-  missing(/# partial: Gin registration function api.run passed to lib.Serve unresolved \(cmd\/api\/server.go:\d+\)/, 'cmd/api/server.go');
+  found([/^# partial: Gin registration function api.run passed to lib.Serve unresolved \(cmd\/api\/server.go:\d+\)$/m,
+    /^# registered via: .*cobra "server" RunE > lib.Serve\(\.\.\.\) at cmd\/api\/server.go:\d+ > /m, /^handler \S+ SysUser.GetPage \[cond\]$/m],
+  'cmd/api/server.go');
   // The router slice runs before the engine is stored in the library registry.
   edit('cmd/api/server.go', source => source.replace('\tinitRouter()\n\n\tfor _, f := range AppRouters {\n\t\tf()\n\t}',
     '\tfor _, f := range AppRouters {\n\t\tf()\n\t}\n\tinitRouter()'));
@@ -2988,6 +3003,47 @@ function goProject(t, main, files = {}) {
   const env = { ...process.env, XDG_CACHE_HOME: path.join(root, 'cache') };
   return target => execFileSync(process.execPath, [cli, 'query', 'wrappers', target], { cwd, env, encoding: 'utf8' });
 }
+
+test('Gin follows function values handed to library code and anchors routers of unresolved origin', t => {
+  const go = (imports, body) => goProject(t, `package main\n\nimport (\n${imports.map(path => `\t"${path}"\n`).join('')}\t"github.com/gin-gonic/gin"\n)\n\n` +
+    'func h(c *gin.Context) { c.Status(204) }\n\n' + body);
+  // The CLI only records the action; main serves after Run returns.
+  const cli = go(['os', 'github.com/urfave/cli/v2'], 'var serveMode bool\n\nfunc serve(c *cli.Context) error { serveMode = true; return nil }\n\n' +
+    'func startServer() { r := gin.New(); r.GET("/health", h); _ = r.Run() }\n\n' +
+    'func main() {\n\tapp := &cli.App{Name: "app", Action: serve}\n\tif err := app.Run(os.Args); err != nil {\n\t\tos.Exit(1)\n\t}\n\tif serveMode {\n\t\tstartServer()\n\t}\n}\n')('GET /health');
+  assert.match(cli, /^# route: main.go:\d+ GET \/health$/m, cli);
+  // A run callback in a library config literal: possibly called at that call site.
+  const run = go(['context', 'github.com/acme/lib'], 'func main() {\n\tlib.Run(context.Background(), lib.Config{Run: func() {\n' +
+    '\t\tr := gin.New()\n\t\tr.GET("/x", h)\n\t\t_ = r.Run()\n\t}})\n}\n')('GET /x');
+  assert.match(run, /^# route: main.go:14 GET \/x$/m, run);
+  assert.match(run, /^handler main.go:\d+ h \[cond\]$/m, run);
+  assert.match(run, /^# partial: Gin registration function func literal at main.go:12 passed to lib.Run unresolved \(main.go:12\)$/m, run);
+  assert.match(run, /^# registered via: lib.Run\(\.\.\.\) at main.go:12$/m, run);
+  assert.doesNotMatch(run, /^# complete/m, run);
+  // An init callback registered with a library, on the engine a library getter hands out.
+  const init = go(['github.com/acme/lib'], 'func initRouter() {\n\tr := lib.Engine()\n\tr.Use(gin.Logger())\n\tv1 := r.Group("/v1")\n' +
+    '\tv1.POST("/items", h)\n}\n\nfunc main() {\n\tlib.RegisterInit(func() { initRouter() })\n\tlib.Start()\n}\n')('POST /v1/items');
+  assert.match(init, /^# route: main.go:\d+ POST \/v1\/items$/m, init);
+  assert.match(init, /^1 main.go:\d+ engine-middleware gin.Logger\(\) \[app; r.Use\]$/m, init);
+  assert.match(init, /^# partial: engine origin unresolved \(main.go:12\)$/m, init);
+  assert.match(init, /^# partial: Gin registration function func literal at main.go:\d+ passed to lib.RegisterInit unresolved/m, init);
+  assert.doesNotMatch(init, /^# complete/m, init);
+  // A named hook taking the engine as a parameter.
+  const hook = go(['context', 'github.com/acme/lib'], 'func routes(r *gin.Engine) { r.GET("/y", h) }\n\n' +
+    'func main() {\n\tapp := lib.New(context.Background(), lib.Options{OnStart: routes})\n\tapp.Run()\n}\n')('GET /y');
+  assert.match(hook, /^handler main.go:\d+ h \[cond\]$/m, hook);
+  assert.match(hook, /^# partial: engine origin unresolved \(main.go:\d+\)$/m, hook);
+  // Router helpers no followed code calls: the outermost one runs first, so its helper gets its prefix.
+  const helpers = go(['github.com/acme/lib'], 'type API struct{}\n\nfunc (a *API) Register(r *gin.RouterGroup) { r.GET("/a", h) }\n\n' +
+    'func Setup(e *gin.Engine) { api := &API{}; api.Register(e.Group("/api")) }\n\nfunc main() { lib.Start() }\n');
+  const helped = helpers('GET /api/a');
+  assert.match(helped, /^# route: main.go:\d+ GET \/api\/a$/m, helped);
+  assert.match(helped, /^# partial: entry unresolved: Setup followed without a caller from main/m, helped);
+  assert.match(helpers('GET /a'), /: 0 results/);
+  // No router registration anywhere: still no route.
+  const none = go(['github.com/acme/lib'], 'func main() { lib.Run(func() { lib.Start() }) }\n')('GET /x');
+  assert.match(none, /: 0 results/, none);
+});
 
 test('Gin keeps answers partial when a cobra callback that is not followed may reach the engine', t => {
   // cobra runs Args before the Run hooks; it is not followed. When it may reach the engine, the chain is partial.

@@ -8,6 +8,7 @@ const ginType = new Set(['Engine', 'RouterGroup', 'IRouter', 'IRoutes'].map(name
 const ginRouterMembers = new Set(['Engine', 'RouterGroup', 'IRouter', 'IRoutes', 'New', 'Default', 'CreateTestContext', 'CreateTestContextOnly']);
 const predeclared = new Set(['bool', 'byte', 'rune', 'string', 'error', 'any', 'int', 'int8', 'int16', 'int32', 'int64', 'uint',
   'uint8', 'uint16', 'uint32', 'uint64', 'uintptr', 'float32', 'float64', 'complex64', 'complex128']);
+const registration = /^(?:Use|Group|Handle|Any|Match|GET|POST|PATCH|PUT|DELETE|HEAD|OPTIONS)$/;
 const functionNodes = new Set(['function_declaration', 'method_declaration', 'func_literal']);
 
 // What a name inside a function may be bound to: a declared type, an expression (the index-th value of a multi-value
@@ -204,6 +205,8 @@ export class GinReach {
     if (imports.some(path => urfaveModule.test(path))) runs.push(['urfave', /^Run(?:Context)?$/]);
     const gin = (name: string) => file.imports.get(name)?.startsWith(ginModule) ?? false;
     if (gin('.')) facts.seed = true;
+    // A router a library hands out (`lib.Engine().GET(...)`, see GroupFlow anchor) in a file importing Gin.
+    const ginFile = imports.some(path => path.startsWith(ginModule));
     const edge = (declaration: Declaration | undefined) => {
       if (declaration) facts.edges.add(keyOf(declaration));
     };
@@ -263,7 +266,7 @@ export class GinReach {
             const methods = this.method(type, name, new Set());
             for (const method of methods === 'unknown' ? this.methodsByName.get(name) ?? [] : methods === 'none' ? [] : methods) edge(method);
           } else {
-            if (this.routerField(name)) facts.seed = true;
+            if (this.routerField(name) || registration.test(name) && ginFile && this.libraryResult(file, operand, true)) facts.seed = true;
             for (const method of this.methodsByName.get(name) ?? []) edge(method);
           }
         }
@@ -298,14 +301,15 @@ export class GinReach {
 
   // Whether an expression is, or a local is only ever bound to, the result of calling a standard library function (its
   // import path has no dot in its first element). Another module's package may return a CLI command.
-  private libraryResult(file: GoFile, node: Node): boolean {
+  // With `any`, a package of any module outside the analyzed source (but Gin) counts, and so does its package variable.
+  private libraryResult(file: GoFile, node: Node, any = false): boolean {
     const call = (value: Node) => {
-      if (value.type !== 'call_expression') return false;
-      const callee = field(value, 'function');
+      if (value.type !== 'call_expression' && !(any && value.type === 'selector_expression')) return false;
+      const callee = value.type === 'call_expression' ? field(value, 'function') : value;
       const operand = callee?.type === 'selector_expression' ? field(callee, 'operand') : undefined;
       if (operand?.type !== 'identifier' || this.local(file, operand, operand.text)) return false;
       const path = file.imports.get(operand.text);
-      return !!path && !path.split('/')[0].includes('.') && !this.packages.sourcePackages(path).length;
+      return !!path && (any ? !path.startsWith(ginModule) : !path.split('/')[0].includes('.')) && !this.packages.sourcePackages(path).length;
     };
     if (node.type !== 'identifier') return call(node);
     const bindings = this.bindings(file, node, node.text);
