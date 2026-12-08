@@ -35,6 +35,13 @@ export class ConfigGuards {
 
   /** Evaluates `condition` under defaults/RunEnv, returning undefined when runtime or conflicting. */
   evaluate(scope: Scope, condition: PyNode | undefined): GuardResult | undefined {
+    // In a function that rebinds a parameter, registrations in the branch may read the rebound value, which the
+    // registration side does not replay: the guard stays undetermined.
+    for (let s: Scope | undefined = scope; condition && s?.parent; s = s.parent)
+      for (const name of s.args?.keys() ?? []) {
+        const fn = this.owner(condition, name), r = fn && this.rebinds(fn.fn, name);
+        if (r && (r.unsafe || r.sites.length)) return;
+      }
     const node = unwrap(condition), assumptions: GuardAssumption[] = [], value = node && this.eval(ref(scope, node), new Map(), assumptions, new Set(), 0);
     if (!node || value === undefined) return;
     const text = node.text.replace(/\s*\r?\n\s*/g, ' '), inner = node.type === 'not_operator' ? unwrap(field(node, 'argument')) : undefined;

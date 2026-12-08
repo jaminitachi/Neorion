@@ -5068,7 +5068,7 @@ test('FastAPI evaluates env, RunEnv, helper and BaseSettings configuration guard
   assert.match(combo, /^# partial: route GET \/items\/:id \(main\.py:\d+\) behind config\.is_beta\(\) \(ENABLE_BETA unset -> ""\), off at the default config; env may override \(main\.py:\d+\)$/m, combo);
 });
 
-test('FastAPI config guards replay parameter rebinding instead of trusting the parameter default', t => {
+test('FastAPI config guards stay undetermined in a function that rebinds a parameter', t => {
   const query = (body, call = 'create_app()', route = 'GET /items') => {
     const proj = wasmProject(t, 'fastapi-review/helpers-global');
     for (const f of fs.readdirSync(proj.cwd)) if (f !== 'pyproject.toml') fs.rmSync(path.join(proj.cwd, f), { recursive: true, force: true });
@@ -5079,30 +5079,22 @@ test('FastAPI config guards replay parameter rebinding instead of trusting the p
     return proj.query(route);
   };
 
-  // None sentinel filled from the environment inside the factory: evaluated at the env default, not at None.
-  const sentinel = query('def create_app(env: str | None = None) -> FastAPI:\n    if env is None:\n        env = os.getenv("APP_ENV", "production")\n' +
-    '    app = FastAPI()\n    app.add_middleware(GZipMiddleware)\n    if env == "production":\n        app.add_middleware(HTTPSRedirectMiddleware)\n');
-  assert.match(sentinel, /^1 main\.py:\d+ middleware HTTPSRedirectMiddleware \[app; add_middleware\]$/m, sentinel);
-  assert.match(sentinel, /^2 main\.py:\d+ middleware GZipMiddleware \[app; add_middleware\]$/m, sentinel);
-  assert.match(sentinel, /^# assumes APP_ENV unset -> default "production" /m, sentinel);
-  assert.match(sentinel, /^# partial: env default assumed /m, sentinel);
-  assert.doesNotMatch(sentinel, /^# complete/m, sentinel);
-  // An explicit argument skips the sentinel branch.
-  const explicit = query('def create_app(env: str | None = None) -> FastAPI:\n    if env is None:\n        env = os.getenv("APP_ENV", "production")\n' +
-    '    app = FastAPI()\n    if env == "production":\n        app.add_middleware(HTTPSRedirectMiddleware)\n', 'create_app("dev")');
-  assert.doesNotMatch(explicit, /HTTPSRedirectMiddleware|APP_ENV/, explicit);
-
-  // Flag parameter switched on under an env check stays a decided-off layer with the env assumption recorded.
-  const flag = query('def create_app(debug: bool = False):\n    if os.environ.get("APP_DEBUG") == "1":\n        debug = True\n' +
-    '    app = FastAPI()\n    if debug:\n        app.add_middleware(GZipMiddleware)\n');
-  assert.doesNotMatch(flag, /GZipMiddleware/, flag);
-  assert.match(flag, /^# partial: env default assumed /m, flag);
-
-  // `x = x or DEFAULT` and `if x is None: x = DEFAULT` fill the default list: the layer runs.
-  for (const fill of ['    cors_origins = cors_origins or DEFAULT_ORIGINS\n', '    if cors_origins is None:\n        cors_origins = DEFAULT_ORIGINS\n']) {
-    const out = query('def create_app(cors_origins: list[str] | None = None) -> FastAPI:\n' + fill +
-      '    app = FastAPI()\n    if cors_origins:\n        app.add_middleware(CORSMiddleware, allow_origins=cors_origins)\n');
-    assert.match(out, /^1 main\.py:\d+ middleware CORSMiddleware\(allow_origins=cors_origins\) \[app; add_middleware\]$/m, out);
+  // A function that rebinds a parameter (None sentinel, `x = x or DEFAULT`, flag switched under an env check) keeps its
+  // guards undetermined: registrations in the branch may read the rebound value, which is not replayed there.
+  for (const [body, call, layer] of [
+    ['def create_app(env: str | None = None) -> FastAPI:\n    if env is None:\n        env = os.getenv("APP_ENV", "production")\n' +
+      '    app = FastAPI()\n    if env == "production":\n        app.add_middleware(HTTPSRedirectMiddleware)\n', 'create_app()', 'HTTPSRedirectMiddleware'],
+    ['def create_app(env: str | None = None) -> FastAPI:\n    if env is None:\n        env = os.getenv("APP_ENV", "production")\n' +
+      '    app = FastAPI()\n    if env == "production":\n        app.add_middleware(HTTPSRedirectMiddleware)\n', 'create_app("dev")', 'HTTPSRedirectMiddleware'],
+    ['def create_app(debug: bool = False):\n    if os.environ.get("APP_DEBUG") == "1":\n        debug = True\n' +
+      '    app = FastAPI()\n    if debug:\n        app.add_middleware(GZipMiddleware)\n', 'create_app()', 'GZipMiddleware'],
+    ...['    cors_origins = cors_origins or DEFAULT_ORIGINS\n', '    if cors_origins is None:\n        cors_origins = DEFAULT_ORIGINS\n'].map(fill =>
+      ['def create_app(cors_origins: list[str] | None = None) -> FastAPI:\n' + fill +
+        '    app = FastAPI()\n    if cors_origins:\n        app.add_middleware(CORSMiddleware, allow_origins=cors_origins)\n', 'create_app()', 'CORSMiddleware'])
+  ]) {
+    const out = query(body, call);
+    assert.match(out, new RegExp(`^1 main\\.py:\\d+ middleware ${layer}.* \\[cond\\]$`, 'm'), out);
+    assert.match(out, /^# partial: conditional registration /m, out);
   }
 
   // Loop, with-as, augmented, walrus, except-as, nonlocal and in-place mutation rebinding stay undetermined.
@@ -5203,4 +5195,39 @@ test('FastAPI statements in a branch not taken at the default config bind nothin
     'app = FastAPI()\nif settings.enable_plugins:\n    app.include_router(plugin_router)\n\n@app.get("/items")\ndef list_items():\n    return []\n' }, 'GET /items');
   assert.match(plugins, /^# partial: settings default assumed /m, plugins);
   assert.doesNotMatch(plugins, /^# complete/m, plugins);
+});
+
+test('FastAPI stays partial for apps bound in a decided branch and for guards in functions that rebind a parameter', t => {
+  const query = (files, route) => {
+    const proj = wasmProject(t, 'fastapi-review/helpers-global');
+    for (const f of fs.readdirSync(proj.cwd)) if (f !== 'pyproject.toml') fs.rmSync(path.join(proj.cwd, f), { recursive: true, force: true });
+    for (const [file, text] of Object.entries(files)) fs.writeFileSync(path.join(proj.cwd, file), text);
+    return proj.query(route);
+  };
+
+  // App built differently per branch of a constant guard, then handed to a middleware helper: never complete.
+  const branchApp = 'from fastapi import FastAPI\nfrom starlette.middleware.base import BaseHTTPMiddleware\n\n' +
+    'class TimingMiddleware(BaseHTTPMiddleware):\n    async def dispatch(self, request, call_next):\n        return await call_next(request)\n\n' +
+    'ENVIRONMENT = "development"\n\ndef setup_middleware(app: FastAPI) -> None:\n    app.add_middleware(TimingMiddleware)\n\n' +
+    'if ENVIRONMENT == "production":\n    app = FastAPI(docs_url=None, redoc_url=None)\nelse:\n    app = FastAPI()\n' +
+    'setup_middleware(app)\n\n@app.get("/ping")\ndef ping():\n    return 1\n';
+  const ping = query({ 'main.py': branchApp }, 'GET /ping');
+  assert.match(ping, /^# partial: /m, ping);
+  assert.doesNotMatch(ping, /^# complete/m, ping);
+
+  // A None-sentinel parameter filled in the body and read under a feature flag: the guard stays undetermined.
+  const crud = 'from typing import Optional\nfrom fastapi import APIRouter, Depends, FastAPI\n\n' +
+    'def require_admin():\n    return {"role": "admin"}\n\ndef get_db():\n    yield "db"\n\n' +
+    'def build_crud_router(prefix: str, read_only: bool = False, write_dependencies: Optional[list] = None) -> APIRouter:\n' +
+    '    router = APIRouter(prefix=prefix)\n    if write_dependencies is None:\n        write_dependencies = [Depends(require_admin)]\n\n' +
+    '    @router.get("/")\n    def list_items(db=Depends(get_db)):\n        return []\n\n' +
+    '    if not read_only:\n        @router.post("/", dependencies=write_dependencies)\n        def create_item(db=Depends(get_db)):\n            return {}\n\n' +
+    '    return router\n\napp = FastAPI()\napp.include_router(build_crud_router("/items"))\n';
+  const post = query({ 'main.py': crud }, 'POST /items/');
+  assert.match(post, /^handler main\.py:\d+ create_item \[cond\]$/m, post);
+  assert.match(post, /^# partial: conditional registration /m, post);
+  const prefix = query({ 'main.py': 'from fastapi import APIRouter, FastAPI\n\nrouter = APIRouter()\n\n@router.get("/items")\ndef items():\n    return []\n\n' +
+    'def create_app(api_prefix: str = "") -> FastAPI:\n    app = FastAPI()\n    api_prefix = api_prefix or "/api/v1"\n' +
+    '    if api_prefix == "/api/v1":\n        app.include_router(router, prefix=api_prefix)\n    return app\n\napp = create_app()\n' }, 'GET /api/v1/items');
+  assert.doesNotMatch(prefix, /^# complete/m, prefix);
 });

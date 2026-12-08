@@ -365,6 +365,8 @@ class Registration {
   // into the helpers they call (a helper body runs only when its call does). Factory and module bodies start without.
   private gate?: Gate;
   private assumptions: GuardAssumption[] = [];
+  // Depth of if/elif/else branches (decided at the default config) around the statement being scanned.
+  private branchDepth = 0;
   // The module file currently running top-level statements (preserved across helper/factory calls made from it).
   private activeModule?: string;
   // Parallel per-issue source module tracking for Router.issues so same-file post-include issues stay excluded.
@@ -1392,12 +1394,14 @@ class Registration {
   }
 
   private scan(scope: Scope, container: PyNode, conditional: boolean, main = false) {
-    const outer = this.gate, outerAssumptions = this.assumptions;
+    const outer = this.gate, outerAssumptions = this.assumptions, outerDepth = this.branchDepth;
+    this.branchDepth = 0;
     try {
       return this.scanStatements(scope, container, conditional, main);
     } finally {
       this.gate = outer;
       this.assumptions = outerAssumptions;
+      this.branchDepth = outerDepth;
     }
   }
 
@@ -1424,7 +1428,7 @@ class Registration {
       } else branchCond = true;
       this.gate = gate;
       this.assumptions = gate && gate !== outerGate ? gate.assumptions : [...outerAssumptions, ...acc];
-      const res = (() => { try { return this.scanStatements(scope, branch.block, branchCond, false); } finally { this.gate = outerGate; this.assumptions = outerAssumptions; } })();
+      const res = (() => { this.branchDepth++; try { return this.scanStatements(scope, branch.block, branchCond, false); } finally { this.branchDepth--; this.gate = outerGate; this.assumptions = outerAssumptions; } })();
       hasReturn ||= res.mayReturn;
       if (!gate || gate === outerGate) {
         mayReturn ||= res.mayReturn;
@@ -1750,6 +1754,8 @@ class Registration {
     // A binding made in a branch taken at the default config holds there under the branch's assumptions.
     const bound = wrapped ?? router;
     if (bound && this.assumptions.length) this.applyGuard(bound.notes, bound.issues);
+    // Helpers that receive a name bound in a branch resolve it statically, which a branch binding does not settle.
+    if (bound && this.branchDepth) this.issue(bound.issues, `branch-bound router registration unresolved: ${left.text}`, binding);
     if (!this.bindings.has(scope)) this.bindings.set(scope, new Map());
     if (!this.wrappedBindings.has(scope)) this.wrappedBindings.set(scope, new Map());
     this.bindings.get(scope)?.set(left.text, wrapped ? undefined : router);
