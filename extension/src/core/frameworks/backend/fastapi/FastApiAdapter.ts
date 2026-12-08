@@ -347,6 +347,8 @@ class Registration {
   private readonly wrappedCalls = new Map<string, Router>();
   private readonly wrappedBindings = new Map<Scope, Map<string, Router>>();
   private readonly launches: Ref[] = [];
+  // Guard assumptions that decided whether a `uvicorn.run` call runs at the default config (see operation).
+  private readonly launchGuards: { gate?: Gate; assumptions: GuardAssumption[] }[] = [];
   private readonly registrationFiles = new Map<Router, Set<string>>();
   private readonly routeDecorators = new Set<string>();
   // Registration traversal stopped at a depth or size limit: every app keeps a partial at the call site.
@@ -1382,7 +1384,9 @@ class Registration {
     while (target && ['attribute', 'subscript'].includes(target.type)) {
       const receiver = field(target, 'object') ?? field(target, 'value');
       const router = receiver && this.router(ref(binding.scope, receiver));
-      if (router) this.issue(router.issues, `router mutation unresolved: ${target.text}`, binding);
+      // In a branch that does not run at the default config the mutation does not happen; its guard is recorded.
+      if (router && this.gate) this.applyGuard(router.notes, router.issues, true);
+      else if (router) this.issue(router.issues, `router mutation unresolved: ${target.text}`, binding);
       target = receiver;
     }
   }
@@ -1496,7 +1500,12 @@ class Registration {
         const primary = field(entry, 'consequence');
         if (entry.type === 'if_statement' && !mainGuard && !typeChecking) {
           const res = this.scanIf(scope, entry, conditional);
-          if (res.mustReturn) { mustReturn = true; if (res.returnGate) { this.gate ??= res.returnGate; returnGate ??= res.returnGate; } }
+          if (res.mustReturn) {
+            mustReturn = true;
+            if (res.returnGate) { this.gate ??= res.returnGate; returnGate ??= res.returnGate; }
+            // Returned on every path, decided without assumptions: the statements after it never run.
+            else break;
+          }
           else if (res.mayReturn) returned = true;
           continue;
         }
@@ -1727,10 +1736,20 @@ class Registration {
 
   private assignment(scope: Scope, left: PyNode | undefined, value: PyNode, conditional: boolean) {
     const binding = ref(scope, value);
+    // A branch that does not run at the default config binds nothing; the router the name keeps carries its guard.
+    if (this.gate) {
+      const name = left?.type === 'identifier' ? left.text : undefined, at = this.binder(ref(scope, left ?? value));
+      const kept = name === undefined ? undefined : this.wrappedBindings.get(at)?.get(name) ?? this.bindings.get(at)?.get(name);
+      if (kept) this.applyGuard(kept.notes, kept.issues, true);
+      return;
+    }
     const router = conditional ? undefined : this.router(binding);
     const wrapped = this.wrapped(binding) ?? (value.type === 'call' ? this.wrapperArgument(binding) :
       router ? undefined : this.servedApp(binding));
     if (left?.type !== 'identifier' || conditional) return;
+    // A binding made in a branch taken at the default config holds there under the branch's assumptions.
+    const bound = wrapped ?? router;
+    if (bound && this.assumptions.length) this.applyGuard(bound.notes, bound.issues);
     if (!this.bindings.has(scope)) this.bindings.set(scope, new Map());
     if (!this.wrappedBindings.has(scope)) this.wrappedBindings.set(scope, new Map());
     this.bindings.get(scope)?.set(left.text, wrapped ? undefined : router);
@@ -1743,7 +1762,11 @@ class Registration {
 
   private operation(binding: Ref, conditional: boolean, handler?: Ref, decorators?: PyNode[], main = false) {
     if (!handler && this.modules.constructorName(binding) === 'uvicorn.run') {
-      if (!conditional) this.launches.push(binding);
+      if (this.gate) this.launchGuards.push({ gate: this.gate, assumptions: [] });
+      else if (!conditional) {
+        this.launches.push(binding);
+        if (this.assumptions.length) this.launchGuards.push({ assumptions: this.assumptions });
+      }
       return false;
     }
     const fn = callee(binding.node);
@@ -1857,6 +1880,14 @@ class Registration {
       return app?.app ? app : undefined;
     });
     const all = [...new Set(this.routers.values())].filter(router => router.app);
+    // Which app a guarded `uvicorn.run` serves (or whether it runs) holds only under its guard's assumptions.
+    if (all.length > 1) {
+      for (const app of all) for (const { gate, assumptions } of this.launchGuards) {
+        const saved = this.assumptions;
+        this.assumptions = assumptions;
+        try { this.applyGuard(app.notes, app.issues, true, gate); } finally { this.assumptions = saved; }
+      }
+    }
     // A launch file whose target is not read (`uvicorn $APP_MODULE`) cannot pick between apps; with a single app it
     // leaves the answers as they were without the file.
     const commands = all.length > 1 ? external : external.filter(launch => launch.app);
@@ -1958,6 +1989,9 @@ class Registration {
             routes.push(expanded);
             items.push({ kind: 'route', route: expanded, stepIndex, module: step.module });
           }
+          // An include that is off at the default config, of a router whose routes are not all known: those routes
+          // would be served when its guard holds.
+          if (!childRoutes.length && include.off && issues.length) this.applyGuard(router.notes, router.issues, true, include.off);
           if (!childRoutes.length && !include.off) {
             this.pushIssues(router.issues, issues, step.module);
             emptyIssues.push({ stepIndex, module: step.module, issues });

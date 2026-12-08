@@ -5123,3 +5123,84 @@ test('FastAPI config guards replay parameter rebinding instead of trusting the p
   const local = query('def create_app():\n    gz = False\n    with open("flag") as gz:\n        pass\n    app = FastAPI()\n    if gz:\n        app.add_middleware(GZipMiddleware)\n');
   assert.match(local, /GZipMiddleware .*\[cond\]$/m, local);
 });
+
+test('FastAPI statements in a branch not taken at the default config bind nothing, and record the guard', t => {
+  const query = (files, route) => {
+    const proj = wasmProject(t, 'fastapi-review/helpers-global');
+    for (const f of fs.readdirSync(proj.cwd)) if (f !== 'pyproject.toml') fs.rmSync(path.join(proj.cwd, f), { recursive: true, force: true });
+    for (const [file, text] of Object.entries(files)) fs.writeFileSync(path.join(proj.cwd, file), text);
+    return proj.query(route);
+  };
+  const head = 'import os\nfrom fastapi import Depends, FastAPI, APIRouter\nfrom pydantic import BaseSettings\n\n' +
+    'def require_auth():\n    return True\n\ndef api_key():\n    return True\n\n';
+  const tail = '\n@api.get("/items")\ndef list_items():\n    return []\n\napp = FastAPI()\napp.include_router(api)\n';
+  const authed = /^1 main\.py:\d+ dependency require_auth \[router; via router dependencies; def main\.py:5\]$/m;
+
+  // Rebinding under a parameter that is false at the call: the authenticated router stays bound.
+  const testing = query({ 'main.py': head + 'def create_app(testing: bool = False) -> FastAPI:\n' +
+    '    api = APIRouter(prefix="/api", dependencies=[Depends(require_auth)])\n    if testing:\n        api = APIRouter(prefix="/api")\n\n' +
+    '    @api.get("/items")\n    def list_items():\n        return []\n\n    app = FastAPI()\n    app.include_router(api)\n    return app\n\napp = create_app()\n' }, 'GET /api/items');
+  assert.match(testing, authed, testing);
+  assert.match(testing, /^# assumes testing is false \(main\.py:\d+\)$/m, testing);
+
+  // if/else on a settings flag: the else branch does not rebind when the flag defaults to True, and binds when False.
+  const settings = value => head + `class Settings(BaseSettings):\n    ENABLE_AUTH: bool = ${value}\n\nsettings = Settings()\n` +
+    'if settings.ENABLE_AUTH:\n    api = APIRouter(prefix="/api", dependencies=[Depends(require_auth)])\nelse:\n    api = APIRouter(prefix="/api")\n' + tail;
+  const on = query({ 'main.py': settings('True') }, 'GET /api/items');
+  assert.match(on, authed, on);
+  assert.match(on, /^# partial: settings default assumed /m, on);
+  const off = query({ 'main.py': settings('False') }, 'GET /api/items');
+  assert.match(off, /: 0 layers/, off);
+  assert.match(off, /^# partial: settings default assumed /m, off);
+  assert.doesNotMatch(off, /^# complete/m, off);
+
+  // The same on an env check, at the default and with the run configuration setting it.
+  const env = head + 'if os.getenv("ENABLE_AUTH") == "1":\n    api = APIRouter(prefix="/api", dependencies=[Depends(require_auth)])\nelse:\n    api = APIRouter(prefix="/api")\n' + tail;
+  const unset = query({ 'main.py': env }, 'GET /api/items');
+  assert.match(unset, /: 0 layers/, unset);
+  assert.match(unset, /^# partial: env default assumed /m, unset);
+  const set = query({ 'main.py': env, '.env': 'ENABLE_AUTH=1\n' }, 'GET /api/items');
+  assert.match(set, authed, set);
+  assert.doesNotMatch(set, /^# complete/m, set);
+
+  // elif chain: only the branch taken at the default rebinds.
+  const elif = query({ 'main.py': head + 'MODE = os.getenv("AUTH_MODE", "jwt")\napi = APIRouter(prefix="/api")\n' +
+    'if MODE == "key":\n    api = APIRouter(prefix="/api", dependencies=[Depends(api_key)])\nelif MODE == "jwt":\n' +
+    '    api = APIRouter(prefix="/api", dependencies=[Depends(require_auth)])\nelse:\n    api = APIRouter(prefix="/other")\n' + tail }, 'GET /api/items');
+  assert.match(elif, authed, elif);
+  assert.doesNotMatch(elif, /api_key/, elif);
+  assert.match(elif, /^# partial: env default assumed /m, elif);
+
+  // An undetermined guard keeps the binding outside it, as before.
+  const runtime = query({ 'main.py': head + 'api = APIRouter(prefix="/api", dependencies=[Depends(require_auth)])\n' +
+    'if os.path.exists("/tmp/testing"):\n    api = APIRouter(prefix="/api")\n' + tail }, 'GET /api/items');
+  assert.match(runtime, authed, runtime);
+
+  // uvicorn.run behind a guard: the run that is not taken selects nothing; the selection holds under its assumption.
+  const apps = 'import os\nimport uvicorn\nfrom fastapi import FastAPI\n\napp = FastAPI()\nadmin = FastAPI()\n\n' +
+    '@app.get("/items")\ndef items():\n    return []\n\n@admin.get("/items")\ndef admin_items():\n    return []\n\n';
+  for (const launch of ['if os.getenv("ROLE", "public") == "admin":\n    uvicorn.run(admin)\nelse:\n    uvicorn.run(app)\n',
+    'if os.getenv("ROLE", "public") == "public":\n    uvicorn.run(app)\n']) {
+    const out = query({ 'main.py': apps + launch }, 'GET /items');
+    assert.match(out, /^# route: main\.py:8 GET \/items$/m, out);
+    assert.match(out, /^# assumes ROLE unset -> default "public" /m, out);
+    assert.match(out, /^# partial: env default assumed /m, out);
+  }
+  const untaken = query({ 'main.py': apps + 'if os.getenv("ROLE", "public") == "admin":\n    uvicorn.run(admin)\n' }, 'GET /items');
+  assert.match(untaken, /^# ambiguous wrappers GET \/items : 2 results/m, untaken);
+  assert.doesNotMatch(untaken, /^# complete/m, untaken);
+
+  // Every branch decided without assumptions and the taken one returns: what follows does not run.
+  const returned = query({ 'main.py': 'from fastapi import FastAPI\nfrom starlette.middleware.base import BaseHTTPMiddleware\n\n' +
+    'class AuthMiddleware(BaseHTTPMiddleware):\n    pass\n\ndef setup_auth(app: FastAPI, mode: str = "none") -> None:\n' +
+    '    if mode == "jwt":\n        scheme = "Bearer"\n    elif mode == "api_key":\n        scheme = "ApiKey"\n    else:\n        return\n' +
+    '    app.add_middleware(AuthMiddleware)\n\napp = FastAPI()\nsetup_auth(app)\n\n@app.get("/items")\ndef list_items():\n    return []\n' }, 'GET /items');
+  assert.doesNotMatch(returned, /AuthMiddleware/, returned);
+
+  // An include that is off at the default, of a router filled by unresolved code, keeps its guard as a partial.
+  const plugins = query({ 'main.py': 'from fastapi import FastAPI, APIRouter\nfrom pydantic import BaseSettings\nfrom external_plugins import register\n\n' +
+    'class Settings(BaseSettings):\n    enable_plugins: bool = False\n\nsettings = Settings()\nplugin_router = APIRouter()\nregister(plugin_router)\n\n' +
+    'app = FastAPI()\nif settings.enable_plugins:\n    app.include_router(plugin_router)\n\n@app.get("/items")\ndef list_items():\n    return []\n' }, 'GET /items');
+  assert.match(plugins, /^# partial: settings default assumed /m, plugins);
+  assert.doesNotMatch(plugins, /^# complete/m, plugins);
+});
