@@ -30,6 +30,7 @@ function pyCmp(op: string, a: EvalVal, b: EvalVal): boolean | undefined {
 export class ConfigGuards {
   private readonly unsafeGlobals = new WeakMap<PyModule['tree'], Set<string>>();
   private readonly constants = new Map<string, { value: EvalVal; assumptions: GuardAssumption[] }>();
+  private readonly rebindCache = new WeakMap<PyModule['tree'], Map<string, { sites: PyNode[]; unsafe: boolean }>>();
   constructor(private readonly modules: PyModules, private readonly runEnv: RunEnv, private readonly settings: SettingsLookup) {}
 
   /** Evaluates `condition` under defaults/RunEnv, returning undefined when runtime or conflicting. */
@@ -107,13 +108,96 @@ export class ConfigGuards {
     const { scope, node } = value, key = identity(value);
     if (env.has(node.text)) return env.get(node.text);
     if (seen.has(key)) return;
-    if (scope.args?.has(node.text)) { const b = scope.args.get(node.text); return b && this.eval(b, new Map(), out, new Set(seen).add(key), depth + 1); }
+    if (scope.args?.has(node.text)) {
+      const b = scope.args.get(node.text), start = (o = out) => b ? this.eval(b, new Map(), o, new Set(seen).add(key), depth + 1) : undefined;
+      const fn = scope.parent ? this.owner(node, node.text) : undefined, rebinds = fn && this.rebinds(fn.fn, node.text);
+      if (!rebinds || !rebinds.unsafe && !rebinds.sites.length) return start();
+      // A parameter rebound in the body is not its default/argument: replay the rebinding statements before the read.
+      if (rebinds.unsafe || fn!.closure) return;
+      const own: GuardAssumption[] = [], r = this.fold(field(fn!.fn, 'body')!, scope, node.text, node.startIndex, rebinds.sites, start(own), own, new Set(seen).add(key), depth + 1);
+      if (r === NEXT || r === undefined) return; out.push(...own); return r;
+    }
+    if (scope.parent && scope.locals.has(node.text)) {
+      const bound = scope.locals.get(node.text), fn = bound && this.owner(node, node.text, bound.node);
+      if (fn && this.rebinds(fn.fn, node.text).unsafe) return;
+    }
     const local = scope.locals.has(node.text), resolved = local ? scope.locals.get(node.text) : scope.imports.has(node.text) ? this.modules.resolve(value) : undefined;
     if (local || scope.imports.has(node.text)) {
       if (!resolved || !('node' in resolved) || local && resolved.scope === scope && scope.parent && resolved.node.startIndex > node.startIndex) return;
       return this.evalBinding(resolved, local ? node.text : scope.imports.get(node.text)!.member ?? node.text, out, new Set(seen).add(key), depth + 1);
     }
     return scope.parent ? this.evalName(ref(scope.parent, node), env, out, seen, depth) : undefined;
+  }
+
+  // The function whose parameter `name` (or, given `binding`, whose local) the read at `node` refers to, and whether the
+  // read sits in a nested def/lambda/class (a closure sees the last rebinding, not the one before the read).
+  private owner(node: PyNode, name: string, binding?: PyNode): { fn: PyNode; closure: boolean } | undefined {
+    let closure = false;
+    for (let n = node.parent; n; n = n.parent) {
+      if (n.type === 'function_definition' && (binding ? binding.startIndex >= n.startIndex && binding.endIndex <= n.endIndex
+        : children(field(n, 'parameters')).some(p => (p.type === 'identifier' ? p.text : nameOf(p) || children(p).find(c => c.type === 'identifier')?.text) === name))) return { fn: n, closure };
+      if (/^(?:function_definition|lambda|class_definition)$/.test(n.type)) closure = true;
+    }
+  }
+
+  // Statements in `fn` (outside nested scopes) that rebind `name`. Plain `name = expr` statements are foldable; any other
+  // rebinding (augmented assignment, walrus, for/with/except/match targets, del, import, def/class, global/nonlocal,
+  // tuple or chained targets, in-place mutation) makes the value statically unknown.
+  private rebinds(fn: PyNode, name: string): { sites: PyNode[]; unsafe: boolean } {
+    const key = `${fn.startIndex}:${name}`, cached = this.rebindCache.get(fn.tree)?.get(key);
+    if (cached) return cached;
+    const sites: PyNode[] = []; let unsafe = false;
+    const names = (n: PyNode | undefined): boolean => !!n && (n.type === 'identifier' ? n.text === name : !/^(?:attribute|subscript|call)$/.test(n.type) && children(n).some(names));
+    const walk = (n: PyNode, nested: boolean) => {
+      for (const c of children(n)) {
+        const t = c.type, fnc = t === 'call' ? callee(c) : undefined;
+        if (/^(?:global|nonlocal)_statement$/.test(t) && children(c).some(i => i.text === name)) unsafe = true;
+        else if (nested) { /* only global/nonlocal reach out of a nested scope */ }
+        else if (t === 'assignment' || t === 'augmented_assignment') {
+          const left = field(c, 'left');
+          if (t === 'assignment' && left?.type === 'identifier' && left.text === name && field(c, 'right')?.type !== 'assignment' && c.parent?.type === 'expression_statement') sites.push(c.parent);
+          else if (names(left) || /^(?:attribute|subscript)$/.test(left?.type ?? '') && field(left!, left!.type === 'attribute' ? 'object' : 'value')?.text === name) unsafe = true;
+        } else if (t === 'named_expression' ? field(c, 'name')?.text === name
+          : t === 'for_statement' ? names(field(c, 'left'))
+          : t === 'as_pattern' ? names(field(c, 'alias'))
+          : t === 'except_clause' ? children(c).some((i, k, all) => all[k - 1]?.type === 'as' && names(i))
+          : t === 'case_pattern' || t === 'delete_statement' ? names(c)
+          : /^import_(?:from_)?statement$/.test(t) ? children(c).some(i => (field(i, 'alias') ?? i).text.split('.')[0] === name)
+          : t === 'function_definition' || t === 'class_definition' ? nameOf(c) === name
+          : !!fnc && field(fnc, 'object')?.text === name && /^(?:append|clear|extend|insert|pop|remove|reverse|sort|update|setdefault|add|discard|popitem)$/.test(field(fnc, 'attribute')?.text ?? '')) unsafe = true;
+        walk(c, nested || /^(?:function_definition|lambda|class_definition)$/.test(t));
+      }
+    };
+    walk(field(fn, 'body')!, false);
+    let byFn = this.rebindCache.get(fn.tree); if (!byFn) this.rebindCache.set(fn.tree, byFn = new Map());
+    const res = { sites, unsafe }; byFn.set(key, res); return res;
+  }
+
+  // Replays the statements of `block` before offset `pos` that rebind `name`, starting from `cur`: plain assignments in
+  // order, and `if` chains whose conditions are decidable. NEXT when the value cannot be folded statically.
+  private fold(block: PyNode, scope: Scope, name: string, pos: number, sites: PyNode[], cur: EvalVal | undefined, out: GuardAssumption[], seen: Set<string>, depth: number): EvalVal | undefined | typeof NEXT {
+    const isSite = (s: PyNode) => sites.some(x => x.id === s.id), holds = (s: PyNode) => sites.some(x => x.startIndex >= s.startIndex && x.endIndex <= s.endIndex);
+    const ev = (n: PyNode) => this.eval(ref(scope, n), new Map([[name, cur]]), out, seen, depth + 1);
+    const clauses = (stmt: PyNode) => [stmt, ...children(stmt).filter(n => /^(?:elif|else)_clause$/.test(n.type))].map(c => ({ cond: field(c, 'condition'), body: field(c, 'consequence') ?? field(c, 'body') }));
+    for (const stmt of statements(block)) {
+      if (stmt.startIndex > pos) break;
+      if (pos < stmt.endIndex) {
+        // The read itself: inside an `if` body, keep replaying that body; elsewhere the rebinding must not share its statement.
+        const body = stmt.type === 'if_statement' ? clauses(stmt).find(c => c.body && pos >= c.body.startIndex && pos < c.body.endIndex)?.body : undefined;
+        return body ? this.fold(body, scope, name, pos, sites, cur, out, seen, depth) : holds(stmt) && !isSite(stmt) && stmt.type !== 'if_statement' ? NEXT : cur;
+      }
+      if (!holds(stmt)) continue;
+      if (isSite(stmt)) { cur = ev(field(children(stmt)[0], 'right')!); if (cur === undefined) return NEXT; continue; }
+      if (stmt.type !== 'if_statement') return NEXT;
+      for (const { cond, body } of clauses(stmt)) {
+        const v = cond ? ev(cond) : true;
+        if (v === undefined) return NEXT;
+        if (!truthy(v)) continue;
+        const r = body ? this.fold(body, scope, name, body.endIndex, sites, cur, out, seen, depth) : cur;
+        if (r === NEXT) return NEXT; cur = r; break;
+      }
+    }
+    return cur;
   }
 
   private evalAttr(value: Ref, out: GuardAssumption[], seen: Set<string>, depth: number): EvalVal | undefined {

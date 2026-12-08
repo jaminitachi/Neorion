@@ -5067,3 +5067,59 @@ test('FastAPI evaluates env, RunEnv, helper and BaseSettings configuration guard
   assert.match(combo, /^handler main\.py:\d+ fallback_handler$/m, combo);
   assert.match(combo, /^# partial: route GET \/items\/:id \(main\.py:\d+\) behind config\.is_beta\(\) \(ENABLE_BETA unset -> ""\), off at the default config; env may override \(main\.py:\d+\)$/m, combo);
 });
+
+test('FastAPI config guards replay parameter rebinding instead of trusting the parameter default', t => {
+  const query = (body, call = 'create_app()', route = 'GET /items') => {
+    const proj = wasmProject(t, 'fastapi-review/helpers-global');
+    for (const f of fs.readdirSync(proj.cwd)) if (f !== 'pyproject.toml') fs.rmSync(path.join(proj.cwd, f), { recursive: true, force: true });
+    fs.writeFileSync(path.join(proj.cwd, 'main.py'), 'import os\nfrom fastapi import FastAPI\nfrom fastapi.middleware.cors import CORSMiddleware\n' +
+      'from starlette.middleware.gzip import GZipMiddleware\nfrom starlette.middleware.httpsredirect import HTTPSRedirectMiddleware\n\n' +
+      'DEFAULT_ORIGINS = ["https://app.example.com"]\n\n' + body +
+      '    @app.get("/items")\n    def items():\n        return []\n    return app\n\n' + `app = ${call}\n`);
+    return proj.query(route);
+  };
+
+  // None sentinel filled from the environment inside the factory: evaluated at the env default, not at None.
+  const sentinel = query('def create_app(env: str | None = None) -> FastAPI:\n    if env is None:\n        env = os.getenv("APP_ENV", "production")\n' +
+    '    app = FastAPI()\n    app.add_middleware(GZipMiddleware)\n    if env == "production":\n        app.add_middleware(HTTPSRedirectMiddleware)\n');
+  assert.match(sentinel, /^1 main\.py:\d+ middleware HTTPSRedirectMiddleware \[app; add_middleware\]$/m, sentinel);
+  assert.match(sentinel, /^2 main\.py:\d+ middleware GZipMiddleware \[app; add_middleware\]$/m, sentinel);
+  assert.match(sentinel, /^# assumes APP_ENV unset -> default "production" /m, sentinel);
+  assert.match(sentinel, /^# partial: env default assumed /m, sentinel);
+  assert.doesNotMatch(sentinel, /^# complete/m, sentinel);
+  // An explicit argument skips the sentinel branch.
+  const explicit = query('def create_app(env: str | None = None) -> FastAPI:\n    if env is None:\n        env = os.getenv("APP_ENV", "production")\n' +
+    '    app = FastAPI()\n    if env == "production":\n        app.add_middleware(HTTPSRedirectMiddleware)\n', 'create_app("dev")');
+  assert.doesNotMatch(explicit, /HTTPSRedirectMiddleware|APP_ENV/, explicit);
+
+  // Flag parameter switched on under an env check stays a decided-off layer with the env assumption recorded.
+  const flag = query('def create_app(debug: bool = False):\n    if os.environ.get("APP_DEBUG") == "1":\n        debug = True\n' +
+    '    app = FastAPI()\n    if debug:\n        app.add_middleware(GZipMiddleware)\n');
+  assert.doesNotMatch(flag, /GZipMiddleware/, flag);
+  assert.match(flag, /^# partial: env default assumed /m, flag);
+
+  // `x = x or DEFAULT` and `if x is None: x = DEFAULT` fill the default list: the layer runs.
+  for (const fill of ['    cors_origins = cors_origins or DEFAULT_ORIGINS\n', '    if cors_origins is None:\n        cors_origins = DEFAULT_ORIGINS\n']) {
+    const out = query('def create_app(cors_origins: list[str] | None = None) -> FastAPI:\n' + fill +
+      '    app = FastAPI()\n    if cors_origins:\n        app.add_middleware(CORSMiddleware, allow_origins=cors_origins)\n');
+    assert.match(out, /^1 main\.py:\d+ middleware CORSMiddleware\(allow_origins=cors_origins\) \[app; add_middleware\]$/m, out);
+  }
+
+  // Loop, with-as, augmented, walrus, except-as, nonlocal and in-place mutation rebinding stay undetermined.
+  for (const rebind of [
+    '    for gz in os.getenv("LAYERS", "").split(","):\n        pass\n',
+    '    with open("flag") as gz:\n        pass\n',
+    '    gz += 1\n',
+    '    if (gz := len(os.getenv("X", ""))) > 5:\n        pass\n',
+    '    try:\n        pass\n    except Exception as gz:\n        pass\n',
+    '    def on():\n        nonlocal gz\n        gz = 1\n    on()\n',
+    '    gz = gz or []\n    gz.append(1)\n'
+  ]) {
+    const out = query('def create_app(gz=0):\n' + rebind + '    app = FastAPI()\n    if gz:\n        app.add_middleware(GZipMiddleware)\n');
+    assert.match(out, /^1 main\.py:\d+ middleware GZipMiddleware \[app; add_middleware\] \[cond\]$/m, `${rebind}\n${out}`);
+    assert.match(out, /^# partial: conditional registration /m, out);
+  }
+  // A local rebound by with-as is not its earlier assignment either.
+  const local = query('def create_app():\n    gz = False\n    with open("flag") as gz:\n        pass\n    app = FastAPI()\n    if gz:\n        app.add_middleware(GZipMiddleware)\n');
+  assert.match(local, /GZipMiddleware .*\[cond\]$/m, local);
+});
