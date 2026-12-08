@@ -15,7 +15,9 @@ import { constrained, constraintOf, declarationName, type Binding, type Declarat
 // A gate guard comes from a configuration value read at the app's default configuration (see ConfigGates): `runs` says
 // whether the guarded code runs there. It only decides middleware layers; routes under it stay conditional, except
 // under a gate on settings defaults (`notes` set): a route it skips is kept only as an absent shadow.
-type Guard = { id: number; kind: 'branch' | 'return'; call: number; leaks?: Set<Origin>; served?: boolean; gate?: Gate };
+// A library guard marks code a library may call (a function value handed to an unresolved call): it never runs on its own
+// path of the caller, so whatever it registers stays conditional even on an engine it creates itself.
+type Guard = { id: number; kind: 'branch' | 'return'; call: number; leaks?: Set<Origin>; served?: boolean; gate?: Gate; library?: boolean };
 type Gate = { runs: boolean; issue: BackendIssue; notes?: string[] };
 // Guards active where an engine was created, and the invocations enclosing it. They cannot separate its routes.
 type Origin = { guards: Set<number>; calls: Set<number> };
@@ -55,6 +57,9 @@ type Frame = {
   returns?: { other: boolean };
   // Set inside a followed hook of a CLI that declares flags. Flag parsing may write any variable before the hook runs.
   flagged?: boolean;
+  // Set inside a function value followed as possibly called by a library (see escapeArguments). That call is already
+  // partial; re-entering a function on the stack from there adds nothing new and is not reported.
+  library?: boolean;
   // Set inside a call followed only for its result (it cannot reach Gin): calls it makes that cannot reach Gin either are
   // not followed.
   idle?: boolean;
@@ -76,6 +81,8 @@ const ginType = new Set(['Engine', 'RouterGroup', 'IRouter', 'IRoutes'].map(name
 // Package members that create or name a router. Handler-only members such as Context cannot register routes.
 // Methods that serve or stop a router (or an http.Server holding one). They add no routes or middleware.
 const serving = /^(?:Run|Serve|ListenAndServe|Shutdown|Close)/;
+// Router methods that add routes, groups or middleware.
+const registration = /^(?:Use|Group|Handle|Any|Match|GET|POST|PATCH|PUT|DELETE|HEAD|OPTIONS)$/;
 const ginRouterMembers = new Set(['Engine', 'RouterGroup', 'IRouter', 'IRoutes', 'New', 'Default', 'CreateTestContext', 'CreateTestContextOnly']);
 const site = (frame: Frame, node: Node): Site => ({ file: frame.file.path, line: node.startPosition.row + 1 });
 const isGroup = (value: Value): value is Group => typeof value === 'object' && value.kind === 'group';
@@ -234,7 +241,29 @@ export class GroupFlow {
           ({ value: undefined, node: param, spread: param.type === 'variadic_parameter_declaration' })));
         this.invoke(def, handler ? unknown : [], undefined, { ...this.frame(def.file), conditional: true });
         const ids = this.index.endpoints.slice(start).map(endpoint => endpoint.id);
-        if (handler && entries.length && ids.length) this.index.issues.push({ file: def.file.path, line: def.node.startPosition.row + 1,
+        if (entries.length && ids.length) this.index.issues.push({ file: def.file.path, line: def.node.startPosition.row + 1,
+          reason: `entry unresolved: ${declarationName(def)} followed without a caller from main`, endpoints: ids });
+      }
+    }
+    if (!this.index.endpoints.length && !this.engines.some(group => group.server)) {
+      // No route and no engine created: functions and methods taking a router that no followed code called register on a
+      // router of unresolved origin (see anchor). Those no other such function calls by name run first, so that a helper they call
+      // runs with the prefix they give it; the others only when still not visited.
+      const takers = [...this.packages.functions.values()].filter(def => !this.visited.has(def) && field(def.node, 'body') &&
+        children(field(def.node, 'parameters')).some(param => ginType.has(this.packages.resolveType(this.packages.typeKey(def.file, field(param, 'type'))))));
+      const called = new Map<Declaration, Set<string>>(takers.map(def => [def, new Set([...field(def.node, 'body')!.text
+        .matchAll(/\b(\w+)\s*\(/g)].map(match => match[1]))]));
+      const name = (def: Declaration) => field(def.node, 'name')?.text ?? '';
+      const callers = (def: Declaration) => takers.some(other => other !== def && called.get(other)!.has(name(def)));
+      for (const def of [...takers.filter(def => !callers(def)), ...takers.filter(callers)]) {
+        if (this.visited.has(def)) continue;
+        const recv = children(field(def.node, 'receiver'))[0];
+        const receiver = recv && this.object(this.packages.typeKey(def.file, field(recv, 'type')));
+        if (receiver) receiver.pointer = this.packages.isPointer(def.file, field(recv, 'type'));
+        const start = this.index.endpoints.length;
+        this.invoke(def, [], receiver, { ...this.frame(def.file), conditional: true });
+        const ids = this.index.endpoints.slice(start).map(endpoint => endpoint.id);
+        if (entries.length && ids.length) this.index.issues.push({ file: def.file.path, line: def.node.startPosition.row + 1,
           reason: `entry unresolved: ${declarationName(def)} followed without a caller from main`, endpoints: ids });
       }
     }
@@ -294,7 +323,7 @@ export class GroupFlow {
   // An early return in main ends the program. One in the engine's creating call chain separates nothing only when the
   // engine stays unreachable to the caller on that path: otherwise the caller may serve it without the skipped layers.
   private relevant(guards: Guard[], group: Group) {
-    return guards.filter(guard => !group.origin.guards.has(guard.id) && !(guard.kind === 'return' && !guard.served &&
+    return guards.filter(guard => guard.library || !group.origin.guards.has(guard.id) && !(guard.kind === 'return' && !guard.served &&
       (this.entryCalls.has(guard.call) || group.origin.calls.has(guard.call) && !guard.leaks?.has(group.origin))));
   }
 
@@ -576,6 +605,13 @@ export class GroupFlow {
         (receiver as ObjectValue).opaque = true;
         return;
       }
+      // A router a library hands out (`r := lib.Engine(); r.GET(...)`, in a file importing Gin): its routes are indexed on
+      // an engine of unresolved origin. A call handed one of the analyzed engines (`p.Use(r)`) is not such a router.
+      if (typeof receiver === 'object' && receiver.kind === 'reference' && receiver.external && !receiver.def &&
+        registration.test(method) && !args.some(arg => isGroup(arg.value)) &&
+        [...frame.file.imports.values()].some(path => path.startsWith(ginModule))) {
+        return this.groupCall(this.anchor(`${receiver.external}${receiver.call ?? ''}`, true, field(callee, 'operand')!, frame), method, args, node, frame);
+      }
       if (typeof receiver === 'object' && receiver.kind === 'package' && receiver.path === cobraModule &&
         (method === 'OnInitialize' || method === 'OnFinalize')) {
         if (args.some(arg => arg.spread) || frame.guards.some(guard => guard.kind === 'branch')) this.cobraHooks.opaque = true;
@@ -662,9 +698,24 @@ export class GroupFlow {
       return { ...target, call: field(node, 'arguments') && text(field(node, 'arguments')!) };
     }
     this.escapeArguments(args, frame, node, callee.text);
-    if (!receiver && /^(?:Use|Group|Handle|Any|Match|GET|POST|PATCH|PUT|DELETE|HEAD|OPTIONS)$/.test(method)) {
+    if (!receiver && registration.test(method)) {
       this.issue(frame, node, `Gin receiver unresolved for ${callee.text}`);
     }
+  }
+
+  // A router whose creation the analysis does not see: a library getter's result, or a router-typed parameter or field
+  // given no known value. An engine is rooted at '/'; a group's prefix is unknown. Every route on it is partial.
+  private readonly anchors = new Map<string, Group>();
+  private anchor(key: string | undefined, engine: boolean, node: Node, frame: Frame): Group {
+    const known = key === undefined ? undefined : this.anchors.get(key);
+    if (known) return known;
+    const group: Group = { kind: 'group', path: engine ? '/' : '/<?>', engine, layers: [], issues: [], routes: [],
+      origin: { guards: new Set(frame.guards.map(guard => guard.id)), calls: new Set(frame.invocations) } };
+    if (key !== undefined) this.anchors.set(key, group);
+    this.registries.push(group.routes);
+    this.engines.push(group);
+    this.issue(frame, node, 'engine origin unresolved', group);
+    return group;
   }
 
   // cobra.Command methods. AddCommand builds the command tree and Execute* runs the hooks of the selected command.
@@ -876,7 +927,7 @@ export class GroupFlow {
       return true;
     }
     if (isGroup(value) && value.engine && !value.byValue && !cell.value &&
-      !frame.guards.some(guard => guard.kind === 'branch') && cell.reads.every(read => read.checked)) {
+      !frame.guards.some(guard => guard.kind === 'branch' && !guard.library) && cell.reads.every(read => read.checked)) {
       cell.value = value;
       return true;
     }
@@ -1083,6 +1134,13 @@ export class GroupFlow {
         // A function that may register routes or middleware, handed to code outside the analysis (`lib.Serve(run)`,
         // `once.Do(func() { r.Use(m) })`). It may run at any time, so every answer is partial, matched or not.
         this.issue(frame, node, `Gin registration function ${value.name} passed to ${callee} unresolved`);
+        // The library may call it there (a lifecycle hook, a run or init callback): it is followed as possibly called, in
+        // argument order, with unknown arguments. What it registers is conditional and the answer stays partial.
+        if (field(value.def.node, 'body')) {
+          const via = [...frame.via, `${callee}(...) at ${frame.file.path}:${site(frame, node).line}`];
+          const guards = [...frame.guards, { ...this.guard('branch', frame), library: true }];
+          this.invoke(value.def, [], value.receiver, { ...frame, via, guards, conditional: true, idle: false, library: true }, value.closure);
+        }
       } else if (value.kind === 'address') {
         escape(this.evaluate(value.target, value.frame));
         this.assign(value.target, undefined, { ...value.frame, conditional: frame.conditional }, false);
@@ -1094,7 +1152,17 @@ export class GroupFlow {
         value.values.fill(undefined);
       }
     };
-    for (const arg of args) escape(arg.value);
+    for (const arg of args) {
+      // A literal of a library type (`lib.Config{Run: serve}`) keeps no value: its function-valued fields still escape.
+      let literal: Node | undefined = arg.node;
+      if (literal.type === 'unary_expression') literal = field(literal, 'operand') ?? undefined;
+      if (arg.value === undefined && literal?.type === 'composite_literal') {
+        for (const member of children(field(literal, 'body'))) {
+          const inner = member.type === 'keyed_element' ? children(field(member, 'value'))[0] ?? field(member, 'value') : undefined;
+          if (inner && ['func_literal', 'identifier', 'selector_expression'].includes(inner.type)) escape(this.evaluate(inner, frame));
+        }
+      } else escape(arg.value);
+    }
   }
 
   // Whether a function value handed to unanalyzed code may add routes or middleware. Its declaration reaches Gin, or it
@@ -1291,6 +1359,7 @@ export class GroupFlow {
   private invoke(def: Declaration, args: Argument[], receiver: Value, caller: Frame, closure?: Map<string, Value>): Value {
     const groups = args.map(arg => arg.value).filter(isGroup);
     if (caller.calls.length >= maxDepth || caller.calls.includes(def)) {
+      if (caller.library && caller.calls.includes(def)) return;
       const reason = caller.calls.includes(def) ? 'recursive Gin registration call' : 'Gin registration call depth exceeded';
       if (groups.length) for (const group of groups) this.issue(caller, args.find(arg => arg.value === group)!.node, reason, group);
       // Only a call that may reach Gin, or that is handed an engine or a function value that may, can miss routes or
@@ -1323,7 +1392,8 @@ export class GroupFlow {
           const forwarded = rest.length === 1 && rest[0].spread ? rest[0].value : undefined;
           frame.locals.set(name.text, rest.some(arg => arg.spread) ? forwarded : { kind: 'sequence', values: rest.map(arg => arg.value) });
         } else {
-          const value = args[index++]?.value;
+          const arg = args[index++];
+          const value = arg?.value;
           const type = field(param, 'type');
           const byValue = !this.packages.isPointer(def.file, type) &&
             ['RouterGroup', 'Engine'].some(name => this.packages.resolveType(this.packages.typeKey(def.file, type)) === `${ginModule}#${name}`);
@@ -1333,7 +1403,11 @@ export class GroupFlow {
           const opaque = value === undefined || typeof value === 'string' || value.kind === 'reference' || value.kind === 'unset';
           const typed = opaque ? this.object(this.packages.typeKey(def.file, type)) : undefined;
           if (typed) typed.pointer = this.packages.isPointer(def.file, type);
-          frame.locals.set(name.text, byValue && isGroup(value) ? copyGroup(value) : typed ?? value);
+          // A router parameter given no argument at all (a function value a library calls, a function no followed code
+          // calls) is a router of unresolved origin: its routes are still indexed, partial.
+          const router = !arg && this.packages.resolveType(this.packages.typeKey(def.file, type));
+          const anchored = router && ginType.has(router) ? this.anchor(undefined, router === `${ginModule}#Engine`, param, frame) : undefined;
+          frame.locals.set(name.text, byValue && isGroup(value) ? copyGroup(value) : typed ?? anchored ?? value);
         }
       }
     }
@@ -2016,7 +2090,11 @@ export class GroupFlow {
           else if (imported) {
             visit(this.packages.functions.get(`${imported}#${name}`));
             visit(this.packages.globals.get(`${imported}#${name}`));
-          } else for (const method of this.methods(name)) visit(method);
+          } else {
+            // A router a library hands out (see anchor).
+            if (registration.test(name) && [...file.imports.values()].some(path => path.startsWith(ginModule))) reaches = true;
+            for (const method of this.methods(name)) visit(method);
+          }
         } else if (current.type === 'identifier') {
           visit(this.packages.functions.get(`${file.pkg}#${current.text}`));
           visit(this.packages.globals.get(`${file.pkg}#${current.text}`));
