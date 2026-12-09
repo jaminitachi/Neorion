@@ -33,6 +33,12 @@ type Lookup = Declaration[] | 'none' | 'unknown';
 const workBudget = 20_000_000;
 const maxTypeDepth = 200;
 
+// Engine constructions (gin.New/gin.Default) in the text of a file importing Gin under a name.
+export const constructionPattern = (file: GoFile) => {
+  const aliases = [...file.imports].filter(([alias, path]) => path === ginModule && /^\w+$/.test(alias)).map(([alias]) => alias);
+  return aliases.length ? new RegExp(`\\b(?:${aliases.join('|')})\\s*\\.\\s*(?:New|Default)\\s*\\(`, 'g') : undefined;
+};
+
 const keyOf = ({ file, node }: Declaration) => `${file.path}:${node.startIndex}:${node.endIndex}:${node.type}`;
 
 // The static call graph of the module, walked backward from Gin engine construction and router use.
@@ -120,9 +126,9 @@ export class GinReach {
     const queue = [...depth.keys()];
     for (let index = 0; index < queue.length && !this.exhausted; index++) {
       const { file, node } = this.nodes.get(queue[index])!;
-      const aliases = [...file.imports].filter(([, path]) => path === ginModule).map(([alias]) => alias.replace(/\W/g, ''));
-      if (aliases.length) {
-        for (const match of node.text.matchAll(new RegExp(`\\b(?:${aliases.join('|')})\\s*\\.\\s*(?:New|Default)\\s*\\(`, 'g'))) {
+      const pattern = constructionPattern(file);
+      if (pattern) {
+        for (const match of node.text.matchAll(pattern)) {
           found.push({ key: queue[index], file, line: node.startPosition.row + 1 + (node.text.slice(0, match.index).match(/\n/g)?.length ?? 0) });
         }
       }

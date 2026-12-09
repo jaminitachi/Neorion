@@ -5,7 +5,7 @@ import { ginModule } from '../../BackendProbe';
 import { children, field, fields, goString } from '../treesitter/GoSyntax';
 import { ConfigGates } from './ConfigGates';
 import { ConfigPrefix, type ConfigField } from './ConfigPrefix';
-import { GinReach } from './GinReach';
+import { constructionPattern, GinReach } from './GinReach';
 import { constrained, constraintOf, declarationName, type Binding, type Declaration, type GoFile, type GoPackages } from './GoPackages';
 
 // A guard marks code that may not run: a branch body, or the rest of an invocation after a possible early return.
@@ -179,6 +179,7 @@ export class GroupFlow {
   private entries: Declaration[] = [];
   private constructions?: { key: string; file: GoFile; line: number }[];
   private readonly built = new Set<string>();
+  private several?: boolean;
   private leading?: Set<string>;
   private readonly starved = new Set<Group | undefined>();
   private readonly raw: RawLayer[] = [];
@@ -1480,7 +1481,16 @@ export class GroupFlow {
   private construct(at: Site) {
     this.built.add(`${at.file}:${at.line}`);
     this.leading = undefined;
-    const left = this.entries.length ? this.unreached().length : 0;
+    // Text pre-filter: with fewer than two construction sites in the module there is no budget to share.
+    if (this.several === undefined) {
+      let sites = 0;
+      for (const file of this.packages.files) {
+        const pattern = constructionPattern(file);
+        if (pattern && (sites += file.tree.rootNode.text.match(pattern)?.length ?? 0) > 1) break;
+      }
+      this.several = sites > 1;
+    }
+    const left = this.entries.length && this.several ? this.unreached().length : 0;
     this.cap = left && this.constructions!.length > 1 ? this.steps + (stepBudget - this.steps) / (left + 1) : Infinity;
   }
 
