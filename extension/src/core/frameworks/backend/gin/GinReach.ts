@@ -266,7 +266,7 @@ export class GinReach {
             const methods = this.method(type, name, new Set());
             for (const method of methods === 'unknown' ? this.methodsByName.get(name) ?? [] : methods === 'none' ? [] : methods) edge(method);
           } else {
-            if (this.routerField(name) || registration.test(name) && ginFile && this.libraryResult(file, operand, true)) facts.seed = true;
+            if (this.routerField(name) || (registration.test(name) || name === 'Handlers') && ginFile && this.libraryResult(file, operand, true)) facts.seed = true;
             for (const method of this.methodsByName.get(name) ?? []) edge(method);
           }
         }

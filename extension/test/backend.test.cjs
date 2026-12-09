@@ -3004,6 +3004,36 @@ function goProject(t, main, files = {}) {
   return target => execFileSync(process.execPath, [cli, 'query', 'wrappers', target], { cwd, env, encoding: 'utf8' });
 }
 
+test('Gin applies direct writes of a router handler list in program order with Use', t => {
+  const query = goProject(t, 'package main\n\nimport (\n\t"slices"\n\n\t"github.com/acme/lib"\n\t"github.com/gin-gonic/gin"\n)\n\n' +
+    'func A(c *gin.Context) {}\nfunc B(c *gin.Context) {}\nfunc C(c *gin.Context) {}\nfunc D(c *gin.Context) {}\n' +
+    'func Logger(c *gin.Context) {}\nfunc h(c *gin.Context) {}\nfunc idx() int { return lib.N() }\n\n' +
+    'func setup() {\n\te := lib.Engine()\n\te.Handlers[2] = Logger\n}\n\n' +
+    'func main() {\n\tr := gin.New()\n\tr.Use(A)\n\tr.Handlers = append(r.Handlers, B)\n\tr.GET("/ab", h)\n' +
+    '\tr.Handlers[0] = C\n\tr.GET("/cb", h)\n\tr.Handlers = append([]gin.HandlerFunc{D}, r.Handlers...)\n' +
+    '\tr.Handlers = slices.Insert(r.Handlers, 1, A)\n\tr.Handlers = r.Handlers[:3]\n\tr.GET("/dac", h)\n\tr.Run()\n' +
+    '\tsetup()\n\te := lib.Engine()\n\te.Use(A)\n\te.GET("/lib", h)\n' +
+    '\tu := gin.New()\n\tu.Use(A)\n\tu.Handlers[idx()] = B\n\tu.GET("/unresolved", h)\n\tu.Run()\n}\n');
+  const chain = output => output.split('\n').filter(line => /^\d+ /.test(line)).map(line => line.split(' ')[3]).join(',');
+  const ab = query('GET /ab');
+  assert.equal(chain(ab), 'A,B', ab);
+  assert.match(ab, /^2 main.go:\d+ engine-middleware B \[app; r.Handlers; def main.go:\d+\]$/m, ab);
+  assert.match(ab, /^# complete: indexed backend chains/m, ab);
+  assert.equal(chain(query('GET /cb')), 'C,B');
+  const dac = query('GET /dac');
+  assert.equal(chain(dac), 'D,A,C', dac);
+  assert.match(dac, /^# complete: indexed backend chains/m, dac);
+  // A library engine: its own entries are not shown, the written handler precedes every analyzed entry.
+  const library = query('GET /lib');
+  assert.equal(chain(library), 'Logger,A', library);
+  assert.match(library, /^# partial: handler list written at main.go:20: library prefix unknown/m, library);
+  assert.doesNotMatch(library, /^# complete/m, library);
+  const unresolved = query('GET /unresolved');
+  assert.equal(chain(unresolved), 'A', unresolved);
+  assert.match(unresolved, /^# partial: Gin handler slice mutation unresolved/m, unresolved);
+  assert.doesNotMatch(unresolved, /^# complete/m, unresolved);
+});
+
 test('Gin follows function values handed to library code and anchors routers of unresolved origin', t => {
   const go = (imports, body) => goProject(t, `package main\n\nimport (\n${imports.map(path => `\t"${path}"\n`).join('')}\t"github.com/gin-gonic/gin"\n)\n\n` +
     'func h(c *gin.Context) { c.Status(204) }\n\n' + body);
