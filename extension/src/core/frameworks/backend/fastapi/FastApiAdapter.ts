@@ -5,8 +5,10 @@ import type { Parser } from 'web-tree-sitter';
 import { BACKEND_INDEX_REVISION } from '../../../../mcp/Index';
 import { pythonManifestPaths, readPythonManifest } from '../../BackendProbe';
 import type { BackendEndpoint, BackendIndex, BackendIssue, BackendLayer, Site } from '../BackendTypes';
+import { RunEnv } from '../RunEnv';
 import { loadParser } from '../treesitter/Load';
 import { argumentsOf, callee, callText, children, definition, descendants, field, keyword, nameOf, positional, statements, stringLiteral, unwrap, type PyModule, type PyNode } from '../treesitter/PySyntax';
+import { ConfigGuards, type GuardAssumption, type GuardResult } from './ConfigGuards';
 import { bindFunction, classMember, dependencyList, Depends, type Dependency } from './Depends';
 import { launchCommands, pyprojectEntrypoint, type Launch, type ScriptTarget } from './Launchers';
 import { identity, importDependencies, moduleFileAt, PyModules, ref, site, statementImports, treeImports, type Ref, type Scope, type Value } from './PyModules';
@@ -31,6 +33,7 @@ type Route = {
   // Handler wrappers of the route class (route_class / route_class_override get_route_handler overrides), outermost
   // first. include_router keeps them: it re-adds each APIRoute with route_class_override=type(route).
   wrappers?: BackendLayer[];
+  off?: Gate;
 };
 // A router prefix at a settings default (`include_router(r, prefix=settings.API_V1_STR)`, `APIRouter(prefix=...)`):
 // any env var may set another one, and the routes under it then match other requests.
@@ -47,12 +50,12 @@ type Mount = {
   // The settings attribute whose default is the mount path (`settings.ADMIN_PREFIX`): any env var may set another one.
   settings?: string;
 };
-// A settings flag condition that is off at the default config, and the registrations it keeps out.
-type Gate = { at: Site; text: string; env: boolean };
+// A guard condition that is off at the default config, and the registrations it keeps out.
+type Gate = { at: Site; text: string; env: boolean; detail: string; assumptions: GuardAssumption[] };
 type Include = {
   included: Router; binding: Ref; conditional: boolean; path: string; override?: Override;
   dependencies: Dependency[]; issues: BackendIssue[]; notes: string[];
-  at: number; issuesAt: number; callerModule: string;
+  at: number; issuesAt: number; callerModule: string; off?: Gate;
 };
 type RouterStep =
   | { kind: 'route'; route: Route; module: string }
@@ -344,6 +347,8 @@ class Registration {
   private readonly wrappedCalls = new Map<string, Router>();
   private readonly wrappedBindings = new Map<Scope, Map<string, Router>>();
   private readonly launches: Ref[] = [];
+  // Guard assumptions that decided whether a `uvicorn.run` call runs at the default config (see operation).
+  private readonly launchGuards: { gate?: Gate; assumptions: GuardAssumption[] }[] = [];
   private readonly registrationFiles = new Map<Router, Set<string>>();
   private readonly routeDecorators = new Set<string>();
   // Registration traversal stopped at a depth or size limit: every app keeps a partial at the call site.
@@ -359,16 +364,25 @@ class Registration {
   // The innermost-first settings gate that is off at the default config around the statements being scanned, carried
   // into the helpers they call (a helper body runs only when its call does). Factory and module bodies start without.
   private gate?: Gate;
+  private assumptions: GuardAssumption[] = [];
+  // Depth of if/elif/else branches (decided at the default config) around the statement being scanned.
+  private branchDepth = 0;
   // The module file currently running top-level statements (preserved across helper/factory calls made from it).
   private activeModule?: string;
   // Parallel per-issue source module tracking for Router.issues so same-file post-include issues stay excluded.
   private readonly issueModules = new WeakMap<BackendIssue[], string[]>();
+  private readonly guards: ConfigGuards;
   // applications() selected the served app from launch targets that all agree.
   launchResolved = false;
   // Launch sites whose targets are unresolved or disagree, reported when no single route answers.
   readonly launchConflicts: BackendIssue[] = [];
 
-  constructor(private readonly modules: PyModules, private readonly root: string, private readonly frontend = false) {}
+  constructor(private readonly modules: PyModules, private readonly root: string, private readonly frontend = false) {
+    this.guards = new ConfigGuards(modules, new RunEnv(root), {
+      property: (value, name, issues) => this.settingsProperty(value, name, issues),
+      fallback: member => this.settingsDefault(member)
+    });
+  }
 
   private value(value: Ref | undefined) {
     return this.modules.local(value);
@@ -417,12 +431,14 @@ class Registration {
     }
     if (target?.node.type === 'function_definition') {
       const annotation = field(target.node, 'return_type');
-      const cls = this.value(annotation && ref(target.scope, annotation));
-      if (cls?.node.type !== 'class_definition' || !this.settingsClass(cls)) return;
       // The class default holds only when every return builds the class without field values (e.g. an lru_cache'd
       // `return Settings()`); `Settings(prefix="/x")` or any other return may override it.
       const body = field(target.node, 'body');
       const returns = body ? [...descendants(body)].filter(node => node.type === 'return_statement') : [];
+      const first = !annotation && returns.length ? unwrap(children(returns[0])[0]) : undefined;
+      const firstFn = first?.type === 'call' ? callee(first) : undefined;
+      const cls = this.value(annotation ? ref(target.scope, annotation) : firstFn && ref(target.scope, firstFn));
+      if (cls?.node.type !== 'class_definition' || !this.settingsClass(cls)) return;
       // A return may also build a class picked at runtime (`config = environments[env]; return config()`): the default
       // holds only when every candidate class reads the same field declaration and nothing else sets it.
       const local = this.modules.scope(target.scope.module, target.node, identity(target) + '#settings', target.scope);
@@ -525,24 +541,25 @@ class Registration {
     return value && value.type !== 'ellipsis' ? ref(member.scope, value) : undefined;
   }
 
-  // The value at the default config of a condition on a boolean settings field (`settings.METRICS_ENABLE`,
-  // `not get_settings().DEBUG`): the class attribute or Field default, read as for settings paths. The value of
-  // anything else is unknown.
-  private condition(scope: Scope, node: PyNode | undefined): { value: boolean; flag: string; negate: boolean; env: boolean } | undefined {
-    let value = unwrap(node);
-    let negate = false;
-    while (value?.type === 'not_operator') {
-      negate = !negate;
-      value = unwrap(field(value, 'argument'));
+  private withoutGuard<T>(fn: () => T): T {
+    const gate = this.gate, assumptions = this.assumptions;
+    this.gate = undefined;
+    this.assumptions = [];
+    try { return fn(); } finally { this.gate = gate; this.assumptions = assumptions; }
+  }
+
+  private applyGuard(notes: string[], issues: BackendIssue[], recordIssues = !this.gate, off = this.gate) {
+    const items = off ? off.assumptions : this.assumptions;
+    for (const item of items) {
+      if (!notes.includes(item.note)) notes.push(item.note);
+      const reason = item.kind === 'env' ? 'env default assumed' : 'settings default assumed';
+      if (recordIssues && !issues.some(o => o.file === item.at.file && o.line === item.at.line && o.reason === reason)) {
+        issues.push({ ...item.at, reason });
+      }
     }
-    if (value?.type !== 'attribute') return;
-    const resolved = this.value(ref(scope, value));
-    if (resolved?.node.type !== 'attribute') return;
-    const issues: BackendIssue[] = [];
-    const member = this.settingsProperty(resolved, field(resolved.node, 'attribute')?.text ?? '', issues);
-    const fallback = member && this.settingsDefault(member)?.node;
-    if (!fallback || !['true', 'false'].includes(fallback.type)) return;
-    return { value: (fallback.type === 'true') !== negate, flag: value.text, negate, env: issues.length > 0 };
+    if (off && !items.length && !notes.includes(`# assumes ${off.text} is false (${off.at.file}:${off.at.line})`)) {
+      notes.push(`# assumes ${off.text} is false (${off.at.file}:${off.at.line})`);
+    }
   }
 
   private path(value: Ref | undefined, issues: BackendIssue[], notes: string[], kind: string) {
@@ -754,6 +771,7 @@ class Registration {
       entry.off = { ...this.gate.at, reason: `mount ${entry.label} (${at.file}:${at.line}) behind ${this.gate.text}, off at the default config` +
         (this.gate.env ? '; env may override' : '') };
     }
+    this.applyGuard(entry.notes, entry.issues);
     const argument = app && ref(binding.scope, app);
     const value = this.value(argument);
     if (value?.node.type === 'call' && /^(?:starlette|fastapi)\.staticfiles\.StaticFiles$/.test(this.modules.constructorName(value) ?? '')) {
@@ -1006,13 +1024,7 @@ class Registration {
         if (target.node.type !== 'lambda' && !this.evaluatedCalls.has(key)) {
           this.evaluatedCalls.add(key);
           this.factoryScopes.add(local);
-          const gate = this.gate;
-          this.gate = undefined;
-          try {
-            this.scan(local, bodyNode, false);
-          } finally {
-            this.gate = gate;
-          }
+          this.withoutGuard(() => this.scan(local, bodyNode, false));
         }
         const app = returnedValue && this.servedApp(returnedValue);
         if (branches.length) {
@@ -1060,9 +1072,7 @@ class Registration {
       dependencies, routes: [], mounts: [], steps: [], middleware: [], issues, notes, docs: [] };
     this.routers.set(key, router);
     // The constructor's own routes belong to the router wherever it is first read, not to the caller's gate.
-    const gate = this.gate;
-    this.gate = undefined;
-    try {
+    this.withoutGuard(() => {
       if (!subclass) this.constructorOptions(router);
       else {
         const routes = option('routes');
@@ -1070,9 +1080,7 @@ class Registration {
       }
       const routeClass = !app ? option('route_class') : undefined;
       if (routeClass) router.routeClass = this.routeClass(routeClass, 'router', router.issues);
-    } finally {
-      this.gate = gate;
-    }
+    });
     return router;
   }
 
@@ -1270,12 +1278,13 @@ class Registration {
       files.add(scope.module.file);
       this.registrationFiles.set(router, files);
     }
-    if (conditional) this.issue(registrationIssues, 'conditional registration', binding);
+    if (conditional && !this.gate) this.issue(registrationIssues, 'conditional registration', binding);
     if (operation === 'include_router') {
       const receiver = positional(node) ?? keyword(node, 'router');
       const included = receiver && this.router(ref(scope, receiver));
       if (!included || included === router || included.app) {
-        this.issue(router.issues, 'included router unresolved', binding);
+        if (this.gate) this.applyGuard(router.notes, router.issues, true);
+        else this.issue(router.issues, 'included router unresolved', binding);
         return;
       }
       const prefix = keyword(node, 'prefix');
@@ -1285,34 +1294,40 @@ class Registration {
       const override = this.settingsPrefix(notes, 0, binding);
       const dependencies = this.dependencies(binding, 'router', issues);
       if (argumentsOf(node).some(arg => arg.type.endsWith('_splat'))) this.issue(issues, 'include_router arguments unresolved', binding);
+      this.applyGuard(notes, issues);
       const callerModule = this.activeModule ?? scope.module.file;
       router.steps.push({
         kind: 'include', module: callerModule,
-        include: { included, binding, conditional, path, override, dependencies, issues, notes,
-          at: included.steps.length, issuesAt: included.issues.length, callerModule }
+        include: { included, binding, conditional: conditional && !this.gate, path, override, dependencies, issues, notes,
+          at: included.steps.length, issuesAt: included.issues.length, callerModule, off: this.gate }
       });
       return;
     }
     if (operation === 'mount' && router.app) {
-      this.mount(router, binding, positional(node) ?? keyword(node, 'path'), positional(node, 1) ?? keyword(node, 'app'), conditional, registrationIssues);
+      this.mount(router, binding, positional(node) ?? keyword(node, 'path'), positional(node, 1) ?? keyword(node, 'app'), conditional && !this.gate, registrationIssues);
       return;
     }
     if (['mount', 'add_middleware', 'middleware'].includes(operation)) this.pushIssues(router.issues, registrationIssues);
     // APIRouter.mount: whether include_router keeps the mount depends on the fastapi version.
     if (operation === 'mount') return this.issue(router.issues, 'mounted sub-application not indexed', binding);
-    if (operation === 'add_middleware') {
-      const cls = positional(node) ?? keyword(node, 'middleware_class');
-      this.middleware(binding, cls, argumentsOf(node).filter(arg => arg.id !== cls?.id && nameOf(arg) !== 'middleware_class'),
-        'add_middleware', conditional, router);
-      return;
-    }
-    if (operation === 'middleware' && handler) {
-      const mode = stringLiteral(positional(node) ?? keyword(node, 'middleware_type'));
-      if (decorators?.length) this.issue(router.issues, 'middleware decorator unresolved', ref(handler.scope, decorators[0]));
-      if (mode !== 'http') this.issue(router.issues, 'middleware type unresolved', binding);
-      else router.middleware.unshift({ ...site(binding), kind: 'middleware', name: nameOf(handler.node), scope: 'app',
-        via: ['middleware("http"); BaseHTTPMiddleware'], def: [site(handler).file, site(handler).line],
-        flags: conditional ? ['cond'] : undefined });
+    if (operation === 'add_middleware' || operation === 'middleware' && handler) {
+      if (this.gate) {
+        this.applyGuard(router.notes, router.issues, true);
+        return;
+      }
+      if (operation === 'add_middleware') {
+        const cls = positional(node) ?? keyword(node, 'middleware_class');
+        this.middleware(binding, cls, argumentsOf(node).filter(arg => arg.id !== cls?.id && nameOf(arg) !== 'middleware_class'),
+          'add_middleware', conditional, router);
+      } else {
+        const mode = stringLiteral(positional(node) ?? keyword(node, 'middleware_type'));
+        if (decorators?.length) this.issue(router.issues, 'middleware decorator unresolved', ref(handler!.scope, decorators[0]));
+        if (mode !== 'http') this.issue(router.issues, 'middleware type unresolved', binding);
+        else router.middleware.unshift({ ...site(binding), kind: 'middleware', name: nameOf(handler!.node), scope: 'app',
+          via: ['middleware("http"); BaseHTTPMiddleware'], def: [site(handler!).file, site(handler!).line],
+          flags: conditional ? ['cond'] : undefined });
+      }
+      this.applyGuard(router.notes, router.issues, true);
       return;
     }
     if (inert.has(operation)) return;
@@ -1344,6 +1359,7 @@ class Registration {
       this.issue(issues, `endpoint decorator ${name} not resolved`, ref(handler.scope, decorator));
     }
     const notes: string[] = [];
+    this.applyGuard(notes, issues);
     if (argumentsOf(node).some(arg => arg.type.endsWith('_splat'))) this.issue(issues, 'route arguments unresolved', binding);
     const path = positional(node) ?? keyword(node, 'path');
     if (!path) this.issue(issues, 'route path unresolved', binding);
@@ -1359,8 +1375,9 @@ class Registration {
     const override = inject ? keyword(node, 'route_class_override') : undefined;
     const wrappers = !inject ? undefined : override ? this.routeClass(ref(scope, override), 'route', issues) : router.routeClass;
     const route: Route = { path: router.prefix + raw, ...looseRoute(router, '', raw, []), methods: methods.map(method => method ?? '*'), handler, binding,
-      dependencies: inject ? [...router.dependencies, ...this.dependencies(binding, 'route', issues)] : [], inject, opaqueHandler: !!unknownDecorators.length, conditional, issues, notes,
-      ...wrappers?.length ? { wrappers } : {} };
+      dependencies: inject ? [...router.dependencies, ...this.dependencies(binding, 'route', issues)] : [], inject, opaqueHandler: !!unknownDecorators.length,
+      conditional: conditional && !this.gate, issues, notes,
+      ...wrappers?.length ? { wrappers } : {}, ...this.gate ? { off: this.gate } : {} };
     router.routes.push(route);
     router.steps.push({ kind: 'route', route, module: this.activeModule ?? scope.module.file });
   }
@@ -1369,35 +1386,64 @@ class Registration {
     while (target && ['attribute', 'subscript'].includes(target.type)) {
       const receiver = field(target, 'object') ?? field(target, 'value');
       const router = receiver && this.router(ref(binding.scope, receiver));
-      if (router) this.issue(router.issues, `router mutation unresolved: ${target.text}`, binding);
+      // In a branch that does not run at the default config the mutation does not happen; its guard is recorded.
+      if (router && this.gate) this.applyGuard(router.notes, router.issues, true);
+      else if (router) this.issue(router.issues, `router mutation unresolved: ${target.text}`, binding);
       target = receiver;
     }
   }
 
   private scan(scope: Scope, container: PyNode, conditional: boolean, main = false) {
-    const outer = this.gate;
+    const outer = this.gate, outerAssumptions = this.assumptions, outerDepth = this.branchDepth;
+    this.branchDepth = 0;
     try {
-      this.scanStatements(scope, container, conditional, main);
+      return this.scanStatements(scope, container, conditional, main);
     } finally {
       this.gate = outer;
+      this.assumptions = outerAssumptions;
+      this.branchDepth = outerDepth;
     }
   }
 
-  // A settings flag condition that holds the statements of a branch out at the default config.
-  private gateOf(scope: Scope, condition: PyNode | undefined, taken: boolean): Gate | undefined {
-    const evaluated = this.condition(scope, condition);
-    if (!evaluated || evaluated.value !== taken) return;
-    // The condition the gated statements need, which is false at the default config.
-    const text = (evaluated.negate !== taken ? 'not ' : '') + evaluated.flag;
-    return { at: site(ref(scope, condition!)), text, env: evaluated.env };
+  private scanIf(scope: Scope, entry: PyNode, conditional: boolean) {
+    const outerGate = this.gate, outerAssumptions = this.assumptions, acc: GuardAssumption[] = [];
+    const toGate = (g: GuardResult, inv: boolean, assumptions: GuardAssumption[]): Gate => ({ at: g.at, text: inv ? g.negatedText : g.text, env: g.env, detail: g.detail, assumptions });
+    const branches = [{ cond: field(entry, 'condition'), block: field(entry, 'consequence') },
+      ...children(entry).filter(c => /^(?:elif|else)_clause$/.test(c.type)).map(c => ({ cond: field(c, 'condition'), block: field(c, 'consequence') ?? field(c, 'body') }))];
+    let taken = false, decided = true, mayReturn = false, mustReturn = false, hasReturn = false, returnGate: Gate | undefined, offGate: Gate | undefined;
+    for (const branch of branches) {
+      if (!branch.block) continue;
+      let gate = outerGate, branchCond = conditional, takenGate: Gate | undefined;
+      const guard = !offGate && branch.cond && decided ? this.guards.evaluate(scope, branch.cond) : undefined;
+      if (offGate) gate = offGate;
+      else if (branch.cond && decided && !guard) { decided = false; branchCond = true; }
+      else if (guard) {
+        acc.push(...guard.assumptions);
+        const merged = [...outerAssumptions, ...acc];
+        if (guard.value) { taken = true; offGate = takenGate = outerGate ?? toGate(guard, true, merged); }
+        else gate = outerGate ?? toGate(guard, false, merged);
+      } else if (decided) {
+        taken = true;
+        if (acc.length) takenGate = outerGate ?? { at: site(ref(scope, entry)), text: 'branch', env: acc.some(a => a.kind === 'env' || !!a.envFile), detail: '', assumptions: [...outerAssumptions, ...acc] };
+      } else branchCond = true;
+      this.gate = gate;
+      this.assumptions = gate && gate !== outerGate ? gate.assumptions : [...outerAssumptions, ...acc];
+      const res = (() => { this.branchDepth++; try { return this.scanStatements(scope, branch.block, branchCond, false); } finally { this.branchDepth--; this.gate = outerGate; this.assumptions = outerAssumptions; } })();
+      hasReturn ||= res.mayReturn;
+      if (!gate || gate === outerGate) {
+        mayReturn ||= res.mayReturn;
+        if (decided && taken) { mustReturn = res.mustReturn; returnGate = res.returnGate ?? (res.mustReturn ? takenGate : undefined); }
+      }
+    }
+    if (!mayReturn && hasReturn && acc.length) this.assumptions = [...this.assumptions, ...acc];
+    return { mayReturn, mustReturn, returnGate };
   }
 
-  private scanStatements(scope: Scope, container: PyNode, conditional: boolean, main: boolean) {
-    let returned = false;
+  private scanStatements(scope: Scope, container: PyNode, conditional: boolean, main: boolean): { mayReturn: boolean; mustReturn: boolean; returnGate?: Gate } {
+    let returned = false, mustReturn = false, returnGate: Gate | undefined;
     for (const entry of statements(container)) {
       // Statements after one that may return (an early return in a helper or factory) run only on some paths.
       if (returned) conditional = true;
-      returned ||= !returns(entry).next().done;
       if (entry.type === 'import_statement' || entry.type === 'import_from_statement') {
         for (const dep of importDependencies(scope.module.file, statementImports(entry), file => this.modules.modules.has(file))) {
           this.module(this.modules.modules.get(dep)!);
@@ -1432,6 +1478,7 @@ class Registration {
           return this.value(fn && ref(scope, fn))?.node.type === 'function_definition';
         };
         if (value) this.nested(scope, value, this.factoryScopes.has(scope) ? servedSpine(value, local) : undefined);
+        mustReturn = true;
       } else if (entry.type === 'for_statement' && this.unroll(scope, entry, conditional, main)) {
         continue;
       } else if (!['function_definition', 'class_definition'].includes(entry.type)) {
@@ -1455,28 +1502,27 @@ class Registration {
         const typeChecking = entry.type === 'if_statement' &&
           /^(?:\w+\.)?TYPE_CHECKING$/.test(unwrap(field(entry, 'condition'))?.text ?? '');
         const primary = field(entry, 'consequence');
-        const gated = entry.type === 'if_statement' && !mainGuard && !typeChecking;
-        // `if <flag>:` whose flag is off at the default config: its body does not run there.
-        const off = gated ? this.gateOf(scope, field(entry, 'condition'), false) : undefined;
+        if (entry.type === 'if_statement' && !mainGuard && !typeChecking) {
+          const res = this.scanIf(scope, entry, conditional);
+          if (res.mustReturn) {
+            mustReturn = true;
+            if (res.returnGate) { this.gate ??= res.returnGate; returnGate ??= res.returnGate; }
+            // Returned on every path, decided without assumptions: the statements after it never run.
+            else break;
+          }
+          else if (res.mayReturn) returned = true;
+          continue;
+        }
+        returned ||= !returns(entry).next().done;
         for (const child of children(entry)) {
           if (child.type === 'block') {
             if (typeChecking && child.id === primary?.id) continue;
-            const outer = this.gate;
-            if (child.id === primary?.id && off) this.gate ??= off;
-            try {
-              this.scan(scope, child, true, mainGuard && child.id === primary?.id);
-            } finally {
-              this.gate = outer;
-            }
+            this.scan(scope, child, true, mainGuard && child.id === primary?.id);
           } else for (const block of children(child).filter(node => node.type === 'block')) this.scan(scope, block, true);
-        }
-        // `if not <flag>: return` whose flag is off at the default config: what follows does not run there.
-        const body = primary ? statements(primary) : [];
-        if (gated && body.length === 1 && body[0].type === 'return_statement' && !children(entry).some(child => /^(?:elif|else)_clause$/.test(child.type))) {
-          this.gate ??= this.gateOf(scope, field(entry, 'condition'), true);
         }
       }
     }
+    return { mayReturn: returned || mustReturn, mustReturn, returnGate };
   }
 
   // The scope that holds the registration binding of a name read in an unrolled loop body.
@@ -1694,10 +1740,22 @@ class Registration {
 
   private assignment(scope: Scope, left: PyNode | undefined, value: PyNode, conditional: boolean) {
     const binding = ref(scope, value);
+    // A branch that does not run at the default config binds nothing; the router the name keeps carries its guard.
+    if (this.gate) {
+      const name = left?.type === 'identifier' ? left.text : undefined, at = this.binder(ref(scope, left ?? value));
+      const kept = name === undefined ? undefined : this.wrappedBindings.get(at)?.get(name) ?? this.bindings.get(at)?.get(name);
+      if (kept) this.applyGuard(kept.notes, kept.issues, true);
+      return;
+    }
     const router = conditional ? undefined : this.router(binding);
     const wrapped = this.wrapped(binding) ?? (value.type === 'call' ? this.wrapperArgument(binding) :
       router ? undefined : this.servedApp(binding));
     if (left?.type !== 'identifier' || conditional) return;
+    // A binding made in a branch taken at the default config holds there under the branch's assumptions.
+    const bound = wrapped ?? router;
+    if (bound && this.assumptions.length) this.applyGuard(bound.notes, bound.issues);
+    // Helpers that receive a name bound in a branch resolve it statically, which a branch binding does not settle.
+    if (bound && this.branchDepth) this.issue(bound.issues, `branch-bound router registration unresolved: ${left.text}`, binding);
     if (!this.bindings.has(scope)) this.bindings.set(scope, new Map());
     if (!this.wrappedBindings.has(scope)) this.wrappedBindings.set(scope, new Map());
     this.bindings.get(scope)?.set(left.text, wrapped ? undefined : router);
@@ -1710,7 +1768,11 @@ class Registration {
 
   private operation(binding: Ref, conditional: boolean, handler?: Ref, decorators?: PyNode[], main = false) {
     if (!handler && this.modules.constructorName(binding) === 'uvicorn.run') {
-      if (!conditional) this.launches.push(binding);
+      if (this.gate) this.launchGuards.push({ gate: this.gate, assumptions: [] });
+      else if (!conditional) {
+        this.launches.push(binding);
+        if (this.assumptions.length) this.launchGuards.push({ assumptions: this.assumptions });
+      }
       return false;
     }
     const fn = callee(binding.node);
@@ -1824,6 +1886,14 @@ class Registration {
       return app?.app ? app : undefined;
     });
     const all = [...new Set(this.routers.values())].filter(router => router.app);
+    // Which app a guarded `uvicorn.run` serves (or whether it runs) holds only under its guard's assumptions.
+    if (all.length > 1) {
+      for (const app of all) for (const { gate, assumptions } of this.launchGuards) {
+        const saved = this.assumptions;
+        this.assumptions = assumptions;
+        try { this.applyGuard(app.notes, app.issues, true, gate); } finally { this.assumptions = saved; }
+      }
+    }
     // A launch file whose target is not read (`uvicorn $APP_MODULE`) cannot pick between apps; with a single app it
     // leaves the answers as they were without the file.
     const commands = all.length > 1 ? external : external.filter(launch => launch.app);
@@ -1857,14 +1927,11 @@ class Registration {
   module(scope: Scope) {
     if (this.visited.has(scope)) return;
     this.visited.add(scope);
-    const gate = this.gate;
     const prevModule = this.activeModule;
-    this.gate = undefined;
     this.activeModule = scope.module.file;
     try {
-      this.scan(scope, scope.module.tree.rootNode, false);
+      this.withoutGuard(() => this.scan(scope, scope.module.tree.rootNode, false));
     } finally {
-      this.gate = gate;
       this.activeModule = prevModule;
     }
   }
@@ -1923,12 +1990,15 @@ class Registration {
               ...route, path: router.prefix + include.path + route.path, conditional: include.conditional || route.conditional,
               ...looseRoute(router, include.override ? '\0' : include.path, route.loose ?? route.path, [include.override, ...route.overrides ?? []]),
               dependencies: [...route.inject ? [...router.dependencies, ...include.dependencies, ...route.dependencies] : []],
-              issues: [...issues, ...route.issues], notes: [...notes, ...route.notes]
+              issues: [...issues, ...route.issues], notes: [...notes, ...route.notes], off: route.off ?? include.off
             };
             routes.push(expanded);
             items.push({ kind: 'route', route: expanded, stepIndex, module: step.module });
           }
-          if (!childRoutes.length) {
+          // An include that is off at the default config, of a router whose routes are not all known: those routes
+          // would be served when its guard holds.
+          if (!childRoutes.length && include.off && issues.length) this.applyGuard(router.notes, router.issues, true, include.off);
+          if (!childRoutes.length && !include.off) {
             this.pushIssues(router.issues, issues, step.module);
             emptyIssues.push({ stepIndex, module: step.module, issues });
           }
@@ -2272,11 +2342,18 @@ export async function analyzeFastApi(root: string) {
         const handler = route ? { ...site(route.handler), name: nameOf(route.handler.node) } :
           { ...site(mount!.binding), name: `mount ${mount!.label}` };
         for (const method of route?.methods ?? ['*']) {
+          const path = entry.path.replace(/\{(\w+)(?::\w+)?\}/g, ':$1') || '/';
+          const routeSite = route && site(route.binding);
+          const shadow = route?.off ? {
+            ...route.off.at, absent: true,
+            reason: `route ${method} ${path} (${routeSite!.file}:${routeSite!.line}) behind ${route.off.text}${route.off.detail ? ` (${route.off.detail})` : ''}, off at the default config` +
+              (route.off.env ? '; env may override' : '')
+          } : entry.shadow;
           const endpoint: BackendEndpoint = {
-            id: backend.endpoints.length, path: entry.path.replace(/\{(\w+)(?::\w+)?\}/g, ':$1') || '/',
+            id: backend.endpoints.length, path,
             rawPath: entry.path, method, handler, site: site(route?.binding ?? mount!.binding), chain,
             flags: entry.conditional ? ['cond'] : undefined, notes: [...notes], app: apps.length > 1 ? site(app.binding) : undefined,
-            shadow: entry.shadow
+            shadow
           };
           backend.endpoints.push(endpoint);
           for (const issue of issues) backend.issues.push({ ...issue, endpoints: [endpoint.id] });

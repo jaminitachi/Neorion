@@ -1474,7 +1474,7 @@ test('FastAPI indexes mounted sub-applications in route order behind the parent 
 test('FastAPI keeps conditional, wrapped and unresolved mounts partial under their path', t => {
   const { query, edit } = wasmProject(t, 'fastapi-mounts');
   edit('app/main.py', text => text.replace('import Depends, FastAPI', 'import Depends, FastAPI\nimport os')
-    .replace('app.mount("/admin/api", api_app)', 'if os.environ.get("ADMIN"):\n    app.mount("/admin/api", api_app)')
+    .replace('app.mount("/admin/api", api_app)', 'if os.path.exists("admin.flag"):\n    app.mount("/admin/api", api_app)')
     .replace('app.mount("/admin", admin_app)', 'app.mount("/admin", CORSMiddleware(admin_app, allow_origins=["*"]))')
     .replace('from fastapi.staticfiles', 'from starlette.middleware.cors import CORSMiddleware\nfrom fastapi.staticfiles'));
   const users = query('GET /admin/api/users');
@@ -1579,12 +1579,14 @@ test('FastAPI keeps settings-gated and unresolved mounts from shadowing resolved
   fs.writeFileSync(path.join(cwd, '.env'), 'METRICS_ENABLE=true\n');
   assert.match(query('GET /metrics/x'), /off at the default config; env may override \(app\/core\/server\.py:20\)$/m);
   fs.rmSync(path.join(cwd, '.env'));
-  // On by default (Field(default=True)), or a flag without a default: the mount answers under its path, conditional.
-  for (const declared of ['METRICS_ENABLE: bool = Field(default=True)', 'METRICS_ENABLE: bool']) {
+  // On by default (Field(default=True)) drops [cond] while recording the default assumption; without a default it stays conditional.
+  for (const [declared, cond] of [['METRICS_ENABLE: bool = Field(default=True)', false], ['METRICS_ENABLE: bool', true]]) {
     edit('app/core/config.py', text => text.replace(/METRICS_ENABLE: bool.*/, declared));
     const on = query('GET /metrics/x');
     assert.match(on, /^# route: app\/core\/server\.py:\d+ \* \/metrics\/:path$/m, declared);
-    assert.match(on, /^handler app\/core\/server\.py:\d+ mount metrics_app \[cond\]$/m, declared);
+    assert.match(on, cond ? /^handler app\/core\/server\.py:\d+ mount metrics_app \[cond\]$/m : /^handler app\/core\/server\.py:\d+ mount metrics_app$/m, declared);
+    assert.match(on, cond ? /^# partial: conditional registration /m : /^# partial: settings default assumed /m, declared);
+    if (!cond) assert.match(on, /^# assumes default settings\.METRICS_ENABLE=True /m, declared);
     // The mount at /metrics cannot take it; users' /{pk} under another USERS_PREFIX (env) can.
     const items = query('GET /api/v1/items');
     assert.doesNotMatch(items, /METRICS/, items);
@@ -2460,14 +2462,24 @@ test('FastAPI treats code after a helper early return as conditional and follows
   const header = 'import os\nfrom fastapi import FastAPI, APIRouter\nfrom starlette.middleware.base import BaseHTTPMiddleware\n\n' +
     'class Added(BaseHTTPMiddleware):\n    pass\n\napp = FastAPI()\nr = APIRouter()\n\n@r.get("/x")\ndef x():\n    return {}\n\n' +
     '@app.get("/y")\ndef y():\n    return {}\n\n';
-  write(header + 'def setup(app_):\n    if not os.getenv("X"):\n        return\n    app_.add_middleware(Added)\n\nsetup(app)\n');
+  write(header + 'def setup(app_):\n    if not os.path.exists("flag"):\n        return\n    app_.add_middleware(Added)\n\nsetup(app)\n');
   const middleware = query('GET /y');
   assert.match(middleware, /^1 main.py:\d+ middleware Added .*\[cond\]$/m);
   assert.doesNotMatch(middleware, /^# complete:/m);
-  write(header + 'def routes():\n    if os.getenv("X"):\n        return\n    app.include_router(r)\n\nroutes()\n');
+  write(header + 'def routes():\n    if os.path.exists("flag"):\n        return\n    app.include_router(r)\n\nroutes()\n');
   const include = query('GET /x');
   assert.match(include, /^handler main.py:\d+ x \[cond\]$/m);
   assert.doesNotMatch(include, /^# complete:/m);
+  // Early returns guarded by unset os.getenv evaluate at default without [cond] and record the assumption.
+  write(header + 'def setup(app_):\n    if not os.getenv("X"):\n        return\n    app_.add_middleware(Added)\n\nsetup(app)\n');
+  const offMw = query('GET /y');
+  assert.doesNotMatch(offMw, /middleware Added/m);
+  assert.match(offMw, /^# assumes X unset -> default None \(main\.py:\d+; env may override\)$/m);
+  assert.doesNotMatch(offMw, /^# complete:/m);
+  write(header + 'def routes():\n    if os.getenv("X"):\n        return\n    app.include_router(r)\n\nroutes()\n');
+  const onRoute = query('GET /x');
+  assert.match(onRoute, /^handler main.py:\d+ x$/m);
+  assert.match(onRoute, /^# assumes X unset -> default None \(main\.py:\d+; env may override\)$/m);
   write(header + 'def inner():\n    app.add_middleware(Added)\n\ndef outer():\n    inner()\n\nouter()\n');
   const chain = query('GET /y');
   assert.match(chain, /^1 main.py:\d+ middleware Added \[app; add_middleware; def main.py:5\]$/m);
@@ -4944,4 +4956,278 @@ test('FastAPI preserves split-router, circular-middleware and unanalysed-budget 
   const mwOut = mwProj.run(['query', 'wrappers', 'GET /ping']);
   assert.match(mwOut, /^1 app\/auth_middleware\.py:3 middleware verify_token .*\n2 app\/main\.py:5 middleware CORSMiddleware /m, mwOut);
   assert.match(mwOut, /^# partial: registration order across modules unresolved \(app\/auth_middleware\.py:3\)$/m, mwOut);
+});
+
+test('FastAPI evaluates env, RunEnv, helper and BaseSettings configuration guards at defaults', t => {
+  const mkApp = (files, sub) => {
+    const proj = wasmProject(t, 'fastapi-review/helpers-global');
+    for (const f of fs.readdirSync(proj.cwd)) if (f !== 'pyproject.toml') fs.rmSync(path.join(proj.cwd, f), { recursive: true, force: true });
+    for (const [rel, body] of Object.entries(files)) {
+      const full = path.join(proj.cwd, rel);
+      fs.mkdirSync(path.dirname(full), { recursive: true });
+      fs.writeFileSync(full, body);
+    }
+    return proj;
+  };
+  const preamble = 'import os\nfrom functools import lru_cache\nfrom fastapi import FastAPI\nfrom pydantic import BaseSettings, Field\n' +
+    'from starlette.middleware.base import BaseHTTPMiddleware\n\nclass AuditMiddleware(BaseHTTPMiddleware):\n    pass\n\n' +
+    'class RootPathMiddleware(BaseHTTPMiddleware):\n    pass\n\n';
+
+  // 1. BaseSettings default False -> middleware absent with assumption note, not # complete.
+  for (const fieldDecl of ['enable_audit: bool = False', 'enable_audit: bool = Field(default=False)']) {
+    const p = mkApp({
+      'main.py': preamble +
+        `class Settings(BaseSettings):\n    ${fieldDecl}\n\n@lru_cache\ndef get_settings():\n    return Settings()\n\n` +
+        'settings = Settings()\napp = FastAPI()\n\nif settings.enable_audit:\n    app.add_middleware(AuditMiddleware)\n\n' +
+        '@app.get("/ping")\ndef ping():\n    return {}\n'
+    });
+    const out = p.query('GET /ping');
+    assert.doesNotMatch(out, /AuditMiddleware/, out);
+    assert.match(out, /^# assumes default settings\.enable_audit=False \(main\.py:\d+; env may override\)$/m, out);
+    assert.match(out, /^# partial: settings default assumed /m, out);
+    assert.doesNotMatch(out, /^# complete/m, out);
+  }
+
+  // 2. BaseSettings default True (direct and via get_settings()) -> present without [cond].
+  for (const expr of ['settings.enable_audit', 'get_settings().enable_audit']) {
+    const p = mkApp({
+      'main.py': preamble +
+        'class Settings(BaseSettings):\n    enable_audit: bool = Field(default=True)\n\n@lru_cache\ndef get_settings():\n    return Settings()\n\n' +
+        `settings = Settings()\napp = FastAPI()\n\nif ${expr}:\n    app.add_middleware(AuditMiddleware)\n\n` +
+        '@app.get("/ping")\ndef ping():\n    return {}\n'
+    });
+    const out = p.query('GET /ping');
+    assert.match(out, /^1 main\.py:\d+ middleware AuditMiddleware \[app; add_middleware; def main\.py:\d+\]$/m, out);
+    assert.doesNotMatch(out, /AuditMiddleware.*\[cond\]/, out);
+    assert.match(out, /^# assumes default .*enable_audit=True /m, out);
+  }
+
+  // 3. Required BaseSettings field without default keeps [cond] and conditional registration partial.
+  const requiredProj = mkApp({
+    'main.py': preamble +
+      'class Settings(BaseSettings):\n    enable_audit: bool = Field(...)\n\nsettings = Settings()\napp = FastAPI()\n\n' +
+      'if settings.enable_audit:\n    app.add_middleware(AuditMiddleware)\n\n@app.get("/ping")\ndef ping():\n    return {}\n'
+  });
+  const reqOut = requiredProj.query('GET /ping');
+  assert.match(reqOut, /^1 main\.py:\d+ middleware AuditMiddleware .*\[cond\]$/m, reqOut);
+  assert.match(reqOut, /^# partial: conditional registration /m, reqOut);
+
+  // 4. Helper with list comprehension + os.getenv + RunEnv (.env vs Dockerfile conflict vs package script).
+  const helperCode = preamble +
+    'def root_paths():\n    return [p for p in os.getenv("ROOT_PATHS", "").split(",") if p]\n\n' +
+    'app = FastAPI()\n\nif root_paths():\n    app.add_middleware(RootPathMiddleware)\n\n' +
+    'if os.getenv("FLAG", "false").lower() == "true":\n    app.add_middleware(AuditMiddleware)\n\n' +
+    '@app.get("/ping")\ndef ping():\n    return {}\n';
+
+  const unsetOut = mkApp({ 'main.py': helperCode }).query('GET /ping');
+  assert.doesNotMatch(unsetOut, /RootPathMiddleware|AuditMiddleware/, unsetOut);
+  assert.match(unsetOut, /^# assumes ROOT_PATHS unset -> default "" /m, unsetOut);
+  assert.match(unsetOut, /^# assumes FLAG unset -> default "false" /m, unsetOut);
+  assert.doesNotMatch(unsetOut, /^# complete/m, unsetOut);
+
+  const dotenvOut = mkApp({ 'main.py': helperCode, '.env': 'ROOT_PATHS=x\nFLAG=TRUE\n' }).query('GET /ping');
+  assert.match(dotenvOut, /^1 main\.py:\d+ middleware AuditMiddleware \[app; add_middleware; def main\.py:\d+\]$/m, dotenvOut);
+  assert.match(dotenvOut, /^2 main\.py:\d+ middleware RootPathMiddleware \[app; add_middleware; def main\.py:\d+\]$/m, dotenvOut);
+  assert.doesNotMatch(dotenvOut, /\[cond\]/, dotenvOut);
+  assert.match(dotenvOut, /^# assumes ROOT_PATHS="x" \(/m, dotenvOut);
+
+  const dockerOut = mkApp({ 'main.py': helperCode, 'Dockerfile': 'FROM python:3.11\nENV ROOT_PATHS=x\n' }).query('GET /ping');
+  assert.match(dockerOut, /^1 main\.py:\d+ middleware RootPathMiddleware \[app; add_middleware; def main\.py:\d+\]$/m, dockerOut);
+  assert.doesNotMatch(dockerOut, /AuditMiddleware|\[cond\]/, dockerOut);
+
+  const scriptOut = mkApp({
+    'main.py': helperCode,
+    'package.json': JSON.stringify({ name: 'svc', scripts: { start: 'ROOT_PATHS=x uvicorn main:app' } })
+  }).query('GET /ping');
+  assert.match(scriptOut, /^1 main\.py:\d+ middleware RootPathMiddleware \[app; add_middleware; def main\.py:\d+\]$/m, scriptOut);
+  assert.doesNotMatch(scriptOut, /\[cond\]/, scriptOut);
+
+  const conflictOut = mkApp({
+    'main.py': helperCode,
+    '.env': 'ROOT_PATHS=x\n',
+    'Dockerfile': 'FROM python:3.11\nENV ROOT_PATHS=y\n'
+  }).query('GET /ping');
+  assert.match(conflictOut, /^1 main\.py:\d+ middleware RootPathMiddleware .*\[cond\]$/m, conflictOut);
+  assert.match(conflictOut, /^# partial: conditional registration /m, conflictOut);
+
+  // 5. Module constant, dotted helper module, if/elif/else, @app.middleware("http"), and Starlette route shadows.
+  const comboProj = mkApp({
+    'config.py': 'import os\nUSE_AUDIT = os.environ.get("USE_AUDIT", "off").lower() == "on"\ndef is_beta():\n    return bool(os.getenv("ENABLE_BETA", ""))\n',
+    'main.py': 'import os\nimport config\nfrom starlette.applications import Starlette\nfrom starlette.middleware.base import BaseHTTPMiddleware\n' +
+      'from starlette.responses import JSONResponse\nfrom starlette.routing import Route\nfrom config import USE_AUDIT\n\n' +
+      'class DebugMw(BaseHTTPMiddleware):\n    pass\n\nclass ProdMw(BaseHTTPMiddleware):\n    pass\n\n' +
+      'def disabled_handler(req):\n    return JSONResponse({})\n\ndef fallback_handler(req):\n    return JSONResponse({})\n\n' +
+      'app = Starlette(routes=[])\n\nif USE_AUDIT:\n    app.add_middleware(DebugMw)\nelif os.getenv("MODE", "prod") == "prod":\n' +
+      '    app.add_middleware(ProdMw)\n\nif config.is_beta():\n    app.add_route("/items/{id}", disabled_handler)\n\n' +
+      'app.add_route("/items/{id}", fallback_handler)\n'
+  });
+  const combo = comboProj.query('GET /items/42');
+  assert.match(combo, /^1 main\.py:\d+ middleware ProdMw \[app; add_middleware; def main\.py:\d+\]$/m, combo);
+  assert.doesNotMatch(combo, /DebugMw|disabled_handler|\[cond\]/, combo);
+  assert.match(combo, /^handler main\.py:\d+ fallback_handler$/m, combo);
+  assert.match(combo, /^# partial: route GET \/items\/:id \(main\.py:\d+\) behind config\.is_beta\(\) \(ENABLE_BETA unset -> ""\), off at the default config; env may override \(main\.py:\d+\)$/m, combo);
+});
+
+test('FastAPI config guards stay undetermined in a function that rebinds a parameter', t => {
+  const query = (body, call = 'create_app()', route = 'GET /items') => {
+    const proj = wasmProject(t, 'fastapi-review/helpers-global');
+    for (const f of fs.readdirSync(proj.cwd)) if (f !== 'pyproject.toml') fs.rmSync(path.join(proj.cwd, f), { recursive: true, force: true });
+    fs.writeFileSync(path.join(proj.cwd, 'main.py'), 'import os\nfrom fastapi import FastAPI\nfrom fastapi.middleware.cors import CORSMiddleware\n' +
+      'from starlette.middleware.gzip import GZipMiddleware\nfrom starlette.middleware.httpsredirect import HTTPSRedirectMiddleware\n\n' +
+      'DEFAULT_ORIGINS = ["https://app.example.com"]\n\n' + body +
+      '    @app.get("/items")\n    def items():\n        return []\n    return app\n\n' + `app = ${call}\n`);
+    return proj.query(route);
+  };
+
+  // A function that rebinds a parameter (None sentinel, `x = x or DEFAULT`, flag switched under an env check) keeps its
+  // guards undetermined: registrations in the branch may read the rebound value, which is not replayed there.
+  for (const [body, call, layer] of [
+    ['def create_app(env: str | None = None) -> FastAPI:\n    if env is None:\n        env = os.getenv("APP_ENV", "production")\n' +
+      '    app = FastAPI()\n    if env == "production":\n        app.add_middleware(HTTPSRedirectMiddleware)\n', 'create_app()', 'HTTPSRedirectMiddleware'],
+    ['def create_app(env: str | None = None) -> FastAPI:\n    if env is None:\n        env = os.getenv("APP_ENV", "production")\n' +
+      '    app = FastAPI()\n    if env == "production":\n        app.add_middleware(HTTPSRedirectMiddleware)\n', 'create_app("dev")', 'HTTPSRedirectMiddleware'],
+    ['def create_app(debug: bool = False):\n    if os.environ.get("APP_DEBUG") == "1":\n        debug = True\n' +
+      '    app = FastAPI()\n    if debug:\n        app.add_middleware(GZipMiddleware)\n', 'create_app()', 'GZipMiddleware'],
+    ...['    cors_origins = cors_origins or DEFAULT_ORIGINS\n', '    if cors_origins is None:\n        cors_origins = DEFAULT_ORIGINS\n'].map(fill =>
+      ['def create_app(cors_origins: list[str] | None = None) -> FastAPI:\n' + fill +
+        '    app = FastAPI()\n    if cors_origins:\n        app.add_middleware(CORSMiddleware, allow_origins=cors_origins)\n', 'create_app()', 'CORSMiddleware'])
+  ]) {
+    const out = query(body, call);
+    assert.match(out, new RegExp(`^1 main\\.py:\\d+ middleware ${layer}.* \\[cond\\]$`, 'm'), out);
+    assert.match(out, /^# partial: conditional registration /m, out);
+  }
+
+  // Loop, with-as, augmented, walrus, except-as, nonlocal and in-place mutation rebinding stay undetermined.
+  for (const rebind of [
+    '    for gz in os.getenv("LAYERS", "").split(","):\n        pass\n',
+    '    with open("flag") as gz:\n        pass\n',
+    '    gz += 1\n',
+    '    if (gz := len(os.getenv("X", ""))) > 5:\n        pass\n',
+    '    try:\n        pass\n    except Exception as gz:\n        pass\n',
+    '    def on():\n        nonlocal gz\n        gz = 1\n    on()\n',
+    '    gz = gz or []\n    gz.append(1)\n'
+  ]) {
+    const out = query('def create_app(gz=0):\n' + rebind + '    app = FastAPI()\n    if gz:\n        app.add_middleware(GZipMiddleware)\n');
+    assert.match(out, /^1 main\.py:\d+ middleware GZipMiddleware \[app; add_middleware\] \[cond\]$/m, `${rebind}\n${out}`);
+    assert.match(out, /^# partial: conditional registration /m, out);
+  }
+  // A local rebound by with-as is not its earlier assignment either.
+  const local = query('def create_app():\n    gz = False\n    with open("flag") as gz:\n        pass\n    app = FastAPI()\n    if gz:\n        app.add_middleware(GZipMiddleware)\n');
+  assert.match(local, /GZipMiddleware .*\[cond\]$/m, local);
+});
+
+test('FastAPI statements in a branch not taken at the default config bind nothing, and record the guard', t => {
+  const query = (files, route) => {
+    const proj = wasmProject(t, 'fastapi-review/helpers-global');
+    for (const f of fs.readdirSync(proj.cwd)) if (f !== 'pyproject.toml') fs.rmSync(path.join(proj.cwd, f), { recursive: true, force: true });
+    for (const [file, text] of Object.entries(files)) fs.writeFileSync(path.join(proj.cwd, file), text);
+    return proj.query(route);
+  };
+  const head = 'import os\nfrom fastapi import Depends, FastAPI, APIRouter\nfrom pydantic import BaseSettings\n\n' +
+    'def require_auth():\n    return True\n\ndef api_key():\n    return True\n\n';
+  const tail = '\n@api.get("/items")\ndef list_items():\n    return []\n\napp = FastAPI()\napp.include_router(api)\n';
+  const authed = /^1 main\.py:\d+ dependency require_auth \[router; via router dependencies; def main\.py:5\]$/m;
+
+  // Rebinding under a parameter that is false at the call: the authenticated router stays bound.
+  const testing = query({ 'main.py': head + 'def create_app(testing: bool = False) -> FastAPI:\n' +
+    '    api = APIRouter(prefix="/api", dependencies=[Depends(require_auth)])\n    if testing:\n        api = APIRouter(prefix="/api")\n\n' +
+    '    @api.get("/items")\n    def list_items():\n        return []\n\n    app = FastAPI()\n    app.include_router(api)\n    return app\n\napp = create_app()\n' }, 'GET /api/items');
+  assert.match(testing, authed, testing);
+  assert.match(testing, /^# assumes testing is false \(main\.py:\d+\)$/m, testing);
+
+  // if/else on a settings flag: the else branch does not rebind when the flag defaults to True, and binds when False.
+  const settings = value => head + `class Settings(BaseSettings):\n    ENABLE_AUTH: bool = ${value}\n\nsettings = Settings()\n` +
+    'if settings.ENABLE_AUTH:\n    api = APIRouter(prefix="/api", dependencies=[Depends(require_auth)])\nelse:\n    api = APIRouter(prefix="/api")\n' + tail;
+  const on = query({ 'main.py': settings('True') }, 'GET /api/items');
+  assert.match(on, authed, on);
+  assert.match(on, /^# partial: settings default assumed /m, on);
+  const off = query({ 'main.py': settings('False') }, 'GET /api/items');
+  assert.match(off, /: 0 layers/, off);
+  assert.match(off, /^# partial: settings default assumed /m, off);
+  assert.doesNotMatch(off, /^# complete/m, off);
+
+  // The same on an env check, at the default and with the run configuration setting it.
+  const env = head + 'if os.getenv("ENABLE_AUTH") == "1":\n    api = APIRouter(prefix="/api", dependencies=[Depends(require_auth)])\nelse:\n    api = APIRouter(prefix="/api")\n' + tail;
+  const unset = query({ 'main.py': env }, 'GET /api/items');
+  assert.match(unset, /: 0 layers/, unset);
+  assert.match(unset, /^# partial: env default assumed /m, unset);
+  const set = query({ 'main.py': env, '.env': 'ENABLE_AUTH=1\n' }, 'GET /api/items');
+  assert.match(set, authed, set);
+  assert.doesNotMatch(set, /^# complete/m, set);
+
+  // elif chain: only the branch taken at the default rebinds.
+  const elif = query({ 'main.py': head + 'MODE = os.getenv("AUTH_MODE", "jwt")\napi = APIRouter(prefix="/api")\n' +
+    'if MODE == "key":\n    api = APIRouter(prefix="/api", dependencies=[Depends(api_key)])\nelif MODE == "jwt":\n' +
+    '    api = APIRouter(prefix="/api", dependencies=[Depends(require_auth)])\nelse:\n    api = APIRouter(prefix="/other")\n' + tail }, 'GET /api/items');
+  assert.match(elif, authed, elif);
+  assert.doesNotMatch(elif, /api_key/, elif);
+  assert.match(elif, /^# partial: env default assumed /m, elif);
+
+  // An undetermined guard keeps the binding outside it, as before.
+  const runtime = query({ 'main.py': head + 'api = APIRouter(prefix="/api", dependencies=[Depends(require_auth)])\n' +
+    'if os.path.exists("/tmp/testing"):\n    api = APIRouter(prefix="/api")\n' + tail }, 'GET /api/items');
+  assert.match(runtime, authed, runtime);
+
+  // uvicorn.run behind a guard: the run that is not taken selects nothing; the selection holds under its assumption.
+  const apps = 'import os\nimport uvicorn\nfrom fastapi import FastAPI\n\napp = FastAPI()\nadmin = FastAPI()\n\n' +
+    '@app.get("/items")\ndef items():\n    return []\n\n@admin.get("/items")\ndef admin_items():\n    return []\n\n';
+  for (const launch of ['if os.getenv("ROLE", "public") == "admin":\n    uvicorn.run(admin)\nelse:\n    uvicorn.run(app)\n',
+    'if os.getenv("ROLE", "public") == "public":\n    uvicorn.run(app)\n']) {
+    const out = query({ 'main.py': apps + launch }, 'GET /items');
+    assert.match(out, /^# route: main\.py:8 GET \/items$/m, out);
+    assert.match(out, /^# assumes ROLE unset -> default "public" /m, out);
+    assert.match(out, /^# partial: env default assumed /m, out);
+  }
+  const untaken = query({ 'main.py': apps + 'if os.getenv("ROLE", "public") == "admin":\n    uvicorn.run(admin)\n' }, 'GET /items');
+  assert.match(untaken, /^# ambiguous wrappers GET \/items : 2 results/m, untaken);
+  assert.doesNotMatch(untaken, /^# complete/m, untaken);
+
+  // Every branch decided without assumptions and the taken one returns: what follows does not run.
+  const returned = query({ 'main.py': 'from fastapi import FastAPI\nfrom starlette.middleware.base import BaseHTTPMiddleware\n\n' +
+    'class AuthMiddleware(BaseHTTPMiddleware):\n    pass\n\ndef setup_auth(app: FastAPI, mode: str = "none") -> None:\n' +
+    '    if mode == "jwt":\n        scheme = "Bearer"\n    elif mode == "api_key":\n        scheme = "ApiKey"\n    else:\n        return\n' +
+    '    app.add_middleware(AuthMiddleware)\n\napp = FastAPI()\nsetup_auth(app)\n\n@app.get("/items")\ndef list_items():\n    return []\n' }, 'GET /items');
+  assert.doesNotMatch(returned, /AuthMiddleware/, returned);
+
+  // An include that is off at the default, of a router filled by unresolved code, keeps its guard as a partial.
+  const plugins = query({ 'main.py': 'from fastapi import FastAPI, APIRouter\nfrom pydantic import BaseSettings\nfrom external_plugins import register\n\n' +
+    'class Settings(BaseSettings):\n    enable_plugins: bool = False\n\nsettings = Settings()\nplugin_router = APIRouter()\nregister(plugin_router)\n\n' +
+    'app = FastAPI()\nif settings.enable_plugins:\n    app.include_router(plugin_router)\n\n@app.get("/items")\ndef list_items():\n    return []\n' }, 'GET /items');
+  assert.match(plugins, /^# partial: settings default assumed /m, plugins);
+  assert.doesNotMatch(plugins, /^# complete/m, plugins);
+});
+
+test('FastAPI stays partial for apps bound in a decided branch and for guards in functions that rebind a parameter', t => {
+  const query = (files, route) => {
+    const proj = wasmProject(t, 'fastapi-review/helpers-global');
+    for (const f of fs.readdirSync(proj.cwd)) if (f !== 'pyproject.toml') fs.rmSync(path.join(proj.cwd, f), { recursive: true, force: true });
+    for (const [file, text] of Object.entries(files)) fs.writeFileSync(path.join(proj.cwd, file), text);
+    return proj.query(route);
+  };
+
+  // App built differently per branch of a constant guard, then handed to a middleware helper: never complete.
+  const branchApp = 'from fastapi import FastAPI\nfrom starlette.middleware.base import BaseHTTPMiddleware\n\n' +
+    'class TimingMiddleware(BaseHTTPMiddleware):\n    async def dispatch(self, request, call_next):\n        return await call_next(request)\n\n' +
+    'ENVIRONMENT = "development"\n\ndef setup_middleware(app: FastAPI) -> None:\n    app.add_middleware(TimingMiddleware)\n\n' +
+    'if ENVIRONMENT == "production":\n    app = FastAPI(docs_url=None, redoc_url=None)\nelse:\n    app = FastAPI()\n' +
+    'setup_middleware(app)\n\n@app.get("/ping")\ndef ping():\n    return 1\n';
+  const ping = query({ 'main.py': branchApp }, 'GET /ping');
+  assert.match(ping, /^# partial: /m, ping);
+  assert.doesNotMatch(ping, /^# complete/m, ping);
+
+  // A None-sentinel parameter filled in the body and read under a feature flag: the guard stays undetermined.
+  const crud = 'from typing import Optional\nfrom fastapi import APIRouter, Depends, FastAPI\n\n' +
+    'def require_admin():\n    return {"role": "admin"}\n\ndef get_db():\n    yield "db"\n\n' +
+    'def build_crud_router(prefix: str, read_only: bool = False, write_dependencies: Optional[list] = None) -> APIRouter:\n' +
+    '    router = APIRouter(prefix=prefix)\n    if write_dependencies is None:\n        write_dependencies = [Depends(require_admin)]\n\n' +
+    '    @router.get("/")\n    def list_items(db=Depends(get_db)):\n        return []\n\n' +
+    '    if not read_only:\n        @router.post("/", dependencies=write_dependencies)\n        def create_item(db=Depends(get_db)):\n            return {}\n\n' +
+    '    return router\n\napp = FastAPI()\napp.include_router(build_crud_router("/items"))\n';
+  const post = query({ 'main.py': crud }, 'POST /items/');
+  assert.match(post, /^handler main\.py:\d+ create_item \[cond\]$/m, post);
+  assert.match(post, /^# partial: conditional registration /m, post);
+  const prefix = query({ 'main.py': 'from fastapi import APIRouter, FastAPI\n\nrouter = APIRouter()\n\n@router.get("/items")\ndef items():\n    return []\n\n' +
+    'def create_app(api_prefix: str = "") -> FastAPI:\n    app = FastAPI()\n    api_prefix = api_prefix or "/api/v1"\n' +
+    '    if api_prefix == "/api/v1":\n        app.include_router(router, prefix=api_prefix)\n    return app\n\napp = create_app()\n' }, 'GET /api/v1/items');
+  assert.doesNotMatch(prefix, /^# complete/m, prefix);
 });

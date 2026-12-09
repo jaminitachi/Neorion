@@ -1,10 +1,5 @@
-# wrappers GET /legacy/:item_id : 4 layers, 4 files (index <timestamp>, fresh)
-# route: app/routers/crud.py:16 GET /legacy/:item_id
+# wrappers GET /legacy/3 : 0 results (index <timestamp>, fresh)
 # framework: fastapi 0.79.1 (manifest-range)
 # not shown: ServerErrorMiddleware, ExceptionMiddleware, AsyncExitStackMiddleware (FastAPI), exception handlers
-1 app/main.py:10 middleware GZipMiddleware(minimum_size=1000) [app; add_middleware]
-2 app/routers/crud.py:10 route-middleware TimedRoute [router; route_class=TimedRoute; get_route_handler; def app/routing.py:13]
-3 app/routers/crud.py:10 dependency guard [router; via router dependencies; def app/deps.py:12]
-4 app/routers/crud.py:17 dependency get_db [param; via read_item.db; def app/deps.py:4] [yield]
-handler app/routers/crud.py:17 read_item [cond]
-# partial: conditional registration (app/main.py:16)
+# partial: route GET /legacy/:item_id (app/routers/crud.py:16) behind settings.ENABLE_LEGACY (settings.ENABLE_LEGACY=False), off at the default config (app/main.py:15)
+# partial: target unresolved
