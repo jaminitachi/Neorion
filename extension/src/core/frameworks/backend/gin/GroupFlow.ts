@@ -25,6 +25,13 @@ type RawLayer = { layer: BackendLayer; guards: Guard[] };
 type Group = {
   kind: 'group'; path: string; engine: boolean; layers: number[]; issues: BackendIssue[]; routes: BackendEndpoint[];
   origin: Origin; byValue?: boolean;
+  // `inexact`: an entry of unknown number (an unresolved handler or spread, a conditional entry, an unmodelled write of
+  // the list) sits in its handler list, so positions in it are unknown. `prefix`: the list starts with entries of unknown number a library added (see anchor); it holds the
+  // positions written into that prefix, in the order of the shown layers that start the list (see handlersWrite).
+  inexact?: boolean; prefix?: number[];
+  // Layers whose order relative to an entry written at an unknown slot of the library prefix is unknown (see handlersWrite).
+  // Replaced, never mutated: groups copied from this one keep the list they were created with.
+  unordered?: number[];
   // Where its engine was created (gin.New() or gin.Default()): routes of different engines never compete for a request.
   server?: Site;
 };
@@ -46,7 +53,7 @@ type Package = { kind: 'package'; path: string; name: string };
 type Sequence = { kind: 'sequence'; values: Value[] };
 type Address = { kind: 'address'; target: Node; frame: Frame };
 type Value = string | Group | ObjectValue | Reference | Package | Sequence | Address | Unset | undefined;
-type GroupState = Pick<Group, 'layers' | 'issues'>;
+type GroupState = Pick<Group, 'layers' | 'issues' | 'prefix'> & { front?: number[] };
 type Frame = {
   file: GoFile; locals: Map<string, Value>; declared: Set<string>; calls: Declaration[];
   via: string[]; conditional: boolean; mutations?: Map<Group, GroupState>;
@@ -348,7 +355,7 @@ export class GroupFlow {
   private mutable(group: Group, frame: Frame) {
     const mutations = frame.mutations;
     if (mutations && !mutations.has(group)) mutations.set(group, {
-      layers: [...group.layers], issues: [...group.issues]
+      layers: [...group.layers], issues: [...group.issues], prefix: group.prefix
     });
   }
 
@@ -468,6 +475,8 @@ export class GroupFlow {
           return value;
         }
         if (operator === '*') return this.dereference(this.evaluate(operand, frame));
+        // `!register(r)`, `-n`, `<-ch`: the operand still runs (a helper called in an if condition registers routes).
+        this.evaluate(operand, frame);
         return;
       }
       case 'binary_expression': {
@@ -706,11 +715,15 @@ export class GroupFlow {
   // A router whose creation the analysis does not see: a library getter's result, or a router-typed parameter or field
   // given no known value. An engine is rooted at '/'; a group's prefix is unknown. Every route on it is partial.
   private readonly anchors = new Map<string, Group>();
-  private anchor(key: string | undefined, engine: boolean, node: Node, frame: Frame): Group {
+  // Layers written at an unknown slot of a library prefix: they stay ahead of earlier entries when a branch is merged.
+  private readonly fronted = new Set<number>();
+  // `detached`: first met where it is written, not where it was obtained: guards there do not guard its creation.
+  private anchor(key: string | undefined, engine: boolean, node: Node, frame: Frame, detached = false): Group {
     const known = key === undefined ? undefined : this.anchors.get(key);
     if (known) return known;
-    const group: Group = { kind: 'group', path: engine ? '/' : '/<?>', engine, layers: [], issues: [], routes: [],
-      origin: { guards: new Set(frame.guards.map(guard => guard.id)), calls: new Set(frame.invocations) } };
+    const group: Group = { kind: 'group', path: engine ? '/' : '/<?>', engine, layers: [], issues: [], routes: [], prefix: [],
+      origin: detached ? { guards: new Set(), calls: new Set() } :
+        { guards: new Set(frame.guards.map(guard => guard.id)), calls: new Set(frame.invocations) } };
     if (key !== undefined) this.anchors.set(key, group);
     this.registries.push(group.routes);
     this.engines.push(group);
@@ -1441,6 +1454,7 @@ export class GroupFlow {
       }
       case 'short_var_declaration':
       case 'assignment_statement': {
+        if (node.type === 'assignment_statement' && this.handlersWrite(node, frame)) return;
         const values = children(field(node, 'right')).map(value => this.assignmentValue(value, frame));
         children(field(node, 'left')).forEach((left, index) => {
           const right = children(field(node, 'right'))[index];
@@ -1735,7 +1749,10 @@ export class GroupFlow {
       for (const origin of [result?.leaks ?? [], ...nested.map(guard => guard.leaks ?? [])].flatMap(set => [...set])) leaks.add(origin);
       for (const [group, previous] of branch.mutations!) {
         const changes = alternatives.get(group) ?? [];
-        changes.push({ layers: group.layers.slice(previous.layers.length), issues: group.issues.slice(previous.issues.length) });
+        // Entries a branch wrote into the library prefix sit ahead of the earlier ones (see handlersWrite); the others follow them.
+        const old = new Set(previous.layers);
+        const front = group.layers.filter(id => this.fronted.has(id) && !old.has(id));
+        changes.push({ layers: group.layers.slice(previous.layers.length + front.length), issues: group.issues.slice(previous.issues.length), front });
         alternatives.set(group, changes);
         Object.assign(group, previous);
       }
@@ -1751,6 +1768,12 @@ export class GroupFlow {
     for (const [group, changes] of alternatives) {
       this.mutable(group, frame);
       for (const change of changes) {
+        // Entries a branch may or may not add: positions after them are no longer known (see handlersWrite).
+        if (change.layers.length) group.inexact = true;
+        if (change.front?.length) {
+          group.layers = [...change.front, ...group.layers];
+          group.prefix = [...change.front.map(() => -1), ...group.prefix ?? []];
+        }
         append(group.layers, change.layers);
         append(group.issues, change.issues);
       }
@@ -1801,7 +1824,10 @@ export class GroupFlow {
           this.issue(frame, left, 'conditional assignment of Gin router field', isGroup(previous) ? previous : undefined);
         } else base.members.set(name, frame.conditional ? undefined : value);
       }
-      if (isGroup(base) && name === 'Handlers') this.issue(frame, left, 'Gin handler slice mutation unresolved', base);
+      if (isGroup(base) && name === 'Handlers') {
+        this.issue(frame, left, 'Gin handler slice mutation unresolved', base);
+        base.inexact = true;
+      }
     } else if (left.type === 'unary_expression' && goOperator(left) === '*') {
       const address = this.evaluate(field(left, 'operand')!, frame);
       if (typeof address === 'object' && address.kind === 'address') this.assign(address.target, value, address.frame, false);
@@ -1813,7 +1839,10 @@ export class GroupFlow {
         sequence.values.fill(undefined);
       } else if (operand.type === 'selector_expression' && field(operand, 'field')?.text === 'Handlers') {
         const receiver = this.evaluate(field(operand, 'operand')!, frame);
-        if (isGroup(receiver)) this.issue(frame, left, 'Gin handler slice mutation unresolved', receiver);
+        if (isGroup(receiver)) {
+          this.issue(frame, left, 'Gin handler slice mutation unresolved', receiver);
+          receiver.inexact = true;
+        }
       }
     }
   }
@@ -1847,28 +1876,156 @@ export class GroupFlow {
 
   private addLayers(group: Group, args: Argument[], node: Node, frame: Frame, scope: 'app' | 'group' | 'route', via: string) {
     const kind = scope === 'app' ? 'engine-middleware' : scope === 'group' ? 'group-middleware' : 'route-middleware';
+    // Entries added under a guard (after an early return, in a go/defer, a short-circuit operand, a library callback) may
+    // be missing at run time: positions after them are no longer known (see handlersWrite).
+    if (args.length && scope !== 'route' && this.relevant(frame.guards, group).length) group.inexact = true;
     for (const arg of args) {
       const layer = this.layer(arg.value, node, frame, kind, scope, via);
       if (layer !== undefined) group.layers.push(layer);
-      else if (!arg.spread) this.issue(frame, arg.node, 'handler value unresolved', group);
+      else {
+        group.inexact = true;
+        if (!arg.spread) this.issue(frame, arg.node, 'handler value unresolved', group);
+      }
     }
+  }
+
+  // The router whose handler list `<router>.Handlers` names: an analyzed router, or one a library hands out (see anchor).
+  private handlersOf(node: Node | null | undefined, frame: Frame): Group | undefined {
+    if (node?.type !== 'selector_expression' || field(node, 'field')?.text !== 'Handlers') return;
+    const operand = field(node, 'operand')!;
+    const receiver = this.dereference(this.evaluate(operand, frame));
+    if (isGroup(receiver)) return receiver;
+    if (typeof receiver === 'object' && receiver.kind === 'reference' && receiver.external && !receiver.def &&
+      [...frame.file.imports.values()].some(path => path.startsWith(ginModule))) {
+      return this.anchor(`${receiver.external}${receiver.call ?? ''}`, true, operand, frame, true);
+    }
+  }
+
+  // A direct write of a router's handler list (RouterGroup.Handlers), applied in program order with Use(): an index write,
+  // append, prepend (`append([]HandlerFunc{f}, r.Handlers...)`), slices.Insert, truncation (`r.Handlers[:n]`) or a whole
+  // new list. Positions are exact on a list the analysis built entry by entry. On a list starting with library entries of
+  // unknown number, a handler written at a position is shown ahead of every analyzed entry (it replaces or precedes a
+  // library entry), and the router stays partial. Any other write (or one in a branch that is not an append) leaves the
+  // list unresolved. Returns false when the statement is not such a write (left to assign).
+  private handlersWrite(node: Node, frame: Frame): boolean {
+    const [left, ...lefts] = children(field(node, 'left'));
+    const [right, ...rights] = children(field(node, 'right'));
+    if (!left || !right || lefts.length || rights.length || field(node, 'operator')?.text !== '=') return false;
+    const target = left.type === 'index_expression' ? field(left, 'operand') : left;
+    const group = this.handlersOf(target, frame);
+    if (!group) return false;
+    const list = text(target!);
+    const same = (value?: Node | null) => value?.type === 'selector_expression' && text(value) === list;
+    const int = (value?: Node | null) => value?.type === 'int_literal' && /^\d+$/.test(value.text) ? Number(value.text) : undefined;
+    const argument = (arg: Node): Argument => {
+      const spread = arg.type === 'variadic_argument';
+      return { node: arg, spread, value: this.assignmentValue(spread ? children(arg)[0] : arg, frame) };
+    };
+    const callee = right.type === 'call_expression' ? field(right, 'function') : undefined;
+    const args = right.type === 'call_expression' ? children(field(right, 'arguments')) : [];
+    const builtin = callee?.text === 'append' && !frame.locals.has('append') && !this.declaredIn(frame.file.pkg, 'append');
+    const pkg = callee?.type === 'selector_expression' ? frame.file.imports.get(field(callee, 'operand')!.text) : undefined;
+    let at: number | 'end' | undefined;
+    let remove = 0;
+    let added: Argument[] = [];
+    if (left.type === 'index_expression') [at, remove, added] = [int(field(left, 'index')), 1, [argument(right)]];
+    else if (builtin && same(args[0])) [at, added] = ['end', args.slice(1).map(argument)];
+    else if (builtin && args.length && args.at(-1)!.type === 'variadic_argument' && same(children(args.at(-1)!)[0])) {
+      [at, added] = [0, args.slice(0, -1).map((arg, index) => index ? argument(arg) : { ...argument(arg), spread: true })];
+    } else if ((pkg === 'slices' || pkg === 'golang.org/x/exp/slices') && field(callee!, 'field')?.text === 'Insert' && same(args[0])) {
+      [at, added] = [int(args[1]), args.slice(2).map(argument)];
+    } else if (right.type === 'slice_expression' && same(field(right, 'operand')) && !field(right, 'capacity') &&
+      (!field(right, 'start') || int(field(right, 'start')) === 0)) {
+      [at, remove] = [field(right, 'end') ? int(field(right, 'end')) : 'end', Infinity];
+    } else if (right.type === 'nil' || right.type === 'composite_literal') {
+      [at, remove, added] = [0, Infinity, right.type === 'nil' ? [] : [{ ...argument(right), spread: true }]];
+    } else return false;
+    const whole = at === 0 && remove === Infinity;
+    // Only an append is applied when the write may not run (a branch, an early return before it, a go/defer, a library
+    // callback) or holds only for some builds: it is merged like Use; any other write leaves the list unresolved.
+    const constrained = this.constraints(group, added, node, frame);
+    const unsure = frame.mutations || constrained || this.relevant(frame.guards, group).length > 0;
+    // An index write into a list starting with library entries, at an unknown index (`for i := range r.Handlers`), under a
+    // guard or after entries of unknown number: it replaces an entry that exists at write time, so it precedes every later
+    // Use() or append and every router created later has it. It most likely replaces a library entry: it is shown ahead of
+    // the analyzed entries, which then stay unordered relative to it, and the library entries and the slot stay unknown.
+    if (left.type === 'index_expression' && group.prefix && (at === undefined || unsure || group.inexact)) {
+      this.mutable(group, frame);
+      const start = group.layers.length;
+      this.addLayers(group, this.expanded(added, frame, group), node, frame, group.engine ? 'app' : 'group', list);
+      const layers = group.layers.splice(start);
+      group.inexact = true;
+      const { file, line } = site(frame, node);
+      if (!layers.length) {
+        this.issue(frame, node, 'Gin handler slice mutation unresolved', group);
+        return true;
+      }
+      if (group.layers.length) {
+        group.unordered = [...new Set([...group.unordered ?? [], ...group.layers, ...layers])];
+        this.issue(frame, node, `order of handler written at ${file}:${line} relative to earlier middleware unknown`, group);
+      }
+      for (const id of layers) this.fronted.add(id);
+      group.layers = [...layers, ...group.layers];
+      group.prefix = [...layers.map(() => -1), ...group.prefix];
+      this.issue(frame, node, `handler list entry written at ${file}:${line} replaces a library-provided or unknown entry: library entries and slot unknown`, group);
+      return true;
+    }
+    const resolved = at === 'end' || whole || at !== undefined && !group.inexact && !(group.prefix && remove === Infinity);
+    if (!resolved || at === undefined || unsure && at !== 'end') {
+      this.expanded(added, frame, group);
+      this.issue(frame, node, 'Gin handler slice mutation unresolved', group);
+      group.inexact = true;
+      return true;
+    }
+    this.mutable(group, frame);
+    if (whole) [group.prefix, group.inexact, group.layers] = [undefined, false, []];
+    if (constrained) group.inexact = true;
+    const start = group.layers.length;
+    this.addLayers(group, this.expanded(added, frame, group), node, frame, group.engine ? 'app' : 'group', list);
+    const layers = group.layers.splice(start);
+    if (at === 'end' || whole) {
+      append(group.layers, layers);
+      return true;
+    }
+    if (!group.prefix) {
+      if (at > group.layers.length || remove && at === group.layers.length) {
+        this.issue(frame, node, 'Gin handler slice index out of range', group);
+        return true;
+      }
+      group.layers = [...group.layers.slice(0, at), ...layers, ...group.layers.slice(at + remove)];
+      return true;
+    }
+    // Written into the library prefix: kept with the other prefix writes, ordered by position, ahead of analyzed entries.
+    const replaced = remove ? group.prefix.indexOf(at) : -1;
+    const position = replaced >= 0 ? replaced : group.prefix.filter(index => index < at).length;
+    const shifted = group.prefix.map(index => !remove && index >= at ? index + layers.length : index);
+    group.prefix = [...shifted.slice(0, position), ...layers.map((_, offset) => at + offset), ...shifted.slice(position + (replaced >= 0 ? 1 : 0))];
+    group.layers = [...group.layers.slice(0, position), ...layers, ...group.layers.slice(position + (replaced >= 0 ? 1 : 0))];
+    const { file, line } = site(frame, node);
+    this.issue(frame, node, `handler list written at ${file}:${line}: library prefix unknown`, group);
+    return true;
   }
 
   // A registration made in, or naming a function declared in, a file with build constraints holds only for some builds.
   // The constraint is not evaluated: the affected router stays partial and names it.
+  // Returns whether any constraint applies.
   private constraints(target: Group, args: Argument[], node: Node, frame: Frame) {
     const files = [frame.file, ...args.map(arg => typeof arg.value === 'object' && arg.value.kind === 'reference' ? arg.value.def?.file : undefined)];
+    let found = false;
     for (const file of new Set(files)) {
       const constraint = file && constrained(file) ? constraintOf(file) : undefined;
       if (constraint) this.issue(frame, node, `Gin registration from build-constrained file ${file!.path} (${constraint})`, target);
+      found ||= !!constraint;
     }
+    return found;
   }
 
   private groupCall(group: Group, method: string, args: Argument[], node: Node, frame: Frame): Value {
     const callee = text(field(node, 'function')!);
     if (method === 'Use') {
       this.mutable(group, frame);
-      this.constraints(group, args, node, frame);
+      // Entries only some builds add: positions after them are no longer known (see handlersWrite).
+      if (this.constraints(group, args, node, frame)) group.inexact = true;
       this.addLayers(group, this.expanded(args, frame, group), node, frame, group.engine ? 'app' : 'group', callee);
       return group;
     }
@@ -1947,9 +2104,10 @@ export class GroupFlow {
         return [];
       }
       append(conditions, own.flatMap(guard => guard.gate ? [guard.gate.issue] : []));
-      if (!own.some(guard => !guard.gate)) return [this.intern(layer)];
+      const unordered = current.unordered?.includes(id);
+      if (!own.some(guard => !guard.gate)) return [this.intern(unordered ? { ...layer, flags: ['unordered'] } : layer)];
       conditions.push({ file: layer.file, line: layer.line, reason: 'conditional registration' });
-      return [this.intern({ ...layer, flags: ['cond'] })];
+      return [this.intern({ ...layer, flags: unordered ? ['cond', 'unordered'] : ['cond'] })];
     });
     const value = handler?.value;
     const def = typeof value === 'object' && value.kind === 'reference' ? value.def : undefined;

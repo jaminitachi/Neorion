@@ -3004,6 +3004,125 @@ function goProject(t, main, files = {}) {
   return target => execFileSync(process.execPath, [cli, 'query', 'wrappers', target], { cwd, env, encoding: 'utf8' });
 }
 
+test('Gin applies direct writes of a router handler list in program order with Use', t => {
+  const query = goProject(t, 'package main\n\nimport (\n\t"slices"\n\n\t"github.com/acme/lib"\n\t"github.com/gin-gonic/gin"\n)\n\n' +
+    'func A(c *gin.Context) {}\nfunc B(c *gin.Context) {}\nfunc C(c *gin.Context) {}\nfunc D(c *gin.Context) {}\n' +
+    'func Logger(c *gin.Context) {}\nfunc h(c *gin.Context) {}\nfunc idx() int { return lib.N() }\n\n' +
+    'func setup() {\n\te := lib.Engine()\n\te.Handlers[2] = Logger\n}\n\n' +
+    'func main() {\n\tr := gin.New()\n\tr.Use(A)\n\tr.Handlers = append(r.Handlers, B)\n\tr.GET("/ab", h)\n' +
+    '\tr.Handlers[0] = C\n\tr.GET("/cb", h)\n\tr.Handlers = append([]gin.HandlerFunc{D}, r.Handlers...)\n' +
+    '\tr.Handlers = slices.Insert(r.Handlers, 1, A)\n\tr.Handlers = r.Handlers[:3]\n\tr.GET("/dac", h)\n\tr.Run()\n' +
+    '\tsetup()\n\te := lib.Engine()\n\te.Use(A)\n\te.GET("/lib", h)\n' +
+    '\tu := gin.New()\n\tu.Use(A)\n\tu.Handlers[idx()] = B\n\tu.GET("/unresolved", h)\n\tu.Run()\n}\n');
+  const chain = output => output.split('\n').filter(line => /^\d+ /.test(line)).map(line => line.split(' ')[3]).join(',');
+  const ab = query('GET /ab');
+  assert.equal(chain(ab), 'A,B', ab);
+  assert.match(ab, /^2 main.go:\d+ engine-middleware B \[app; r.Handlers; def main.go:\d+\]$/m, ab);
+  assert.match(ab, /^# complete: indexed backend chains/m, ab);
+  assert.equal(chain(query('GET /cb')), 'C,B');
+  const dac = query('GET /dac');
+  assert.equal(chain(dac), 'D,A,C', dac);
+  assert.match(dac, /^# complete: indexed backend chains/m, dac);
+  // A library engine: its own entries are not shown, the written handler precedes every analyzed entry.
+  const library = query('GET /lib');
+  assert.equal(chain(library), 'Logger,A', library);
+  assert.match(library, /^# partial: handler list written at main.go:20: library prefix unknown/m, library);
+  assert.doesNotMatch(library, /^# complete/m, library);
+  const unresolved = query('GET /unresolved');
+  assert.equal(chain(unresolved), 'A', unresolved);
+  assert.match(unresolved, /^# partial: Gin handler slice mutation unresolved/m, unresolved);
+  assert.doesNotMatch(unresolved, /^# complete/m, unresolved);
+});
+
+test('Gin leaves positional handler list writes unresolved after conditional entries or unmodelled writes', t => {
+  const query = goProject(t, 'package main\n\nimport (\n\t"os"\n\t"slices"\n\n\t"github.com/gin-gonic/gin"\n)\n\n' +
+    'func A(c *gin.Context) {}\nfunc B(c *gin.Context) {}\nfunc C(c *gin.Context) {}\nfunc R(c *gin.Context) {}\nfunc h(c *gin.Context) {}\n\n' +
+    // An environment-switched Use in a helper: the runtime position of R is unknown.
+    'func newEngine() *gin.Engine {\n\tr := gin.New()\n\tif os.Getenv("DEBUG") != "" {\n\t\tr.Use(A)\n\t}\n\tr.Use(R)\n\treturn r\n}\n\n' +
+    'func main() {\n\tr := newEngine()\n\tr.Handlers[0] = C\n\tr.GET("/gated", h)\n\tr.Run()\n' +
+    // if/else alternatives: both are shown, but only one is in the runtime list.
+    '\te := gin.New()\n\tif os.Getenv("APP_ENV") == "production" {\n\t\te.Use(A)\n\t} else {\n\t\te.Use(B)\n\t}\n\te.Use(R)\n' +
+    '\te.Handlers = slices.Insert(e.Handlers, 1, C)\n\te.GET("/alt", h)\n\te.Run()\n' +
+    // An unmodelled write (slices.Delete) leaves later positions unknown.
+    '\td := gin.New()\n\td.Use(A, R)\n\td.Handlers = slices.Delete(d.Handlers, 0, 1)\n\td.Handlers = slices.Insert(d.Handlers, 1, C)\n' +
+    '\td.GET("/deleted", h)\n\td.Run()\n}\n');
+  for (const path of ['/gated', '/alt', '/deleted']) {
+    const output = query(`GET ${path}`);
+    assert.match(output, /^# partial: Gin handler slice mutation unresolved/m, output);
+    assert.doesNotMatch(output, /^# complete/m, output);
+  }
+});
+
+test('Gin leaves handler list writes unresolved after entries or writes that may not run', t => {
+  const query = goProject(t, 'package main\n\nimport (\n\t"os"\n\t"slices"\n\n\t"github.com/gin-gonic/gin"\n)\n\n' +
+    'func A(c *gin.Context) {}\nfunc B(c *gin.Context) {}\nfunc C(c *gin.Context) {}\nfunc h(c *gin.Context) {}\n\n' +
+    // An early return in a helper: A may be missing, so position 0 or 1 is unknown.
+    'func registerDebug(r *gin.Engine) {\n\tif os.Getenv("DEBUG") == "" {\n\t\treturn\n\t}\n\tr.Use(A)\n}\n\n' +
+    // A whole-list write after an early return may not run: gin.Default's entries may stay.
+    'func raw(r *gin.Engine) {\n\tif os.Getenv("RAW") == "" {\n\t\treturn\n\t}\n\tr.Handlers = nil\n}\n\n' +
+    'func main() {\n\tr := gin.New()\n\tregisterDebug(r)\n\tr.Use(B)\n\tr.Handlers[0] = C\n\tr.GET("/index", h)\n' +
+    '\ti := gin.New()\n\tregisterDebug(i)\n\ti.Use(B)\n\ti.Handlers = slices.Insert(i.Handlers, 1, C)\n\ti.GET("/insert", h)\n' +
+    '\td := gin.Default()\n\traw(d)\n\td.GET("/raw", h)\n' +
+    // Writes in a go or defer statement do not run at that point.
+    '\tg := gin.New()\n\tg.Use(A)\n\tgo func() { g.Handlers = nil }()\n\tg.GET("/go", h)\n' +
+    '\tf := gin.New()\n\tf.Use(A)\n\tdefer func() { f.Handlers = nil }()\n\tf.GET("/defer", h)\n' +
+    '\tr.Run()\n}\n');
+  for (const path of ['/index', '/insert', '/raw', '/go', '/defer']) {
+    const output = query(`GET ${path}`);
+    assert.match(output, /^# partial: Gin handler slice mutation unresolved/m, output);
+    assert.doesNotMatch(output, /^# complete/m, output);
+  }
+});
+
+test('Gin keeps handler list writes from build-constrained files partial', t => {
+  const query = goProject(t, 'package main\n\nimport "github.com/gin-gonic/gin"\n\nvar r = gin.New()\n\n' +
+    'func A(c *gin.Context) {}\nfunc C(c *gin.Context) {}\nfunc h(c *gin.Context) {}\n\n' +
+    'func main() {\n\tr.Use(A)\n\tr.Handlers[0] = C\n\tr.GET("/users", h)\n\tr.Run()\n}\n', {
+    'debug.go': '//go:build debug\n\npackage main\n\nimport "github.com/gin-gonic/gin"\n\nfunc Debug(c *gin.Context) {}\n\n' +
+      'func init() { r.Handlers = append(r.Handlers, Debug) }\n'
+  });
+  const output = query('GET /users');
+  assert.match(output, /^# partial: Gin registration from build-constrained file debug.go/m, output);
+  assert.match(output, /^# partial: Gin handler slice mutation unresolved/m, output);
+  assert.doesNotMatch(output, /^# complete/m, output);
+});
+
+test('Gin places a guarded handler list entry replacement on a library engine ahead of later middleware', t => {
+  const query = goProject(t, 'package main\n\nimport (\n\t"log"\n\t"reflect"\n\t"runtime"\n\t"strings"\n\n\t"github.com/acme/lib"\n\t"github.com/gin-gonic/gin"\n)\n\n' +
+    'func A() gin.HandlerFunc { return func(c *gin.Context) {} }\nfunc B() gin.HandlerFunc { return func(c *gin.Context) {} }\nfunc h(c *gin.Context) {}\n\n' +
+    // A helper handed the engine replaces the entry a predicate picks, in a range loop with an early return.
+    'func replaceLogger(r *gin.Engine) bool {\n\tfor i, h := range r.Handlers {\n' +
+    '\t\tif strings.HasPrefix(runtime.FuncForPC(reflect.ValueOf(h).Pointer()).Name(), "github.com/gin-gonic/gin.LoggerWithConfig.") {\n' +
+    '\t\t\tr.Handlers[i] = AccessLogger(nil)\n\t\t\treturn true\n\t\t}\n\t}\n\treturn false\n}\n\n' +
+    'func main() {\n\tr := lib.GetEngine()\n\tearly := r.Group("/early")\n\tif !replaceLogger(r) {\n\t\tlog.Println("no logger")\n\t}\n' +
+    '\tr.GET("/healthz", h)\n\tr.Use(A())\n\tr.Use(B())\n\tr.GET("/users", h)\n\tearly.GET("/x", h)\n' +
+    // Middleware appended before the write: the order relative to the written entry is unknown.
+    '\te := lib.OtherEngine()\n\te.Use(A())\n\treplaceLogger(e)\n\te.Use(B())\n\te.GET("/late", h)\n\tr.Run()\n}\n', {
+    'logs.go': 'package main\n\nimport "github.com/gin-gonic/gin"\n\nfunc AccessLogger(cfg any) gin.HandlerFunc {\n\treturn func(c *gin.Context) { c.Next() }\n}\n'
+  });
+  const layers = output => output.split('\n').filter(line => /^\d+ /.test(line));
+  const chain = output => layers(output).map(line => line.split(' ')[3]).join(',');
+  const replaced = /^# partial: handler list entry written at main.go:20 replaces a library-provided or unknown entry: library entries and slot unknown/m;
+  for (const path of ['/healthz', '/users']) {
+    const output = query(`GET ${path}`);
+    assert.equal(chain(output), path === '/healthz' ? 'AccessLogger(nil)' : 'AccessLogger(nil),A(),B()', output);
+    assert.match(output, /^1 main.go:20 engine-middleware AccessLogger\(nil\) \[app; r.Handlers; def logs.go:5\] \[cond\]$/m, output);
+    assert.match(output, replaced, output);
+    assert.doesNotMatch(output, /Gin handler slice mutation unresolved|\[unordered\]/, output);
+    assert.doesNotMatch(output, /^# complete/m, output);
+  }
+  // A group created before the write keeps the list it copied.
+  assert.equal(chain(query('GET /early/x')), '');
+  const late = query('GET /late');
+  assert.equal(chain(late), 'AccessLogger(nil),A(),B()', late);
+  assert.match(late, /^1 main.go:20 engine-middleware AccessLogger\(nil\) \[app; r.Handlers; def logs.go:5\] \[cond\] \[unordered\]$/m, late);
+  assert.match(late, /^2 main.go:\d+ engine-middleware A\(\) \[app; e.Use; def main.go:\d+\] \[unordered\]$/m, late);
+  assert.match(late, /^3 main.go:\d+ engine-middleware B\(\) \[app; e.Use; def main.go:\d+\]$/m, late);
+  assert.match(late, /^# partial: order of handler written at main.go:20 relative to earlier middleware unknown/m, late);
+  assert.match(late, replaced, late);
+  assert.doesNotMatch(late, /^# complete/m, late);
+});
+
 test('Gin follows function values handed to library code and anchors routers of unresolved origin', t => {
   const go = (imports, body) => goProject(t, `package main\n\nimport (\n${imports.map(path => `\t"${path}"\n`).join('')}\t"github.com/gin-gonic/gin"\n)\n\n` +
     'func h(c *gin.Context) { c.Status(204) }\n\n' + body);
