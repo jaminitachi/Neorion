@@ -2991,7 +2991,7 @@ test('Gin names the receiver or prefix it gave up on when no route matches', t =
   assert.match(flagged, /^# partial: config prefix Settings.Prefix matched at its default "" \(flags or environment can set it\)/m, flagged);
 });
 
-function goProject(t, main, files = {}) {
+function goProject(t, main, files = {}, extra = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'neorion-go-inline-'));
   const cwd = path.join(root, 'app');
   fs.mkdirSync(cwd);
@@ -3000,9 +3000,35 @@ function goProject(t, main, files = {}) {
     '\tgithub.com/spf13/cobra v1.8.1\n)\n');
   fs.writeFileSync(path.join(cwd, 'main.go'), main);
   for (const [file, source] of Object.entries(files)) fs.writeFileSync(path.join(cwd, file), source);
-  const env = { ...process.env, XDG_CACHE_HOME: path.join(root, 'cache') };
+  const env = { ...process.env, XDG_CACHE_HOME: path.join(root, 'cache'), ...extra };
   return target => execFileSync(process.execPath, [cli, 'query', 'wrappers', target], { cwd, env, encoding: 'utf8' });
 }
+
+test('Gin reaches a second engine the entry starts after a deep walk below the first', t => {
+  // Engine A: a helper chain whose every level calls the next directly and through a library callback (2^6 walks).
+  const helpers = Array.from({ length: 6 }, (_, level) => `func helper${level}(r *gin.Engine) {\n` + '\t_ = lib.V(1)\n'.repeat(60) +
+    (level < 5 ? `\thelper${level + 1}(r)\n\tlib.Do(func() { helper${level + 1}(r) })\n` : '\tr.GET("/leaf", h)\n') + '}\n\n').join('');
+  const a = 'package main\n\nimport (\n\t"github.com/acme/lib"\n\t"github.com/gin-gonic/gin"\n)\n\n' + helpers +
+    'func setupA() *gin.Engine {\n\tr := gin.New()\n\tr.Use(mwA)\n\thelper0(r)\n\treturn r\n}\n';
+  const main = start => 'package main\n\nimport (\n\t"github.com/acme/lib"\n\t"github.com/gin-gonic/gin"\n)\n\n' +
+    'func h(c *gin.Context) {}\nfunc mwA(c *gin.Context) {}\nfunc mwB(c *gin.Context) {}\n\n' +
+    'func serveB() {\n\trb := gin.Default()\n\trb.Use(mwB)\n\trb.GET("/metrics", h)\n\t_ = rb.Run(":9090")\n}\n\n' +
+    `func main() {\n\tr := setupA()\n\t${start}\n\t_ = r.Run(":8080")\n}\n`;
+  const budget = { NEORION_GIN_STEP_BUDGET: '3000' };
+  for (const start of ['go serveB()', 'lib.Start(serveB)']) {
+    const metrics = goProject(t, main(start), { 'a.go': a }, budget)('GET /metrics');
+    assert.match(metrics, /^# route: main.go:15 GET \/metrics$/m, metrics);
+    assert.deepEqual(metrics.split('\n').filter(line => /^\d+ /.test(line)).map(line => line.split(' ')[3]),
+      ['gin.Logger', 'gin.Recovery', 'mwB'], metrics);
+    assert.doesNotMatch(metrics, /mwA|budget/, metrics);
+    const leaf = goProject(t, main(start), { 'a.go': a }, budget)('GET /leaf');
+    assert.match(leaf, /^# partial: Gin registration budget share exhausted \(a.go:\d+\)$/m, leaf);
+    assert.doesNotMatch(leaf, /^# complete/m, leaf);
+  }
+  // A budget spent before the second engine is reached names it instead of answering 0 results silently.
+  const starved = goProject(t, main('go serveB()'), { 'a.go': a }, { NEORION_GIN_STEP_BUDGET: '30' })('GET /metrics');
+  assert.match(starved, /^# partial: Gin registration budget exhausted before main.go:13 \(a.go:\d+\)$/m, starved);
+});
 
 test('Gin applies direct writes of a router handler list in program order with Use', t => {
   const query = goProject(t, 'package main\n\nimport (\n\t"slices"\n\n\t"github.com/acme/lib"\n\t"github.com/gin-gonic/gin"\n)\n\n' +
@@ -4475,10 +4501,13 @@ test('Gin keeps a prefixed catch-all as the handler of a resolved group beside a
     .replace('\tg.GET("/after", Endpoint)\n', '\tg.GET("/after", Endpoint)\n' +
       '\tproxy := g.Group("/proxy")\n\tproxy.Use(Verbose, Late)\n\tproxy.POST("/*proxyPath", gin.WrapH(http.NotFoundHandler()))\n' +
       '\tonce.Do(func() { extra(g) })\n\twalk(g, 2)\n'));
-  // Adapter-wide hints: a registration function handed to an unknown call, a recursive registration call.
+  // Adapter-wide hint: a registration function handed to an unknown call. It is followed after the direct calls of main, so
+  // the recursive registration call before it marks the route it registers.
   const missing = query('GET /nothing');
   assert.match(missing, /^# partial: Gin registration function .* passed to once.Do unresolved/m, missing);
-  assert.match(missing, /^# partial: recursive Gin registration call/m, missing);
+  const extra = query('GET /extra2');
+  assert.match(extra, /^# partial: recursive Gin registration call/m, extra);
+  assert.match(extra, /^handler main.go:\d+ Endpoint \[cond\]$/m, extra);
   const output = query('POST /proxy/message:send');
   assert.match(output, /^6 main.go:\d+ group-middleware Late /m, output);
   assert.match(output, /^# route: main.go:\d+ POST \/proxy\/\*proxyPath$/m, output);

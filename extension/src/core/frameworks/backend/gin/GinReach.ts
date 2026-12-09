@@ -112,6 +112,41 @@ export class GinReach {
     return this.test(start, invoking, this.invokeMemo) || [...this.scan(start, true).writes].some(global => read.has(global));
   }
 
+  // Engine constructions (gin.New/gin.Default, found by text) in declarations reachable from `starts` along call and read
+  // edges (calls, `go`/`defer` calls and function values handed to libraries alike), breadth-first by call depth.
+  constructions(starts: Declaration[]) {
+    const found: { key: string; file: GoFile; line: number }[] = [];
+    const depth = new Map(starts.map(start => [keyOf(start), 0]));
+    const queue = [...depth.keys()];
+    for (let index = 0; index < queue.length && !this.exhausted; index++) {
+      const { file, node } = this.nodes.get(queue[index])!;
+      const aliases = [...file.imports].filter(([, path]) => path === ginModule).map(([alias]) => alias.replace(/\W/g, ''));
+      if (aliases.length) {
+        for (const match of node.text.matchAll(new RegExp(`\\b(?:${aliases.join('|')})\\s*\\.\\s*(?:New|Default)\\s*\\(`, 'g'))) {
+          found.push({ key: queue[index], file, line: node.startPosition.row + 1 + (node.text.slice(0, match.index).match(/\n/g)?.length ?? 0) });
+        }
+      }
+      for (const edge of this.targets(this.fact(queue[index]))) {
+        if (depth.has(edge)) continue;
+        depth.set(edge, depth.get(queue[index])! + 1);
+        queue.push(edge);
+      }
+    }
+    return found;
+  }
+
+  // Declarations that may call or read one in `keys`, directly or through others (with those in `keys`).
+  leading(keys: Set<string>) {
+    return this.closure(key => keys.has(key));
+  }
+
+  // Whether a declaration or function literal is in `set` or calls or reads one in it.
+  leadsTo(start: Declaration, set: Set<string>) {
+    const key = keyOf(start);
+    if (this.nodes.has(key)) return set.has(key);
+    return [...this.targets(this.scan(start, true))].some(edge => set.has(edge));
+  }
+
   private reachingSet() {
     return this.reaching ??= this.closure(key => this.fact(key).seed);
   }
