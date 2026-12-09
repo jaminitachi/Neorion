@@ -3087,6 +3087,42 @@ test('Gin keeps handler list writes from build-constrained files partial', t => 
   assert.doesNotMatch(output, /^# complete/m, output);
 });
 
+test('Gin places a guarded handler list entry replacement on a library engine ahead of later middleware', t => {
+  const query = goProject(t, 'package main\n\nimport (\n\t"log"\n\t"reflect"\n\t"runtime"\n\t"strings"\n\n\t"github.com/acme/lib"\n\t"github.com/gin-gonic/gin"\n)\n\n' +
+    'func A() gin.HandlerFunc { return func(c *gin.Context) {} }\nfunc B() gin.HandlerFunc { return func(c *gin.Context) {} }\nfunc h(c *gin.Context) {}\n\n' +
+    // A helper handed the engine replaces the entry a predicate picks, in a range loop with an early return.
+    'func replaceLogger(r *gin.Engine) bool {\n\tfor i, h := range r.Handlers {\n' +
+    '\t\tif strings.HasPrefix(runtime.FuncForPC(reflect.ValueOf(h).Pointer()).Name(), "github.com/gin-gonic/gin.LoggerWithConfig.") {\n' +
+    '\t\t\tr.Handlers[i] = AccessLogger(nil)\n\t\t\treturn true\n\t\t}\n\t}\n\treturn false\n}\n\n' +
+    'func main() {\n\tr := lib.GetEngine()\n\tearly := r.Group("/early")\n\tif !replaceLogger(r) {\n\t\tlog.Println("no logger")\n\t}\n' +
+    '\tr.GET("/healthz", h)\n\tr.Use(A())\n\tr.Use(B())\n\tr.GET("/users", h)\n\tearly.GET("/x", h)\n' +
+    // Middleware appended before the write: the order relative to the written entry is unknown.
+    '\te := lib.OtherEngine()\n\te.Use(A())\n\treplaceLogger(e)\n\te.Use(B())\n\te.GET("/late", h)\n\tr.Run()\n}\n', {
+    'logs.go': 'package main\n\nimport "github.com/gin-gonic/gin"\n\nfunc AccessLogger(cfg any) gin.HandlerFunc {\n\treturn func(c *gin.Context) { c.Next() }\n}\n'
+  });
+  const layers = output => output.split('\n').filter(line => /^\d+ /.test(line));
+  const chain = output => layers(output).map(line => line.split(' ')[3]).join(',');
+  const replaced = /^# partial: handler list entry written at main.go:20 replaces a library-provided or unknown entry: library entries and slot unknown/m;
+  for (const path of ['/healthz', '/users']) {
+    const output = query(`GET ${path}`);
+    assert.equal(chain(output), path === '/healthz' ? 'AccessLogger(nil)' : 'AccessLogger(nil),A(),B()', output);
+    assert.match(output, /^1 main.go:20 engine-middleware AccessLogger\(nil\) \[app; r.Handlers; def logs.go:5\] \[cond\]$/m, output);
+    assert.match(output, replaced, output);
+    assert.doesNotMatch(output, /Gin handler slice mutation unresolved|\[unordered\]/, output);
+    assert.doesNotMatch(output, /^# complete/m, output);
+  }
+  // A group created before the write keeps the list it copied.
+  assert.equal(chain(query('GET /early/x')), '');
+  const late = query('GET /late');
+  assert.equal(chain(late), 'AccessLogger(nil),A(),B()', late);
+  assert.match(late, /^1 main.go:20 engine-middleware AccessLogger\(nil\) \[app; r.Handlers; def logs.go:5\] \[cond\] \[unordered\]$/m, late);
+  assert.match(late, /^2 main.go:\d+ engine-middleware A\(\) \[app; e.Use; def main.go:\d+\] \[unordered\]$/m, late);
+  assert.match(late, /^3 main.go:\d+ engine-middleware B\(\) \[app; e.Use; def main.go:\d+\]$/m, late);
+  assert.match(late, /^# partial: order of handler written at main.go:20 relative to earlier middleware unknown/m, late);
+  assert.match(late, replaced, late);
+  assert.doesNotMatch(late, /^# complete/m, late);
+});
+
 test('Gin follows function values handed to library code and anchors routers of unresolved origin', t => {
   const go = (imports, body) => goProject(t, `package main\n\nimport (\n${imports.map(path => `\t"${path}"\n`).join('')}\t"github.com/gin-gonic/gin"\n)\n\n` +
     'func h(c *gin.Context) { c.Status(204) }\n\n' + body);
