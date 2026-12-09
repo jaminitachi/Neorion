@@ -1860,6 +1860,9 @@ export class GroupFlow {
 
   private addLayers(group: Group, args: Argument[], node: Node, frame: Frame, scope: 'app' | 'group' | 'route', via: string) {
     const kind = scope === 'app' ? 'engine-middleware' : scope === 'group' ? 'group-middleware' : 'route-middleware';
+    // Entries added under a guard (after an early return, in a go/defer, a short-circuit operand, a library callback) may
+    // be missing at run time: positions after them are no longer known (see handlersWrite).
+    if (args.length && scope !== 'route' && this.relevant(frame.guards, group).length) group.inexact = true;
     for (const arg of args) {
       const layer = this.layer(arg.value, node, frame, kind, scope, via);
       if (layer !== undefined) group.layers.push(layer);
@@ -1922,9 +1925,12 @@ export class GroupFlow {
       [at, remove, added] = [0, Infinity, right.type === 'nil' ? [] : [{ ...argument(right), spread: true }]];
     } else return false;
     const whole = at === 0 && remove === Infinity;
-    // Inside a branch only an append is merged back (see conditional).
+    // Only an append is applied when the write may not run (a branch, an early return before it, a go/defer, a library
+    // callback) or holds only for some builds: it is merged like Use; any other write leaves the list unresolved.
+    const constrained = this.constraints(group, added, node, frame);
+    const unsure = frame.mutations || constrained || this.relevant(frame.guards, group).length > 0;
     const resolved = at === 'end' || whole || at !== undefined && !group.inexact && !(group.prefix && remove === Infinity);
-    if (!resolved || at === undefined || frame.mutations && at !== 'end') {
+    if (!resolved || at === undefined || unsure && at !== 'end') {
       this.expanded(added, frame, group);
       this.issue(frame, node, 'Gin handler slice mutation unresolved', group);
       group.inexact = true;
@@ -1932,6 +1938,7 @@ export class GroupFlow {
     }
     this.mutable(group, frame);
     if (whole) [group.prefix, group.inexact, group.layers] = [undefined, false, []];
+    if (constrained) group.inexact = true;
     const start = group.layers.length;
     this.addLayers(group, this.expanded(added, frame, group), node, frame, group.engine ? 'app' : 'group', list);
     const layers = group.layers.splice(start);
@@ -1960,19 +1967,24 @@ export class GroupFlow {
 
   // A registration made in, or naming a function declared in, a file with build constraints holds only for some builds.
   // The constraint is not evaluated: the affected router stays partial and names it.
+  // Returns whether any constraint applies.
   private constraints(target: Group, args: Argument[], node: Node, frame: Frame) {
     const files = [frame.file, ...args.map(arg => typeof arg.value === 'object' && arg.value.kind === 'reference' ? arg.value.def?.file : undefined)];
+    let found = false;
     for (const file of new Set(files)) {
       const constraint = file && constrained(file) ? constraintOf(file) : undefined;
       if (constraint) this.issue(frame, node, `Gin registration from build-constrained file ${file!.path} (${constraint})`, target);
+      found ||= !!constraint;
     }
+    return found;
   }
 
   private groupCall(group: Group, method: string, args: Argument[], node: Node, frame: Frame): Value {
     const callee = text(field(node, 'function')!);
     if (method === 'Use') {
       this.mutable(group, frame);
-      this.constraints(group, args, node, frame);
+      // Entries only some builds add: positions after them are no longer known (see handlersWrite).
+      if (this.constraints(group, args, node, frame)) group.inexact = true;
       this.addLayers(group, this.expanded(args, frame, group), node, frame, group.engine ? 'app' : 'group', callee);
       return group;
     }

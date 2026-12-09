@@ -3053,6 +3053,40 @@ test('Gin leaves positional handler list writes unresolved after conditional ent
   }
 });
 
+test('Gin leaves handler list writes unresolved after entries or writes that may not run', t => {
+  const query = goProject(t, 'package main\n\nimport (\n\t"os"\n\t"slices"\n\n\t"github.com/gin-gonic/gin"\n)\n\n' +
+    'func A(c *gin.Context) {}\nfunc B(c *gin.Context) {}\nfunc C(c *gin.Context) {}\nfunc h(c *gin.Context) {}\n\n' +
+    // An early return in a helper: A may be missing, so position 0 or 1 is unknown.
+    'func registerDebug(r *gin.Engine) {\n\tif os.Getenv("DEBUG") == "" {\n\t\treturn\n\t}\n\tr.Use(A)\n}\n\n' +
+    // A whole-list write after an early return may not run: gin.Default's entries may stay.
+    'func raw(r *gin.Engine) {\n\tif os.Getenv("RAW") == "" {\n\t\treturn\n\t}\n\tr.Handlers = nil\n}\n\n' +
+    'func main() {\n\tr := gin.New()\n\tregisterDebug(r)\n\tr.Use(B)\n\tr.Handlers[0] = C\n\tr.GET("/index", h)\n' +
+    '\ti := gin.New()\n\tregisterDebug(i)\n\ti.Use(B)\n\ti.Handlers = slices.Insert(i.Handlers, 1, C)\n\ti.GET("/insert", h)\n' +
+    '\td := gin.Default()\n\traw(d)\n\td.GET("/raw", h)\n' +
+    // Writes in a go or defer statement do not run at that point.
+    '\tg := gin.New()\n\tg.Use(A)\n\tgo func() { g.Handlers = nil }()\n\tg.GET("/go", h)\n' +
+    '\tf := gin.New()\n\tf.Use(A)\n\tdefer func() { f.Handlers = nil }()\n\tf.GET("/defer", h)\n' +
+    '\tr.Run()\n}\n');
+  for (const path of ['/index', '/insert', '/raw', '/go', '/defer']) {
+    const output = query(`GET ${path}`);
+    assert.match(output, /^# partial: Gin handler slice mutation unresolved/m, output);
+    assert.doesNotMatch(output, /^# complete/m, output);
+  }
+});
+
+test('Gin keeps handler list writes from build-constrained files partial', t => {
+  const query = goProject(t, 'package main\n\nimport "github.com/gin-gonic/gin"\n\nvar r = gin.New()\n\n' +
+    'func A(c *gin.Context) {}\nfunc C(c *gin.Context) {}\nfunc h(c *gin.Context) {}\n\n' +
+    'func main() {\n\tr.Use(A)\n\tr.Handlers[0] = C\n\tr.GET("/users", h)\n\tr.Run()\n}\n', {
+    'debug.go': '//go:build debug\n\npackage main\n\nimport "github.com/gin-gonic/gin"\n\nfunc Debug(c *gin.Context) {}\n\n' +
+      'func init() { r.Handlers = append(r.Handlers, Debug) }\n'
+  });
+  const output = query('GET /users');
+  assert.match(output, /^# partial: Gin registration from build-constrained file debug.go/m, output);
+  assert.match(output, /^# partial: Gin handler slice mutation unresolved/m, output);
+  assert.doesNotMatch(output, /^# complete/m, output);
+});
+
 test('Gin follows function values handed to library code and anchors routers of unresolved origin', t => {
   const go = (imports, body) => goProject(t, `package main\n\nimport (\n${imports.map(path => `\t"${path}"\n`).join('')}\t"github.com/gin-gonic/gin"\n)\n\n` +
     'func h(c *gin.Context) { c.Status(204) }\n\n' + body);
