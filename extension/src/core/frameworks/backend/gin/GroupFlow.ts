@@ -25,8 +25,8 @@ type RawLayer = { layer: BackendLayer; guards: Guard[] };
 type Group = {
   kind: 'group'; path: string; engine: boolean; layers: number[]; issues: BackendIssue[]; routes: BackendEndpoint[];
   origin: Origin; byValue?: boolean;
-  // `inexact`: an entry of unknown number (an unresolved handler or spread) sits in its handler list, so positions in it
-  // are unknown. `prefix`: the list starts with entries of unknown number a library added (see anchor); it holds the
+  // `inexact`: an entry of unknown number (an unresolved handler or spread, a conditional entry, an unmodelled write of
+  // the list) sits in its handler list, so positions in it are unknown. `prefix`: the list starts with entries of unknown number a library added (see anchor); it holds the
   // positions written into that prefix, in the order of the shown layers that start the list (see handlersWrite).
   inexact?: boolean; prefix?: number[];
   // Where its engine was created (gin.New() or gin.Default()): routes of different engines never compete for a request.
@@ -1756,6 +1756,8 @@ export class GroupFlow {
     for (const [group, changes] of alternatives) {
       this.mutable(group, frame);
       for (const change of changes) {
+        // Entries a branch may or may not add: positions after them are no longer known (see handlersWrite).
+        if (change.layers.length) group.inexact = true;
         append(group.layers, change.layers);
         append(group.issues, change.issues);
       }
@@ -1806,7 +1808,10 @@ export class GroupFlow {
           this.issue(frame, left, 'conditional assignment of Gin router field', isGroup(previous) ? previous : undefined);
         } else base.members.set(name, frame.conditional ? undefined : value);
       }
-      if (isGroup(base) && name === 'Handlers') this.issue(frame, left, 'Gin handler slice mutation unresolved', base);
+      if (isGroup(base) && name === 'Handlers') {
+        this.issue(frame, left, 'Gin handler slice mutation unresolved', base);
+        base.inexact = true;
+      }
     } else if (left.type === 'unary_expression' && goOperator(left) === '*') {
       const address = this.evaluate(field(left, 'operand')!, frame);
       if (typeof address === 'object' && address.kind === 'address') this.assign(address.target, value, address.frame, false);
@@ -1818,7 +1823,10 @@ export class GroupFlow {
         sequence.values.fill(undefined);
       } else if (operand.type === 'selector_expression' && field(operand, 'field')?.text === 'Handlers') {
         const receiver = this.evaluate(field(operand, 'operand')!, frame);
-        if (isGroup(receiver)) this.issue(frame, left, 'Gin handler slice mutation unresolved', receiver);
+        if (isGroup(receiver)) {
+          this.issue(frame, left, 'Gin handler slice mutation unresolved', receiver);
+          receiver.inexact = true;
+        }
       }
     }
   }

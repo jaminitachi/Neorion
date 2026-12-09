@@ -3034,6 +3034,25 @@ test('Gin applies direct writes of a router handler list in program order with U
   assert.doesNotMatch(unresolved, /^# complete/m, unresolved);
 });
 
+test('Gin leaves positional handler list writes unresolved after conditional entries or unmodelled writes', t => {
+  const query = goProject(t, 'package main\n\nimport (\n\t"os"\n\t"slices"\n\n\t"github.com/gin-gonic/gin"\n)\n\n' +
+    'func A(c *gin.Context) {}\nfunc B(c *gin.Context) {}\nfunc C(c *gin.Context) {}\nfunc R(c *gin.Context) {}\nfunc h(c *gin.Context) {}\n\n' +
+    // An environment-switched Use in a helper: the runtime position of R is unknown.
+    'func newEngine() *gin.Engine {\n\tr := gin.New()\n\tif os.Getenv("DEBUG") != "" {\n\t\tr.Use(A)\n\t}\n\tr.Use(R)\n\treturn r\n}\n\n' +
+    'func main() {\n\tr := newEngine()\n\tr.Handlers[0] = C\n\tr.GET("/gated", h)\n\tr.Run()\n' +
+    // if/else alternatives: both are shown, but only one is in the runtime list.
+    '\te := gin.New()\n\tif os.Getenv("APP_ENV") == "production" {\n\t\te.Use(A)\n\t} else {\n\t\te.Use(B)\n\t}\n\te.Use(R)\n' +
+    '\te.Handlers = slices.Insert(e.Handlers, 1, C)\n\te.GET("/alt", h)\n\te.Run()\n' +
+    // An unmodelled write (slices.Delete) leaves later positions unknown.
+    '\td := gin.New()\n\td.Use(A, R)\n\td.Handlers = slices.Delete(d.Handlers, 0, 1)\n\td.Handlers = slices.Insert(d.Handlers, 1, C)\n' +
+    '\td.GET("/deleted", h)\n\td.Run()\n}\n');
+  for (const path of ['/gated', '/alt', '/deleted']) {
+    const output = query(`GET ${path}`);
+    assert.match(output, /^# partial: Gin handler slice mutation unresolved/m, output);
+    assert.doesNotMatch(output, /^# complete/m, output);
+  }
+});
+
 test('Gin follows function values handed to library code and anchors routers of unresolved origin', t => {
   const go = (imports, body) => goProject(t, `package main\n\nimport (\n${imports.map(path => `\t"${path}"\n`).join('')}\t"github.com/gin-gonic/gin"\n)\n\n` +
     'func h(c *gin.Context) { c.Status(204) }\n\n' + body);
