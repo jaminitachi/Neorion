@@ -3,4 +3,4 @@
 # framework: fastapi 0.79.1 (manifest-range)
 # not shown: ServerErrorMiddleware, ExceptionMiddleware, AsyncExitStackMiddleware (FastAPI), exception handlers
 handler main.py:49 configured
-# partial: endpoint decorator audit_at_level not resolved (main.py:48)
+# partial: endpoint decorator audit_at_level does not preserve the endpoint signature (main.py:48)

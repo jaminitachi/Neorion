@@ -1180,6 +1180,156 @@ def plain(role: str = Depends(plain_role("reader"))):
   assert.match(query('GET /plain'), /^# complete:/m);
 });
 
+test('FastAPI follows signature-preserving endpoint decorator wrappers', t => {
+  const { repo, query } = monorepoProject(t);
+  fs.writeFileSync(path.join(repo, 'backend/app/main.py'), `import functools
+import inspect
+from functools import wraps
+from fastapi import APIRouter, Depends, FastAPI
+from elsewhere import mystery
+
+def get_db():
+    return 1
+
+def get_user(db=Depends(get_db)):
+    return 2
+
+def audit(tag):
+    def deco(fn):
+        @functools.wraps(fn)
+        async def audited(*args, **kwargs):
+            return await fn(*args, **kwargs)
+        return audited
+    return deco
+
+def timed(fn: object):
+    @wraps(fn)
+    async def timer(*args, **kwargs):
+        return await fn(*args, **kwargs)
+    return timer
+
+def signed(fn):
+    async def copy(*args, **kwargs):
+        return await fn(*args, **kwargs)
+    copy.__signature__ = inspect.signature(fn)
+    return copy
+
+def bare(fn):
+    async def replaced(token: str):
+        return await fn()
+    return replaced
+
+def maybe(flag):
+    def deco(fn):
+        @functools.wraps(fn)
+        async def kept(*args, **kwargs):
+            return await fn(*args, **kwargs)
+        return kept
+    if flag:
+        return bare
+    return deco
+
+router = APIRouter(prefix="/api")
+
+@router.get("/maybe")
+@maybe(True)
+async def maybe_route(user=Depends(get_user)):
+    return user
+
+@router.post("/below")
+@audit("x")
+@timed
+async def below(user=Depends(get_user)):
+    return user
+
+@audit("y")
+@router.get("/above")
+async def above(user=Depends(get_user)):
+    return user
+
+@router.get("/signed")
+@signed
+async def copied(user=Depends(get_user)):
+    return user
+
+@router.get("/bare")
+@bare
+async def plain(user=Depends(get_user)):
+    return user
+
+@router.get("/unknown")
+@mystery("z")
+async def unknown(user=Depends(get_user)):
+    return user
+
+app = FastAPI()
+app.include_router(router)
+`);
+  fs.copyFileSync(path.join(repo, 'uv.lock'), path.join(repo, 'backend/uv.lock'));
+  const below = query('POST /api/below');
+  assert.match(below, /^# complete:/m);
+  assert.match(below, /^1 app\/main\.py:\d+ dependency get_db .*\n2 app\/main\.py:\d+ dependency get_user .*\n3 app\/main\.py:56 route-middleware decorator wrapper audited \[route; @audit\("x"\); def app\/main\.py:16\]\n4 app\/main\.py:57 route-middleware decorator wrapper timer .*\nhandler app\/main\.py:58 below$/m);
+  // Above the route decorator: the route already holds the undecorated function.
+  const above = query('GET /api/above');
+  assert.match(above, /^# complete:/m);
+  assert.doesNotMatch(above, /decorator wrapper/);
+  assert.match(query('GET /api/signed'), /^3 app\/main\.py:\d+ route-middleware decorator wrapper copy .*\nhandler app\/main\.py:\d+ copied$/m);
+  const bare = query('GET /api/bare');
+  assert.match(bare, /^# partial: endpoint decorator bare does not preserve the endpoint signature/m);
+  assert.doesNotMatch(bare, /^# complete:|dependency get_user/m);
+  const maybe = query('GET /api/maybe');
+  assert.match(maybe, /^# partial: endpoint decorator maybe not resolved/m);
+  assert.doesNotMatch(maybe, /^# complete:|decorator wrapper/m);
+  const unknown = query('GET /api/unknown');
+  assert.match(unknown, /^# partial: endpoint decorator mystery not resolved/m);
+  assert.doesNotMatch(unknown, /^# complete:/m);
+});
+
+test('FastAPI lists Annotated dependencies under an endpoint decorator wrapper in parameter order', t => {
+  const { repo, query } = monorepoProject(t);
+  fs.writeFileSync(path.join(repo, 'backend/app/main.py'), `import functools
+from typing import Annotated, Optional
+from fastapi import APIRouter, Depends, FastAPI, Security
+
+def get_db():
+    return 1
+
+def get_user(db: Annotated[int, Depends(get_db)]):
+    return 2
+
+def get_scopes():
+    return 3
+
+def get_extra():
+    return 4
+
+CurrentUser = Annotated[str, Depends(get_user)]
+Admin = Annotated[CurrentUser, "admin"]
+
+def audit(tag):
+    def deco(fn):
+        @functools.wraps(fn)
+        async def audited(*args, **kwargs):
+            return await fn(*args, **kwargs)
+        return audited
+    return deco
+
+router = APIRouter(prefix="/api")
+
+@router.get("/me", dependencies=[Depends(get_extra)])
+@audit("x")
+async def me(user: Admin, scopes: Annotated[int, Security(get_scopes, scopes=["me"])], other: Optional[CurrentUser] = None):
+    return user
+
+app = FastAPI()
+app.include_router(router)
+`);
+  fs.writeFileSync(path.join(repo, 'backend/uv.lock'), '[[package]]\nname = "fastapi"\nversion = "0.115.0"\n');
+  const output = query('GET /api/me');
+  assert.match(output, /^1 app\/main\.py:\d+ dependency get_extra .*\n2 app\/main\.py:\d+ dependency get_db \[param; via me\.user > get_user\.db;.*\n3 app\/main\.py:\d+ dependency get_user \[param; via me\.user;.*\n4 app\/main\.py:\d+ dependency get_scopes \[param; via me\.scopes; scopes \["me"\];.*\n5 app\/main\.py:\d+ route-middleware decorator wrapper audited .*\nhandler app\/main\.py:\d+ me$/m);
+  assert.doesNotMatch(output, /^# complete:|me\.other/m);
+});
+
 test('FastAPI version from an ancestor workspace lock is shown but not verified', t => {
   // Final review repro: uv workspace member with fastapi>=0.79,<0.80 locked at 0.79.1 in the
   // workspace uv.lock. Starlette 0.19.1 matches lowercase UUIDs only, so an uppercase UUID runs

@@ -3,4 +3,4 @@
 # framework: fastapi 0.79.1 (manifest-range)
 # not shown: ServerErrorMiddleware, ExceptionMiddleware, AsyncExitStackMiddleware (FastAPI), exception handlers
 handler main.py:33 audited_route
-# partial: endpoint decorator audited not resolved (main.py:32)
+# partial: endpoint decorator audited may change the endpoint signature (main.py:32)

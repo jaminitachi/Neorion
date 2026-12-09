@@ -33,6 +33,8 @@ type Route = {
   // Handler wrappers of the route class (route_class / route_class_override get_route_handler overrides), outermost
   // first. include_router keeps them: it re-adds each APIRoute with route_class_override=type(route).
   wrappers?: BackendLayer[];
+  // Signature-preserving endpoint decorator wrappers below the route decorator, outermost first.
+  decorators?: BackendLayer[];
   off?: Gate;
 };
 // A router prefix at a settings default (`include_router(r, prefix=settings.API_V1_STR)`, `APIRouter(prefix=...)`):
@@ -1267,6 +1269,49 @@ class Registration {
     return unresolved();
   }
 
+  // The function an endpoint decorator (`@deco` or a factory call `@deco(...)`) returns, when it is a local wrapper that
+  // keeps the endpoint signature for FastAPI; otherwise why it is not followed.
+  private decoratorWrapper(expression: Ref): Ref | string | undefined {
+    const returnedFunction = (fn: Ref | undefined) => {
+      if (fn?.node.type !== 'function_definition' || fn.node.parent?.type === 'decorated_definition') return;
+      // A single return, as the last statement: an earlier (conditional) return may hand back something else.
+      const returns = (node: PyNode): boolean => node.type === 'return_statement' ||
+        !['function_definition', 'decorated_definition', 'class_definition', 'lambda'].includes(node.type) && children(node).some(returns);
+      const body = statements(fn.node);
+      const last = body.filter(node => node.type !== 'function_definition' && node.type !== 'decorated_definition').pop();
+      const value = last?.type === 'return_statement' && body.filter(returns).length === 1 ? children(last)[0] : undefined;
+      const scope = this.modules.scope(fn.scope.module, fn.node, identity(fn), fn.scope);
+      const local = value?.type === 'identifier' ? this.value(ref(scope, value)) : undefined;
+      return local?.node.type === 'function_definition' ? local : undefined;
+    };
+    const target = this.value(expression.node.type === 'call' ? ref(expression.scope, callee(expression.node)!) : expression);
+    const decorator = expression.node.type === 'call' ? returnedFunction(target) : target?.node.type === 'function_definition' &&
+      target.node.parent?.type !== 'decorated_definition' ? target : undefined;
+    const wrapped = decorator && children(field(decorator.node, 'parameters')).map(param =>
+      param.type === 'identifier' ? param.text : param.type === 'typed_parameter' ? children(param).find(child => child.type === 'identifier')?.text : undefined);
+    const wrapper = wrapped?.length === 1 && wrapped[0] ? returnedFunction(decorator) : undefined;
+    if (!decorator || !wrapper) return;
+    const ofWrapped = (call: PyNode | undefined) => call?.type === 'call' && unwrap(positional(call))?.text === wrapped![0];
+    const marks = children(wrapper.node.parent ?? undefined).filter(node => node.type === 'decorator');
+    const wraps = marks.length === 1 && ofWrapped(children(marks[0])[0]) &&
+      this.modules.constructorName(ref(wrapper.scope, children(marks[0])[0])) === 'functools.wraps';
+    // Only the wrapper definition, an exact signature copy, a docstring and the return: anything else (a replaced or
+    // extended __signature__, another decorator on the wrapper) may change the parameters FastAPI reads.
+    let copied = false, other = marks.length > 1 || marks.length === 1 && !wraps;
+    const body = statements(decorator.node);
+    for (const node of body.slice(0, -1)) {
+      const assign = children(node)[0];
+      const left = assign?.type === 'assignment' ? field(assign, 'left') : undefined;
+      const right = left && field(assign, 'right');
+      if (definition(node).id === wrapper.node.id || node.type === 'expression_statement' && assign?.type === 'string') continue;
+      if (left?.type === 'attribute' && field(left, 'object')?.text === nameOf(wrapper.node) && field(left, 'attribute')?.text === '__signature__' &&
+        ofWrapped(right) && this.modules.constructorName(ref(decorator.scope, right!)) === 'inspect.signature') copied = true;
+      else other = true;
+    }
+    if (other) return 'may change the endpoint signature';
+    return wraps || copied ? wrapper : 'does not preserve the endpoint signature';
+  }
+
   private register(router: Router, binding: Ref, operation: string, conditional: boolean, handler?: Ref, decorators?: PyNode[]) {
     const { node, scope } = binding;
     const registrationIssues: BackendIssue[] = [];
@@ -1351,12 +1396,24 @@ class Registration {
       return;
     }
     const issues = registrationIssues;
-    const unknownDecorators = decorators ?? children(handler.node.parent ?? undefined)
+    const below = decorators ?? children(handler.node.parent ?? undefined)
       .filter(node => node.type === 'decorator' && !this.routeDecorators.has(identity(ref(handler.scope, node))));
-    for (const decorator of unknownDecorators) {
+    // The route registers what the decorators below it return. A wrapper that keeps the endpoint signature
+    // (functools.wraps or a copied __signature__) leaves FastAPI reading the handler's parameters; it runs once the
+    // dependencies are solved, outermost (topmost) first.
+    const decoratorLayers: BackendLayer[] = [];
+    const unknownDecorators: PyNode[] = [];
+    for (const decorator of [...below].sort((a, b) => a.startIndex - b.startIndex)) {
       const expression = children(decorator)[0];
       const name = (callee(expression) ?? expression)?.text.replace(/\s+/g, ' ') ?? decorator.text;
-      this.issue(issues, `endpoint decorator ${name} not resolved`, ref(handler.scope, decorator));
+      const wrapper = expression && this.decoratorWrapper(ref(handler.scope, expression));
+      if (typeof wrapper === 'object') {
+        decoratorLayers.push({ ...site(ref(handler.scope, decorator)), kind: 'route-middleware', name: `decorator wrapper ${nameOf(wrapper.node)}`,
+          scope: 'route', via: [`@${expression!.text.replace(/\s+/g, ' ').slice(0, 60)}`], def: [site(wrapper).file, site(wrapper).line] });
+        continue;
+      }
+      unknownDecorators.push(decorator);
+      this.issue(issues, `endpoint decorator ${name} ${wrapper ?? 'not resolved'}`, ref(handler.scope, decorator));
     }
     const notes: string[] = [];
     this.applyGuard(notes, issues);
@@ -1377,7 +1434,7 @@ class Registration {
     const route: Route = { path: router.prefix + raw, ...looseRoute(router, '', raw, []), methods: methods.map(method => method ?? '*'), handler, binding,
       dependencies: inject ? [...router.dependencies, ...this.dependencies(binding, 'route', issues)] : [], inject, opaqueHandler: !!unknownDecorators.length,
       conditional: conditional && !this.gate, issues, notes,
-      ...wrappers?.length ? { wrappers } : {}, ...this.gate ? { off: this.gate } : {} };
+      ...wrappers?.length ? { wrappers } : {}, ...decoratorLayers.length ? { decorators: decoratorLayers } : {}, ...this.gate ? { off: this.gate } : {} };
     router.routes.push(route);
     router.steps.push({ kind: 'route', route, module: this.activeModule ?? scope.module.file });
   }
@@ -2338,7 +2395,7 @@ export async function analyzeFastApi(root: string) {
           for (const note of depends.notes.values()) notes.add(note);
           layers.push(...depends.layers);
         }
-        const chain = [...entry.middleware, ...route?.wrappers ?? [], ...layers].map(intern);
+        const chain = [...entry.middleware, ...route?.wrappers ?? [], ...layers, ...route?.decorators ?? []].map(intern);
         const handler = route ? { ...site(route.handler), name: nameOf(route.handler.node) } :
           { ...site(mount!.binding), name: `mount ${mount!.label}` };
         for (const method of route?.methods ?? ['*']) {
