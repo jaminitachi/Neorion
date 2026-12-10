@@ -355,7 +355,7 @@ export class GroupFlow {
   }
 
   // Origins of every engine reachable from tracked values.
-  private reachable(values: Value[]) {
+  private reachable(values: Value[], groups?: Set<Group>) {
     const origins = new Set<Origin>();
     const seen = new Set<object>();
     const stack = [...values];
@@ -363,8 +363,10 @@ export class GroupFlow {
       const value = stack.pop();
       if (typeof value !== 'object' || seen.has(value)) continue;
       seen.add(value);
-      if (isGroup(value)) origins.add(value.origin);
-      else if (value.kind === 'object') append(stack, value.members.values());
+      if (isGroup(value)) {
+        origins.add(value.origin);
+        groups?.add(value);
+      } else if (value.kind === 'object') append(stack, value.members.values());
       else if (value.kind === 'sequence') append(stack, value.values);
       else if (value.kind === 'address') stack.push(this.evaluate(value.target, value.frame));
       else if (value.kind === 'reference') stack.push(value.receiver, ...value.closure?.values() ?? []);
@@ -1176,7 +1178,10 @@ export class GroupFlow {
           // After the direct calls of the enclosing function (see invoke).
           const follow = () => this.invoke(value.def!, [], value.receiver,
             { ...frame, via, guards, conditional: true, idle: false, library: true, callbacks: undefined }, value.closure);
-          if (frame.callbacks) frame.callbacks.push(follow);
+          // Deferred only before the first share is set while engines of the entry's call tree are left to reach: once
+          // set, the share protects them and the callback is followed inline, in program order (layer order kept).
+          if (frame.callbacks && this.cap === Infinity && this.multiple() && this.unreached().length &&
+            this.constructions!.length > 1) frame.callbacks.push(follow);
           else follow();
         }
       } else if (value.kind === 'address') {
@@ -1412,8 +1417,10 @@ export class GroupFlow {
     }
     if (this.steps > this.cap && !this.toward(def)) {
       // Past this engine's share: a call that cannot lead to an engine not constructed yet is cut.
-      const origins = this.reachable([receiver, ...args.map(arg => arg.value), ...closure?.values() ?? []]);
-      const starved = this.engines.filter(group => origins.has(group.origin));
+      // The issue goes on every group the call is handed (it may add middleware to it) and on their engines.
+      const groups = new Set<Group>();
+      const origins = this.reachable([receiver, ...args.map(arg => arg.value), ...closure?.values() ?? []], groups);
+      const starved = [...groups, ...this.engines.filter(group => origins.has(group.origin))];
       for (const group of starved.length ? starved : this.reachesGin(def) ? [undefined] : []) {
         if (this.starved.has(group)) continue;
         this.starved.add(group);
@@ -1481,7 +1488,12 @@ export class GroupFlow {
   private construct(at: Site) {
     this.built.add(`${at.file}:${at.line}`);
     this.leading = undefined;
-    // Text pre-filter: with fewer than two construction sites in the module there is no budget to share.
+    const left = this.multiple() ? this.unreached().length : 0;
+    this.cap = left && this.constructions!.length > 1 ? this.steps + (stepBudget - this.steps) / (left + 1) : Infinity;
+  }
+
+  // Whether the budget is shared between engines: an entry and, by a text pre-filter, two construction sites or more.
+  private multiple() {
     if (this.several === undefined) {
       let sites = 0;
       for (const file of this.packages.files) {
@@ -1490,8 +1502,7 @@ export class GroupFlow {
       }
       this.several = sites > 1;
     }
-    const left = this.entries.length && this.several ? this.unreached().length : 0;
-    this.cap = left && this.constructions!.length > 1 ? this.steps + (stepBudget - this.steps) / (left + 1) : Infinity;
+    return this.entries.length > 0 && this.several;
   }
 
   // Whether a call may lead to an engine construction not reached yet.
