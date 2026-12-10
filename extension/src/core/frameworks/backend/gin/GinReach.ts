@@ -33,6 +33,12 @@ type Lookup = Declaration[] | 'none' | 'unknown';
 const workBudget = 20_000_000;
 const maxTypeDepth = 200;
 
+// Engine constructions (gin.New/gin.Default) in the text of a file importing Gin under a name.
+export const constructionPattern = (file: GoFile) => {
+  const aliases = [...file.imports].filter(([alias, path]) => path === ginModule && /^\w+$/.test(alias)).map(([alias]) => alias);
+  return aliases.length ? new RegExp(`\\b(?:${aliases.join('|')})\\s*\\.\\s*(?:New|Default)\\s*\\(`, 'g') : undefined;
+};
+
 const keyOf = ({ file, node }: Declaration) => `${file.path}:${node.startIndex}:${node.endIndex}:${node.type}`;
 
 // The static call graph of the module, walked backward from Gin engine construction and router use.
@@ -110,6 +116,41 @@ export class GinReach {
     const key = keyOf(start);
     if (this.nodes.has(key)) return invoking.has(key);
     return this.test(start, invoking, this.invokeMemo) || [...this.scan(start, true).writes].some(global => read.has(global));
+  }
+
+  // Engine constructions (gin.New/gin.Default, found by text) in declarations reachable from `starts` along call and read
+  // edges (calls, `go`/`defer` calls and function values handed to libraries alike), breadth-first by call depth.
+  constructions(starts: Declaration[]) {
+    const found: { key: string; file: GoFile; line: number }[] = [];
+    const depth = new Map(starts.map(start => [keyOf(start), 0]));
+    const queue = [...depth.keys()];
+    for (let index = 0; index < queue.length && !this.exhausted; index++) {
+      const { file, node } = this.nodes.get(queue[index])!;
+      const pattern = constructionPattern(file);
+      if (pattern) {
+        for (const match of node.text.matchAll(pattern)) {
+          found.push({ key: queue[index], file, line: node.startPosition.row + 1 + (node.text.slice(0, match.index).match(/\n/g)?.length ?? 0) });
+        }
+      }
+      for (const edge of this.targets(this.fact(queue[index]))) {
+        if (depth.has(edge)) continue;
+        depth.set(edge, depth.get(queue[index])! + 1);
+        queue.push(edge);
+      }
+    }
+    return found;
+  }
+
+  // Declarations that may call or read one in `keys`, directly or through others (with those in `keys`).
+  leading(keys: Set<string>) {
+    return this.closure(key => keys.has(key));
+  }
+
+  // Whether a declaration or function literal is in `set` or calls or reads one in it.
+  leadsTo(start: Declaration, set: Set<string>) {
+    const key = keyOf(start);
+    if (this.nodes.has(key)) return set.has(key);
+    return [...this.targets(this.scan(start, true))].some(edge => set.has(edge));
   }
 
   private reachingSet() {

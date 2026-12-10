@@ -5,7 +5,7 @@ import { ginModule } from '../../BackendProbe';
 import { children, field, fields, goString } from '../treesitter/GoSyntax';
 import { ConfigGates } from './ConfigGates';
 import { ConfigPrefix, type ConfigField } from './ConfigPrefix';
-import { GinReach } from './GinReach';
+import { constructionPattern, GinReach } from './GinReach';
 import { constrained, constraintOf, declarationName, type Binding, type Declaration, type GoFile, type GoPackages } from './GoPackages';
 
 // A guard marks code that may not run: a branch body, or the rest of an invocation after a possible early return.
@@ -67,6 +67,8 @@ type Frame = {
   // Set inside a function value followed as possibly called by a library (see escapeArguments). That call is already
   // partial; re-entering a function on the stack from there adds nothing new and is not reported.
   library?: boolean;
+  // Function values handed to library code in this invocation, followed once its own statements have run (see escapeArguments).
+  callbacks?: (() => void)[];
   // Set inside a call followed only for its result (it cannot reach Gin): calls it makes that cannot reach Gin either are
   // not followed.
   idle?: boolean;
@@ -121,6 +123,8 @@ const serverCommands = new Set(['serve', 'server', 'run', 'start', 'web', 'daemo
 // Registration helpers followed per call chain. A cobra hook adds two frames (Execute and the hook literal) to the usual
 // main > setup > router > group-helper > slice-element chain of layered apps.
 const maxDepth = 12;
+// Statements the registration walk may evaluate (NEORION_GIN_STEP_BUDGET overrides it).
+const stepBudget = Number(process.env.NEORION_GIN_STEP_BUDGET) || 100_000;
 // Appends without spreading into arguments: a spread of a very large array exceeds the call stack.
 const append = <T>(target: T[], items: Iterable<T>) => {
   for (const item of items) target.push(item);
@@ -167,6 +171,21 @@ export class GroupFlow {
   private readonly unmatched: BackendIssue[] = [];
   private steps = 0;
   private exhausted = false;
+  private exhaustedAt?: Site;
+  // With several engines constructed in the entry's call tree, each construction reached gets an equal share of the budget
+  // left: past `cap`, only calls that may lead to an engine construction not reached yet are followed, so a deep walk below
+  // one engine cannot starve another (see construct).
+  private cap = Infinity;
+  private entries: Declaration[] = [];
+  private constructions?: { key: string; file: GoFile; line: number }[];
+  private readonly built = new Set<string>();
+  private several?: boolean;
+  private leading?: Set<string>;
+  private readonly starved = new Set<Group | undefined>();
+  // Calls cut past an engine's share, with the engine origins they are handed (none: any engine). A cut call may register
+  // a route that takes a request before one already indexed on that engine, so every route of it is partial.
+  private readonly cuts = new Map<string, { issue: BackendIssue; origins?: Set<Origin> }>();
+  private readonly routeOrigins = new Map<number, Origin>();
   private readonly raw: RawLayer[] = [];
   private guardCount = 0;
   private invocationCount = 0;
@@ -225,6 +244,7 @@ export class GroupFlow {
     };
     const entries = [...this.packages.functions].filter(([key, def]) =>
       def.file.packageName === 'main' && key === `${def.file.pkg}#main`);
+    this.entries = entries.map(([, def]) => def);
     for (const [, entry] of entries) {
       initialize(entry.file.pkg);
       this.entryCalls.add(this.invocationCount + 1);
@@ -310,6 +330,15 @@ export class GroupFlow {
       seen.add(key);
       return true;
     }));
+    // Past the budget, name the first engine construction of the entry's call tree (breadth-first) the walk never reached.
+    const unreached = this.exhausted ? this.unreached() : [];
+    if (unreached.length) this.index.issues.unshift({ ...this.exhaustedAt!,
+      reason: `Gin registration budget exhausted before ${unreached[0].file.path}:${unreached[0].line}` });
+    for (const { issue, origins } of this.cuts.values()) {
+      const ids = this.index.endpoints.filter(endpoint => !origins || origins.has(this.routeOrigins.get(endpoint.id)!))
+        .map(endpoint => endpoint.id);
+      if (ids.length) this.index.issues.push({ ...issue, endpoints: ids });
+    }
     for (const routes of this.registries) this.checkPaths(routes);
     if (!this.legacy && this.reach.exhausted) {
       // Past its budget, GinReach counts everything as reaching Gin: every call was followed.
@@ -335,7 +364,7 @@ export class GroupFlow {
   }
 
   // Origins of every engine reachable from tracked values.
-  private reachable(values: Value[]) {
+  private reachable(values: Value[], groups?: Set<Group>) {
     const origins = new Set<Origin>();
     const seen = new Set<object>();
     const stack = [...values];
@@ -343,8 +372,10 @@ export class GroupFlow {
       const value = stack.pop();
       if (typeof value !== 'object' || seen.has(value)) continue;
       seen.add(value);
-      if (isGroup(value)) origins.add(value.origin);
-      else if (value.kind === 'object') append(stack, value.members.values());
+      if (isGroup(value)) {
+        origins.add(value.origin);
+        groups?.add(value);
+      } else if (value.kind === 'object') append(stack, value.members.values());
       else if (value.kind === 'sequence') append(stack, value.values);
       else if (value.kind === 'address') stack.push(this.evaluate(value.target, value.frame));
       else if (value.kind === 'reference') stack.push(value.receiver, ...value.closure?.values() ?? []);
@@ -646,6 +677,7 @@ export class GroupFlow {
       }
       if (typeof receiver === 'object' && receiver.kind === 'package' && receiver.path === ginModule) {
         if (method === 'New' || method === 'Default') {
+          this.construct(site(frame, node));
           const group: Group = { kind: 'group', path: '/', engine: true, layers: [], issues: [], routes: [], server: site(frame, node),
             origin: { guards: new Set(frame.guards.map(guard => guard.id)), calls: new Set(frame.invocations) } };
           this.registries.push(group.routes);
@@ -1152,7 +1184,14 @@ export class GroupFlow {
         if (field(value.def.node, 'body')) {
           const via = [...frame.via, `${callee}(...) at ${frame.file.path}:${site(frame, node).line}`];
           const guards = [...frame.guards, { ...this.guard('branch', frame), library: true }];
-          this.invoke(value.def, [], value.receiver, { ...frame, via, guards, conditional: true, idle: false, library: true }, value.closure);
+          // After the direct calls of the enclosing function (see invoke).
+          const follow = () => this.invoke(value.def!, [], value.receiver,
+            { ...frame, via, guards, conditional: true, idle: false, library: true, callbacks: undefined }, value.closure);
+          // Deferred only before the first share is set while engines of the entry's call tree are left to reach: once
+          // set, the share protects them and the callback is followed inline, in program order (layer order kept).
+          if (frame.callbacks && this.cap === Infinity && this.multiple() && this.unreached().length &&
+            this.constructions!.length > 1) frame.callbacks.push(follow);
+          else follow();
         }
       } else if (value.kind === 'address') {
         escape(this.evaluate(value.target, value.frame));
@@ -1385,9 +1424,30 @@ export class GroupFlow {
           args[index]?.value === undefined)) this.issue(this.frame(def.file), def.node, reason);
       return;
     }
+    if (this.steps > this.cap && !this.toward(def)) {
+      // Past this engine's share: a call that cannot lead to an engine not constructed yet is cut.
+      // The issue goes on every group the call is handed (it may add middleware to it) and on their engines.
+      const groups = new Set<Group>();
+      const origins = this.reachable([receiver, ...args.map(arg => arg.value), ...closure?.values() ?? []], groups);
+      const starved = [...groups, ...this.engines.filter(group => origins.has(group.origin))];
+      if (starved.length || this.reachesGin(def)) {
+        const at = site(caller, def.node);
+        const cut = this.cuts.get(`${at.file}:${at.line}`) ??
+          { issue: { ...at, reason: 'Gin registration budget share exhausted' }, origins: new Set<Origin>() };
+        this.cuts.set(`${at.file}:${at.line}`, cut);
+        if (!starved.length) cut.origins = undefined;
+        for (const group of starved) cut.origins?.add(group.origin);
+      }
+      for (const group of starved.length ? starved : this.reachesGin(def) ? [undefined] : []) {
+        if (this.starved.has(group)) continue;
+        this.starved.add(group);
+        this.issue(caller, def.node, 'Gin registration budget share exhausted', group);
+      }
+      return;
+    }
     const frame: Frame = { ...caller, file: def.file, locals: new Map(closure), declared: new Set(), calls: [...caller.calls, def],
       invocations: [...caller.invocations, ++this.invocationCount], roots: [receiver, ...args.map(arg => arg.value)],
-      captured: [...closure?.keys() ?? []], returns: { other: false } };
+      captured: [...closure?.keys() ?? []], returns: { other: false }, callbacks: [] };
     this.visited.add(def);
     const recv = children(field(def.node, 'receiver'))[0];
     if (recv) for (const name of fields(recv, 'name')) {
@@ -1426,6 +1486,8 @@ export class GroupFlow {
     }
     const body = field(def.node, 'body');
     const result = body && this.statements(body, frame)?.value;
+    // Function values handed to library code run after the direct calls of this function.
+    for (const follow of frame.callbacks!) follow();
     // An engine returned on one path does not prove the call never returns nil when another path returns something else.
     if (isGroup(result) && frame.returns!.other) this.maybeNil.add(result);
     for (const key of closure?.keys() ?? []) {
@@ -1434,9 +1496,44 @@ export class GroupFlow {
     return result;
   }
 
+  // Engine constructions of the entry's call tree not evaluated yet, breadth-first.
+  private unreached() {
+    this.constructions ??= this.reach.constructions(this.entries);
+    return this.constructions.filter(({ file, line }) => !this.built.has(`${file.path}:${line}`));
+  }
+
+  private construct(at: Site) {
+    this.built.add(`${at.file}:${at.line}`);
+    this.leading = undefined;
+    const left = this.multiple() ? this.unreached().length : 0;
+    this.cap = left && this.constructions!.length > 1 ? this.steps + (stepBudget - this.steps) / (left + 1) : Infinity;
+  }
+
+  // Whether the budget is shared between engines: an entry and, by a text pre-filter, two construction sites or more.
+  private multiple() {
+    if (this.several === undefined) {
+      let sites = 0;
+      for (const file of this.packages.files) {
+        const pattern = constructionPattern(file);
+        if (pattern && (sites += file.tree.rootNode.text.match(pattern)?.length ?? 0) > 1) break;
+      }
+      this.several = sites > 1;
+    }
+    return this.entries.length > 0 && this.several;
+  }
+
+  // Whether a call may lead to an engine construction not reached yet.
+  private toward(def: Declaration) {
+    const unreached = this.unreached();
+    this.leading ??= this.reach.leading(new Set(unreached.map(({ key }) => key)));
+    return this.reach.leadsTo(def, this.leading) || def.node.type === 'func_literal' && unreached.some(({ file, line }) =>
+      file === def.file && line > def.node.startPosition.row && line <= def.node.endPosition.row + 1);
+  }
+
   private statements(node: Node, frame: Frame): Result | undefined {
-    if (++this.steps > 100_000) {
+    if (++this.steps > stepBudget) {
       if (!this.exhausted) this.issue(frame, node, 'Gin registration analysis budget exceeded');
+      this.exhaustedAt ??= site(frame, node);
       this.exhausted = true;
       return;
     }
@@ -2131,6 +2228,7 @@ export class GroupFlow {
         app: current.server
       };
       this.index.endpoints.push(endpoint);
+      this.routeOrigins.set(id, group.origin);
       group.routes.push(endpoint);
       for (const issue of current.issues) this.reported.add(issue);
       for (const issue of [...current.issues, ...conditions]) this.index.issues.push({ ...issue, endpoints: [id] });

@@ -2991,7 +2991,7 @@ test('Gin names the receiver or prefix it gave up on when no route matches', t =
   assert.match(flagged, /^# partial: config prefix Settings.Prefix matched at its default "" \(flags or environment can set it\)/m, flagged);
 });
 
-function goProject(t, main, files = {}) {
+function goProject(t, main, files = {}, extra = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'neorion-go-inline-'));
   const cwd = path.join(root, 'app');
   fs.mkdirSync(cwd);
@@ -3000,9 +3000,102 @@ function goProject(t, main, files = {}) {
     '\tgithub.com/spf13/cobra v1.8.1\n)\n');
   fs.writeFileSync(path.join(cwd, 'main.go'), main);
   for (const [file, source] of Object.entries(files)) fs.writeFileSync(path.join(cwd, file), source);
-  const env = { ...process.env, XDG_CACHE_HOME: path.join(root, 'cache') };
+  const env = { ...process.env, XDG_CACHE_HOME: path.join(root, 'cache'), ...extra };
   return target => execFileSync(process.execPath, [cli, 'query', 'wrappers', target], { cwd, env, encoding: 'utf8' });
 }
+
+test('Gin reaches a second engine the entry starts after a deep walk below the first', t => {
+  // Engine A: a helper chain whose every level calls the next directly and through a library callback (2^6 walks).
+  const helpers = Array.from({ length: 6 }, (_, level) => `func helper${level}(r *gin.Engine) {\n` + '\t_ = lib.V(1)\n'.repeat(60) +
+    (level < 5 ? `\thelper${level + 1}(r)\n\tlib.Do(func() { helper${level + 1}(r) })\n` : '\tr.GET("/leaf", h)\n') + '}\n\n').join('');
+  const a = 'package main\n\nimport (\n\t"github.com/acme/lib"\n\t"github.com/gin-gonic/gin"\n)\n\n' + helpers +
+    'func setupA() *gin.Engine {\n\tr := gin.New()\n\tr.Use(mwA)\n\thelper0(r)\n\treturn r\n}\n';
+  const main = start => 'package main\n\nimport (\n\t"github.com/acme/lib"\n\t"github.com/gin-gonic/gin"\n)\n\n' +
+    'func h(c *gin.Context) {}\nfunc mwA(c *gin.Context) {}\nfunc mwB(c *gin.Context) {}\n\n' +
+    'func serveB() {\n\trb := gin.Default()\n\trb.Use(mwB)\n\trb.GET("/metrics", h)\n\t_ = rb.Run(":9090")\n}\n\n' +
+    `func main() {\n\tr := setupA()\n\t${start}\n\t_ = r.Run(":8080")\n}\n`;
+  const budget = { NEORION_GIN_STEP_BUDGET: '3000' };
+  for (const start of ['go serveB()', 'lib.Start(serveB)']) {
+    const metrics = goProject(t, main(start), { 'a.go': a }, budget)('GET /metrics');
+    assert.match(metrics, /^# route: main.go:15 GET \/metrics$/m, metrics);
+    assert.deepEqual(metrics.split('\n').filter(line => /^\d+ /.test(line)).map(line => line.split(' ')[3]),
+      ['gin.Logger', 'gin.Recovery', 'mwB'], metrics);
+    assert.doesNotMatch(metrics, /mwA|budget/, metrics);
+    const leaf = goProject(t, main(start), { 'a.go': a }, budget)('GET /leaf');
+    assert.match(leaf, /^# partial: Gin registration budget share exhausted \(a.go:\d+\)$/m, leaf);
+    assert.doesNotMatch(leaf, /^# complete/m, leaf);
+  }
+  // A budget spent before the second engine is reached names it instead of answering 0 results silently.
+  const starved = goProject(t, main('go serveB()'), { 'a.go': a }, { NEORION_GIN_STEP_BUDGET: '30' })('GET /metrics');
+  assert.match(starved, /^# partial: Gin registration budget exhausted before main.go:13 \(a.go:\d+\)$/m, starved);
+});
+
+test('Gin marks groups handed to a call cut by the budget share partial', t => {
+  // Groups made before the share ran out, then handed to a cut helper (an argument, a struct receiver), may lack its middleware.
+  const warm = Array.from({ length: 60 }, (_, i) => `func warm${i}(r *gin.Engine) {\n` + '\t_ = lib.V(1)\n'.repeat(20) + '}\n\n').join('');
+  const main = 'package main\n\nimport (\n\t"github.com/acme/lib"\n\t"github.com/gin-gonic/gin"\n)\n\n' +
+    'func h(c *gin.Context) {}\nfunc Auth(c *gin.Context) {}\n\ntype Router struct{ Private *gin.RouterGroup }\n\n' +
+    'func (rt *Router) init() { rt.Private.Use(Auth) }\n\nfunc secure(g *gin.RouterGroup) { g.Use(Auth) }\n\n' + warm +
+    'func setupA() *gin.Engine {\n\tr := gin.New()\n\tapi := r.Group("/api/v1")\n\trt := &Router{Private: r.Group("/priv")}\n' +
+    Array.from({ length: 60 }, (_, i) => `\twarm${i}(r)\n`).join('') +
+    '\tsecure(api)\n\tapi.GET("/users", h)\n\trt.init()\n\trt.Private.GET("/p", h)\n\treturn r\n}\n\n' +
+    'func serveB() {\n\trb := gin.New()\n\trb.GET("/metrics", h)\n\t_ = rb.Run(":9090")\n}\n\n' +
+    'func main() {\n\tr := setupA()\n\tgo serveB()\n\t_ = r.Run(":8080")\n}\n';
+  const query = goProject(t, main, {}, { NEORION_GIN_STEP_BUDGET: '1500' });
+  for (const target of ['GET /api/v1/users', 'GET /priv/p']) {
+    const output = query(target);
+    assert.match(output, /^# partial: Gin registration budget share exhausted/m, output);
+    assert.doesNotMatch(output, /^# complete/m, output);
+  }
+  const metrics = query('GET /metrics');
+  assert.match(metrics, /^# complete/m, metrics);
+  // With the default budget, the middleware is there.
+  const full = goProject(t, main)('GET /api/v1/users');
+  assert.match(full, /^1 main.go:\d+ group-middleware Auth /m, full);
+  assert.match(full, /^# complete/m, full);
+});
+
+test('Gin marks every route of an engine partial when a call registering on it is cut by the budget share', t => {
+  // A parameter or catch-all route indexed before the cut may answer a request a static route of the cut helper takes.
+  const warm = Array.from({ length: 60 }, (_, i) => `func warm${i}() {\n` + '\t_ = lib.V(1)\n'.repeat(20) + '}\n\n').join('');
+  const main = 'package main\n\nimport (\n\t"github.com/acme/lib"\n\t"github.com/gin-gonic/gin"\n)\n\n' +
+    'func h(c *gin.Context) {}\nfunc OptionalAuth(c *gin.Context) {}\nfunc RequireAuth(c *gin.Context) {}\nfunc proxy(c *gin.Context) {}\n\n' +
+    'func registerPublic(r *gin.Engine) {\n\tg := r.Group("/api/articles")\n\tg.Use(OptionalAuth)\n\tg.GET("/:slug", h)\n' +
+    '\tr.GET("/gateway/*path", proxy)\n}\n\n' +
+    'func registerAuthed(r *gin.Engine) {\n\tg := r.Group("/api/articles")\n\tg.Use(RequireAuth)\n\tg.GET("/feed", h)\n' +
+    '\tr.GET("/gateway/orders/:id", h)\n}\n\n' + warm +
+    'func newAPI() *gin.Engine {\n\tr := gin.New()\n\tregisterPublic(r)\n' + Array.from({ length: 60 }, (_, i) => `\twarm${i}()\n`).join('') +
+    '\tregisterAuthed(r)\n\treturn r\n}\n\n' +
+    'func serveMetrics() {\n\tm := gin.New()\n\tm.GET("/metrics", h)\n\t_ = m.Run(":9090")\n}\n\n' +
+    'func main() {\n\tr := newAPI()\n\tgo serveMetrics()\n\t_ = r.Run(":8080")\n}\n';
+  const query = goProject(t, main, {}, { NEORION_GIN_STEP_BUDGET: '1500' });
+  for (const target of ['GET /api/articles/feed', 'GET /gateway/orders/123']) {
+    const output = query(target);
+    assert.doesNotMatch(output, /^# complete/m, output);
+    assert.match(output, /^# partial: /m, output);
+    // The route the request takes, or one that may not be it.
+    assert.match(output, /^# route: main.go:\d+ GET \/(?:api\/articles\/feed|gateway\/orders\/:id)$|budget share exhausted/m, output);
+  }
+  assert.match(query('GET /metrics'), /^# complete/m);
+  const full = goProject(t, main)('GET /api/articles/feed');
+  assert.match(full, /^1 main.go:\d+ group-middleware RequireAuth /m, full);
+  assert.match(full, /^# complete/m, full);
+});
+
+test('Gin keeps the program order of middleware a library callback adds beside a second engine', t => {
+  const main = second => 'package main\n\nimport (\n\t"sync"\n\n\t"github.com/gin-gonic/gin"\n)\n\nvar once sync.Once\n\n' +
+    'func RequestID(c *gin.Context) {}\nfunc Metrics(c *gin.Context) {}\nfunc JWT(c *gin.Context) {}\nfunc h(c *gin.Context) {}\n\n' +
+    'func NewRouter() *gin.Engine {\n\tr := gin.New()\n\tr.Use(RequestID)\n\tonce.Do(func() {\n\t\tr.Use(Metrics)\n\t})\n' +
+    '\tr.Use(JWT)\n\treturn r\n}\n\nfunc RegisterRoutes(r *gin.Engine) {\n\tv1 := r.Group("/api/v1")\n\tv1.GET("/orders", h)\n}\n\n' +
+    'func serveMetrics() {\n\tm := gin.New()\n\tm.GET("/metrics", h)\n\t_ = m.Run(":9090")\n}\n\n' +
+    `func main() {\n\tr := NewRouter()\n${second ? '\tgo serveMetrics()\n' : ''}\tRegisterRoutes(r)\n\t_ = r.Run(":8080")\n}\n`;
+  for (const second of [false, true]) {
+    const output = goProject(t, main(second))('GET /api/v1/orders');
+    assert.deepEqual(output.split('\n').filter(line => /^\d+ /.test(line)).map(line => line.split(' ')[3]),
+      ['RequestID', 'Metrics', 'JWT'], output);
+    assert.match(output, /^2 .* Metrics .*\[cond\]$/m, output);
+  }
+});
 
 test('Gin applies direct writes of a router handler list in program order with Use', t => {
   const query = goProject(t, 'package main\n\nimport (\n\t"slices"\n\n\t"github.com/acme/lib"\n\t"github.com/gin-gonic/gin"\n)\n\n' +
