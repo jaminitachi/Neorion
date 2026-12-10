@@ -182,6 +182,10 @@ export class GroupFlow {
   private several?: boolean;
   private leading?: Set<string>;
   private readonly starved = new Set<Group | undefined>();
+  // Calls cut past an engine's share, with the engine origins they are handed (none: any engine). A cut call may register
+  // a route that takes a request before one already indexed on that engine, so every route of it is partial.
+  private readonly cuts = new Map<string, { issue: BackendIssue; origins?: Set<Origin> }>();
+  private readonly routeOrigins = new Map<number, Origin>();
   private readonly raw: RawLayer[] = [];
   private guardCount = 0;
   private invocationCount = 0;
@@ -330,6 +334,11 @@ export class GroupFlow {
     const unreached = this.exhausted ? this.unreached() : [];
     if (unreached.length) this.index.issues.unshift({ ...this.exhaustedAt!,
       reason: `Gin registration budget exhausted before ${unreached[0].file.path}:${unreached[0].line}` });
+    for (const { issue, origins } of this.cuts.values()) {
+      const ids = this.index.endpoints.filter(endpoint => !origins || origins.has(this.routeOrigins.get(endpoint.id)!))
+        .map(endpoint => endpoint.id);
+      if (ids.length) this.index.issues.push({ ...issue, endpoints: ids });
+    }
     for (const routes of this.registries) this.checkPaths(routes);
     if (!this.legacy && this.reach.exhausted) {
       // Past its budget, GinReach counts everything as reaching Gin: every call was followed.
@@ -1421,6 +1430,14 @@ export class GroupFlow {
       const groups = new Set<Group>();
       const origins = this.reachable([receiver, ...args.map(arg => arg.value), ...closure?.values() ?? []], groups);
       const starved = [...groups, ...this.engines.filter(group => origins.has(group.origin))];
+      if (starved.length || this.reachesGin(def)) {
+        const at = site(caller, def.node);
+        const cut = this.cuts.get(`${at.file}:${at.line}`) ??
+          { issue: { ...at, reason: 'Gin registration budget share exhausted' }, origins: new Set<Origin>() };
+        this.cuts.set(`${at.file}:${at.line}`, cut);
+        if (!starved.length) cut.origins = undefined;
+        for (const group of starved) cut.origins?.add(group.origin);
+      }
       for (const group of starved.length ? starved : this.reachesGin(def) ? [undefined] : []) {
         if (this.starved.has(group)) continue;
         this.starved.add(group);
@@ -2211,6 +2228,7 @@ export class GroupFlow {
         app: current.server
       };
       this.index.endpoints.push(endpoint);
+      this.routeOrigins.set(id, group.origin);
       group.routes.push(endpoint);
       for (const issue of current.issues) this.reported.add(issue);
       for (const issue of [...current.issues, ...conditions]) this.index.issues.push({ ...issue, endpoints: [id] });

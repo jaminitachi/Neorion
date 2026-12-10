@@ -3,7 +3,7 @@ import type { BackendEndpoint, BackendIndex, BackendIssue } from '../BackendType
 // Merges the engine-anchored and forward Gin searches (see GinAdapter anchoredOrForward). The forward search (it follows
 // every call from main) is the reference: the anchored answer is never more confident than it.
 const unresolvedRouter = /^Gin (?:receiver|engine) unresolved/;
-const budget = /budget exceeded/;
+const budget = /budget (?:exceeded|share exhausted)/;
 const siteOf = (issue: BackendIssue) => `${issue.file}:${issue.line}:${issue.reason}`;
 const stable = (value: unknown): string => Array.isArray(value) ? `[${value.map(stable).join(',')}]` :
   value && typeof value === 'object' ? `{${Object.keys(value).sort()

@@ -3055,6 +3055,33 @@ test('Gin marks groups handed to a call cut by the budget share partial', t => {
   assert.match(full, /^# complete/m, full);
 });
 
+test('Gin marks every route of an engine partial when a call registering on it is cut by the budget share', t => {
+  // A parameter or catch-all route indexed before the cut may answer a request a static route of the cut helper takes.
+  const warm = Array.from({ length: 60 }, (_, i) => `func warm${i}() {\n` + '\t_ = lib.V(1)\n'.repeat(20) + '}\n\n').join('');
+  const main = 'package main\n\nimport (\n\t"github.com/acme/lib"\n\t"github.com/gin-gonic/gin"\n)\n\n' +
+    'func h(c *gin.Context) {}\nfunc OptionalAuth(c *gin.Context) {}\nfunc RequireAuth(c *gin.Context) {}\nfunc proxy(c *gin.Context) {}\n\n' +
+    'func registerPublic(r *gin.Engine) {\n\tg := r.Group("/api/articles")\n\tg.Use(OptionalAuth)\n\tg.GET("/:slug", h)\n' +
+    '\tr.GET("/gateway/*path", proxy)\n}\n\n' +
+    'func registerAuthed(r *gin.Engine) {\n\tg := r.Group("/api/articles")\n\tg.Use(RequireAuth)\n\tg.GET("/feed", h)\n' +
+    '\tr.GET("/gateway/orders/:id", h)\n}\n\n' + warm +
+    'func newAPI() *gin.Engine {\n\tr := gin.New()\n\tregisterPublic(r)\n' + Array.from({ length: 60 }, (_, i) => `\twarm${i}()\n`).join('') +
+    '\tregisterAuthed(r)\n\treturn r\n}\n\n' +
+    'func serveMetrics() {\n\tm := gin.New()\n\tm.GET("/metrics", h)\n\t_ = m.Run(":9090")\n}\n\n' +
+    'func main() {\n\tr := newAPI()\n\tgo serveMetrics()\n\t_ = r.Run(":8080")\n}\n';
+  const query = goProject(t, main, {}, { NEORION_GIN_STEP_BUDGET: '1500' });
+  for (const target of ['GET /api/articles/feed', 'GET /gateway/orders/123']) {
+    const output = query(target);
+    assert.doesNotMatch(output, /^# complete/m, output);
+    assert.match(output, /^# partial: /m, output);
+    // The route the request takes, or one that may not be it.
+    assert.match(output, /^# route: main.go:\d+ GET \/(?:api\/articles\/feed|gateway\/orders\/:id)$|budget share exhausted/m, output);
+  }
+  assert.match(query('GET /metrics'), /^# complete/m);
+  const full = goProject(t, main)('GET /api/articles/feed');
+  assert.match(full, /^1 main.go:\d+ group-middleware RequireAuth /m, full);
+  assert.match(full, /^# complete/m, full);
+});
+
 test('Gin keeps the program order of middleware a library callback adds beside a second engine', t => {
   const main = second => 'package main\n\nimport (\n\t"sync"\n\n\t"github.com/gin-gonic/gin"\n)\n\nvar once sync.Once\n\n' +
     'func RequestID(c *gin.Context) {}\nfunc Metrics(c *gin.Context) {}\nfunc JWT(c *gin.Context) {}\nfunc h(c *gin.Context) {}\n\n' +
