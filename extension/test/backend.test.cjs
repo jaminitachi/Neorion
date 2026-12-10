@@ -2486,6 +2486,48 @@ test('FastAPI treats code after a helper early return as conditional and follows
   assert.match(chain, /^# complete:/m);
 });
 
+test('FastAPI unrolls middleware loops over method returns of dotted-path classes and folds config defaults', t => {
+  const { cwd, query } = wasmProject(t, 'fastapi-review/helpers-global');
+  const put = (file, source) => { fs.mkdirSync(path.dirname(path.join(cwd, file)), { recursive: true }); fs.writeFileSync(path.join(cwd, file), source); };
+  put('pkg/__init__.py', '');
+  put('pkg/auth.py', 'from starlette.middleware.base import BaseHTTPMiddleware\n\nclass Mw1(BaseHTTPMiddleware):\n    pass\n\n' +
+    'class Mw2(BaseHTTPMiddleware):\n    pass\n\nclass Mw3(BaseHTTPMiddleware):\n    pass\n\nclass Base:\n    def get_b(self):\n' +
+    '        return [(Mw3, {})]\n\nclass Auth(Base):\n    def get_a(self):\n        return [(Mw1, {}), (Mw2, {"a": 1})]\n');
+  const main = body => put('main.py', 'from configparser import ConfigParser\nfrom fastapi import FastAPI\n' +
+    'from django.utils.module_loading import import_string\nfrom pkg.auth import Mw1, Mw2, Mw3\n\nconf = ConfigParser()\napp = FastAPI()\n' +
+    body + '\n@app.get("/y")\ndef y():\n    return {}\n');
+  main('mgr = import_string("pkg.auth.Auth")()\nfor cls, kw in mgr.get_a():\n    app.add_middleware(cls, **kw)\n');
+  const one = query('GET /y');
+  assert.match(one, /^1 main.py:10 middleware Mw2\(\*\*kw\) .*\n2 main.py:10 middleware Mw1\(\*\*kw\) /m, one);
+  assert.match(one, /^# complete:/m, one);
+  main('mgr = import_string("pkg.auth.Auth")()\nfor cls, kw in (*mgr.get_a(), *mgr.get_b()):\n    app.add_middleware(cls, **kw)\n');
+  const splat = query('GET /y');
+  assert.match(splat, /^1 .* middleware Mw3\(\*\*kw\) .*\n2 .* middleware Mw2\(\*\*kw\) .*\n3 .* middleware Mw1\(\*\*kw\) /m, splat);
+  assert.match(splat, /^# complete:/m, splat);
+  main('mgr = import_string("pkg.auth.Auth")()\nfor cls, kw in (*mgr.get_a(), *mgr.get_c()):\n    app.add_middleware(cls, **kw)\n');
+  const missing = query('GET /y');
+  assert.match(missing, /^# partial: FastAPI loop element unresolved: \*mgr\.get_c\(\) \(main.py:9\)$/m, missing);
+  assert.doesNotMatch(missing, /^# complete:/m, missing);
+  // Guards read the configuration template default (else the fallback); an env var the run config sets leaves them open.
+  put('pkg/default_config.cfg', '[api]\nauth_manager = pkg.auth.Auth\ncors_origins =\nextra = on\n');
+  main('mgr = import_string(conf.get("api", "auth_manager"))()\nallow_origins = conf.get("api", "cors_origins", fallback="*")\n' +
+    'allow_methods = conf.get("api", "cors_methods", fallback="")\n\ndef get_flag():\n    return conf.getboolean("api", "extra", fallback=False)\n\n' +
+    'for cls, kw in mgr.get_a():\n    app.add_middleware(cls, **kw)\nif allow_origins or allow_methods:\n    app.add_middleware(Mw3)\n' +
+    'if get_flag():\n    app.add_middleware(Mw2, b=2)\nif conf["api"]["cors_origins"]:\n    app.add_middleware(Mw1, c=3)\n');
+  const guarded = query('GET /y');
+  assert.doesNotMatch(guarded, /middleware Mw3|Mw1\(c=3\)|\[cond\]/, guarded);
+  assert.match(guarded, /^1 main.py:\d+ middleware Mw2\(b=2\) .*\n2 .* middleware Mw2\(\*\*kw\) .*\n3 .* middleware Mw1\(\*\*kw\) /m, guarded);
+  assert.match(guarded, /^# assumes default \[api\] auth_manager="pkg\.auth\.Auth" \(pkg\/default_config\.cfg:2; config\/env may override\)$/m, guarded);
+  assert.match(guarded, /^# assumes default \[api\] cors_origins="" \(pkg\/default_config\.cfg:3; config\/env may override\)$/m, guarded);
+  assert.match(guarded, /^# assumes default \[api\] cors_methods="" \(main\.py:\d+; config\/env may override\)$/m, guarded);
+  assert.match(guarded, /^# assumes default \[api\] extra=True \(pkg\/default_config\.cfg:4; /m, guarded);
+  assert.doesNotMatch(guarded, /^# complete:/m, guarded);
+  put('.env', 'APP__API__EXTRA=off\n');
+  const env = query('GET /y');
+  assert.match(env, /^1 main.py:\d+ middleware Mw2\(b=2\) .*\[cond\]$/m, env);
+  assert.doesNotMatch(env, /extra=True|^# complete:/m, env);
+});
+
 test('Gin keeps early returns, short-circuit operands, captured engines and build-tagged constants partial', t => {
   const { cwd, query } = wasmProject(t, 'gin-cond');
   const write = (body, files = {}) => {

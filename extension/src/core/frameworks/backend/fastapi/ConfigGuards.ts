@@ -1,3 +1,5 @@
+import { readFileSync, statSync } from 'node:fs';
+import { join } from 'node:path';
 import type { BackendIssue, Site } from '../BackendTypes';
 import { RunEnv } from '../RunEnv';
 import {
@@ -31,7 +33,17 @@ export class ConfigGuards {
   private readonly unsafeGlobals = new WeakMap<PyModule['tree'], Set<string>>();
   private readonly constants = new Map<string, { value: EvalVal; assumptions: GuardAssumption[] }>();
   private readonly rebindCache = new WeakMap<PyModule['tree'], Map<string, { sites: PyNode[]; unsafe: boolean }>>();
-  constructor(private readonly modules: PyModules, private readonly runEnv: RunEnv, private readonly settings: SettingsLookup) {}
+  // Option declarations of each configuration template (INI `[section] key = value`, YAML `section: key: value` or
+  // `section: ...: key: default: value`), keyed `section\0key`; undefined values are not literal.
+  private declared?: Map<string, { value: string | null | undefined; at: Site }[]>;
+  constructor(private readonly modules: PyModules, private readonly runEnv: RunEnv, private readonly settings: SettingsLookup,
+    private readonly root = '', private readonly configFiles: string[] = []) {}
+
+  /** The string value of `node` at declared defaults and RunEnv, with the assumptions it took. */
+  text(scope: Scope, node: PyNode): { value: string; assumptions: GuardAssumption[] } | undefined {
+    const assumptions: GuardAssumption[] = [], value = this.eval(ref(scope, node), new Map(), assumptions, new Set(), 0);
+    return typeof value === 'string' ? { value, assumptions } : undefined;
+  }
 
   /** Evaluates `condition` under defaults/RunEnv, returning undefined when runtime or conflicting. */
   evaluate(scope: Scope, condition: PyNode | undefined): GuardResult | undefined {
@@ -100,6 +112,12 @@ export class ConfigGuards {
       case 'identifier': return this.evalName(value, env, out, seen, depth);
       case 'attribute': return this.evalAttr(value, out, seen, depth);
       case 'call': return this.evalCall(value, env, out, seen, depth);
+      case 'subscript': {
+        // `config["section"]["key"]` on a ConfigParser: the declared option, without a fallback.
+        const inner = unwrap(field(node, 'value')), recv = inner?.type === 'subscript' ? field(inner, 'value') : undefined;
+        if (!recv || !this.configParser(ref(scope, recv))) return;
+        return this.configRead(value, 'get', sub(field(inner!, 'subscript')), sub(field(node, 'subscript')), undefined, out, sub);
+      }
     }
   }
 
@@ -253,6 +271,12 @@ export class ConfigGuards {
     if (fnNode.type === 'attribute') {
       const recvNode = field(fnNode, 'object'), method = field(fnNode, 'attribute')?.text, mod = recvNode?.type === 'identifier' ? this.modules.resolve(ref(call.scope, recvNode)) : undefined;
       if (recvNode && method && !(mod && 'module' in mod)) {
+        if (/^get(?:boolean|int|float)?$/.test(method) && this.configParser(ref(call.scope, recvNode))) {
+          // ConfigParser.get(section, option, *, raw, vars, fallback): raw/vars change the lookup.
+          if (args.some(a => a.type === 'keyword_argument' && !/^(?:section|option|fallback)$/.test(nameOf(a)))) return;
+          return this.configRead(call, method, sub(positional(call.node) ?? keyword(call.node, 'section')),
+            sub(positional(call.node, 1) ?? keyword(call.node, 'option')), keyword(call.node, 'fallback'), out, sub);
+        }
         const recv = sub(recvNode);
         if (typeof recv === 'string') {
           const pos = args.map(a => a.type !== 'keyword_argument' ? sub(a) : undefined);
@@ -271,6 +295,72 @@ export class ConfigGuards {
     if (!target || !body || target.node.children[0]?.type === 'async' || seen.has(fnKey!) || depth > 8 || [...descendants(body)].some(n => n.type === 'yield')) return;
     const fnEnv = this.bindParams(target, call, env, out, seen, depth), res = fnEnv && this.execBlock(body, target.scope, fnEnv, out, new Set(seen).add(fnKey!), depth + 1);
     return res === NEXT ? null : res;
+  }
+
+  // A module-level ConfigParser (or subclass) instance.
+  private configParser(recv: Ref): boolean {
+    const bound = this.modules.local(recv), fn = bound?.node.type === 'call' ? callee(bound.node) : undefined;
+    const parser = (cls: Ref, depth: number): boolean => {
+      const v = depth < 8 ? this.modules.resolve(cls) : undefined;
+      return !!v && ('external' in v ? /^configparser\.(?:Raw|Safe)?ConfigParser$/.test(v.external)
+        : 'node' in v && v.node.type === 'class_definition' && children(field(v.node, 'superclasses')).some(b => parser(ref(v.scope, b), depth + 1)));
+    };
+    return !!fn && parser(ref(bound!.scope, fn), 0);
+  }
+
+  // An option read at its configuration template default, else the call's fallback. An env var the run configuration
+  // sets for it (`..._SECTION__KEY`), conflicting templates or a non-literal value leave it undetermined.
+  private configRead(at: Ref, method: string, section: EvalVal | undefined, key: EvalVal | undefined, fallback: PyNode | undefined,
+    out: GuardAssumption[], sub: (n?: PyNode) => EvalVal | undefined): EvalVal | undefined {
+    if (typeof section !== 'string' || typeof key !== 'string' || !/^[\w.-]+$/.test(section + key)) return;
+    const envName = new RegExp(`(?:^|_)${section.replace(/[.-]/g, '_')}__${key.replace(/[.-]/g, '_')}$`, 'i');
+    if (this.runEnv.names(at.scope.module.file).some(n => envName.test(n))) return;
+    const found = [...new Map((this.templates().get(`${section}\0${key.toLowerCase()}`) ?? []).filter(d => d.value !== null).map(d => [d.value, d])).values()];
+    if (found.length > 1 || found[0] && found[0].value === undefined) return;
+    let val: EvalVal | undefined = found[0]?.value ?? (fallback ? sub(fallback) : undefined);
+    if (val === undefined) return;
+    if (found[0] && method !== 'get') {
+      const t = String(val).trim().toLowerCase();
+      val = method === 'getboolean' ? (/^(?:1|yes|true|on)$/.test(t) ? true : /^(?:0|no|false|off)$/.test(t) ? false : undefined)
+        : /^-?\d+$/.test(t) ? Number(t) : undefined;
+      if (val === undefined) return;
+    }
+    const where = found[0]?.at ?? site(at), shown = `[${section}] ${key}=${pyRepr(val)}`;
+    out.push({ note: `# assumes default ${shown} (${where.file}:${where.line}; config/env may override)`, at: where, kind: 'settings', summary: shown });
+    return val;
+  }
+
+  private templates() {
+    if (this.declared) return this.declared;
+    const map = this.declared = new Map<string, { value: string | null | undefined; at: Site }[]>();
+    const add = (k: string, value: string | null | undefined, at: Site) => map.set(k, [...map.get(k) ?? [], { value, at }]);
+    const scalar = (raw: string) => /^(?:~|null)$/i.test(raw) ? null : /^"([^"\\]*)"$|^'([^']*)'$/.exec(raw)?.slice(1).find(v => v !== undefined) ??
+      (/^[^"'|>&*!{[%@`]/.test(raw) || raw === '' ? raw : undefined);
+    for (const file of this.configFiles.slice(0, 256)) {
+      let text: string;
+      try { if (statSync(join(this.root, file)).size > 1 << 20) continue; text = readFileSync(join(this.root, file), 'utf8'); } catch { continue; }
+      const lines = text.split(/\r?\n/);
+      if (/\.(?:cfg|ini)$/.test(file)) {
+        let section: string | undefined, last: string | undefined;
+        lines.forEach((line, i) => {
+          const head = /^\[([^\]]+)\]\s*$/.exec(line), opt = !/^[\s#;[]/.test(line) && /^([^=:]+?)\s*[=:]\s*(.*)$/.exec(line);
+          if (head) { section = head[1].trim(); last = undefined; }
+          else if (/^\s+\S/.test(line) && last) add(last, undefined, { file, line: i + 1 }); // continuation: multi-line value
+          else if (section && opt) add(last = `${section}\0${opt[1].toLowerCase()}`, /%\(|\$|\{/.test(opt[2]) ? undefined : opt[2].trim(), { file, line: i + 1 });
+        });
+        continue;
+      }
+      const stack: { indent: number; key: string }[] = [];
+      lines.forEach((line, i) => {
+        const m = /^(\s*)([A-Za-z_][\w.-]*)\s*:(?:\s+(.*?))?\s*$/.exec(line.replace(/\s+#.*$/, ''));
+        if (!m) return;
+        while (stack.length && stack[stack.length - 1].indent >= m[1].length) stack.pop();
+        stack.push({ indent: m[1].length, key: m[2] });
+        const path = stack.map(s => s.key), n = path.length, leaf = path[n - 1] === 'default' ? n - 2 : n - 1;
+        if (m[3] && leaf >= 1 && leaf <= 2) add(`${path[0]}\0${path[leaf].toLowerCase()}`, scalar(m[3]), { file, line: i + 1 });
+      });
+    }
+    return map;
   }
 
   private comp(clauses: PyNode[], body: PyNode, scope: Scope, env: Env, out: GuardAssumption[], seen: Set<string>, depth: number): EvalVal[] | undefined {
