@@ -110,7 +110,7 @@ test('Nest preserves plain fluent registrations and applies object CORS options 
   golden('nest-fluent', query('GET /api/records/member/read'));
 });
 
-test('Nest reports middleware on a supplied HTTP instance as unresolved', t => {
+test('Nest links middleware on a supplied Express server as outer layers', t => {
   const { edit, query } = project(t);
   edit('main.ts', content => content
     .replace('import {', "import express from 'express';\nimport { ExpressAdapter } from '@nestjs/platform-express';\nimport {")
@@ -189,6 +189,170 @@ test('Nest expands composite decorators, factory parameter decorators, provider 
   assert.match(uuid, /# complete:/);
   assert.match(query('GET /dev/ping'), /# complete:/);
   assert.match(query('GET /prod/ping'), /0 results/);
+});
+
+const composed = path.join(__dirname, 'fixtures/nest-composed');
+
+test('Nest expands composed decorators at the level they decorate', t => {
+  const { query } = project(t, composed);
+  golden('nest-composed', query('GET /docs/local'));
+  // A composed decorator nested in another applies its enhancers in place.
+  const secured = query('POST /docs/secured');
+  assert.match(secured, /guard AclGuard \[controller; @UseGuards; via @Acl;.*\n.* guard AclGuard \[method; @UseGuards; via @Secured > @Acl; def acl.ts:\d+\]/);
+  assert.match(secured, /pipe AclPipe \[method; @UsePipes; via @Secured; def acl.ts:\d+\]/);
+  assert.match(secured, /# complete:/);
+  // Metadata-only composites add no layer.
+  const tagged = query('GET /docs/tagged');
+  assert.doesNotMatch(tagged, /app.ts:22 /);
+  assert.match(tagged, /# complete:/);
+  // An unresolved inner decorator is named and keeps the answer partial.
+  const broken = query('GET /docs/broken');
+  assert.match(broken, /^# partial: custom decorator Broken not resolved: inner Unknown \(app.ts:\d+\)$/m);
+  assert.doesNotMatch(broken, /# complete:/);
+});
+
+test('Nest links an outer Express server registered before the application attaches', t => {
+  const { edit, query } = project(t, composed);
+  const target = 'GET /docs/local';
+  // Base fixture: two server.use calls before NestFactory.create(..., new ExpressAdapter(server)); one after init.
+  const base = query(target);
+  assert.match(base, /^1 main.ts:11 middleware requestId \[app; outer server; server.use;.*\n2 main.ts:12 middleware audit \[app; outer server; server.use; "\/docs";/m);
+  assert.doesNotMatch(base, /trailing/);
+  // The application created inside the server's listen callback, after one more use; a conditional use is [cond].
+  edit('main.ts', content => content
+    .replace("server.use('/docs', audit);", "if (process.env.AUDIT) server.use('/docs', audit);")
+    .replace(/async function bootstrap\(\) \{\n/, 'server.listen(3000, async () => {\n  server.use(trailing);\n')
+    .replace('  server.use(trailing);\n  server.listen(3000);\n}\nbootstrap();', '  server.use(requestId);\n});'));
+  const listening = query(target);
+  assert.match(listening, /^1 main.ts:11 middleware requestId .*\n2 main.ts:12 middleware audit .*\[cond\]\n3 main.ts:15 middleware trailing \[app; outer server;/m);
+  assert.doesNotMatch(listening, /main.ts:18 middleware|bootstrap execution unresolved|# complete:/);
+  assert.match(listening, /^# partial: conditional outer server registration \(main.ts:12\)$/m);
+  // The application's Express instance returned by an async init and mounted with server.use.
+  edit('main.ts', content => content
+    .replace("import { ExpressAdapter } from '@nestjs/platform-express';\n", '')
+    .replace("if (process.env.AUDIT) server.use('/docs', audit);", "server.use('/docs', audit);")
+    .replace(/server\.listen\(3000, async \(\) => \{[^]*$/, `async function init() {
+  const app = await NestFactory.create(Root);
+  await app.init();
+  return app.getHttpAdapter().getInstance();
+}
+server.listen(3000, async () => {
+  server.use(trailing);
+  server.use(await init());
+  server.use(requestId);
+});
+`));
+  const mounted = query(target);
+  assert.match(mounted, /^1 main.ts:10 middleware requestId .*\n2 main.ts:11 middleware audit .*\n3 main.ts:19 middleware trailing \[app; outer server;/m);
+  assert.doesNotMatch(mounted, /main.ts:21 middleware/);
+  assert.match(mounted, /# complete:/);
+  // A conditional mount leaves the attach point unresolved.
+  edit('main.ts', content => content.replace('server.use(await init());', 'if (process.env.NEST) server.use(await init());'));
+  const unsure = query(target);
+  assert.match(unsure, /# partial: outer server attach point unresolved \(main.ts:20\)/);
+  assert.doesNotMatch(unsure, /outer server;|# complete:/);
+});
+
+test('Nest keeps outer Express server shapes it cannot order or see into partial', t => {
+  const { edit, query } = project(t, composed);
+  const target = 'GET /docs/local';
+  const original = fs.readFileSync(path.join(composed, 'main.ts'), 'utf8');
+  const variant = replace => { edit('main.ts', () => replace(original)); return query(target); };
+  // use('/') is the root mount, the same as a path-less use.
+  const root = variant(content => content.replace("server.use('/docs', audit);", "server.use('/', audit);"));
+  assert.match(root, /^2 main.ts:12 middleware audit \[app; outer server; server.use; "\/";/m);
+  assert.match(root, /# complete:/);
+  // Fluent calls on the server's return value register more layers.
+  for (const chained of ["server.use(requestId).use(audit);", "server.disable('x-powered-by').use(audit);"]) {
+    const fluent = variant(content => content.replace("server.use('/docs', audit);", chained));
+    assert.match(fluent, /^# partial: outer server chained call unresolved: (use|disable) \(main.ts:12\)$/m);
+    assert.doesNotMatch(fluent, /# complete:/);
+  }
+  // Module-level uses run before the bootstrap body, even when the function is declared above them.
+  const hoisted = variant(content => content
+    .replace("server.use(requestId);\nserver.use('/docs', audit);\n", '')
+    .replace('async function bootstrap() {\n', "async function bootstrap() {\n  server.use('/docs', audit);\n")
+    .replace(/\nbootstrap\(\);/, '\nserver.use(requestId);\nbootstrap();'));
+  assert.match(hoisted, /^1 main.ts:19 middleware requestId \[app; outer server;.*\n2 main.ts:13 middleware audit \[app; outer server;/m);
+  assert.match(hoisted, /# complete:/);
+  // A mounted express Router keeps its own layers, which are not indexed.
+  const routed = variant(content => content
+    .replace("import express from 'express';", "import express, { Router } from 'express';")
+    .replace("server.use('/docs', audit);", "const router = Router();\nrouter.use(audit);\nserver.use(router);"));
+  assert.match(routed, /^# partial: outer server sub-router unresolved: router \(main.ts:\d+\)$/m);
+  assert.doesNotMatch(routed, /# complete:/);
+});
+
+test('Nest keeps outer Express routers, non-literal paths, deeper mounts and unawaited attaches partial', t => {
+  const { edit, query } = project(t, composed);
+  const target = 'GET /docs/local';
+  const original = fs.readFileSync(path.join(composed, 'main.ts'), 'utf8');
+  const variant = replace => { edit('main.ts', () => replace(original)); return query(target); };
+  const partial = (output, reason) => {
+    assert.match(output, reason);
+    assert.doesNotMatch(output, /# complete:/);
+  };
+  // Routers built fluently, inside an array argument, or by another router package have their own layers.
+  const withRouter = (setup, use) => variant(content => content
+    .replace("import express from 'express';", "import express, { Router } from 'express';\nimport PromiseRouter from 'express-promise-router';")
+    .replace("server.use('/docs', audit);", `${setup}\n${use}`));
+  partial(withRouter("const health = Router().get('/health', audit);", 'server.use(health);'),
+    /^# partial: outer server sub-router unresolved: health \(main.ts:\d+\)$/m);
+  partial(withRouter('const router = Router();\nrouter.use(audit);', "server.use('/docs', [requestId, router]);"),
+    /^# partial: outer server sub-router unresolved: router \(main.ts:\d+\)$/m);
+  partial(withRouter('const router = PromiseRouter();\nrouter.use(audit);', 'server.use(router);'),
+    /^# partial: outer server sub-router unresolved: router \(main.ts:\d+\)$/m);
+  // A mount path that is not a literal is not taken for a handler.
+  for (const setup of ["import { WEBHOOK_PATH } from '@acme/shared';\nserver.use(WEBHOOK_PATH, audit);",
+    "const apiPath = (name: string) => '/' + name;\nserver.use(apiPath('docs'), audit);"]) {
+    const unknown = variant(content => content.replace("server.use('/docs', audit);", setup));
+    partial(unknown, /^# partial: outer server.use path binding unresolved \(main.ts:\d+\)$/m);
+    assert.doesNotMatch(unknown, /middleware (WEBHOOK_PATH|apiPath)/);
+  }
+  // Nest's init yields before registering routes, so a use after an unawaited listen may precede them.
+  partial(variant(content => content.replace('await app.init();\n  server.use(trailing);\n  server.listen(3000);', 'app.listen(3000);\n  server.use(trailing);')),
+    /^# partial: outer server registration order unresolved: use \(main.ts:17\)$/m);
+  // A deeper literal mount meets a parameterized controller path for some parameter values.
+  edit('app.ts', content => content.replace("@Controller('docs')", "@Controller('orgs/:orgId')"));
+  edit('main.ts', () => original.replace("server.use('/docs', audit);", "server.use('/orgs/internal', audit);"));
+  const deeper = query('GET /orgs/:orgId/local');
+  partial(deeper, /^# partial: app.use mount depends on request path \(main.ts:12\)$/m);
+  assert.doesNotMatch(deeper, /middleware audit/);
+});
+
+test('Nest keeps aliased attach handlers, RegExp mounts and servers passed in options partial', t => {
+  const { edit, query } = project(t, composed);
+  const target = 'GET /docs/local';
+  const original = fs.readFileSync(path.join(composed, 'main.ts'), 'utf8');
+  const variant = replace => { edit('main.ts', () => replace(original)); return query(target); };
+  // A const alias of the returned Express instance or of the mounted handler may register more layers.
+  const handler = (init, mount) => variant(content => content
+    .replace("import { ExpressAdapter } from '@nestjs/platform-express';\n", '')
+    .replace(/async function bootstrap\(\) \{[^]*$/, `async function init() {
+  const app = await NestFactory.create(Root);
+${init}
+}
+async function bootstrap() {
+${mount}
+  server.listen(3000);
+}
+bootstrap();
+`));
+  const aliased = handler('  const expressApp = app.getHttpAdapter().getInstance();\n  expressApp.use(trailing);\n  await app.init();\n  return expressApp;',
+    '  server.use(await init());');
+  assert.doesNotMatch(aliased, /# complete:/);
+  const held = handler('  await app.init();\n  return app.getHttpAdapter().getInstance();',
+    '  const nestHandler = await init();\n  nestHandler.use(trailing);\n  server.use(nestHandler);');
+  assert.doesNotMatch(held, /# complete:/);
+  // A RegExp mount path is not a handler.
+  const regexp = variant(content => content.replace("server.use('/docs', audit);", "const prefix = 'v1';\nserver.use(new RegExp(`^/${prefix}/admin`), audit);"));
+  assert.match(regexp, /^# partial: outer server.use path binding unresolved \(main.ts:\d+\)$/m);
+  assert.doesNotMatch(regexp, /middleware (RegExp|audit)|# complete:/);
+  // The server passed in an options object may receive layers out of sight.
+  const options = variant(content => content.replace("server.use('/docs', audit);",
+    "function setup(options: { server: typeof server }) { options.server.use(audit); }\nsetup({ server });"));
+  assert.match(options, /^# partial: outer server reference unresolved \(main.ts:\d+\)$/m);
+  assert.doesNotMatch(options, /# complete:/);
 });
 
 test('Nest keeps a local decorator factory that returns a route decorator partial', t => {

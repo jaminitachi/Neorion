@@ -1,0 +1,12 @@
+# wrappers GET /docs/local : 6 layers, 3 files (index <timestamp>, fresh)
+# route: app.ts:13 GET /docs/local
+# framework: nestjs 7.6.18 (lockfile)
+# not shown: Nest default body parsers
+1 main.ts:11 middleware requestId [app; outer server; server.use; def main.ts:6]
+2 main.ts:12 middleware audit [app; outer server; server.use; "/docs"; def main.ts:7]
+3 app.ts:11 guard AclGuard [controller; @UseGuards; via @Acl; def acl.ts:3]
+4 app.ts:14 guard LocalGuard [method; @UseGuards; via @Local; def app.ts:5]
+5 app.ts:11 interceptor AclInterceptor [controller; @UseInterceptors; via @Acl; def acl.ts:4]
+6 app.ts:14 interceptor LocalInterceptor [method; @UseInterceptors; via @Local; def app.ts:6]
+handler app.ts:15 Docs.local
+# complete: indexed backend chains

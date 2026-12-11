@@ -170,12 +170,20 @@ export class NestModel {
 
   decorators(node: { getDecorators(): import('ts-morph').Decorator[] }, scope: 'controller' | 'method', ids: number[]) {
     const out: Record<Enhancer, number[]> = { guard: [], interceptor: [], pipe: [] };
+    // The innermost decorator a custom composite could not resolve, named in the partial reason.
+    let missing: string | undefined;
     // Applies one decorator expression. `call` is the decorator call (absent for a bare
     // decorator), `chain` the custom decorators it was reached through, and `params` the
     // arguments bound to the enclosing factory's parameters.
     const apply = (decorator: Decorator, callee: Node, call: CallExpression | undefined, chain: string[],
                    params: Arguments | undefined, depth: number): boolean => {
       const name = common(callee);
+      const resolved = expand(name, decorator, callee, call, chain, params, depth);
+      if (!resolved && !name && depth > 0) missing ??= callee.getText().slice(0, 60);
+      return resolved;
+    };
+    const expand = (name: string | undefined, decorator: Decorator, callee: Node, call: CallExpression | undefined,
+                    chain: string[], params: Arguments | undefined, depth: number): boolean => {
       if (name) {
         const kind = enhancerKinds[name];
         if (kind) {
@@ -198,7 +206,10 @@ export class NestModel {
           for (const child of children) {
             const inner = Node.isSpreadElement(child) ? undefined : value(child);
             if (Node.isCallExpression(inner)) resolved = apply(decorator, inner.getExpression(), inner, chain, params, depth + 1) && resolved;
-            else resolved = false;
+            else {
+              missing ??= child.getText().slice(0, 60);
+              resolved = false;
+            }
           }
           return resolved;
         }
@@ -239,8 +250,9 @@ export class NestModel {
     for (const decorator of node.getDecorators().reverse()) {
       const call = decorator.getCallExpression();
       const callee = call?.getExpression() ?? decorator.getExpression();
+      missing = undefined;
       if (!apply(decorator, callee, call, [], undefined, 0)) {
-        this.issue(`custom decorator ${decorator.getName()} not resolved`, decorator, ids);
+        this.issue(`custom decorator ${decorator.getName()} not resolved${missing ? `: inner ${missing}` : ''}`, decorator, ids);
       }
     }
     return out;
