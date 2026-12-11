@@ -365,6 +365,125 @@ function servingApplication(list: CallExpression[]) {
   return live.length === 1 && roles.get(live[0]) === 'serving' ? live[0] : undefined;
 }
 
+// Express methods on the outer server that only configure settings or start it (express application.js).
+const outerInert = new Set(['set', 'enable', 'disable', 'engine', 'listen']);
+
+// `const server = express()` (default or namespace import), the server a `new ExpressAdapter(server)` wraps.
+function expressServer(node: Node | undefined) {
+  const decl = definition(node);
+  if (!Node.isVariableDeclaration(decl) || decl.getVariableStatement()?.getDeclarationKind() !== 'const' ||
+      decl.getVariableStatement()?.isExported()) return;
+  const init = value(decl.getInitializer());
+  const target = Node.isCallExpression(init) && !init.getArguments().length ? init.getExpression().getSymbol()?.getDeclarations()[0] : undefined;
+  if ((Node.isImportClause(target) || Node.isNamespaceImport(target)) &&
+      target.getFirstAncestorByKind(SyntaxKind.ImportDeclaration)?.getModuleSpecifierValue() === 'express') return decl;
+}
+
+// The module-level statement whose execution reaches `node`: the statement holding it or, for a
+// function declaration, the one unconditional statement calling it. Undefined otherwise.
+function moduleStatement(node: Node): Node | undefined {
+  const top = node.getParentWhile(parent => !Node.isSourceFile(parent));
+  if (!Node.isFunctionDeclaration(top)) return top;
+  const name = top.getName();
+  const invocations = top.getSourceFile().getDescendantsOfKind(SyntaxKind.CallExpression)
+    .filter(call => name && call.getExpression().getText() === name && definition(call.getExpression()) === top);
+  if (invocations.length === 1 && !conditional(invocations[0], top.getSourceFile())) return moduleStatement(invocations[0]);
+}
+
+// Express runs layers in registration order, so `server.use` calls that run before the Nest
+// application is attached (`attach`: the NestFactory.create wrapping the server, or the `server.use`
+// mounting its returned instance) wrap every Nest route. Counted: calls earlier in the body holding
+// `attach`, and module-level calls before the statement that runs that body (a bootstrap call or
+// `server.listen(port, callback)`). Calls in that body after `attached` (init/listen, or the mount)
+// are not on the path to a Nest route; anything else that could reach the server stays partial.
+function outerServer(server: import('ts-morph').VariableDeclaration, skip: Node | undefined, attach: CallExpression,
+                     attached: Node | undefined, model: NestModel, mounted: { path?: string; ids: number[] }[]) {
+  const file = attach.getSourceFile();
+  const body = attach.getFirstAncestor(functionScope);
+  const anchor = body && moduleStatement(attach);
+  const name = server.getName();
+  if (server.getSourceFile() !== file) return false;
+  for (const reference of file.getDescendantsOfKind(SyntaxKind.Identifier)) {
+    if (reference.getText() !== name || reference === server.getNameNode() || reference === skip || definition(reference) !== server) continue;
+    const access = member(reference.getParentIfKind(SyntaxKind.PropertyAccessExpression));
+    const call = access?.getExpression() === reference ? access.getParentIfKind(SyntaxKind.CallExpression) : undefined;
+    const method = call?.getExpression() === access ? access?.getName() : undefined;
+    if (call === attach) continue;
+    // http.createServer(server) only serves the Express app (node http/https).
+    const parent = reference.getParent();
+    if (Node.isCallExpression(parent) && parent.getArguments()[0] === reference &&
+        ['http', 'https'].some(pkg => imported(parent.getExpression(), pkg) === 'createServer')) continue;
+    if (!method || !call) {
+      model.issue('outer server reference unresolved', reference);
+      continue;
+    }
+    if (outerInert.has(method)) continue;
+    const where = call.getFirstAncestor(functionScope);
+    const same = where === body;
+    const before = same ? call.getStart() < attach.getStart() : !where && body ? !!anchor && moduleStatement(call)!.getEnd() <= anchor.getStart() :
+      !where && call.getStart() < attach.getStart();
+    if (same && !before && attached && call.getStart() >= attached.getEnd()) continue;
+    if (!before) {
+      model.issue(`outer server registration order unresolved: ${method}`, call);
+      continue;
+    }
+    if (method !== 'use') {
+      model.issue(`outer server call ${method}`, call);
+      continue;
+    }
+    const args = call.getArguments();
+    const mount = literal(args[0]);
+    const first = value(args[0]);
+    if (Node.isArrayLiteralExpression(first) || Node.isRegularExpressionLiteral(first) || mount && /[+*?()[\]{}]/.test(mount)) {
+      model.issue('outer server.use path binding unresolved', call);
+      continue;
+    }
+    const cond = conditional(call, same && body ? body : file);
+    if (cond) model.issue('conditional outer server registration', call);
+    mounted.push({ path: mount, ids: model.bind(mount === undefined ? args : args.slice(1), 'middleware', 'app', call,
+      ['outer server', `${name}.use`, ...mount ? [JSON.stringify(mount)] : []], { conditional: cond }) });
+  }
+  return true;
+}
+
+// `server.use(await init())` (or a const holding it): the function creating the application returns
+// its Express instance (`return app.getHttpAdapter().getInstance()`), mounted path-less on an outer
+// Express server. Returns the mounting call, the server and the returned call chain.
+function handlerAttach(bootstrap: Node | undefined, factory: CallExpression, calls: CallExpression[]) {
+  if (!Node.isFunctionDeclaration(bootstrap) && !Node.isArrowFunction(bootstrap) && !Node.isFunctionExpression(bootstrap)) return;
+  const body = bootstrap.getBody();
+  const last = Node.isBlock(body) ? body.getStatements().at(-1) : undefined;
+  const returns = body?.getDescendantsOfKind(SyntaxKind.ReturnStatement).filter(entry => entry.getFirstAncestor(functionScope) === bootstrap);
+  if (!Node.isReturnStatement(last) || returns?.length !== 1) return;
+  const instance = value(last.getExpression());
+  const access = Node.isCallExpression(instance) && !instance.getArguments().length ? member(instance.getExpression()) : undefined;
+  const getter = access?.getName() === 'getInstance' ? value(access.getExpression()) : undefined;
+  const adapter = Node.isCallExpression(getter) && !getter.getArguments().length ? member(getter.getExpression()) : undefined;
+  if (adapter?.getName() !== 'getHttpAdapter' || value(adapter.getExpression()) !== factory) return;
+  const target = Node.isFunctionDeclaration(bootstrap) ? bootstrap : bootstrap.getParentIfKind(SyntaxKind.VariableDeclaration);
+  const invocations = calls.filter(call => definition(call.getExpression()) === target);
+  const mount = invocations.length === 1 ? calls.find(call => member(call.getExpression())?.getName() === 'use' &&
+    call.getArguments().length === 1 && value(call.getArguments()[0]) === invocations[0]) : undefined;
+  const server = mount && expressServer(member(mount.getExpression())!.getExpression());
+  if (server) return { mount: mount!, server, chain: new Set<Node>([instance!, getter!]) };
+}
+
+// Whether `call` runs unconditionally once: at module level, in a bootstrap function called once, or
+// in the listen callback of the outer server.
+function reached(call: Node, server: Node) {
+  const fn = call.getFirstAncestor(functionScope);
+  return !conditional(call, fn ?? call.getSourceFile()) &&
+    (!fn || (Node.isFunctionDeclaration(fn) ? !!moduleStatement(call) : listenCallback(fn, server)));
+}
+
+// The callback of `server.listen(port, callback)` on the outer Express server, run once listening.
+function listenCallback(fn: Node | undefined, server: Node | undefined) {
+  const call = fn?.getParent();
+  const access = Node.isCallExpression(call) ? member(call.getExpression()) : undefined;
+  return !!server && Node.isCallExpression(call) && access?.getName() === 'listen' && call.getArguments().at(-1) === fn &&
+    definition(access.getExpression()) === server && !conditional(call, call.getSourceFile());
+}
+
 export function nestApplication(projectRoot: string, files: SourceFile[], model: NestModel) {
   const calls = files.flatMap(file => file.getDescendantsOfKind(SyntaxKind.CallExpression));
   const factories = calls.filter(call => {
@@ -418,6 +537,7 @@ export function nestApplication(projectRoot: string, files: SourceFile[], model:
   const [root, second, third] = factory.getArguments();
   const adapter = value(second);
   const adapterName = Node.isNewExpression(adapter) && imported(adapter.getExpression(), '@nestjs/platform-express');
+  let outer: import('ts-morph').VariableDeclaration | undefined;
   const fastify = Node.isNewExpression(adapter) ? fastifyAdapter(adapter.getExpression()) : undefined;
   if (third || Node.isNewExpression(adapter)) {
     if (adapterName !== 'ExpressAdapter') model.issue('custom or Fastify HTTP adapter', second ?? factory);
@@ -425,8 +545,15 @@ export function nestApplication(projectRoot: string, files: SourceFile[], model:
       fastifyHooks(adapter, fastify, second!, model, hookEntries);
     } else if (Node.isNewExpression(adapter)) {
       const instance = adapter.getArguments()[0];
+      outer = adapterName === 'ExpressAdapter' && second === adapter && adapter.getArguments().length === 1 ?
+        expressServer(instance) : undefined;
       // A separately constructed adapter may already have middleware on its instance.
-      if (instance || second !== adapter && !adapter.getAncestors().some(ancestor => ancestor === second)) {
+      const attached = outer && calls.find(call => call.getSourceFile() === factory.getSourceFile() && call.getStart() > factory.getStart() &&
+        ['init', 'listen'].includes(member(call.getExpression())?.getName() ?? '') &&
+        call.getFirstAncestor(functionScope) === factory.getFirstAncestor(functionScope) &&
+        value(member(call.getExpression())!.getExpression()) === factory);
+      if (outer ? !outerServer(outer, instance, factory, attached, model, mounted) :
+          instance || second !== adapter && !adapter.getAncestors().some(ancestor => ancestor === second)) {
         model.issue('pre-configured HTTP server unresolved', instance ?? second ?? factory);
       }
     }
@@ -449,12 +576,17 @@ export function nestApplication(projectRoot: string, files: SourceFile[], model:
       value(variable.getInitializer()) !== factory) model.issue('application receiver unresolved', factory);
   if (conditional(factory, body)) model.issue('conditional application creation', factory);
   const bootstrap = body.getParent();
+  // The application mounted on an outer Express server through its returned instance.
+  const handler = !Node.isNewExpression(adapter) && !third ? handlerAttach(bootstrap, factory, calls) : undefined;
+  const mountReached = handler && reached(handler.mount, handler.server);
+  if (mountReached) outerServer(handler.server, undefined, handler.mount, handler.mount, model, mounted);
+  else if (handler) model.issue('outer server attach point unresolved', handler.mount);
   if (Node.isFunctionDeclaration(bootstrap)) {
     const invocations = calls.filter(call => definition(call.getExpression()) === bootstrap);
-    if (invocations.length !== 1 || conditional(invocations[0], invocations[0].getSourceFile())) {
+    if (invocations.length !== 1 || conditional(invocations[0], invocations[0].getSourceFile()) && !mountReached) {
       model.issue('bootstrap execution unresolved', factory);
     }
-  } else if (!Node.isSourceFile(body)) model.issue('bootstrap execution unresolved', factory);
+  } else if (!Node.isSourceFile(body) && !listenCallback(bootstrap, outer) && !mountReached) model.issue('bootstrap execution unresolved', factory);
 
   const onApp = (expression: Node) => !!variable && value(expression) === factory;
   let initialized = false;
@@ -557,6 +689,7 @@ export function nestApplication(projectRoot: string, files: SourceFile[], model:
     };
     list.forEach(place);
     for (const call of ordered) {
+      if (handler?.chain.has(call)) continue;
       // `setupApp(app, register(app))` runs register first; the walk visits the outer call first.
       const ancestors = call.getAncestors();
       if (involves(call) && ancestors.slice(0, ancestors.indexOf(boundary as never)).some(ancestor => Node.isCallExpression(ancestor) &&

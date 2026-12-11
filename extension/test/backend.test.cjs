@@ -110,7 +110,7 @@ test('Nest preserves plain fluent registrations and applies object CORS options 
   golden('nest-fluent', query('GET /api/records/member/read'));
 });
 
-test('Nest reports middleware on a supplied HTTP instance as unresolved', t => {
+test('Nest links middleware on a supplied Express server as outer layers', t => {
   const { edit, query } = project(t);
   edit('main.ts', content => content
     .replace('import {', "import express from 'express';\nimport { ExpressAdapter } from '@nestjs/platform-express';\nimport {")
@@ -189,6 +189,68 @@ test('Nest expands composite decorators, factory parameter decorators, provider 
   assert.match(uuid, /# complete:/);
   assert.match(query('GET /dev/ping'), /# complete:/);
   assert.match(query('GET /prod/ping'), /0 results/);
+});
+
+const composed = path.join(__dirname, 'fixtures/nest-composed');
+
+test('Nest expands composed decorators at the level they decorate', t => {
+  const { query } = project(t, composed);
+  golden('nest-composed', query('GET /docs/local'));
+  // A composed decorator nested in another applies its enhancers in place.
+  const secured = query('POST /docs/secured');
+  assert.match(secured, /guard AclGuard \[controller; @UseGuards; via @Acl;.*\n.* guard AclGuard \[method; @UseGuards; via @Secured > @Acl; def acl.ts:\d+\]/);
+  assert.match(secured, /pipe AclPipe \[method; @UsePipes; via @Secured; def acl.ts:\d+\]/);
+  assert.match(secured, /# complete:/);
+  // Metadata-only composites add no layer.
+  const tagged = query('GET /docs/tagged');
+  assert.doesNotMatch(tagged, /app.ts:22 /);
+  assert.match(tagged, /# complete:/);
+  // An unresolved inner decorator is named and keeps the answer partial.
+  const broken = query('GET /docs/broken');
+  assert.match(broken, /^# partial: custom decorator Broken not resolved: inner Unknown \(app.ts:\d+\)$/m);
+  assert.doesNotMatch(broken, /# complete:/);
+});
+
+test('Nest links an outer Express server registered before the application attaches', t => {
+  const { edit, query } = project(t, composed);
+  const target = 'GET /docs/local';
+  // Base fixture: two server.use calls before NestFactory.create(..., new ExpressAdapter(server)); one after init.
+  const base = query(target);
+  assert.match(base, /^1 main.ts:11 middleware requestId \[app; outer server; server.use;.*\n2 main.ts:12 middleware audit \[app; outer server; server.use; "\/docs";/m);
+  assert.doesNotMatch(base, /trailing/);
+  // The application created inside the server's listen callback, after one more use; a conditional use is [cond].
+  edit('main.ts', content => content
+    .replace("server.use('/docs', audit);", "if (process.env.AUDIT) server.use('/docs', audit);")
+    .replace(/async function bootstrap\(\) \{\n/, 'server.listen(3000, async () => {\n  server.use(trailing);\n')
+    .replace('  server.use(trailing);\n  server.listen(3000);\n}\nbootstrap();', '  server.use(requestId);\n});'));
+  const listening = query(target);
+  assert.match(listening, /^1 main.ts:11 middleware requestId .*\n2 main.ts:12 middleware audit .*\[cond\]\n3 main.ts:15 middleware trailing \[app; outer server;/m);
+  assert.doesNotMatch(listening, /main.ts:18 middleware|bootstrap execution unresolved|# complete:/);
+  assert.match(listening, /^# partial: conditional outer server registration \(main.ts:12\)$/m);
+  // The application's Express instance returned by an async init and mounted with server.use.
+  edit('main.ts', content => content
+    .replace("import { ExpressAdapter } from '@nestjs/platform-express';\n", '')
+    .replace("if (process.env.AUDIT) server.use('/docs', audit);", "server.use('/docs', audit);")
+    .replace(/server\.listen\(3000, async \(\) => \{[^]*$/, `async function init() {
+  const app = await NestFactory.create(Root);
+  await app.init();
+  return app.getHttpAdapter().getInstance();
+}
+server.listen(3000, async () => {
+  server.use(trailing);
+  server.use(await init());
+  server.use(requestId);
+});
+`));
+  const mounted = query(target);
+  assert.match(mounted, /^1 main.ts:10 middleware requestId .*\n2 main.ts:11 middleware audit .*\n3 main.ts:19 middleware trailing \[app; outer server;/m);
+  assert.doesNotMatch(mounted, /main.ts:21 middleware/);
+  assert.match(mounted, /# complete:/);
+  // A conditional mount leaves the attach point unresolved.
+  edit('main.ts', content => content.replace('server.use(await init());', 'if (process.env.NEST) server.use(await init());'));
+  const unsure = query(target);
+  assert.match(unsure, /# partial: outer server attach point unresolved \(main.ts:20\)/);
+  assert.doesNotMatch(unsure, /outer server;|# complete:/);
 });
 
 test('Nest keeps a local decorator factory that returns a route decorator partial', t => {
