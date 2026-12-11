@@ -253,6 +253,36 @@ server.listen(3000, async () => {
   assert.doesNotMatch(unsure, /outer server;|# complete:/);
 });
 
+test('Nest keeps outer Express server shapes it cannot order or see into partial', t => {
+  const { edit, query } = project(t, composed);
+  const target = 'GET /docs/local';
+  const original = fs.readFileSync(path.join(composed, 'main.ts'), 'utf8');
+  const variant = replace => { edit('main.ts', () => replace(original)); return query(target); };
+  // use('/') is the root mount, the same as a path-less use.
+  const root = variant(content => content.replace("server.use('/docs', audit);", "server.use('/', audit);"));
+  assert.match(root, /^2 main.ts:12 middleware audit \[app; outer server; server.use; "\/";/m);
+  assert.match(root, /# complete:/);
+  // Fluent calls on the server's return value register more layers.
+  for (const chained of ["server.use(requestId).use(audit);", "server.disable('x-powered-by').use(audit);"]) {
+    const fluent = variant(content => content.replace("server.use('/docs', audit);", chained));
+    assert.match(fluent, /^# partial: outer server chained call unresolved: (use|disable) \(main.ts:12\)$/m);
+    assert.doesNotMatch(fluent, /# complete:/);
+  }
+  // Module-level uses run before the bootstrap body, even when the function is declared above them.
+  const hoisted = variant(content => content
+    .replace("server.use(requestId);\nserver.use('/docs', audit);\n", '')
+    .replace('async function bootstrap() {\n', "async function bootstrap() {\n  server.use('/docs', audit);\n")
+    .replace(/\nbootstrap\(\);/, '\nserver.use(requestId);\nbootstrap();'));
+  assert.match(hoisted, /^1 main.ts:19 middleware requestId \[app; outer server;.*\n2 main.ts:13 middleware audit \[app; outer server;/m);
+  assert.match(hoisted, /# complete:/);
+  // A mounted express Router keeps its own layers, which are not indexed.
+  const routed = variant(content => content
+    .replace("import express from 'express';", "import express, { Router } from 'express';")
+    .replace("server.use('/docs', audit);", "const router = Router();\nrouter.use(audit);\nserver.use(router);"));
+  assert.match(routed, /^# partial: outer server sub-router unresolved: router \(main.ts:\d+\)$/m);
+  assert.doesNotMatch(routed, /# complete:/);
+});
+
 test('Nest keeps a local decorator factory that returns a route decorator partial', t => {
   const { edit, query } = project(t, unseen);
   // The outer @Get from the factory overwrites the route path, which is not modelled.

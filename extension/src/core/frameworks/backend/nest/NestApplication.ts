@@ -4,6 +4,7 @@ import { Node, SyntaxKind, type CallExpression, type SourceFile } from 'ts-morph
 import { array, common, conditional, core, definition, functionScope, imported, literal, localFunction, member, opaqueObject, prop,
   value } from './NestSyntax';
 import { NestModel, type Enhancer } from './NestModel';
+import { joinPath } from '../PathMatch';
 
 const globalKinds: Record<string, Enhancer> = { useGlobalGuards: 'guard', useGlobalInterceptors: 'interceptor', useGlobalPipes: 'pipe' };
 const inertCalls = new Set(['get', 'select', 'getUrl', 'useLogger',
@@ -379,6 +380,19 @@ function expressServer(node: Node | undefined) {
       target.getFirstAncestorByKind(SyntaxKind.ImportDeclaration)?.getModuleSpecifierValue() === 'express') return decl;
 }
 
+// `Router()` / `express.Router()` or `express()`: a sub-router or sub-application whose own layers are
+// not indexed. Other express exports (`express.json()`, `express.static(...)`) are plain middleware.
+function expressSubRouter(node: Node | undefined) {
+  const init = value(node);
+  if (!Node.isCallExpression(init)) return false;
+  const callee = init.getExpression();
+  const access = member(callee);
+  const decl = (access ? access.getExpression() : callee).getSymbol()?.getDeclarations()[0];
+  if (decl?.getFirstAncestorByKind(SyntaxKind.ImportDeclaration)?.getModuleSpecifierValue() !== 'express') return false;
+  if (access) return access.getName() === 'Router';
+  return Node.isImportSpecifier(decl) ? decl.getName() === 'Router' : Node.isImportClause(decl) || Node.isNamespaceImport(decl);
+}
+
 // The module-level statement whose execution reaches `node`: the statement holding it or, for a
 // function declaration, the one unconditional statement calling it. Undefined otherwise.
 function moduleStatement(node: Node): Node | undefined {
@@ -403,6 +417,7 @@ function outerServer(server: import('ts-morph').VariableDeclaration, skip: Node 
   const anchor = body && moduleStatement(attach);
   const name = server.getName();
   if (server.getSourceFile() !== file) return false;
+  const uses: { call: CallExpression; same: boolean; mount?: string; handlers: Node[] }[] = [];
   for (const reference of file.getDescendantsOfKind(SyntaxKind.Identifier)) {
     if (reference.getText() !== name || reference === server.getNameNode() || reference === skip || definition(reference) !== server) continue;
     const access = member(reference.getParentIfKind(SyntaxKind.PropertyAccessExpression));
@@ -416,6 +431,10 @@ function outerServer(server: import('ts-morph').VariableDeclaration, skip: Node 
     if (!method || !call) {
       model.issue('outer server reference unresolved', reference);
       continue;
+    }
+    // Express settings and `use` return the server, so a fluent call on the result registers more.
+    if (method !== 'listen' && member(call.getParentIfKind(SyntaxKind.PropertyAccessExpression))?.getExpression() === call) {
+      model.issue(`outer server chained call unresolved: ${method}`, call);
     }
     if (outerInert.has(method)) continue;
     const where = call.getFirstAncestor(functionScope);
@@ -438,10 +457,19 @@ function outerServer(server: import('ts-morph').VariableDeclaration, skip: Node 
       model.issue('outer server.use path binding unresolved', call);
       continue;
     }
+    const handlers = mount === undefined ? args : args.slice(1);
+    const router = handlers.find(arg => expressSubRouter(arg));
+    if (router) model.issue(`outer server sub-router unresolved: ${router.getText()}`, call);
+    uses.push({ call, same, mount, handlers });
+  }
+  // Module-level calls run before the statement running `body`, so they precede calls inside it.
+  uses.sort((a, b) => Number(a.same && !!body) - Number(b.same && !!body) || a.call.getStart() - b.call.getStart());
+  for (const { call, same, mount, handlers } of uses) {
     const cond = conditional(call, same && body ? body : file);
     if (cond) model.issue('conditional outer server registration', call);
-    mounted.push({ path: mount, ids: model.bind(mount === undefined ? args : args.slice(1), 'middleware', 'app', call,
-      ['outer server', `${name}.use`, ...mount ? [JSON.stringify(mount)] : []], { conditional: cond }) });
+    // `use('/', ...)` is Express's root mount, the same as a path-less `use`.
+    mounted.push({ path: mount === undefined || joinPath(mount) === '/' ? undefined : mount, ids: model.bind(handlers,
+      'middleware', 'app', call, ['outer server', `${name}.use`, ...mount ? [JSON.stringify(mount)] : []], { conditional: cond }) });
   }
   return true;
 }
