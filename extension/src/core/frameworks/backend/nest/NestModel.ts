@@ -177,14 +177,13 @@ export class NestModel {
     // arguments bound to the enclosing factory's parameters.
     const apply = (decorator: Decorator, callee: Node, call: CallExpression | undefined, chain: string[],
                    params: Arguments | undefined, depth: number): boolean => {
-      if (common(callee) || depth === 0) return expand(decorator, callee, call, chain, params, depth);
-      const resolved = expand(decorator, callee, call, chain, params, depth);
-      if (!resolved) missing ??= callee.getText().slice(0, 60);
+      const name = common(callee);
+      const resolved = expand(name, decorator, callee, call, chain, params, depth);
+      if (!resolved && !name && depth > 0) missing ??= callee.getText().slice(0, 60);
       return resolved;
     };
-    const expand = (decorator: Decorator, callee: Node, call: CallExpression | undefined, chain: string[],
-                    params: Arguments | undefined, depth: number): boolean => {
-      const name = common(callee);
+    const expand = (name: string | undefined, decorator: Decorator, callee: Node, call: CallExpression | undefined,
+                    chain: string[], params: Arguments | undefined, depth: number): boolean => {
       if (name) {
         const kind = enhancerKinds[name];
         if (kind) {
