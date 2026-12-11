@@ -26,7 +26,7 @@ const marker = (name: string | undefined) => /^(?:fastapi\.(?:(?:param_functions
 const parameterHelper = /^fastapi\.(?:(?:param_functions|params)\.)?(?:Body|Cookie|File|Form|Header|Path|Query)$/;
 const literalDefault = new Set(['true', 'false', 'none', 'integer', 'float', 'string', 'concatenated_string',
   'list', 'tuple', 'dictionary', 'set', 'ellipsis', 'unary_operator', 'lambda']);
-const parameterName = (node: PyNode) => nameOf(node) || (node.type === 'identifier' ? node.text :
+export const parameterName = (node: PyNode) => nameOf(node) || (node.type === 'identifier' ? node.text :
   children(node).find(child => child.type === 'identifier')?.text);
 
 function terminal(node: PyNode | undefined, module: PyModules, scope: Scope): string | boolean | number | null | undefined {
