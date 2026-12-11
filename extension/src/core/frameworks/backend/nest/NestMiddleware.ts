@@ -40,7 +40,7 @@ const parameter = (segment: string) => /^(?::\w+|\{\w+\}|\[\w+\])$/.test(segment
 // Whether a mount and a route template can match the same request only through
 // a parameter on one side facing a literal on the other. Such an overlap
 // depends on the parameter value and is not modelled.
-const parameterOverlap = (target: Target, path: string) => {
+export const parameterOverlap = (target: Target, path: string) => {
   let mount = joinPath(target.pattern).slice(1).split('/');
   const route = joinPath(path).slice(1).split('/');
   const prefix = target.prefix || simpleWildcard(target.pattern);

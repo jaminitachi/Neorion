@@ -393,6 +393,39 @@ function expressSubRouter(node: Node | undefined) {
   return Node.isImportSpecifier(decl) ? decl.getName() === 'Router' : Node.isImportClause(decl) || Node.isNamespaceImport(decl);
 }
 
+// Methods registering routes or layers on an Express router or application.
+const routerMethods = new Set(['use', 'route', 'param', 'all', 'get', 'post', 'put', 'patch', 'delete', 'options', 'head']);
+
+// Whether a handler mounted on the outer server is (or may be) a router holding layers of its own:
+// an express sub-router or sub-application, a route method chained on a call (`Router().get(...)`),
+// or a variable on which route methods are called (`router.use(audit)`), whatever created it.
+function routerLike(node: Node): boolean {
+  const init = value(node);
+  if (expressSubRouter(init)) return true;
+  const access = Node.isCallExpression(init) ? member(init.getExpression()) : undefined;
+  if (access && routerMethods.has(access.getName()) && Node.isCallExpression(value(access.getExpression()))) return true;
+  const decl = Node.isIdentifier(node) ? definition(node) : undefined;
+  if (!Node.isVariableDeclaration(decl)) return false;
+  const name = decl.getName();
+  return decl.getSourceFile().getDescendantsOfKind(SyntaxKind.Identifier).some(reference => {
+    if (reference.getText() !== name || reference === decl.getNameNode()) return false;
+    const use = member(reference.getParentIfKind(SyntaxKind.PropertyAccessExpression));
+    return use?.getExpression() === reference && routerMethods.has(use.getName()) &&
+      use.getParentIfKind(SyntaxKind.CallExpression)?.getExpression() === use && definition(reference) === decl;
+  });
+}
+
+// Whether the first argument of a multi-argument `use` may be a mount path that is not a literal: a
+// string (or string array) typed expression, or an untyped one that is not a call creating a handler.
+function pathLike(node: Node) {
+  const resolved = value(node);
+  if (Node.isArrowFunction(resolved) || Node.isFunctionExpression(resolved) || Node.isFunctionDeclaration(definition(node))) return false;
+  const stringy = (type: import('ts-morph').Type): boolean => type.isString() || type.isStringLiteral() || type.isTemplateLiteral() ||
+    type.isUnion() && type.getUnionTypes().every(stringy) || type.isArray() && stringy(type.getArrayElementTypeOrThrow());
+  const type = node.getType();
+  return stringy(type) || (type.isAny() || type.isUnknown()) && !Node.isCallExpression(resolved) && !Node.isNewExpression(resolved);
+}
+
 // The module-level statement whose execution reaches `node`: the statement holding it or, for a
 // function declaration, the one unconditional statement calling it. Undefined otherwise.
 function moduleStatement(node: Node): Node | undefined {
@@ -457,8 +490,17 @@ function outerServer(server: import('ts-morph').VariableDeclaration, skip: Node 
       model.issue('outer server.use path binding unresolved', call);
       continue;
     }
+    if (mount === undefined && args.length > 1 && pathLike(args[0])) {
+      model.issue('outer server.use path binding unresolved', call);
+      continue;
+    }
     const handlers = mount === undefined ? args : args.slice(1);
-    const router = handlers.find(arg => expressSubRouter(arg));
+    // Express flattens array arguments into handlers.
+    const flat = (nodes: Node[]): Node[] => nodes.flatMap(node => {
+      const resolved = value(node);
+      return Node.isArrayLiteralExpression(resolved) ? flat(resolved.getElements()) : [node];
+    });
+    const router = flat(handlers).find(routerLike);
     if (router) model.issue(`outer server sub-router unresolved: ${router.getText()}`, call);
     uses.push({ call, same, mount, handlers });
   }
@@ -575,9 +617,11 @@ export function nestApplication(projectRoot: string, files: SourceFile[], model:
       const instance = adapter.getArguments()[0];
       outer = adapterName === 'ExpressAdapter' && second === adapter && adapter.getArguments().length === 1 ?
         expressServer(instance) : undefined;
-      // A separately constructed adapter may already have middleware on its instance.
+      // A separately constructed adapter may already have middleware on its instance. Nest registers
+      // its routes only after `init` yields, so the server's later `use` calls count as attached
+      // after an awaited init/listen only.
       const attached = outer && calls.find(call => call.getSourceFile() === factory.getSourceFile() && call.getStart() > factory.getStart() &&
-        ['init', 'listen'].includes(member(call.getExpression())?.getName() ?? '') &&
+        ['init', 'listen'].includes(member(call.getExpression())?.getName() ?? '') && Node.isAwaitExpression(call.getParent()) &&
         call.getFirstAncestor(functionScope) === factory.getFirstAncestor(functionScope) &&
         value(member(call.getExpression())!.getExpression()) === factory);
       if (outer ? !outerServer(outer, instance, factory, attached, model, mounted) :

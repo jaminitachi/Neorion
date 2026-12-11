@@ -283,6 +283,43 @@ test('Nest keeps outer Express server shapes it cannot order or see into partial
   assert.doesNotMatch(routed, /# complete:/);
 });
 
+test('Nest keeps outer Express routers, non-literal paths, deeper mounts and unawaited attaches partial', t => {
+  const { edit, query } = project(t, composed);
+  const target = 'GET /docs/local';
+  const original = fs.readFileSync(path.join(composed, 'main.ts'), 'utf8');
+  const variant = replace => { edit('main.ts', () => replace(original)); return query(target); };
+  const partial = (output, reason) => {
+    assert.match(output, reason);
+    assert.doesNotMatch(output, /# complete:/);
+  };
+  // Routers built fluently, inside an array argument, or by another router package have their own layers.
+  const withRouter = (setup, use) => variant(content => content
+    .replace("import express from 'express';", "import express, { Router } from 'express';\nimport PromiseRouter from 'express-promise-router';")
+    .replace("server.use('/docs', audit);", `${setup}\n${use}`));
+  partial(withRouter("const health = Router().get('/health', audit);", 'server.use(health);'),
+    /^# partial: outer server sub-router unresolved: health \(main.ts:\d+\)$/m);
+  partial(withRouter('const router = Router();\nrouter.use(audit);', "server.use('/docs', [requestId, router]);"),
+    /^# partial: outer server sub-router unresolved: router \(main.ts:\d+\)$/m);
+  partial(withRouter('const router = PromiseRouter();\nrouter.use(audit);', 'server.use(router);'),
+    /^# partial: outer server sub-router unresolved: router \(main.ts:\d+\)$/m);
+  // A mount path that is not a literal is not taken for a handler.
+  for (const setup of ["import { WEBHOOK_PATH } from '@acme/shared';\nserver.use(WEBHOOK_PATH, audit);",
+    "const apiPath = (name: string) => '/' + name;\nserver.use(apiPath('docs'), audit);"]) {
+    const unknown = variant(content => content.replace("server.use('/docs', audit);", setup));
+    partial(unknown, /^# partial: outer server.use path binding unresolved \(main.ts:\d+\)$/m);
+    assert.doesNotMatch(unknown, /middleware (WEBHOOK_PATH|apiPath)/);
+  }
+  // Nest's init yields before registering routes, so a use after an unawaited listen may precede them.
+  partial(variant(content => content.replace('await app.init();\n  server.use(trailing);\n  server.listen(3000);', 'app.listen(3000);\n  server.use(trailing);')),
+    /^# partial: outer server registration order unresolved: use \(main.ts:17\)$/m);
+  // A deeper literal mount meets a parameterized controller path for some parameter values.
+  edit('app.ts', content => content.replace("@Controller('docs')", "@Controller('orgs/:orgId')"));
+  edit('main.ts', () => original.replace("server.use('/docs', audit);", "server.use('/orgs/internal', audit);"));
+  const deeper = query('GET /orgs/:orgId/local');
+  partial(deeper, /^# partial: app.use mount depends on request path \(main.ts:12\)$/m);
+  assert.doesNotMatch(deeper, /middleware audit/);
+});
+
 test('Nest keeps a local decorator factory that returns a route decorator partial', t => {
   const { edit, query } = project(t, unseen);
   // The outer @Get from the factory overwrites the route path, which is not modelled.

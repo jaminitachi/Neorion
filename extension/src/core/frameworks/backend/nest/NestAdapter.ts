@@ -6,7 +6,7 @@ import { joinPath, matchPath } from '../PathMatch';
 import { nestApplication } from './NestApplication';
 import { NestModel, type Enhancer } from './NestModel';
 import { nestModules } from './NestModules';
-import { nestMiddleware, routeInfo, type RouteMeta } from './NestMiddleware';
+import { nestMiddleware, parameterOverlap, routeInfo, type RouteMeta } from './NestMiddleware';
 import { nestCompanionIssues, nestVersion } from './NestVersion';
 import type { EntryConfig } from './NestTsconfig';
 import { bindArguments, common, definition, elements, imported, literal, localFunction, opaqueObject, prop, readRunEnv, returned,
@@ -246,6 +246,8 @@ export function analyzeNest(root: string, project: Project, config?: EntryConfig
     }
   }
   const middlewareBindings = nestMiddleware(modules.modules, controllerRoutes, routeMeta, prefixExcludes, app, version, model);
+  // Endpoints a mount reaches only for some request paths, reported once per mount after the loop.
+  const pathDependent = new Map<number, number[]>();
   for (const endpoint of endpoints) {
     const method = methods.get(endpoint.id)!;
     const controller = classes.get(endpoint.id)!;
@@ -260,9 +262,13 @@ export function analyzeNest(root: string, project: Project, config?: EntryConfig
       ...app.hooks.early,
       ...app.mounted.flatMap(mount => {
         if (!mount.path || !endpoint.path.includes('<?>') && matchPath(mount.path, endpoint.path, true, true)) return mount.ids;
-        if (endpoint.path.includes('<?>') || matchPath(endpoint.path, mount.path, true, true)) {
-          const layer = model.layers[mount.ids[0]];
-          if (layer) model.issue('app.use mount depends on request path', layer, [endpoint.id]);
+        // A deeper mount can also meet a route through a parameter (`/orgs/internal` and `/orgs/:orgId/members`).
+        if (endpoint.path.includes('<?>') || matchPath(endpoint.path, mount.path, true, true) ||
+            parameterOverlap({ pattern: mount.path, prefix: true }, endpoint.path)) {
+          if (mount.ids.length) {
+            if (!pathDependent.has(mount.ids[0])) pathDependent.set(mount.ids[0], []);
+            pathDependent.get(mount.ids[0])!.push(endpoint.id);
+          }
         }
         return [];
       }),
@@ -290,6 +296,7 @@ export function analyzeNest(root: string, project: Project, config?: EntryConfig
       if (own.length || JSON.stringify(chain) !== JSON.stringify(endpoint.chain)) endpoint.head = { id: headId, chain };
     }
   }
+  for (const [id, ids] of pathDependent) model.issue('app.use mount depends on request path', model.layers[id], ids);
   return { framework: 'nestjs', revision: BACKEND_INDEX_REVISION, version,
     layers: model.layers, endpoints, issues: model.issues, notes: [...model.notes],
     packageInputs: model.packageInputs.size ?
