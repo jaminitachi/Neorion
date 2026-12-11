@@ -9,7 +9,7 @@ import { RunEnv } from '../RunEnv';
 import { loadParser } from '../treesitter/Load';
 import { argumentsOf, callee, callText, children, definition, descendants, field, keyword, nameOf, positional, statements, stringLiteral, unwrap, type PyModule, type PyNode } from '../treesitter/PySyntax';
 import { ConfigGuards, type GuardAssumption, type GuardResult } from './ConfigGuards';
-import { bindFunction, classMember, dependencyList, Depends, type Dependency } from './Depends';
+import { bindFunction, classMember, dependencyList, Depends, parameterName, type Dependency } from './Depends';
 import { launchCommands, pyprojectEntrypoint, type Launch, type ScriptTarget } from './Launchers';
 import { identity, importDependencies, moduleFileAt, PyModules, ref, site, statementImports, treeImports, type Ref, type Scope, type Value } from './PyModules';
 
@@ -1270,46 +1270,78 @@ class Registration {
   }
 
   // The function an endpoint decorator (`@deco` or a factory call `@deco(...)`) returns, when it is a local wrapper that
-  // keeps the endpoint signature for FastAPI; otherwise why it is not followed.
-  private decoratorWrapper(expression: Ref): Ref | string | undefined {
-    const returnedFunction = (fn: Ref | undefined) => {
-      if (fn?.node.type !== 'function_definition' || fn.node.parent?.type === 'decorated_definition') return;
-      // A single return, as the last statement: an earlier (conditional) return may hand back something else.
+  // keeps the endpoint signature for FastAPI; otherwise why it is not followed. A decorator that hands the endpoint to a
+  // helper (`return helper(fn, ...)`, possibly in another module) is followed to the wrapper the helper returns.
+  private decoratorWrapper(expression: Ref): { wrapper: Ref; label: string } | string | undefined {
+    const plain = (fn: Ref | undefined): fn is Ref => fn?.node.type === 'function_definition' && fn.node.parent?.type !== 'decorated_definition';
+    // The value of a single return, as the last statement: an earlier (conditional) return may hand back something else.
+    const returned = (fn: Ref) => {
       const returns = (node: PyNode): boolean => node.type === 'return_statement' ||
         !['function_definition', 'decorated_definition', 'class_definition', 'lambda'].includes(node.type) && children(node).some(returns);
       const body = statements(fn.node);
       const last = body.filter(node => node.type !== 'function_definition' && node.type !== 'decorated_definition').pop();
       const value = last?.type === 'return_statement' && body.filter(returns).length === 1 ? children(last)[0] : undefined;
-      const scope = this.modules.scope(fn.scope.module, fn.node, identity(fn), fn.scope);
-      const local = value?.type === 'identifier' ? this.value(ref(scope, value)) : undefined;
+      return value && ref(this.modules.scope(fn.scope.module, fn.node, identity(fn), fn.scope), value);
+    };
+    const returnedFunction = (fn: Ref | undefined) => {
+      const value = plain(fn) ? returned(fn) : undefined;
+      const local = value?.node.type === 'identifier' ? this.value(value) : undefined;
       return local?.node.type === 'function_definition' ? local : undefined;
     };
+    const parameters = (fn: Ref) => children(field(fn.node, 'parameters'));
     const target = this.value(expression.node.type === 'call' ? ref(expression.scope, callee(expression.node)!) : expression);
-    const decorator = expression.node.type === 'call' ? returnedFunction(target) : target?.node.type === 'function_definition' &&
-      target.node.parent?.type !== 'decorated_definition' ? target : undefined;
-    const wrapped = decorator && children(field(decorator.node, 'parameters')).map(param =>
+    const decorator = expression.node.type === 'call' ? returnedFunction(target) : plain(target) ? target : undefined;
+    const own = decorator && parameters(decorator).map(param =>
       param.type === 'identifier' ? param.text : param.type === 'typed_parameter' ? children(param).find(child => child.type === 'identifier')?.text : undefined);
-    const wrapper = wrapped?.length === 1 && wrapped[0] ? returnedFunction(decorator) : undefined;
-    if (!decorator || !wrapper) return;
-    const ofWrapped = (call: PyNode | undefined) => call?.type === 'call' && unwrap(positional(call))?.text === wrapped![0];
+    if (!decorator || own?.length !== 1 || !own[0]) return;
+    // Follow helpers the endpoint is forwarded to: `return helper(fn, ...)` or `return helper(..., name=fn)` binds the
+    // endpoint to one helper parameter. The forwarding function holds only that return (and a docstring).
+    let owner = decorator, wrapped = own[0], wrapper: Ref | undefined;
+    const helpers: string[] = [];
+    for (let depth = 0; !wrapper; depth++) {
+      const value = returned(owner);
+      const local = value?.node.type === 'identifier' ? this.value(value) : undefined;
+      if (local?.node.type === 'function_definition') { wrapper = local; break; }
+      if (value?.node.type !== 'call' || depth >= 4) return;
+      const helper = this.value(ref(value.scope, callee(value.node)!));
+      const args = argumentsOf(value.node);
+      const passed = args.filter(arg => unwrap(arg.type === 'keyword_argument' ? field(arg, 'value') : arg)?.text === wrapped);
+      if (!plain(helper) || passed.length !== 1 || args.some(arg => arg.type.endsWith('_splat'))) return;
+      if (statements(owner.node).some(node => node.type !== 'return_statement' && !(node.type === 'expression_statement' && children(node)[0]?.type === 'string'))) {
+        return 'may change the endpoint signature';
+      }
+      const params = parameters(helper);
+      const positionalParams = params.slice(0, (i => i < 0 ? params.length : i)(params.findIndex(param =>
+        ['keyword_separator', 'list_splat_pattern', 'dictionary_splat_pattern'].includes(param.type)))).filter(param => param.type !== 'positional_separator');
+      const keywordName = passed[0].type === 'keyword_argument' ? nameOf(passed[0]) : undefined;
+      const param = keywordName ? params.find(param => !param.type.endsWith('_pattern') && parameterName(param) === keywordName) :
+        positionalParams[args.filter(arg => arg.type !== 'keyword_argument').indexOf(passed[0])];
+      const name = param && parameterName(param);
+      if (!name) return;
+      helpers.push(nameOf(helper.node));
+      owner = helper;
+      wrapped = name;
+    }
+    const ofWrapped = (call: PyNode | undefined) => call?.type === 'call' && unwrap(positional(call))?.text === wrapped;
     const marks = children(wrapper.node.parent ?? undefined).filter(node => node.type === 'decorator');
     const wraps = marks.length === 1 && ofWrapped(children(marks[0])[0]) &&
       this.modules.constructorName(ref(wrapper.scope, children(marks[0])[0])) === 'functools.wraps';
     // Only the wrapper definition, an exact signature copy, a docstring and the return: anything else (a replaced or
     // extended __signature__, another decorator on the wrapper) may change the parameters FastAPI reads.
     let copied = false, other = marks.length > 1 || marks.length === 1 && !wraps;
-    const body = statements(decorator.node);
+    const body = statements(owner.node);
     for (const node of body.slice(0, -1)) {
       const assign = children(node)[0];
       const left = assign?.type === 'assignment' ? field(assign, 'left') : undefined;
       const right = left && field(assign, 'right');
       if (definition(node).id === wrapper.node.id || node.type === 'expression_statement' && assign?.type === 'string') continue;
       if (left?.type === 'attribute' && field(left, 'object')?.text === nameOf(wrapper.node) && field(left, 'attribute')?.text === '__signature__' &&
-        ofWrapped(right) && this.modules.constructorName(ref(decorator.scope, right!)) === 'inspect.signature') copied = true;
+        ofWrapped(right) && this.modules.constructorName(ref(owner.scope, right!)) === 'inspect.signature') copied = true;
       else other = true;
     }
     if (other) return 'may change the endpoint signature';
-    return wraps || copied ? wrapper : 'does not preserve the endpoint signature';
+    if (!wraps && !copied) return 'does not preserve the endpoint signature';
+    return { wrapper, label: [...helpers.slice(-1), nameOf(wrapper.node)].join('.') };
   }
 
   private register(router: Router, binding: Ref, operation: string, conditional: boolean, handler?: Ref, decorators?: PyNode[]) {
@@ -1406,14 +1438,15 @@ class Registration {
     for (const decorator of [...below].sort((a, b) => a.startIndex - b.startIndex)) {
       const expression = children(decorator)[0];
       const name = (callee(expression) ?? expression)?.text.replace(/\s+/g, ' ') ?? decorator.text;
-      const wrapper = expression && this.decoratorWrapper(ref(handler.scope, expression));
-      if (typeof wrapper === 'object') {
-        decoratorLayers.push({ ...site(ref(handler.scope, decorator)), kind: 'route-middleware', name: `decorator wrapper ${nameOf(wrapper.node)}`,
+      const followed = expression && this.decoratorWrapper(ref(handler.scope, expression));
+      if (typeof followed === 'object') {
+        const { wrapper, label } = followed;
+        decoratorLayers.push({ ...site(ref(handler.scope, decorator)), kind: 'route-middleware', name: `decorator wrapper ${label}`,
           scope: 'route', via: [`@${expression!.text.replace(/\s+/g, ' ').slice(0, 60)}`], def: [site(wrapper).file, site(wrapper).line] });
         continue;
       }
       unknownDecorators.push(decorator);
-      this.issue(issues, `endpoint decorator ${name} ${wrapper ?? 'not resolved'}`, ref(handler.scope, decorator));
+      this.issue(issues, `endpoint decorator ${name} ${followed ?? 'not resolved'}`, ref(handler.scope, decorator));
     }
     const notes: string[] = [];
     this.applyGuard(notes, issues);
@@ -2224,13 +2257,24 @@ function readPythonSources(root: string, parser: Parser, backend: BackendIndex, 
 
   const enqueued = new Set<string>(), queue: string[] = [];
   const enqueue = (file: string) => { if (hasFile(file) && !enqueued.has(file)) { enqueued.add(file); queue.push(file); } };
-  const parseOne = (file: string): PyModule | undefined => {
+  // Modules defining the decorators a parsed module applies (and the helpers those hand the function to) are parsed
+  // next, ahead of the import queue: a route handler's endpoint decorators decide what FastAPI registers. Past the
+  // source limit they may still use a small reserve.
+  const prioritised = new Set<string>(), urgent: string[] = [];
+  const prioritise = (file: string) => { if (hasFile(file) && !prioritised.has(file)) { prioritised.add(file); urgent.push(file); } };
+  let reserveFiles = 32, reserveBytes = 2 * 1024 * 1024;
+  const parseOne = (file: string, reserved = false): PyModule | undefined => {
     const size = sizeOf(file);
     if (size < 0) return;
-    bytesLeft -= size;
-    if (parsed.length >= fileLimit || bytesLeft < 0) {
-      backend.issues.unshift({ file, line: 1, reason: 'Python source analysis limit reached' });
-      return void (limited = true);
+    if (reserved && (parsed.length >= fileLimit || bytesLeft < size) && reserveFiles > 0 && reserveBytes >= size) {
+      reserveFiles--;
+      reserveBytes -= size;
+    } else {
+      bytesLeft -= size;
+      if (parsed.length >= fileLimit || bytesLeft < 0) {
+        backend.issues.unshift({ file, line: 1, reason: 'Python source analysis limit reached' });
+        return void (limited = true);
+      }
     }
     const source = readText(file), tree = source !== undefined ? parser.parse(source) : undefined;
     if (source !== undefined && !tree) backend.issues.push({ file, line: 1, reason: 'Python source could not be parsed' });
@@ -2239,13 +2283,19 @@ function readPythonSources(root: string, parser: Parser, backend: BackendIndex, 
       return parsed[parsed.push({ file, tree }) - 1];
     }
   };
+  const done = new Set<string>();
   const bfs = (initial: string[]) => {
     let head = queue.length;
     for (const file of initial) enqueue(file);
-    while (head < queue.length && !limited) {
-      const file = queue[head++], mod = parseOne(file);
+    while ((urgent.length || head < queue.length) && !limited) {
+      const reserved = !!urgent.length, file = urgent.length ? urgent.shift()! : queue[head++];
+      if (done.has(file)) continue;
+      done.add(file);
+      const mod = parseOne(file, reserved);
       if (limited || !mod) continue;
-      const { imports, launches: codeLaunches } = treeImports(mod.tree), dir = posix.dirname(file);
+      const { imports, launches: codeLaunches, decorated, forwarded } = treeImports(mod.tree), dir = posix.dirname(file);
+      for (const dep of importDependencies(file, decorated, hasFile)) prioritise(dep);
+      if (prioritised.has(file)) for (const dep of importDependencies(file, forwarded, hasFile)) prioritise(dep);
       for (const dep of importDependencies(file, imports, hasFile)) enqueue(dep);
       for (const dotted of codeLaunches) for (const dep of resolveModule(dotted, [dir === '.' ? '' : dir])) enqueue(dep);
       const parts = file.split('/');
@@ -2255,7 +2305,8 @@ function readPythonSources(root: string, parser: Parser, backend: BackendIndex, 
 
   bfs(seeds);
   if (!limited) {
-    const restRuntime = runtimeFiles.filter(file => !enqueued.has(file)), restNonRuntime = nonRuntimeFiles.filter(file => !enqueued.has(file));
+    const unseen = (file: string) => !enqueued.has(file) && !done.has(file);
+    const restRuntime = runtimeFiles.filter(unseen), restNonRuntime = nonRuntimeFiles.filter(unseen);
     let sum = 0;
     if (restRuntime.length && (restRuntime.length + restNonRuntime.length > fileLimit - parsed.length ||
         [...restRuntime, ...restNonRuntime].some(file => (sum += Math.max(0, sizeOf(file))) > bytesLeft))) {
@@ -2263,7 +2314,7 @@ function readPythonSources(root: string, parser: Parser, backend: BackendIndex, 
     }
     for (const file of [...restRuntime, ...restNonRuntime]) {
       if (limited) break;
-      if (!enqueued.has(file)) { enqueued.add(file); parseOne(file); }
+      if (!enqueued.has(file) && !done.has(file)) { enqueued.add(file); done.add(file); parseOne(file); }
     }
   }
 }
