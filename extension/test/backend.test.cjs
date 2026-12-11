@@ -320,6 +320,41 @@ test('Nest keeps outer Express routers, non-literal paths, deeper mounts and una
   assert.doesNotMatch(deeper, /middleware audit/);
 });
 
+test('Nest keeps aliased attach handlers, RegExp mounts and servers passed in options partial', t => {
+  const { edit, query } = project(t, composed);
+  const target = 'GET /docs/local';
+  const original = fs.readFileSync(path.join(composed, 'main.ts'), 'utf8');
+  const variant = replace => { edit('main.ts', () => replace(original)); return query(target); };
+  // A const alias of the returned Express instance or of the mounted handler may register more layers.
+  const handler = (init, mount) => variant(content => content
+    .replace("import { ExpressAdapter } from '@nestjs/platform-express';\n", '')
+    .replace(/async function bootstrap\(\) \{[^]*$/, `async function init() {
+  const app = await NestFactory.create(Root);
+${init}
+}
+async function bootstrap() {
+${mount}
+  server.listen(3000);
+}
+bootstrap();
+`));
+  const aliased = handler('  const expressApp = app.getHttpAdapter().getInstance();\n  expressApp.use(trailing);\n  await app.init();\n  return expressApp;',
+    '  server.use(await init());');
+  assert.doesNotMatch(aliased, /# complete:/);
+  const held = handler('  await app.init();\n  return app.getHttpAdapter().getInstance();',
+    '  const nestHandler = await init();\n  nestHandler.use(trailing);\n  server.use(nestHandler);');
+  assert.doesNotMatch(held, /# complete:/);
+  // A RegExp mount path is not a handler.
+  const regexp = variant(content => content.replace("server.use('/docs', audit);", "const prefix = 'v1';\nserver.use(new RegExp(`^/${prefix}/admin`), audit);"));
+  assert.match(regexp, /^# partial: outer server.use path binding unresolved \(main.ts:\d+\)$/m);
+  assert.doesNotMatch(regexp, /middleware (RegExp|audit)|# complete:/);
+  // The server passed in an options object may receive layers out of sight.
+  const options = variant(content => content.replace("server.use('/docs', audit);",
+    "function setup(options: { server: typeof server }) { options.server.use(audit); }\nsetup({ server });"));
+  assert.match(options, /^# partial: outer server reference unresolved \(main.ts:\d+\)$/m);
+  assert.doesNotMatch(options, /# complete:/);
+});
+
 test('Nest keeps a local decorator factory that returns a route decorator partial', t => {
   const { edit, query } = project(t, unseen);
   // The outer @Get from the factory overwrites the route path, which is not modelled.

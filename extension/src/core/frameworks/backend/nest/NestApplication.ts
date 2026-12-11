@@ -421,6 +421,7 @@ function pathLike(node: Node) {
   const resolved = value(node);
   if (Node.isArrowFunction(resolved) || Node.isFunctionExpression(resolved) || Node.isFunctionDeclaration(definition(node))) return false;
   const stringy = (type: import('ts-morph').Type): boolean => type.isString() || type.isStringLiteral() || type.isTemplateLiteral() ||
+    type.getSymbol()?.getName() === 'RegExp' ||
     type.isUnion() && type.getUnionTypes().every(stringy) || type.isArray() && stringy(type.getArrayElementTypeOrThrow());
   const type = node.getType();
   return stringy(type) || (type.isAny() || type.isUnknown()) && !Node.isCallExpression(resolved) && !Node.isNewExpression(resolved);
@@ -452,7 +453,10 @@ function outerServer(server: import('ts-morph').VariableDeclaration, skip: Node 
   if (server.getSourceFile() !== file) return false;
   const uses: { call: CallExpression; same: boolean; mount?: string; handlers: Node[] }[] = [];
   for (const reference of file.getDescendantsOfKind(SyntaxKind.Identifier)) {
-    if (reference.getText() !== name || reference === server.getNameNode() || reference === skip || definition(reference) !== server) continue;
+    // `{ server }` refers to the server through the property's value symbol.
+    const shorthand = reference.getParentIfKind(SyntaxKind.ShorthandPropertyAssignment);
+    const target = shorthand ? shorthand.getValueSymbol()?.getDeclarations()[0] : definition(reference);
+    if (reference.getText() !== name || reference === server.getNameNode() || reference === skip || target !== server) continue;
     const access = member(reference.getParentIfKind(SyntaxKind.PropertyAccessExpression));
     const call = access?.getExpression() === reference ? access.getParentIfKind(SyntaxKind.CallExpression) : undefined;
     const method = call?.getExpression() === access ? access?.getName() : undefined;
@@ -486,7 +490,8 @@ function outerServer(server: import('ts-morph').VariableDeclaration, skip: Node 
     const args = call.getArguments();
     const mount = literal(args[0]);
     const first = value(args[0]);
-    if (Node.isArrayLiteralExpression(first) || Node.isRegularExpressionLiteral(first) || mount && /[+*?()[\]{}]/.test(mount)) {
+    if (Node.isArrayLiteralExpression(first) || Node.isRegularExpressionLiteral(first) || args.length > 1 && Node.isNewExpression(first) ||
+        mount && /[+*?()[\]{}]/.test(mount)) {
       model.issue('outer server.use path binding unresolved', call);
       continue;
     }
@@ -525,15 +530,18 @@ function handlerAttach(bootstrap: Node | undefined, factory: CallExpression, cal
   const last = Node.isBlock(body) ? body.getStatements().at(-1) : undefined;
   const returns = body?.getDescendantsOfKind(SyntaxKind.ReturnStatement).filter(entry => entry.getFirstAncestor(functionScope) === bootstrap);
   if (!Node.isReturnStatement(last) || returns?.length !== 1) return;
-  const instance = value(last.getExpression());
+  // Not through variables: `const expressApp = ...getInstance(); expressApp.use(a)` registers out of sight.
+  const shallow = (node: Node | undefined): Node | undefined => Node.isParenthesizedExpression(node) || Node.isAsExpression(node) ||
+    Node.isSatisfiesExpression(node) || Node.isNonNullExpression(node) || Node.isAwaitExpression(node) ? shallow(node.getExpression()) : node;
+  const instance = shallow(last.getExpression());
   const access = Node.isCallExpression(instance) && !instance.getArguments().length ? member(instance.getExpression()) : undefined;
-  const getter = access?.getName() === 'getInstance' ? value(access.getExpression()) : undefined;
+  const getter = access?.getName() === 'getInstance' ? shallow(access.getExpression()) : undefined;
   const adapter = Node.isCallExpression(getter) && !getter.getArguments().length ? member(getter.getExpression()) : undefined;
   if (adapter?.getName() !== 'getHttpAdapter' || value(adapter.getExpression()) !== factory) return;
   const target = Node.isFunctionDeclaration(bootstrap) ? bootstrap : bootstrap.getParentIfKind(SyntaxKind.VariableDeclaration);
   const invocations = calls.filter(call => definition(call.getExpression()) === target);
   const mount = invocations.length === 1 ? calls.find(call => member(call.getExpression())?.getName() === 'use' &&
-    call.getArguments().length === 1 && value(call.getArguments()[0]) === invocations[0]) : undefined;
+    call.getArguments().length === 1 && shallow(call.getArguments()[0]) === invocations[0]) : undefined;
   const server = mount && expressServer(member(mount.getExpression())!.getExpression());
   if (server) return { mount: mount!, server, chain: new Set<Node>([instance!, getter!]) };
 }
