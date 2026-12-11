@@ -1616,7 +1616,8 @@ class Registration {
     }
     if (path && !member) [path, member] = [path.slice(0, path.lastIndexOf('.')), path.slice(path.lastIndexOf('.') + 1)];
     const module = path && member ? this.modules.commandModule(path, ['']) : undefined, cls = module && this.modules.member(module, member!);
-    if (cls?.node.type !== 'class_definition') return;
+    // A path an env file or the run configuration may set selects a class not read here.
+    if (cls?.node.type !== 'class_definition' || own.some(item => item.envFile)) return;
     assumed.push(...own);
     return cls;
   }
@@ -1745,6 +1746,9 @@ class Registration {
       if (parts.length !== names.length) return false;
       bindings.push(new Map(names.map((name, index) => [name, parts[index]])));
     }
+    // An empty iterable taken from a configuration-selected class registers nothing that could carry its assumption:
+    // another class may return entries, so the loop stays unresolved.
+    if (!bindings.length && assumed.length) return void (this.loopMiss = right.text.replace(/\s*\r?\n\s*/g, ' ')), false;
     const outer = this.assumptions;
     this.assumptions = [...outer, ...assumed];
     try {

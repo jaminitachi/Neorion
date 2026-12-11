@@ -2528,6 +2528,33 @@ test('FastAPI unrolls middleware loops over method returns of dotted-path classe
   assert.doesNotMatch(env, /extra=True|^# complete:/m, env);
 });
 
+test('FastAPI keeps loops over configuration-selected classes partial when the default class returns nothing or env may select another', t => {
+  const { cwd, query } = wasmProject(t, 'fastapi-review/helpers-global');
+  const put = (file, source) => { fs.mkdirSync(path.dirname(path.join(cwd, file)), { recursive: true }); fs.writeFileSync(path.join(cwd, file), source); };
+  put('pkg/__init__.py', '');
+  put('pkg/auth.py', 'from starlette.middleware.base import BaseHTTPMiddleware\n\nclass JwtMw(BaseHTTPMiddleware):\n    pass\n\n' +
+    'class Base:\n    def get_middlewares(self):\n        return []\n\nclass Simple(Base):\n    pass\n\n' +
+    'class Jwt(Base):\n    def get_middlewares(self):\n        return [(JwtMw, {})]\n');
+  const main = head => put('main.py', 'from fastapi import FastAPI\nfrom django.utils.module_loading import import_string\n' + head +
+    '\napp = FastAPI()\nmgr = import_string(AUTH)()\nfor cls, kw in mgr.get_middlewares():\n    app.add_middleware(cls, **kw)\n\n' +
+    '@app.get("/y")\ndef y():\n    return {}\n');
+  // The template default picks a class whose list is empty: another configured class may add middleware.
+  put('pkg/default_config.cfg', '[core]\nauth_manager = pkg.auth.Simple\n');
+  main('from configparser import ConfigParser\nconf = ConfigParser()\nAUTH = conf.get("core", "auth_manager")\n');
+  const empty = query('GET /y');
+  assert.match(empty, /^# partial: FastAPI loop element unresolved: mgr\.get_middlewares\(\) \(main.py:\d+\)$/m, empty);
+  assert.doesNotMatch(empty, /^# complete:/m, empty);
+  // A settings field default an env file may override does not pick the class.
+  fs.rmSync(path.join(cwd, 'pkg/default_config.cfg'));
+  put('config.py', 'from pydantic_settings import BaseSettings, SettingsConfigDict\n\nclass Settings(BaseSettings):\n' +
+    '    model_config = SettingsConfigDict(env_file=".env")\n    AUTH_MANAGER: str = "pkg.auth.Jwt"\n\nsettings = Settings()\n');
+  put('.env', 'AUTH_MANAGER=pkg.auth.Simple\n');
+  main('from config import settings\nAUTH = settings.AUTH_MANAGER\n');
+  const env = query('GET /y');
+  assert.match(env, /^# partial: FastAPI loop element unresolved: mgr\.get_middlewares\(\)/m, env);
+  assert.doesNotMatch(env, /middleware JwtMw|^# complete:/m, env);
+});
+
 test('Gin keeps early returns, short-circuit operands, captured engines and build-tagged constants partial', t => {
   const { cwd, query } = wasmProject(t, 'gin-cond');
   const write = (body, files = {}) => {

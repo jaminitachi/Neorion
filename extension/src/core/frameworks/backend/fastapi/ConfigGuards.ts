@@ -233,12 +233,15 @@ export class ConfigGuards {
     const target = resolved && 'node' in resolved && resolved.node.type === 'attribute' ? resolved : value, attr = field(target.node, 'attribute')?.text ?? '', issues: BackendIssue[] = [];
     const member = this.settings.property(target, attr, issues);
     if (!member) return;
-    for (const k of new Set([attr, attr.toUpperCase(), attr.toLowerCase()])) if (this.runEnv.get(k, target.scope.module.file) === null || this.runEnv.get(k, member.scope.module.file) === null) return;
+    let configured = false;
+    for (const k of new Set([attr, attr.toUpperCase(), attr.toLowerCase()])) for (const file of [target.scope.module.file, member.scope.module.file]) {
+      const hit = this.runEnv.get(k, file); if (hit === null) return; configured ||= !!hit;
+    }
     const fallback = this.settings.fallback(member), before = out.length, val = fallback && this.eval(fallback, new Map(), out, new Set(seen).add(identity(value)), depth + 1);
     if (val === undefined) return;
     if (out.length === before) {
       const at = site(member), lhs = value.node.text.replace(/\s*\r?\n\s*/g, ' ');
-      out.push({ note: `# assumes default ${lhs}=${pyRepr(val)} (${at.file}:${at.line}; env may override)`, at, kind: 'settings', summary: `${lhs}=${pyRepr(val)}`, envFile: issues.length > 0 });
+      out.push({ note: `# assumes default ${lhs}=${pyRepr(val)} (${at.file}:${at.line}; env may override)`, at, kind: 'settings', summary: `${lhs}=${pyRepr(val)}`, envFile: configured || issues.length > 0 });
     }
     return val;
   }
