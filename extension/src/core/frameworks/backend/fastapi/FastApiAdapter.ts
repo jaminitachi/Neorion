@@ -8,7 +8,7 @@ import type { BackendEndpoint, BackendIndex, BackendIssue, BackendLayer, Site } 
 import { RunEnv } from '../RunEnv';
 import { loadParser } from '../treesitter/Load';
 import { argumentsOf, callee, callText, children, definition, descendants, field, keyword, nameOf, positional, statements, stringLiteral, unwrap, type PyModule, type PyNode } from '../treesitter/PySyntax';
-import { ConfigGuards, type GuardAssumption, type GuardResult } from './ConfigGuards';
+import { ConfigGuards, exampleNote, type GuardAssumption, type GuardResult } from './ConfigGuards';
 import { bindFunction, classMember, dependencyList, Depends, parameterName, type Dependency } from './Depends';
 import { launchCommands, pyprojectEntrypoint, type Launch, type ScriptTarget } from './Launchers';
 import { identity, importDependencies, moduleFileAt, PyModules, ref, site, statementImports, treeImports, type Ref, type Scope, type Value } from './PyModules';
@@ -116,15 +116,19 @@ function parameters(fn: PyNode) {
   return { named, star, doubleStar, self: selfName, supported: supported && !!selfName };
 }
 
-// Python sources; configuration templates (INI/YAML outside tool and non-runtime files) are collected into `configs`.
-function* pythonFiles(root: string, directory = '', configs: string[] = []): Generator<string> {
+// Python sources; configuration templates (INI/YAML outside tool and non-runtime files) are collected into `configs`,
+// and the deployment and documentation files that may override their options (compose files, Dockerfiles, configuration
+// files and shell scripts in non-runtime directories) into `examples`.
+function* pythonFiles(root: string, directory = '', configs: string[] = [], examples: string[] = []): Generator<string> {
   for (const entry of readdirSync(join(root, directory), { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
     if (entry.name.startsWith('.') || ignored.has(entry.name)) continue;
     const file = directory + entry.name;
-    if (entry.isDirectory()) yield* pythonFiles(root, file + '/', configs);
+    if (entry.isDirectory()) yield* pythonFiles(root, file + '/', configs, examples);
     else if (entry.isFile() && entry.name.endsWith('.py')) yield file;
     else if (entry.isFile() && /\.(?:cfg|ini|ya?ml)$/.test(entry.name) && !/^(?:setup\.cfg|tox\.ini|pytest\.ini|mypy\.ini|alembic\.ini|docker-compose[\w.-]*|compose[\w.-]*)$/.test(entry.name) &&
       !nonRuntimePath.test(file)) configs.push(file);
+    else if (entry.isFile() && (/^(?:(?:docker-)?compose[\w.-]*\.ya?ml|Dockerfile(?:[.-][\w.-]+)?|[\w.-]+\.dockerfile)$/i.test(entry.name) ||
+      nonRuntimePath.test(file) && /\.(?:cfg|ini|ya?ml|toml|sh)$/.test(entry.name))) examples.push(file);
   }
 }
 
@@ -386,11 +390,11 @@ class Registration {
   // Launch sites whose targets are unresolved or disagree, reported when no single route answers.
   readonly launchConflicts: BackendIssue[] = [];
 
-  constructor(private readonly modules: PyModules, private readonly root: string, private readonly frontend = false, configs: string[] = []) {
+  constructor(private readonly modules: PyModules, private readonly root: string, private readonly frontend = false, configs: string[] = [], examples: string[] = []) {
     this.guards = new ConfigGuards(modules, new RunEnv(root), {
       property: (value, name, issues) => this.settingsProperty(value, name, issues),
       fallback: member => this.settingsDefault(member)
-    }, root, configs);
+    }, root, configs, examples, file => !nonRuntimePath.test(file));
   }
 
   private value(value: Ref | undefined) {
@@ -557,10 +561,14 @@ class Registration {
     try { return fn(); } finally { this.gate = gate; this.assumptions = assumptions; }
   }
 
-  private applyGuard(notes: string[], issues: BackendIssue[], recordIssues = !this.gate, off = this.gate) {
+  // Records the assumptions a registration took; one that does not run at the default config (`dropped`) names, for each
+  // configuration option its guard read, the option's default and the registration it skips.
+  private applyGuard(notes: string[], issues: BackendIssue[], recordIssues = !this.gate, off = this.gate, dropped?: { label: string; at: Site }) {
     const items = off ? off.assumptions : this.assumptions;
     for (const item of items) {
-      if (!notes.includes(item.note)) notes.push(item.note);
+      const note = dropped && item.option ? `# assumes ${item.option.section}.${item.option.key} unset -> default ${item.option.value}; ${dropped.label} not registered ` +
+        `(${dropped.at.file}:${dropped.at.line}; default ${item.at.file}:${item.at.line}; env may override${exampleNote(item.option)})` : item.note;
+      if (!notes.includes(note)) notes.push(note);
       const reason = item.kind === 'env' ? 'env default assumed' : 'settings default assumed';
       if (recordIssues && !issues.some(o => o.file === item.at.file && o.line === item.at.line && o.reason === reason)) {
         issues.push({ ...item.at, reason });
@@ -648,9 +656,18 @@ class Registration {
       return;
     }
     const at = 'node' in target ? site(target) : undefined;
-    const call = args.length ? '(' + args.map(arg => arg.text.replace(/\s*\r?\n\s*/g, ' ')).join(', ') + ')' : undefined;
-    // A loop target shows the element it is bound to in this iteration.
-    const element = name.type === 'identifier' && this.loops.has(binding.scope) ? binding.scope.args?.get(name.text) : undefined;
+    // A loop target shows the element it is bound to in this iteration; `**kw` bound to a dict literal with string keys
+    // shows its items as keyword arguments.
+    const bound = (node: PyNode | undefined) => node?.type === 'identifier' && this.loops.has(binding.scope) ? binding.scope.args?.get(node.text) : undefined;
+    const shown = (arg: PyNode) => {
+      const dict = arg.type === 'dictionary_splat' ? bound(children(arg)[0]) : undefined, pairs = dict?.node.type === 'dictionary' ? children(dict.node) : undefined;
+      const keys = pairs?.map(pair => pair.type === 'pair' ? stringLiteral(field(pair, 'key')) : undefined);
+      return pairs && keys!.every(key => key && /^[A-Za-z_]\w*$/.test(key))
+        ? pairs.map((pair, i) => `${keys![i]}=${field(pair, 'value')!.text}`) : [arg.text];
+    };
+    const shownArgs = args.flatMap(shown);
+    const call = shownArgs.length ? '(' + shownArgs.map(text => text.replace(/\s*\r?\n\s*/g, ' ')).join(', ') + ')' : undefined;
+    const element = bound(name);
     const layer: BackendLayer = { ...site(binding), kind: 'middleware', name: element?.node.text ?? name.text, call, scope: 'app', via: [via],
       def: at && [at.file, at.line], flags: conditional ? ['cond'] : undefined };
     if (via === 'middleware=') router.middleware.push(layer);
@@ -1396,7 +1413,8 @@ class Registration {
     if (operation === 'mount') return this.issue(router.issues, 'mounted sub-application not indexed', binding);
     if (operation === 'add_middleware' || operation === 'middleware' && handler) {
       if (this.gate) {
-        this.applyGuard(router.notes, router.issues, true);
+        const cls = operation === 'add_middleware' ? positional(node) ?? keyword(node, 'middleware_class') : undefined;
+        this.applyGuard(router.notes, router.issues, true, this.gate, { label: flat(cls?.text ?? (handler ? nameOf(handler.node) : node.text)), at: site(binding) });
         return;
       }
       if (operation === 'add_middleware') {
@@ -1873,7 +1891,7 @@ class Registration {
       path = text(importModule(unwrap(field(node, 'object'))), own); member = field(node, 'attribute')?.text;
     } else if (fn?.type === 'attribute' && /^get_?import$/.test(field(fn, 'attribute')?.text ?? '')) {
       const got = this.guards.importPath(scope, node);
-      if (!got) return `${flat(node.text)}: option has no literal default or the run configuration sets it`;
+      if (typeof got !== 'object') return `${flat(node.text)}: ${got ?? 'not a configuration read'}`;
       path = got.value; own.push(...got.assumptions);
     } else return;
     if (!path) return `${flat(node.text)}: path undetermined`;
@@ -1884,7 +1902,7 @@ class Registration {
     if (cls?.node.type !== 'class_definition') return `${flat(node.text)}: ${path}.${member} is not a project class`;
     // Configuration options read for the path name the option and the default it falls back to.
     assumed.push(...own.map(item => item.option ? { ...item, note: `# assumes ${item.option.section}.${item.option.key} unset -> default ${item.option.value} ` +
-      `(${item.at.file}:${item.at.line}; env may override)` } : item));
+      `(${item.at.file}:${item.at.line}; env may override${exampleNote(item.option)})` } : item));
     return cls;
   }
 
@@ -2468,8 +2486,8 @@ function* docsRoutes(router: Router, prefix = '', path = new Set([router])): Gen
 // Reads and parses Python sources entry-first: run-config entrypoints (else FastAPI(/APIRouter( text pre-filter
 // matches) expand breadth-first over imports before unrelated runtime files; non-runtime trees go last.
 function readPythonSources(root: string, parser: Parser, backend: BackendIndex, parsed: PyModule[],
-  launches: Launch[], scripts: ScriptTarget[], entrypoint: string | null | undefined, configs: string[]) {
-  const allFileSet = new Set(pythonFiles(root, '', configs)), allFiles = [...allFileSet];
+  launches: Launch[], scripts: ScriptTarget[], entrypoint: string | null | undefined, configs: string[], examples: string[]) {
+  const allFileSet = new Set(pythonFiles(root, '', configs, examples)), allFiles = [...allFileSet];
   const runtimeFiles = allFiles.filter(file => !nonRuntimePath.test(file));
   const nonRuntimeFiles = allFiles.filter(file => nonRuntimePath.test(file));
   const fileLimit = envLimit('NEORION_PYTHON_FILE_BUDGET', 4096);
@@ -2611,10 +2629,10 @@ export async function analyzeFastApi(root: string) {
   try {
     const { launches, scripts, limit } = launchCommands(root);
     const entrypoint = pyprojectEntrypoint(root);
-    const configs: string[] = [];
-    readPythonSources(root, parser, backend, parsed, launches, scripts, entrypoint, configs);
+    const configs: string[] = [], examples: string[] = [];
+    readPythonSources(root, parser, backend, parsed, launches, scripts, entrypoint, configs, examples);
     const modules = new PyModules(parsed);
-    const registration = new Registration(modules, root, hasFrontend(backend.version), configs);
+    const registration = new Registration(modules, root, hasFrontend(backend.version), configs, examples);
     const allModules = [...modules.modules.values()];
     for (const module of allModules) if (!nonRuntimePath.test(module.module.file)) registration.module(module);
     registration.finalize();

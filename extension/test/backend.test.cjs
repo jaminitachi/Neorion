@@ -1330,6 +1330,31 @@ app.include_router(router)
   assert.doesNotMatch(output, /^# complete:|me\.other/m);
 });
 
+test('FastAPI chains over the output cap fold dependency parameters and keep the route, the last layers and the handler', t => {
+  // App-wide middleware, a route dependency whose own parameters are six security schemes, a decorated endpoint.
+  const { run, query } = wasmProject(t, 'fastapi-many-layers');
+  const output = query('GET /v1/models');
+  const rows = output.split('\n');
+  assert.match(output, /^# wrappers GET \/v1\/models : 28 layers, 23 files, showing 22 of 28 layers /m, output);
+  assert.match(output, /^# route: service\/gateway_proxy\/proxy_server\.py:\d+ GET \/v1\/models$/m, output);
+  assert.match(output, /^# framework: fastapi /m, output);
+  assert.equal(rows.filter(line => /^\d+ /.test(line)).length, 22, output);
+  assert.deepEqual(rows.filter(line => /^\d+-\d+ /.test(line)), [
+    '21-26 service/gateway_proxy/auth/user_api_key_authentication.py:22 dependency APIKeyHeader x6 (security schemes of ' +
+    'user_api_key_auth: api_key, azure_api_key_header, anthropic_api_key_header, google_key_header, apim_header, custom_key_header) ' +
+    '[param; via route dependencies > user_api_key_auth]'
+  ], output);
+  assert.match(output, /^20 \S+ middleware RequestIdentifierPropagationMiddleware .*\n21-26 .*\n27 \S+ dependency user_api_key_auth \[route; .*\n28 \S+ route-middleware decorator wrapper wrapper .*\nhandler service\/gateway_proxy\/proxy_server\.py:\d+ model_list\n# more: 6 \(folded or elided to fit the output cap\)$/m, output);
+  assert.doesNotMatch(output, /# elided/, output);
+  // Still over the row limit after folding: middle rows are elided, the tail and the handler stay.
+  const limited = run('query', 'wrappers', 'GET /v1/models', '--limit', '12');
+  assert.match(limited, /^# wrappers GET \/v1\/models : 28 layers, 23 files, showing 10 of 28 layers /m, limited);
+  assert.match(limited, /^# route: /m, limited);
+  assert.deepEqual(limited.split('\n').filter(line => /^\d|^# elided|^handler /.test(line)).map(line => line.split(' ')[0] === '#' ? line : line.split(' ')[0]),
+    ['1', '2', '3', '# elided: 12 rows between #3 and #16', '16', '17', '18', '19', '20', '21-26', '27', '28', 'handler'], limited);
+  assert.match(limited, /^# more: 18 \(try .* --limit 29 /m, limited);
+});
+
 test('FastAPI follows endpoint decorators that hand the endpoint to a helper building the wrapper', t => {
   const { repo, query } = monorepoProject(t);
   const app = path.join(repo, 'backend/app');
@@ -2917,11 +2942,11 @@ test('FastAPI unrolls middleware loops over method returns of dotted-path classe
     body + '\n@app.get("/y")\ndef y():\n    return {}\n');
   main('mgr = import_string("pkg.auth.Auth")()\nfor cls, kw in mgr.get_a():\n    app.add_middleware(cls, **kw)\n');
   const one = query('GET /y');
-  assert.match(one, /^1 main.py:10 middleware Mw2\(\*\*kw\) .*\n2 main.py:10 middleware Mw1\(\*\*kw\) /m, one);
+  assert.match(one, /^1 main.py:10 middleware Mw2\(a=1\) .*\n2 main.py:10 middleware Mw1 /m, one);
   assert.match(one, /^# complete:/m, one);
   main('mgr = import_string("pkg.auth.Auth")()\nfor cls, kw in (*mgr.get_a(), *mgr.get_b()):\n    app.add_middleware(cls, **kw)\n');
   const splat = query('GET /y');
-  assert.match(splat, /^1 .* middleware Mw3\(\*\*kw\) .*\n2 .* middleware Mw2\(\*\*kw\) .*\n3 .* middleware Mw1\(\*\*kw\) /m, splat);
+  assert.match(splat, /^1 .* middleware Mw3 .*\n2 .* middleware Mw2\(a=1\) .*\n3 .* middleware Mw1 /m, splat);
   assert.match(splat, /^# complete:/m, splat);
   main('mgr = import_string("pkg.auth.Auth")()\nfor cls, kw in (*mgr.get_a(), *mgr.get_c()):\n    app.add_middleware(cls, **kw)\n');
   const missing = query('GET /y');
@@ -2935,10 +2960,11 @@ test('FastAPI unrolls middleware loops over method returns of dotted-path classe
     'if get_flag():\n    app.add_middleware(Mw2, b=2)\nif conf["api"]["cors_origins"]:\n    app.add_middleware(Mw1, c=3)\n');
   const guarded = query('GET /y');
   assert.doesNotMatch(guarded, /middleware Mw3|Mw1\(c=3\)|\[cond\]/, guarded);
-  assert.match(guarded, /^1 main.py:\d+ middleware Mw2\(b=2\) .*\n2 .* middleware Mw2\(\*\*kw\) .*\n3 .* middleware Mw1\(\*\*kw\) /m, guarded);
+  assert.match(guarded, /^1 main.py:\d+ middleware Mw2\(b=2\) .*\n2 .* middleware Mw2\(a=1\) .*\n3 .* middleware Mw1 /m, guarded);
   assert.match(guarded, /^# assumes api\.auth_manager unset -> default pkg\.auth\.Auth \(pkg\/default_config\.cfg:2; env may override\)$/m, guarded);
-  assert.match(guarded, /^# assumes default \[api\] cors_origins="" \(pkg\/default_config\.cfg:3; config\/env may override\)$/m, guarded);
-  assert.match(guarded, /^# assumes default \[api\] cors_methods="" \(main\.py:\d+; config\/env may override\)$/m, guarded);
+  assert.match(guarded, /^# assumes api\.cors_origins unset -> default empty; Mw3 not registered \(main\.py:18; default pkg\/default_config\.cfg:3; env may override\)$/m, guarded);
+  assert.match(guarded, /^# assumes api\.cors_methods unset -> default empty; Mw3 not registered \(main\.py:18; default main\.py:\d+; env may override\)$/m, guarded);
+  assert.match(guarded, /^# assumes api\.cors_origins unset -> default empty; Mw1 not registered \(main\.py:22; /m, guarded);
   assert.match(guarded, /^# assumes default \[api\] extra=True \(pkg\/default_config\.cfg:4; /m, guarded);
   assert.doesNotMatch(guarded, /^# complete:/m, guarded);
   put('.env', 'APP__API__EXTRA=off\n');
@@ -2977,7 +3003,7 @@ test('FastAPI keeps loops over configuration-selected classes partial when the d
 test('FastAPI expands middleware loops over methods of a configuration-selected singleton returned by a getter', t => {
   const { cwd, query, edit } = wasmProject(t, 'fastapi-singleton-manager');
   const put = (file, source) => { fs.mkdirSync(path.dirname(path.join(cwd, file)), { recursive: true }); fs.writeFileSync(path.join(cwd, file), source); };
-  const layers = /^1 pkg\/api\/core_app.py:9 middleware CorsMiddleware\(\*\*kw\) .*\n2 .* middleware RequestIdMiddleware\(\*\*kw\) .*\n3 .* middleware JwtRefreshMiddleware\(\*\*kw\) /m;
+  const layers = /^1 pkg\/api\/core_app.py:9 middleware CorsMiddleware\(origins=\["\*"\]\) .*\n2 .* middleware RequestIdMiddleware\(header="X-Request-ID"\) .*\n3 .* middleware JwtRefreshMiddleware /m;
   const unresolved = why => new RegExp(`^# partial: FastAPI loop element unresolved: \\*m\\.get_jwt_refresh_middleware\\(\\): ${why} \\(pkg/api/core_app.py:8\\)$`, 'm');
   const app = fs.readFileSync(path.join(cwd, 'pkg/app.py'), 'utf8');
   // Getter -> class attribute singleton -> `cls()` in another function -> local helper -> conf.getimport -> YAML template.
@@ -3009,7 +3035,7 @@ test('FastAPI expands middleware loops over methods of a configuration-selected 
   put('pkg/managers/base.py', base.replace('from pkg.middlewares', 'from pkg.configuration import conf\nfrom pkg.middlewares')
     .replace('        return [(RequestIdMiddleware', '        if not conf.getboolean("core", "cors", fallback=False):\n            return [(RequestIdMiddleware, {})]\n        return [(RequestIdMiddleware'));
   const selected = query('GET /health');
-  assert.match(selected, /^1 .* middleware RequestIdMiddleware\(\*\*kw\) .*\n2 .* middleware JwtRefreshMiddleware\(\*\*kw\) /m, selected);
+  assert.match(selected, /^1 .* middleware RequestIdMiddleware .*\n2 .* middleware JwtRefreshMiddleware /m, selected);
   assert.match(selected, /^# assumes default \[core\] cors=False \(pkg\/managers\/base\.py:\d+; /m, selected);
   assert.doesNotMatch(selected, /CorsMiddleware/, selected);
   put('pkg/managers/base.py', base.replace('        return [(RequestIdMiddleware', '        return [] if self.minimal else [(RequestIdMiddleware'));
@@ -3032,17 +3058,17 @@ test('FastAPI expands middleware loops over methods of a configuration-selected 
   put('pkg/app.py', app);
   put('.env', 'PKG__CORE__MANAGER=pkg.other.OtherManager\n');
   const env = query('GET /health');
-  assert.match(env, unresolved('conf\\.getimport\\(section="core", key="manager"\\): option has no literal default or the run configuration sets it'), env);
+  assert.match(env, unresolved('conf\\.getimport\\(section="core", key="manager"\\): core\\.manager set by the run configuration \\(\\.env\\)'), env);
   assert.doesNotMatch(env, /^\d+ .* middleware |^# complete:/m, env);
   fs.rmSync(path.join(cwd, '.env'));
   fs.rmSync(path.join(cwd, 'pkg/config_templates/default.cfg'));
-  assert.match(query('GET /health'), unresolved('conf\\.getimport\\(section="core", key="manager"\\): option has no literal default or the run configuration sets it'));
+  assert.match(query('GET /health'), unresolved('conf\\.getimport\\(section="core", key="manager"\\): core\\.manager has no literal default'));
 });
 
 test('FastAPI keeps loops over a singleton with a default instance partial when a function or classmethod may replace it', t => {
   const { cwd, query } = wasmProject(t, 'fastapi-singleton-manager');
   const put = (file, source) => { fs.mkdirSync(path.dirname(path.join(cwd, file)), { recursive: true }); fs.writeFileSync(path.join(cwd, file), source); };
-  const layers = /^1 pkg\/api\/core_app.py:9 middleware CorsMiddleware\(\*\*kw\) .*\n2 .* middleware RequestIdMiddleware\(\*\*kw\) .*\n3 .* middleware JwtRefreshMiddleware\(\*\*kw\) /m;
+  const layers = /^1 pkg\/api\/core_app.py:9 middleware CorsMiddleware\(origins=\["\*"\]\) .*\n2 .* middleware RequestIdMiddleware\(header="X-Request-ID"\) .*\n3 .* middleware JwtRefreshMiddleware /m;
   const partial = (out, why) => {
     assert.match(out, new RegExp(`^# partial: FastAPI loop element unresolved: \\*m\\.get_jwt_refresh_middleware\\(\\): ${why} \\(pkg/api/core_app.py:8\\)$`, 'm'), out);
     assert.doesNotMatch(out, /^\d+ .* middleware |^# complete:/m, out);
@@ -3067,6 +3093,51 @@ test('FastAPI keeps loops over a singleton with a default instance partial when 
   partial(query('GET /health'), 'manager is unbound');
   put('pkg/app.py', holder('cls.instance = OtherManager()'));
   partial(query('GET /health'), '_State\\.instance is SimpleManager or OtherManager');
+});
+
+test('FastAPI resolves configuration-selected loops and guards at template defaults past example overrides', t => {
+  const { cwd, query } = wasmProject(t, 'fastapi-config-defaults');
+  const put = (file, source) => { fs.mkdirSync(path.dirname(path.join(cwd, file)), { recursive: true }); fs.writeFileSync(path.join(cwd, file), source); };
+  const loopPartial = why => new RegExp(`^# partial: FastAPI loop element unresolved: \\*mgr\\.get_refresh_middleware\\(\\): conf\\.getimport\\(section="core", key="auth_manager"\\): ${why} \\(pkg/api/core_api/app.py:13\\)$`, 'm');
+  // Overrides only in a CI Dockerfile and a docs compose file: the template default selects the class; the base method's
+  // in-body import and f-string kwargs expand at the loop position, the empty second list adds nothing.
+  const out = query('GET /health');
+  assert.match(out, /^1 pkg\/api\/core_api\/app.py:15 middleware GZipLikeMiddleware .*\n2 pkg\/api\/core_api\/app.py:14 middleware JWTRefreshMiddleware\(skip_path_prefixes=\(f"\{API_ROOT\}\/auth\/token", "\/health"\)\) \[app; add_middleware; def pkg\/middlewares.py:4\]\nhandler /m, out);
+  assert.match(out, /^# assumes core\.auth_manager unset -> default pkg\.managers\.simple\.SimpleManager \(pkg\/config_templates\/config\.yml:10; env may override; overridden in Dockerfile\.ci:2, docs\/howto\/docker-compose\.yaml:5 examples\)$/m, out);
+  // CORS behind `a or b or c or d` of getlist/get(fallback="") reads and metrics behind an early return on a helper
+  // predicate in another module are off at the defaults: dropped, each option noted.
+  for (const [option, value, at] of [['api.access_control_allow_origins', 'empty', 'pkg/config_templates/config.yml:18'],
+    ['api.access_control_allow_methods', 'empty', 'pkg/config_templates/config.yml:23'], ['api.access_control_allow_headers', 'empty', 'pkg/config_templates/config.yml:28'],
+    ['api.base_url', 'empty', 'pkg/api/core_api/app.py:22']]) {
+    assert.ok(out.includes(`# assumes ${option} unset -> default ${value}; CORSMiddleware not registered (pkg/api/core_api/app.py:24; default ${at}; env may override)\n`), out);
+  }
+  for (const [option, at] of [['metrics.statsd_on', 41], ['metrics.otel_on', 46]]) {
+    assert.ok(out.includes(`# assumes ${option} unset -> default False; MetricsMiddleware not registered (pkg/api/core_api/app.py:35; default pkg/config_templates/config.yml:${at}; env may override)\n`), out);
+  }
+  assert.doesNotMatch(out, /middleware (?:CORSMiddleware|MetricsMiddleware)|\[cond\]|loop element|conditional registration|^# complete:/m, out);
+  // A non-empty default runs the guarded registration.
+  const template = fs.readFileSync(path.join(cwd, 'pkg/config_templates/config.yml'), 'utf8');
+  put('pkg/config_templates/config.yml', template.replace('default: "False"', 'default: "True"'));
+  const metrics = query('GET /health');
+  assert.match(metrics, /^1 pkg\/api\/core_api\/app.py:35 middleware MetricsMiddleware /m, metrics);
+  assert.doesNotMatch(metrics, /MetricsMiddleware not registered/, metrics);
+  put('pkg/config_templates/config.yml', template);
+  // An override in the app's own source or its run configuration keeps the loop partial.
+  put('pkg/boot.py', 'import os\n\nos.environ.setdefault("PKG__CORE__AUTH_MANAGER", "pkg.managers.fab.FabManager")\n');
+  const source = query('GET /health');
+  assert.match(source, loopPartial('core\\.auth_manager overridden in app source pkg/boot\\.py:3'), source);
+  assert.doesNotMatch(source, /JWTRefreshMiddleware|^# complete:/m, source);
+  put('pkg/boot.py', 'from pkg.configuration import conf\n\nconf.set("core", "auth_manager", "pkg.managers.fab.FabManager")\n');
+  assert.match(query('GET /health'), loopPartial('core\\.auth_manager overridden in app source pkg/boot\\.py:3'));
+  fs.rmSync(path.join(cwd, 'pkg/boot.py'));
+  put('.env', 'PKG__CORE__AUTH_MANAGER=pkg.managers.fab.FabManager\n');
+  const env = query('GET /health');
+  assert.match(env, loopPartial('core\\.auth_manager set by the run configuration \\(\\.env\\)'), env);
+  assert.doesNotMatch(env, /JWTRefreshMiddleware|^# complete:/m, env);
+  fs.rmSync(path.join(cwd, '.env'));
+  // Overrides in tests do not count as app source.
+  put('tests/test_auth.py', 'import os\n\nos.environ["PKG__CORE__AUTH_MANAGER"] = "pkg.managers.fab.FabManager"\n');
+  assert.match(query('GET /health'), /^2 .* middleware JWTRefreshMiddleware\(/m);
 });
 
 test('Gin keeps early returns, short-circuit operands, captured engines and build-tagged constants partial', t => {
@@ -3584,8 +3655,43 @@ function goProject(t, main, files = {}) {
   fs.writeFileSync(path.join(cwd, 'main.go'), main);
   for (const [file, source] of Object.entries(files)) fs.writeFileSync(path.join(cwd, file), source);
   const env = { ...process.env, XDG_CACHE_HOME: path.join(root, 'cache') };
-  return target => execFileSync(process.execPath, [cli, 'query', 'wrappers', target], { cwd, env, encoding: 'utf8' });
+  return (target, ...options) => execFileSync(process.execPath, [cli, 'query', 'wrappers', target, ...options], { cwd, env, encoding: 'utf8' });
 }
+
+test('Gin chains over the row limit elide middle layers and keep the route, the last layers and the handler', t => {
+  const names = Array.from({ length: 14 }, (_, index) => `Layer${index + 1}`);
+  const query = goProject(t, 'package main\n\nimport "github.com/gin-gonic/gin"\n\n' +
+    names.map(name => `func ${name}(c *gin.Context) {}\n`).join('') + 'func h(c *gin.Context) {}\n\n' +
+    'func main() {\n\tr := gin.New()\n' + names.map(name => `\tr.Use(${name})\n`).join('') + '\tr.GET("/x", h)\n\tr.Run()\n}\n');
+  const full = query('GET /x');
+  assert.equal(full.split('\n').filter(line => /^\d+ /.test(line)).length, 14, full);
+  assert.doesNotMatch(full, /showing|# elided|# more/, full);
+  const limited = query('GET /x', '--limit', '8');
+  const lines = limited.split('\n');
+  assert.match(limited, /^# wrappers GET \/x : 14 layers, 1 files, showing 7 of 14 layers /m, limited);
+  assert.match(limited, /^# route: main\.go:\d+ GET \/x$/m, limited);
+  assert.match(limited, /^# framework: gin /m, limited);
+  assert.deepEqual(lines.filter(line => /^\d+ |^# elided|^handler /.test(line)).map(line => /^\d/.test(line) ? line.split(' ')[3] : line),
+    ['Layer1', 'Layer2', '# elided: 7 rows between #2 and #10', 'Layer10', 'Layer11', 'Layer12', 'Layer13', 'Layer14', 'handler main.go:19 h'], limited);
+  assert.match(limited, /^# more: 7 \(try .* --limit 15 /m, limited);
+  assert.match(limited, /^# partial: output truncated/m, limited);
+
+  // Over the output byte cap with nothing to fold: the same elision, sized by bytes.
+  const long = Array.from({ length: 60 }, (_, index) => `Layer${index + 1}RecordsEveryRequestForTheAuditTrailOfTheService`);
+  const wide = goProject(t, 'package main\n\nimport "github.com/gin-gonic/gin"\n\n' +
+    long.map(name => `func ${name}(c *gin.Context) {}\n`).join('') + 'func h(c *gin.Context) {}\n\n' +
+    'func main() {\n\tr := gin.New()\n' + long.map(name => `\tr.Use(${name})\n`).join('') + '\tr.GET("/x", h)\n\tr.Run()\n}\n')('GET /x', '--limit', '100');
+  const shown = wide.split('\n').filter(line => /^\d+ /.test(line));
+  const [, count, before, after] = /^# elided: (\d+) rows between #(\d+) and #(\d+)$/m.exec(wide) ?? [];
+  assert.ok(count, wide);
+  assert.match(wide, new RegExp(`^# wrappers GET /x : 60 layers, 1 files, showing ${shown.length} of 60 layers `, 'm'), wide);
+  assert.equal(Number(count), 60 - shown.length, wide);
+  assert.equal(Number(after) - Number(before) - 1, Number(count), wide);
+  assert.match(shown.at(-1), /^60 .* Layer60Records/, wide);
+  assert.match(wide, /^# route: main\.go:\d+ GET \/x$/m, wide);
+  assert.match(wide, /^handler main\.go:\d+ h$/m, wide);
+  assert.ok(Buffer.byteLength(wide) < 6200, wide);
+});
 
 test('Gin applies direct writes of a router handler list in program order with Use', t => {
   const query = goProject(t, 'package main\n\nimport (\n\t"slices"\n\n\t"github.com/acme/lib"\n\t"github.com/gin-gonic/gin"\n)\n\n' +

@@ -10,8 +10,9 @@ import { identity, ref, site, type PyModules, type Ref, type Scope } from './PyM
 
 export type GuardAssumption = {
   note: string; at: Site; kind: 'settings' | 'env'; summary: string; envFile?: boolean;
-  // A configuration option read at its template default or in-code fallback.
-  option?: { section: string; key: string; value: string };
+  // A configuration option read at its template default or in-code fallback, shown as `value`; `examples` are
+  // deployment, CI, test or documentation files that override it (file:line), which the default run does not read.
+  option?: { section: string; key: string; value: string; examples: string[] };
 };
 export type GuardResult = { value: boolean; text: string; negatedText: string; at: Site; assumptions: GuardAssumption[]; env: boolean; detail: string };
 export interface SettingsLookup { property(value: Ref, name: string, issues: BackendIssue[]): Ref | undefined; fallback(member: Ref): Ref | undefined; }
@@ -21,6 +22,14 @@ type Env = Map<string, EvalVal | undefined>;
 const NEXT = Symbol('next');
 const truthy = (v: EvalVal): boolean => Array.isArray(v) || typeof v === 'string' ? v.length > 0 : typeof v === 'number' ? v !== 0 : !!v;
 const pyRepr = (v: EvalVal): string => v === null ? 'None' : typeof v === 'boolean' ? (v ? 'True' : 'False') : typeof v === 'string' ? JSON.stringify(v) : Array.isArray(v) ? `[${v.map(pyRepr).join(', ')}]` : String(v);
+// Run files that illustrate, test or deploy the app rather than run it by default: Dockerfiles, compose files, example
+// env files, and anything under CI, test, example or documentation directories.
+const exampleRun = /(?:^|\/)(?:\.github|\.circleci|\.?ci|e2e|tests?|testing|docs?|examples?|demos?|samples?|templates?)\/|(?:^|\/)(?:Dockerfile(?:[.-][\w.-]+)?|[\w.-]+\.dockerfile|(?:docker-)?compose(?:[.-][\w.-]+)?\.ya?ml|\.env\.(?:example|sample|template|dist|tests?|ci)|README[\w.-]*)$|(?:^|\/)package\.json (?:test|ci|e2e)\b[\w:-]* script$/i;
+/** Shown value of an option default: `empty` for "", [] and an empty list, `None` for null. */
+const optionValue = (v: EvalVal): string => v === '' || Array.isArray(v) && !v.length ? 'empty' : v === null ? 'None' : typeof v === 'boolean' ? (v ? 'True' : 'False') : Array.isArray(v) ? v.join(',') : String(v);
+/** `; overridden in a, b examples` for an option the default run does not override, '' without examples. */
+export const exampleNote = (option?: GuardAssumption['option']) => option?.examples.length
+  ? `; overridden in ${option.examples.slice(0, 4).join(', ')}${option.examples.length > 4 ? ` and ${option.examples.length - 4} more` : ''} examples` : '';
 const pyEq = (a: EvalVal, b: EvalVal): boolean => (typeof a === 'boolean' || typeof a === 'number') && (typeof b === 'boolean' || typeof b === 'number')
   ? Number(a) === Number(b) : Array.isArray(a) && Array.isArray(b) ? a.length === b.length && a.every((x, i) => pyEq(x, b[i])) : a === b;
 
@@ -40,8 +49,13 @@ export class ConfigGuards {
   // Option declarations of each configuration template (INI `[section] key = value`, YAML `section: key: value` or
   // `section: ...: key: default: value`), keyed `section\0key`; undefined values are not literal.
   private declared?: Map<string, { value: string | null | undefined; at: Site }[]>;
+  // Per option: an override in the app's own runtime source (file:line), and the example files that override it.
+  private readonly overrides = new Map<string, { source?: string; examples: string[] }>();
+  // Why the last configuration read was undetermined.
+  private miss?: string;
   constructor(private readonly modules: PyModules, private readonly runEnv: RunEnv, private readonly settings: SettingsLookup,
-    private readonly root = '', private readonly configFiles: string[] = []) {}
+    private readonly root = '', private readonly configFiles: string[] = [], private readonly exampleFiles: string[] = [],
+    private readonly runtime: (file: string) => boolean = () => true) {}
 
   /** The string value of `node` at declared defaults and RunEnv, with the assumptions it took. */
   text(scope: Scope, node: PyNode): { value: string; assumptions: GuardAssumption[] } | undefined {
@@ -49,15 +63,17 @@ export class ConfigGuards {
     return typeof value === 'string' ? { value, assumptions } : undefined;
   }
 
-  /** The dotted path a configuration import helper (`conf.getimport(section, key)`) reads at declared defaults. */
-  importPath(scope: Scope, node: PyNode): { value: string; assumptions: GuardAssumption[] } | undefined {
+  /** The dotted path a configuration import helper (`conf.getimport(section, key)`) reads at declared defaults; why it
+   * is undetermined, or undefined when `node` is not such a call. */
+  importPath(scope: Scope, node: PyNode): { value: string; assumptions: GuardAssumption[] } | string | undefined {
     const fn = node.type === 'call' ? callee(node) : undefined, recv = field(fn, 'object');
     if (fn?.type !== 'attribute' || !/^get_?import$/.test(field(fn, 'attribute')?.text ?? '') || !recv || !this.configParser(ref(scope, recv))) return;
     if (argumentsOf(node).some(a => a.type === 'keyword_argument' && !/^(?:section|key|option|fallback)$/.test(nameOf(a)) || a.type.endsWith('splat'))) return;
     const assumptions: GuardAssumption[] = [], sub = (n?: PyNode) => n ? this.eval(ref(scope, n), new Map(), assumptions, new Set(), 1) : undefined;
+    this.miss = undefined;
     const value = this.configRead(ref(scope, node), 'get', sub(positional(node) ?? keyword(node, 'section')),
       sub(positional(node, 1) ?? keyword(node, 'key') ?? keyword(node, 'option')), keyword(node, 'fallback'), assumptions, sub);
-    return typeof value === 'string' ? { value, assumptions } : undefined;
+    return typeof value === 'string' ? { value, assumptions } : value === undefined ? this.miss ?? 'option has no literal default' : 'option is not a string';
   }
 
   /** Evaluates `condition` under defaults/RunEnv, returning undefined when runtime or conflicting. */
@@ -289,7 +305,7 @@ export class ConfigGuards {
     if (fnNode.type === 'attribute') {
       const recvNode = field(fnNode, 'object'), method = field(fnNode, 'attribute')?.text, mod = recvNode?.type === 'identifier' ? this.modules.resolve(ref(call.scope, recvNode)) : undefined;
       if (recvNode && method && !(mod && 'module' in mod)) {
-        if (/^get(?:boolean|int|float)?$/.test(method) && this.configParser(ref(call.scope, recvNode))) {
+        if (/^get(?:boolean|int|float|list)?$/.test(method) && this.configParser(ref(call.scope, recvNode))) {
           // ConfigParser.get(section, option, *, raw, vars, fallback), `key=` in subclasses: raw/vars change the lookup.
           if (args.some(a => a.type === 'keyword_argument' && !/^(?:section|key|option|fallback)$/.test(nameOf(a)))) return;
           return this.configRead(call, method, sub(positional(call.node) ?? keyword(call.node, 'section')),
@@ -326,27 +342,66 @@ export class ConfigGuards {
     return !!fn && parser(ref(bound!.scope, fn), 0);
   }
 
-  // An option read at its configuration template default, else the call's fallback. An env var the run configuration
-  // sets for it (`..._SECTION__KEY`), conflicting templates or a non-literal value leave it undetermined.
+  // An option read at its configuration template default (a declared `~`/null is None), else the call's fallback. An
+  // override in the app's runtime source or its run configuration (`..._SECTION__KEY` in a `.env` or the start script),
+  // conflicting templates or a non-literal value leave it undetermined; overrides only in Dockerfiles, compose files, CI,
+  // tests, examples or docs are listed on the assumption instead.
   private configRead(at: Ref, method: string, section: EvalVal | undefined, key: EvalVal | undefined, fallback: PyNode | undefined,
     out: GuardAssumption[], sub: (n?: PyNode) => EvalVal | undefined): EvalVal | undefined {
     if (typeof section !== 'string' || typeof key !== 'string' || !/^[\w.-]+$/.test(section + key)) return;
+    const option = `${section}.${key}`, file = at.scope.module.file;
     const envName = new RegExp(`(?:^|_)${section.replace(/[.-]/g, '_')}__${key.replace(/[.-]/g, '_')}$`, 'i');
-    if (this.runEnv.names(at.scope.module.file).some(n => envName.test(n))) return;
-    const found = [...new Map((this.templates().get(`${section}\0${key.toLowerCase()}`) ?? []).filter(d => d.value !== null).map(d => [d.value, d])).values()];
-    if (found.length > 1 || found[0] && found[0].value === undefined) return;
-    let val: EvalVal | undefined = found[0]?.value ?? (fallback ? sub(fallback) : undefined);
-    if (val === undefined) return;
-    if (found[0] && method !== 'get') {
+    const sources = [...new Set(this.runEnv.names(file).filter(n => envName.test(n)).flatMap(n => this.runEnv.sources(n, file)))];
+    const run = sources.filter(source => !exampleRun.test(source));
+    if (run.length) { this.miss = `${option} set by the run configuration (${run.join(', ')})`; return; }
+    const overrides = this.overridden(section, key, sources);
+    if (overrides.source) { this.miss = `${option} overridden in app source ${overrides.source}`; return; }
+    const declared = this.templates().get(`${section}\0${key.toLowerCase()}`) ?? [];
+    const found = [...new Map(declared.filter(d => d.value !== null).map(d => [d.value, d])).values()];
+    if (found.length > 1) { this.miss = `${option} has conflicting template defaults`; return; }
+    if (found[0] && found[0].value === undefined) { this.miss = `${option} has no literal default`; return; }
+    const none = !found.length && !fallback && declared.length ? declared[0] : undefined;
+    let val: EvalVal | undefined = none ? null : found[0]?.value ?? (fallback ? sub(fallback) : undefined);
+    if (val === undefined) { this.miss = `${option} has no literal default`; return; }
+    if (method === 'getlist') val = val === null ? [] : typeof val === 'string' ? val.split(',').map(v => v.trim()).filter(Boolean) : Array.isArray(val) ? val : undefined;
+    else if ((found[0] || none) && method !== 'get' && val !== null) {
       const t = String(val).trim().toLowerCase();
       val = method === 'getboolean' ? (/^(?:1|yes|true|on)$/.test(t) ? true : /^(?:0|no|false|off)$/.test(t) ? false : undefined)
         : /^-?\d+$/.test(t) ? Number(t) : undefined;
-      if (val === undefined) return;
-    }
-    const where = found[0]?.at ?? site(at), shown = `[${section}] ${key}=${pyRepr(val)}`;
-    out.push({ note: `# assumes default ${shown} (${where.file}:${where.line}; config/env may override)`, at: where, kind: 'settings', summary: shown,
-      option: { section, key, value: String(val) } });
+    } else if (val === null && method !== 'get') val = undefined;
+    if (val === undefined) { this.miss = `${option} default is not a ${method.slice(3) || 'string'}`; return; }
+    const where = (none ?? found[0])?.at ?? site(at), shown = `[${section}] ${key}=${pyRepr(val)}`;
+    const opt = { section, key, value: optionValue(val), examples: overrides.examples };
+    out.push({ note: `# assumes default ${shown} (${where.file}:${where.line}; config/env may override${exampleNote(opt)})`, at: where, kind: 'settings', summary: shown,
+      option: opt });
     return val;
+  }
+
+  // Where `section.key` is overridden outside the template: the first runtime module that names its env variable
+  // (`"PKG__SECTION__KEY"`) or sets it (`conf.set("section", "key", ...)`), and the example run files (`sources` from
+  // RunEnv, plus compose files, Dockerfiles and docs collected with the sources) that set the variable, as file:line.
+  private overridden(section: string, key: string, sources: string[]) {
+    const id = `${section}\0${key}`, cached = this.overrides.get(id);
+    if (cached) return cached;
+    const esc = (t: string) => t.replace(/[.-]/g, m => m === '.' ? '[._]' : '[-_]');
+    const env = new RegExp(`\\b[A-Za-z0-9_]*${esc(section)}__${esc(key)}\\b`, 'i');
+    const code = new RegExp(`(['"])[A-Za-z0-9_]*${esc(section)}__${esc(key)}\\1|\\.set\\(\\s*(['"])${section.replace(/\./g, '\\.')}\\2\\s*,\\s*(['"])${key.replace(/\./g, '\\.')}\\3`, 'i');
+    const line = (text: string, pattern: RegExp) => { const m = pattern.exec(text); return m ? text.slice(0, m.index).split('\n').length : 0; };
+    let source: string | undefined;
+    for (const module of this.modules.modules.values()) {
+      const { file, tree } = module.module, text = tree.rootNode.text;
+      if (this.runtime(file) && code.test(text)) { source = `${file}:${line(text, code)}`; break; }
+    }
+    const examples: string[] = [];
+    for (const file of new Set([...sources.filter(s => !s.endsWith(' script')), ...this.exampleFiles.slice(0, 256)])) {
+      let text: string;
+      try { if (statSync(join(this.root, file)).size > 1 << 20) continue; text = readFileSync(join(this.root, file), 'utf8'); } catch { continue; }
+      const at = line(text, env);
+      if (at) examples.push(`${file}:${at}`);
+    }
+    const res = { source, examples };
+    this.overrides.set(id, res);
+    return res;
   }
 
   private templates() {
