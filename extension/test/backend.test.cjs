@@ -3039,6 +3039,36 @@ test('FastAPI expands middleware loops over methods of a configuration-selected 
   assert.match(query('GET /health'), unresolved('conf\\.getimport\\(section="core", key="manager"\\): option has no literal default or the run configuration sets it'));
 });
 
+test('FastAPI keeps loops over a singleton with a default instance partial when a function or classmethod may replace it', t => {
+  const { cwd, query } = wasmProject(t, 'fastapi-singleton-manager');
+  const put = (file, source) => { fs.mkdirSync(path.dirname(path.join(cwd, file)), { recursive: true }); fs.writeFileSync(path.join(cwd, file), source); };
+  const layers = /^1 pkg\/api\/core_app.py:9 middleware CorsMiddleware\(\*\*kw\) .*\n2 .* middleware RequestIdMiddleware\(\*\*kw\) .*\n3 .* middleware JwtRefreshMiddleware\(\*\*kw\) /m;
+  const partial = (out, why) => {
+    assert.match(out, new RegExp(`^# partial: FastAPI loop element unresolved: \\*m\\.get_jwt_refresh_middleware\\(\\): ${why} \\(pkg/api/core_app.py:8\\)$`, 'm'), out);
+    assert.doesNotMatch(out, /^\d+ .* middleware |^# complete:/m, out);
+  };
+  put('pkg/other.py', 'from pkg.managers.base import BaseManager\n\n\nclass OtherManager(BaseManager[dict]):\n    pass\n');
+  const getter = 'def get_manager():\n    return _manager\n';
+  // A module global holding a default instance that a called function rebinds under `global`.
+  const rebinding = cls => `from pkg.managers.simple import SimpleManager\n\n_manager = SimpleManager()\n\n\ndef create_manager():\n    global _manager\n    from pkg.other import OtherManager\n\n    _manager = ${cls}()\n    return _manager\n\n\n${getter}`;
+  put('pkg/app.py', rebinding('OtherManager'));
+  partial(query('GET /health'), '_manager is SimpleManager or OtherManager');
+  put('pkg/app.py', rebinding('SimpleManager'));
+  assert.match(query('GET /health'), layers);
+  // ... or that another module rebinds through the module.
+  put('pkg/app.py', `from pkg.managers.simple import SimpleManager\n\n_manager = SimpleManager()\n\n\ndef create_manager():\n    pass\n\n\n${getter}`);
+  assert.match(query('GET /health'), layers);
+  put('pkg/setup.py', 'import pkg.app\nfrom pkg.other import OtherManager\n\n\ndef configure():\n    pkg.app._manager = OtherManager()\n');
+  partial(query('GET /health'), '_manager is SimpleManager or OtherManager');
+  fs.rmSync(path.join(cwd, 'pkg/setup.py'));
+  // A class attribute holding a default instance that a classmethod replaces through `cls`.
+  const holder = write => `from pkg.managers.simple import SimpleManager\nfrom pkg.other import OtherManager\n\n\nclass _State:\n    instance = SimpleManager()\n\n    @classmethod\n    def configure(cls, manager: SimpleManager):\n        ${write}\n\n\ndef create_manager():\n    _State.configure(OtherManager())\n\n\ndef get_manager():\n    return _State.instance\n`;
+  put('pkg/app.py', holder('cls.instance = manager'));
+  partial(query('GET /health'), 'manager is unbound');
+  put('pkg/app.py', holder('cls.instance = OtherManager()'));
+  partial(query('GET /health'), '_State\\.instance is SimpleManager or OtherManager');
+});
+
 test('Gin keeps early returns, short-circuit operands, captured engines and build-tagged constants partial', t => {
   const { cwd, query } = wasmProject(t, 'gin-cond');
   const write = (body, files = {}) => {

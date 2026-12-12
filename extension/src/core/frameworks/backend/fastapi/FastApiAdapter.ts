@@ -1732,6 +1732,15 @@ class Registration {
     if (!instance) { const cls = this.dottedClass(value, assumed); if (cls) return cls; }
     const target = this.modules.resolve(value);
     if (!target || !('node' in target)) return `${shown} is ${target && 'external' in target ? `external ${target.external}` : 'unbound'}`;
+    // A module global with a default instance that functions may rebind (`global _x; _x = ...`, `module._x = ...`).
+    const rebound = instance && unwrap(target.node)?.type !== 'none' ? this.globalWrites(target) : undefined;
+    if (rebound?.writes.length) {
+      return this.agreeing([target, ...rebound.writes], true, assumed, depth + 1, rebound.label, (v, own) => v === target ? this.targetClass(v, true, own, depth + 1, shown) : this.classOf(v, true, own, depth + 1));
+    }
+    return this.targetClass(target, instance, assumed, depth, shown);
+  }
+
+  private targetClass(target: Ref, instance: boolean, assumed: GuardAssumption[], depth: number, shown: string): Ref | string {
     const node = unwrap(target.node)!, fn = node.type === 'call' ? callee(node) : undefined;
     const def = fn && this.value(ref(target.scope, fn));
     if (def?.node.type === 'function_definition') return this.returnedClass(def, ref(target.scope, node), instance, assumed, depth + 1);
@@ -1762,34 +1771,55 @@ class Registration {
       label = `${nameOf(owner.node)}.${attr}`;
       writes = [...initial ? [initial] : [], ...this.attributeWrites(attr).filter(write => {
         const object = field(field(write.node, 'left'), 'object');
-        return object && same(this.value(ref(write.scope, object)), owner);
+        return object && (same(this.value(ref(write.scope, object)), owner) || same(this.classmethodOwner(write.scope, object), owner));
       }).map(write => ref(write.scope, field(write.node, 'right')!))];
     } else {
-      const assign = node.parent, left = assign?.type === 'assignment' ? field(assign, 'left') : undefined;
-      if (left?.type !== 'identifier' || scope.parent) return `${flat(node.text)} is not a singleton`;
-      const name = label = left.text, module = scope.module;
-      const declared = (fn: PyNode) => fn.descendantsOfType('global_statement').some(g => !!g && children(g).some(c => c.text === name));
-      writes = module.tree.rootNode.descendantsOfType('assignment').flatMap(write => {
-        let fn = write?.parent;
-        while (fn && fn.type !== 'function_definition') fn = fn.parent;
-        const l = write && field(write, 'left'), r = write && field(write, 'right');
-        return fn && l?.type === 'identifier' && l.text === name && r && declared(fn) ? [ref(this.scopeAt(scope, write!), r)] : [];
-      });
-      for (const write of this.attributeWrites(name)) {
-        const object = field(field(write.node, 'left'), 'object'), mod = object && this.modules.resolve(ref(write.scope, object));
-        if (mod && 'module' in mod && mod.module.module.file === module.file) writes.push(ref(write.scope, field(write.node, 'right')!));
-      }
+      const global = this.globalWrites(target);
+      if (!global) return `${flat(node.text)} is not a singleton`;
+      ({ label, writes } = global);
     }
     const set = writes.filter(write => unwrap(write.node)?.type !== 'none');
     if (!set.length) return `no project assignment sets ${label}`;
     return this.agreeing(set, true, assumed, depth, label);
   }
 
-  private agreeing(values: Ref[], instance: boolean, assumed: GuardAssumption[], depth: number, label: string): Ref | string {
+  // The values functions assign to the module global `target` is the initial value of: `global _x; _x = ...` in its
+  // module, `module._x = ...` elsewhere. Undefined when `target` is not a module global's value.
+  private globalWrites(target: Ref): { label: string; writes: Ref[] } | undefined {
+    const { node, scope } = target, assign = node.parent, left = assign?.type === 'assignment' ? field(assign, 'left') : undefined;
+    if (left?.type !== 'identifier' || scope.parent || field(assign!, 'right')?.startIndex !== node.startIndex) return;
+    const name = left.text, module = scope.module;
+    const declared = (fn: PyNode) => fn.descendantsOfType('global_statement').some(g => !!g && children(g).some(c => c.text === name));
+    const writes = module.tree.rootNode.descendantsOfType('assignment').flatMap(write => {
+      let fn = write?.parent;
+      while (fn && fn.type !== 'function_definition') fn = fn.parent;
+      const l = write && field(write, 'left'), r = write && field(write, 'right');
+      return fn && l?.type === 'identifier' && l.text === name && r && declared(fn) ? [ref(this.scopeAt(scope, write!), r)] : [];
+    });
+    for (const write of this.attributeWrites(name)) {
+      const object = field(field(write.node, 'left'), 'object'), mod = object && this.modules.resolve(ref(write.scope, object));
+      if (mod && 'module' in mod && mod.module.module.file === module.file) writes.push(ref(write.scope, field(write.node, 'right')!));
+    }
+    return { label: name, writes };
+  }
+
+  // The class a `@classmethod`'s first parameter names when `object` is that parameter: `cls.instance = ...`.
+  private classmethodOwner(scope: Scope, object: PyNode): Ref | undefined {
+    let fn = object.parent;
+    while (fn && fn.type !== 'function_definition') fn = fn.parent;
+    const decorated = fn?.parent?.type === 'decorated_definition' ? fn.parent : undefined, owner = decorated?.parent?.parent;
+    const first = children(field(fn ?? undefined, 'parameters'))[0], param = first?.type === 'identifier' ? first : children(first)[0];
+    if (object.type !== 'identifier' || param?.text !== object.text || owner?.type !== 'class_definition') return;
+    if (!children(decorated!).some(d => d.type === 'decorator' && d.text.trim() === '@classmethod')) return;
+    return ref(scope, owner);
+  }
+
+  private agreeing(values: Ref[], instance: boolean, assumed: GuardAssumption[], depth: number, label: string,
+    classify = (value: Ref, own: GuardAssumption[]) => this.classOf(value, instance, own, depth)): Ref | string {
     const own: GuardAssumption[] = [];
     let found: Ref | undefined;
     for (const value of values) {
-      const cls = this.classOf(value, instance, own, depth);
+      const cls = classify(value, own);
       if (typeof cls === 'string') return cls;
       if (found && (found.scope.module.file !== cls.scope.module.file || found.node.startIndex !== cls.node.startIndex)) {
         return `${label} is ${nameOf(found.node)} or ${nameOf(cls.node)}`;
