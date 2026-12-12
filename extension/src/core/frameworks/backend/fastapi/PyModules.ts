@@ -54,24 +54,45 @@ export function importDependencies(fromFile: string, imports: Iterable<Import>, 
 const containers = /^(?:import_(?:from_)?statement|expression_statement|block|decorated_definition|function_definition|class_definition|if_statement|elif_clause|else_clause|try_statement|except_clause|finally_clause|with_statement|for_statement|while_statement|match_statement|case_clause)$/;
 
 export function statementImports(node: PyNode): Import[] {
+  return boundImports(node).map(entry => entry.import);
+}
+
+// Each import of a statement with the name it binds in the importing scope.
+function boundImports(node: PyNode): { name: string; import: Import }[] {
   const from = field(node, 'module_name');
-  const imports: Import[] = [];
+  const imports: { name: string; import: Import }[] = [];
   for (const entry of children(node).filter(entry => !from || entry.id !== from.id)) {
-    if (entry.type === 'wildcard_import') { if (from) imports.push({ module: from.text }); continue; }
-    const name = field(entry, 'name')?.text ?? entry.text;
-    imports.push(from ? { module: from.text, member: name } : { module: field(entry, 'alias') ? name : name.split('.')[0], load: name });
+    if (entry.type === 'wildcard_import') { if (from) imports.push({ name: '*', import: { module: from.text } }); continue; }
+    const name = field(entry, 'name')?.text ?? entry.text, alias = field(entry, 'alias')?.text;
+    imports.push({ name: alias ?? (from ? name : name.split('.')[0]),
+      import: from ? { module: from.text, member: name } : { module: alias ? name : name.split('.')[0], load: name } });
   }
   return imports;
 }
 
+// The name a decorator or call target is looked up by (`a` for `a`, `a.b`, `a.b(...)`, `a(...).b`).
+function rootName(node: PyNode | undefined): string | undefined {
+  for (let depth = 0; node && depth < 16; depth++) {
+    if (node.type === 'identifier') return node.text;
+    node = node.type === 'call' ? callee(node) : node.type === 'attribute' ? field(node, 'object') : undefined;
+  }
+}
+
 // Collects every import statement and in-code uvicorn.run("mod:attr") target across a single parsed module without a
 // project-wide AST walk, including imports nested in functions, conditionals and try blocks (excluding TYPE_CHECKING).
-export function treeImports(tree: Tree): { imports: Import[]; launches: string[] } {
-  const imports: Import[] = [], launches: string[] = [], stack: PyNode[] = [tree.rootNode];
+// decorated: imports of names a function decorator is looked up by; forwarded: imports of names a function returns a
+// call of (`return helper(fn, ...)`), the helpers a decorator may hand the endpoint to.
+export function treeImports(tree: Tree): { imports: Import[]; launches: string[]; decorated: Import[]; forwarded: Import[] } {
+  const imports: { name: string; import: Import }[] = [], launches: string[] = [], stack: PyNode[] = [tree.rootNode];
+  const decoratorNames = new Set<string>(), returnedCalls = new Set<string>();
   while (stack.length) {
     const node = stack.pop()!;
     if (node.type === 'import_statement' || node.type === 'import_from_statement') {
-      imports.push(...statementImports(node));
+      imports.push(...boundImports(node));
+    } else if (node.type === 'return_statement') {
+      const value = unwrap(children(node)[0]);
+      const name = value?.type === 'call' ? rootName(callee(value)) : undefined;
+      if (name) returnedCalls.add(name);
     } else if (node.type === 'expression_statement') {
       const call = children(node)[0], fn = call?.type === 'call' ? callee(call)?.text : undefined;
       const target = fn === 'uvicorn.run' || fn === 'run' ? stringLiteral(positional(call!) ?? keyword(call!, 'app')) : undefined;
@@ -79,9 +100,18 @@ export function treeImports(tree: Tree): { imports: Import[]; launches: string[]
       if (match) launches.push(match[1]);
     } else if (node.type === 'if_statement' && /^(?:\w+\.)?TYPE_CHECKING$/.test(unwrap(field(node, 'condition'))?.text ?? '')) {
       for (const child of children(node).reverse()) if (/^(?:elif|else)_clause$/.test(child.type)) stack.push(child);
-    } else for (const child of children(node).reverse()) if (containers.test(child.type)) stack.push(child);
+    } else {
+      if (node.type === 'decorated_definition') {
+        for (const decorator of children(node)) if (decorator.type === 'decorator') {
+          const name = rootName(children(decorator)[0]);
+          if (name) decoratorNames.add(name);
+        }
+      }
+      for (const child of children(node).reverse()) if (containers.test(child.type) || child.type === 'return_statement') stack.push(child);
+    }
   }
-  return { imports, launches };
+  const named = (names: Set<string>) => imports.filter(entry => names.has(entry.name) || entry.name === '*' && names.size).map(entry => entry.import);
+  return { imports: imports.map(entry => entry.import), launches, decorated: named(decoratorNames), forwarded: named(returnedCalls) };
 }
 
 export class PyModules {
