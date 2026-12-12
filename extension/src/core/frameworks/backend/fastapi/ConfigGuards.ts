@@ -8,7 +8,11 @@ import {
 } from '../treesitter/PySyntax';
 import { identity, ref, site, type PyModules, type Ref, type Scope } from './PyModules';
 
-export type GuardAssumption = { note: string; at: Site; kind: 'settings' | 'env'; summary: string; envFile?: boolean };
+export type GuardAssumption = {
+  note: string; at: Site; kind: 'settings' | 'env'; summary: string; envFile?: boolean;
+  // A configuration option read at its template default or in-code fallback.
+  option?: { section: string; key: string; value: string };
+};
 export type GuardResult = { value: boolean; text: string; negatedText: string; at: Site; assumptions: GuardAssumption[]; env: boolean; detail: string };
 export interface SettingsLookup { property(value: Ref, name: string, issues: BackendIssue[]): Ref | undefined; fallback(member: Ref): Ref | undefined; }
 
@@ -42,6 +46,17 @@ export class ConfigGuards {
   /** The string value of `node` at declared defaults and RunEnv, with the assumptions it took. */
   text(scope: Scope, node: PyNode): { value: string; assumptions: GuardAssumption[] } | undefined {
     const assumptions: GuardAssumption[] = [], value = this.eval(ref(scope, node), new Map(), assumptions, new Set(), 0);
+    return typeof value === 'string' ? { value, assumptions } : undefined;
+  }
+
+  /** The dotted path a configuration import helper (`conf.getimport(section, key)`) reads at declared defaults. */
+  importPath(scope: Scope, node: PyNode): { value: string; assumptions: GuardAssumption[] } | undefined {
+    const fn = node.type === 'call' ? callee(node) : undefined, recv = field(fn, 'object');
+    if (fn?.type !== 'attribute' || !/^get_?import$/.test(field(fn, 'attribute')?.text ?? '') || !recv || !this.configParser(ref(scope, recv))) return;
+    if (argumentsOf(node).some(a => a.type === 'keyword_argument' && !/^(?:section|key|option|fallback)$/.test(nameOf(a)) || a.type.endsWith('splat'))) return;
+    const assumptions: GuardAssumption[] = [], sub = (n?: PyNode) => n ? this.eval(ref(scope, n), new Map(), assumptions, new Set(), 1) : undefined;
+    const value = this.configRead(ref(scope, node), 'get', sub(positional(node) ?? keyword(node, 'section')),
+      sub(positional(node, 1) ?? keyword(node, 'key') ?? keyword(node, 'option')), keyword(node, 'fallback'), assumptions, sub);
     return typeof value === 'string' ? { value, assumptions } : undefined;
   }
 
@@ -275,10 +290,10 @@ export class ConfigGuards {
       const recvNode = field(fnNode, 'object'), method = field(fnNode, 'attribute')?.text, mod = recvNode?.type === 'identifier' ? this.modules.resolve(ref(call.scope, recvNode)) : undefined;
       if (recvNode && method && !(mod && 'module' in mod)) {
         if (/^get(?:boolean|int|float)?$/.test(method) && this.configParser(ref(call.scope, recvNode))) {
-          // ConfigParser.get(section, option, *, raw, vars, fallback): raw/vars change the lookup.
-          if (args.some(a => a.type === 'keyword_argument' && !/^(?:section|option|fallback)$/.test(nameOf(a)))) return;
+          // ConfigParser.get(section, option, *, raw, vars, fallback), `key=` in subclasses: raw/vars change the lookup.
+          if (args.some(a => a.type === 'keyword_argument' && !/^(?:section|key|option|fallback)$/.test(nameOf(a)))) return;
           return this.configRead(call, method, sub(positional(call.node) ?? keyword(call.node, 'section')),
-            sub(positional(call.node, 1) ?? keyword(call.node, 'option')), keyword(call.node, 'fallback'), out, sub);
+            sub(positional(call.node, 1) ?? keyword(call.node, 'key') ?? keyword(call.node, 'option')), keyword(call.node, 'fallback'), out, sub);
         }
         const recv = sub(recvNode);
         if (typeof recv === 'string') {
@@ -329,7 +344,8 @@ export class ConfigGuards {
       if (val === undefined) return;
     }
     const where = found[0]?.at ?? site(at), shown = `[${section}] ${key}=${pyRepr(val)}`;
-    out.push({ note: `# assumes default ${shown} (${where.file}:${where.line}; config/env may override)`, at: where, kind: 'settings', summary: shown });
+    out.push({ note: `# assumes default ${shown} (${where.file}:${where.line}; config/env may override)`, at: where, kind: 'settings', summary: shown,
+      option: { section, key, value: String(val) } });
     return val;
   }
 
