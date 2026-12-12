@@ -257,8 +257,14 @@ export class PyModules {
 
   // A module-level function a launch command calls to build the app (`uvicorn --factory`, `gunicorn 'pkg:create()'`).
   commandFunction(module: Scope, name: string): Ref | undefined {
+    const value = this.member(module, name);
+    return value?.node.type === 'function_definition' ? value : undefined;
+  }
+
+  // The local binding of a module attribute (`module.name`), following imports.
+  member(module: Scope, name: string): Ref | undefined {
     const value = module.locals.has(name) ? module.locals.get(name) : this.lookup(module, name, new Set());
-    return value && 'node' in value && value.node.type === 'function_definition' ? value : undefined;
+    return value && 'node' in value ? value : undefined;
   }
 
   private lookup(scope: Scope, name: string, seen: Set<string>): Value | undefined {

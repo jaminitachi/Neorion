@@ -14,6 +14,7 @@ import { launchCommands, pyprojectEntrypoint, type Launch, type ScriptTarget } f
 import { identity, importDependencies, moduleFileAt, PyModules, ref, site, statementImports, treeImports, type Ref, type Scope, type Value } from './PyModules';
 
 const ignored = new Set(['node_modules', 'vendor', 'venv', '__pycache__', 'site-packages', 'build', 'dist']);
+const flat = (text: string) => text.replace(/\s*\r?\n\s*/g, ' ');
 const nonRuntimePath = /(?:^|\/)(?:e2e|(?:\w+[_-])?tests?|test[_-]\w+|testing|__tests__|docs?|examples?|demos?|samples?|scripts?|migrations?|alembic|benchmarks?|fixtures?|playgrounds?)(?:\/|$)|(?:^|\/)(?:test_[^/]+|[^/]+_test|conftest)\.py$/i;
 const appText = /\b(?:FastAPI|Starlette)\s*\(|\buvicorn\.run\s*\(|class\s+\w+\([^)]*\b(?:FastAPI|Starlette)\b/;
 const routerText = /\bAPIRouter\s*\(|class\s+\w+\([^)]*\bAPIRouter\b/;
@@ -115,12 +116,15 @@ function parameters(fn: PyNode) {
   return { named, star, doubleStar, self: selfName, supported: supported && !!selfName };
 }
 
-function* pythonFiles(root: string, directory = ''): Generator<string> {
+// Python sources; configuration templates (INI/YAML outside tool and non-runtime files) are collected into `configs`.
+function* pythonFiles(root: string, directory = '', configs: string[] = []): Generator<string> {
   for (const entry of readdirSync(join(root, directory), { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
     if (entry.name.startsWith('.') || ignored.has(entry.name)) continue;
     const file = directory + entry.name;
-    if (entry.isDirectory()) yield* pythonFiles(root, file + '/');
+    if (entry.isDirectory()) yield* pythonFiles(root, file + '/', configs);
     else if (entry.isFile() && entry.name.endsWith('.py')) yield file;
+    else if (entry.isFile() && /\.(?:cfg|ini|ya?ml)$/.test(entry.name) && !/^(?:setup\.cfg|tox\.ini|pytest\.ini|mypy\.ini|alembic\.ini|docker-compose[\w.-]*|compose[\w.-]*)$/.test(entry.name) &&
+      !nonRuntimePath.test(file)) configs.push(file);
   }
 }
 
@@ -357,6 +361,9 @@ class Registration {
   private readonly cutoffs: BackendIssue[] = [];
   // Per-iteration scopes of unrolled `for` loops (see unroll): names they do not bind resolve in the enclosing scope.
   private readonly loops = new Set<Scope>();
+  // The iterable element the last loop unroll() could not resolve, named by the loop's partial.
+  private loopMiss?: string;
+  private readonly attributeWriteCache = new Map<string, Ref[]>();
   // Apps mounted in another app: served through it, not as applications of their own.
   private readonly mounted = new Set<Router>();
   // Apps built by argument-free calls of each app factory (keyed by the function), for launch commands that call it.
@@ -379,11 +386,11 @@ class Registration {
   // Launch sites whose targets are unresolved or disagree, reported when no single route answers.
   readonly launchConflicts: BackendIssue[] = [];
 
-  constructor(private readonly modules: PyModules, private readonly root: string, private readonly frontend = false) {
+  constructor(private readonly modules: PyModules, private readonly root: string, private readonly frontend = false, configs: string[] = []) {
     this.guards = new ConfigGuards(modules, new RunEnv(root), {
       property: (value, name, issues) => this.settingsProperty(value, name, issues),
       fallback: member => this.settingsDefault(member)
-    });
+    }, root, configs);
   }
 
   private value(value: Ref | undefined) {
@@ -800,9 +807,9 @@ class Registration {
   // `name.append(Middleware(...))`. Any other use of that local (a call argument, alias, closure, other mutation)
   // and any list bound outside the function, e.g. a module-level or imported list another helper may change, is
   // unresolved.
-  private returnedList(call: Ref): Ref[] | undefined {
+  private returnedList(call: Ref, method?: Ref): Ref[] | undefined {
     const fn = callee(call.node);
-    const target = this.value(fn && ref(call.scope, fn));
+    const target = method ?? this.value(fn && ref(call.scope, fn));
     if (target?.node.type !== 'function_definition' || this.activeFactories.has(identity(target))) return;
     const local = bindFunction(this.modules, target, call);
     const body = field(target.node, 'body');
@@ -1584,8 +1591,9 @@ class Registration {
             return this.registers(scope, node, new Set(), cut, new Set());
           });
           if (registering || cut.hit) {
-            this.cutoff('FastAPI loop registration unresolved', ref(scope, entry));
+            this.cutoff(this.loopMiss ? `FastAPI loop element unresolved: ${this.loopMiss}` : 'FastAPI loop registration unresolved', ref(scope, entry));
           }
+          this.loopMiss = undefined;
         }
         const mainGuard = entry.type === 'if_statement' &&
           /^(?:__name__\s*==\s*['"]__main__['"]|['"]__main__['"]\s*==\s*__name__)$/.test(field(entry, 'condition')?.text ?? '');
@@ -1652,6 +1660,263 @@ class Registration {
     return escapes(container) ? undefined : bound;
   }
 
+  // The elements of a loop iterable built from method returns: `obj.method()`, or a list/tuple literal whose `*` splats
+  // are such calls or literals. The first unresolved element and why otherwise.
+  private spread(scope: Scope, node: PyNode, assumed: GuardAssumption[]): Ref[] | string {
+    const refs: Ref[] = [];
+    for (const part of node.type === 'call' ? [node] : children(node)) {
+      const inner = part.type === 'list_splat' ? unwrap(children(part)[0]) : part.type === 'call' && part.id === node.id ? part : undefined;
+      if (!inner) { refs.push(ref(scope, part)); continue; }
+      const list = inner.type === 'call' ? this.methodList(ref(scope, inner), assumed) :
+        ['list', 'tuple'].includes(inner.type) ? children(inner).map(child => ref(scope, child)) : 'not a method call or literal';
+      const why = typeof list === 'string' ? list : list.some(element => element.node.type.endsWith('splat')) ? 'nested unpacking' : undefined;
+      if (why) return `${flat(part.text)}: ${why}`;
+      refs.push(...list as Ref[]);
+    }
+    return refs.length > 64 ? `${flat(node.text)}: more than 64 elements` : refs;
+  }
+
+  // The list an argument-free method call returns (see selectedReturn, returnedList) on an instance of a project class
+  // (see classOf), the method taken from the class's MRO. Why it is unresolved otherwise.
+  private methodList(call: Ref, assumed: GuardAssumption[]): Ref[] | string {
+    const fn = callee(call.node), object = field(fn, 'object'), name = field(fn, 'attribute')?.text;
+    if (!object || !name || argumentsOf(call.node).length) return 'not an argument-free method call';
+    const own: GuardAssumption[] = [], found = this.classOf(ref(call.scope, object), true, own);
+    if (typeof found === 'string') return found;
+    const label = `${nameOf(found.node)}.${name}`, line = this.mro(found);
+    const locals = (c: Ref) => this.modules.scope(c.scope.module, c.node, identity(c), c.scope).locals;
+    let owner: Ref | undefined;
+    for (const c of line ?? []) {
+      if (typeof c === 'string') return `${label} may come from external base ${c}`;
+      if (locals(c).has(name)) { owner = c; break; }
+    }
+    if (!owner) return line ? `${label} is not defined` : `bases of ${nameOf(found.node)} unresolved`;
+    const method = locals(owner).get(name);
+    const decorators = method?.node.parent?.type === 'decorated_definition' ? children(method.node.parent).filter(d => d.type === 'decorator') : [];
+    if (method?.node.type !== 'function_definition' || decorators.some(d => !/^@(?:staticmethod|classmethod)$/.test(d.text.trim()))) return `${label} is not a plain method`;
+    const target = ref(owner.scope, method.node), list = this.selectedReturn(call, target, own) ?? this.returnedList(call, target);
+    if (typeof list === 'string') return `${label}: ${list}`;
+    if (!list) return `${label} does not return a list literal`;
+    assumed.push(...own);
+    return list;
+  }
+
+  // The list literal a method picks by a guard at declared defaults (see ConfigGuards): `return A if cond else B`, or
+  // `if cond: return A` then `return B`. Undefined for other bodies; why the guard is open otherwise.
+  private selectedReturn(call: Ref, method: Ref, assumed: GuardAssumption[]): Ref[] | string | undefined {
+    const local = bindFunction(this.modules, method, call), body = field(method.node, 'body');
+    const top = body ? statements(body).filter(node => !(node.type === 'expression_statement' && children(node)[0]?.type === 'string')) : [];
+    const last = top.at(-1), value = last?.type === 'return_statement' ? unwrap(children(last)[0]) : undefined;
+    if (!local || !value) return;
+    let parts: (PyNode | undefined)[];
+    if (top.length === 1 && value.type === 'conditional_expression') { const [yes, cond, no] = children(value); parts = [cond, yes, no]; }
+    else if (top.length === 2 && top[0].type === 'if_statement' && !field(top[0], 'alternative')) {
+      const branch = statements(field(top[0], 'consequence')!);
+      if (branch.length !== 1 || branch[0].type !== 'return_statement') return;
+      parts = [field(top[0], 'condition'), children(branch[0])[0], value];
+    } else return;
+    const [cond, yes, no] = parts, guard = cond && this.guards.evaluate(local, cond);
+    if (!guard || guard.env) return `condition ${flat(cond?.text ?? '')} undetermined`;
+    const chosen = unwrap(guard.value ? yes : no);
+    if (!chosen || !['list', 'tuple'].includes(chosen.type)) return `branch ${flat(chosen?.text ?? '')} is not a list literal`;
+    assumed.push(...guard.assumptions);
+    return children(chosen).map(node => ref(local, node));
+  }
+
+  // The project class `value` evaluates to or, with `instance`, the class of the instance it evaluates to: a class named
+  // directly or by a dotted path (see dottedClass), a call of one, a name bound to those, the agreeing returns of a
+  // project function, or a singleton class attribute or module global (see singleton). Why it is unresolved otherwise.
+  private classOf(value: Ref, instance: boolean, assumed: GuardAssumption[], depth = 0): Ref | string {
+    const shown = flat(value.node.text);
+    if (depth > 12) return `${shown}: resolution too deep`;
+    if (!instance) { const cls = this.dottedClass(value, assumed); if (cls) return cls; }
+    const target = this.modules.resolve(value);
+    if (!target || !('node' in target)) return `${shown} is ${target && 'external' in target ? `external ${target.external}` : 'unbound'}`;
+    // A module global with a default instance that functions may rebind (`global _x; _x = ...`, `module._x = ...`).
+    const rebound = instance && unwrap(target.node)?.type !== 'none' ? this.globalWrites(target) : undefined;
+    if (rebound?.writes.length) {
+      return this.agreeing([target, ...rebound.writes], true, assumed, depth + 1, rebound.label, (v, own) => v === target ? this.targetClass(v, true, own, depth + 1, shown) : this.classOf(v, true, own, depth + 1));
+    }
+    return this.targetClass(target, instance, assumed, depth, shown);
+  }
+
+  private targetClass(target: Ref, instance: boolean, assumed: GuardAssumption[], depth: number, shown: string): Ref | string {
+    const node = unwrap(target.node)!, fn = node.type === 'call' ? callee(node) : undefined;
+    const def = fn && this.value(ref(target.scope, fn));
+    if (def?.node.type === 'function_definition') return this.returnedClass(def, ref(target.scope, node), instance, assumed, depth + 1);
+    if (instance && fn) return this.classOf(ref(target.scope, fn), false, assumed, depth + 1);
+    if (instance && (node.type === 'attribute' || node.type === 'none')) return this.singleton(ref(target.scope, node), assumed, depth + 1);
+    return `${shown} is not ${instance ? 'an instance of ' : ''}a project class`;
+  }
+
+  // The class every return of a function agrees on; a body that may fall off its end returns None.
+  private returnedClass(fn: Ref, call: Ref, instance: boolean, assumed: GuardAssumption[], depth: number): Ref | string {
+    const local = bindFunction(this.modules, fn, call), body = field(fn.node, 'body'), name = `${nameOf(fn.node)}()`;
+    if (!local || !body) return `arguments of ${name} unresolved`;
+    const values = [...returns(body)].map(node => unwrap(children(node)[0]));
+    if (!values.length || values.some(v => !v || v.type === 'none') || !/^(?:return|raise)_statement$/.test(statements(body).at(-1)?.type ?? '')) return `${name} may return None`;
+    return this.agreeing(values.map(v => ref(local, v!)), instance, assumed, depth, name);
+  }
+
+  // A class attribute (`Holder.instance`) or module global (`_instance = None`) holding an instance, read from every
+  // project assignment that sets it to something other than None: `Holder.instance = cls()` anywhere, `global
+  // _instance; _instance = ...` in its module, `module._instance = ...` elsewhere.
+  private singleton(target: Ref, assumed: GuardAssumption[], depth: number): Ref | string {
+    const { node, scope } = target, same = (a: Ref | undefined, b: Ref) => a?.scope.module.file === b.scope.module.file && a.node.startIndex === b.node.startIndex;
+    let label: string, writes: Ref[];
+    if (node.type === 'attribute') {
+      const object = field(node, 'object'), attr = field(node, 'attribute')?.text, owner = object && this.value(ref(scope, object));
+      if (!attr || owner?.node.type !== 'class_definition') return `${flat(node.text)} is not a class attribute`;
+      const initial = this.modules.scope(owner.scope.module, owner.node, identity(owner), owner.scope).locals.get(attr);
+      label = `${nameOf(owner.node)}.${attr}`;
+      writes = [...initial ? [initial] : [], ...this.attributeWrites(attr).filter(write => {
+        const object = field(field(write.node, 'left'), 'object');
+        return object && (same(this.value(ref(write.scope, object)), owner) || same(this.classmethodOwner(write.scope, object), owner));
+      }).map(write => ref(write.scope, field(write.node, 'right')!))];
+    } else {
+      const global = this.globalWrites(target);
+      if (!global) return `${flat(node.text)} is not a singleton`;
+      ({ label, writes } = global);
+    }
+    const set = writes.filter(write => unwrap(write.node)?.type !== 'none');
+    if (!set.length) return `no project assignment sets ${label}`;
+    return this.agreeing(set, true, assumed, depth, label);
+  }
+
+  // The values functions assign to the module global `target` is the initial value of: `global _x; _x = ...` in its
+  // module, `module._x = ...` elsewhere. Undefined when `target` is not a module global's value.
+  private globalWrites(target: Ref): { label: string; writes: Ref[] } | undefined {
+    const { node, scope } = target, assign = node.parent, left = assign?.type === 'assignment' ? field(assign, 'left') : undefined;
+    if (left?.type !== 'identifier' || scope.parent || field(assign!, 'right')?.startIndex !== node.startIndex) return;
+    const name = left.text, module = scope.module;
+    const declared = (fn: PyNode) => fn.descendantsOfType('global_statement').some(g => !!g && children(g).some(c => c.text === name));
+    const writes = module.tree.rootNode.descendantsOfType('assignment').flatMap(write => {
+      let fn = write?.parent;
+      while (fn && fn.type !== 'function_definition') fn = fn.parent;
+      const l = write && field(write, 'left'), r = write && field(write, 'right');
+      return fn && l?.type === 'identifier' && l.text === name && r && declared(fn) ? [ref(this.scopeAt(scope, write!), r)] : [];
+    });
+    for (const write of this.attributeWrites(name)) {
+      const object = field(field(write.node, 'left'), 'object'), mod = object && this.modules.resolve(ref(write.scope, object));
+      if (mod && 'module' in mod && mod.module.module.file === module.file) writes.push(ref(write.scope, field(write.node, 'right')!));
+    }
+    return { label: name, writes };
+  }
+
+  // The class a `@classmethod`'s first parameter names when `object` is that parameter: `cls.instance = ...`.
+  private classmethodOwner(scope: Scope, object: PyNode): Ref | undefined {
+    let fn = object.parent;
+    while (fn && fn.type !== 'function_definition') fn = fn.parent;
+    const decorated = fn?.parent?.type === 'decorated_definition' ? fn.parent : undefined, owner = decorated?.parent?.parent;
+    const first = children(field(fn ?? undefined, 'parameters'))[0], param = first?.type === 'identifier' ? first : children(first)[0];
+    if (object.type !== 'identifier' || param?.text !== object.text || owner?.type !== 'class_definition') return;
+    if (!children(decorated!).some(d => d.type === 'decorator' && d.text.trim() === '@classmethod')) return;
+    return ref(scope, owner);
+  }
+
+  private agreeing(values: Ref[], instance: boolean, assumed: GuardAssumption[], depth: number, label: string,
+    classify = (value: Ref, own: GuardAssumption[]) => this.classOf(value, instance, own, depth)): Ref | string {
+    const own: GuardAssumption[] = [];
+    let found: Ref | undefined;
+    for (const value of values) {
+      const cls = classify(value, own);
+      if (typeof cls === 'string') return cls;
+      if (found && (found.scope.module.file !== cls.scope.module.file || found.node.startIndex !== cls.node.startIndex)) {
+        return `${label} is ${nameOf(found.node)} or ${nameOf(cls.node)}`;
+      }
+      found = cls;
+    }
+    assumed.push(...own);
+    return found!;
+  }
+
+  // The scope of a statement nested in functions, their parameters unbound.
+  private scopeAt(module: Scope, node: PyNode): Scope {
+    const fns: PyNode[] = [];
+    for (let parent = node.parent; parent; parent = parent.parent) if (parent.type === 'function_definition') fns.unshift(parent);
+    return fns.reduce((outer, fn) => bindFunction(this.modules, ref(outer, fn), ref(outer, fn), true)!, module);
+  }
+
+  // Every `obj.attr = value` assignment in runtime modules (tests may install doubles), by attribute name.
+  private attributeWrites(attr: string): Ref[] {
+    const cached = this.attributeWriteCache.get(attr);
+    if (cached) return cached;
+    const found: Ref[] = [], text = new RegExp(`\\.${attr}\\s*(?::[^=\\n]*)?=(?!=)`);
+    for (const module of this.modules.modules.values()) {
+      const root = module.module.tree.rootNode;
+      if (nonRuntimePath.test(module.module.file) || !text.test(root.text)) continue;
+      for (const write of root.descendantsOfType('assignment')) {
+        const left = write && field(write, 'left');
+        if (left?.type === 'attribute' && field(left, 'attribute')?.text === attr && field(write!, 'right')) found.push(ref(this.scopeAt(module, write!), write!));
+      }
+    }
+    this.attributeWriteCache.set(attr, found);
+    return found;
+  }
+
+  // A class named directly, by a dotted-path string (`import_string("pkg.mod.Cls")`, `import_module("pkg.mod").Cls`,
+  // `getattr(import_module(...), "Cls")`, `conf.getimport(section, key)`) whose value may come from configuration
+  // defaults, or a name bound to those. Undefined for other values; why the path does not select a class otherwise.
+  private dottedClass(value: Ref, assumed: GuardAssumption[]): Ref | string | undefined {
+    const target = this.modules.resolve(value);
+    if (!target || !('node' in target)) return;
+    const { node, scope } = target, fn = node.type === 'call' ? callee(node) : undefined;
+    if (node.type === 'class_definition') return target;
+    const text = (n: PyNode | undefined, own: GuardAssumption[]) => { const got = n && this.guards.text(scope, n); if (got) own.push(...got.assumptions); return got?.value; };
+    const importModule = (n: PyNode | undefined) => n?.type === 'call' && this.modules.constructorName(ref(scope, n)) === 'importlib.import_module' && argumentsOf(n).length === 1 ? positional(n) : undefined;
+    const own: GuardAssumption[] = [];
+    let path: string | undefined, member: string | undefined;
+    if (fn && (/(?:^|\.)import_string$/.test(fn.text) || /\.import_string$/.test(this.modules.external(ref(scope, fn)) ?? ''))) path = text(positional(node), own);
+    else if (fn?.text === 'getattr' && argumentsOf(node).length === 2 && importModule(positional(node))) {
+      path = text(importModule(positional(node)), own); member = text(positional(node, 1), own);
+    } else if (node.type === 'attribute' && importModule(unwrap(field(node, 'object')))) {
+      path = text(importModule(unwrap(field(node, 'object'))), own); member = field(node, 'attribute')?.text;
+    } else if (fn?.type === 'attribute' && /^get_?import$/.test(field(fn, 'attribute')?.text ?? '')) {
+      const got = this.guards.importPath(scope, node);
+      if (!got) return `${flat(node.text)}: option has no literal default or the run configuration sets it`;
+      path = got.value; own.push(...got.assumptions);
+    } else return;
+    if (!path) return `${flat(node.text)}: path undetermined`;
+    if (!member) [path, member] = [path.slice(0, path.lastIndexOf('.')), path.slice(path.lastIndexOf('.') + 1)];
+    const module = member ? this.modules.commandModule(path, ['']) : undefined, cls = module && this.modules.member(module, member!);
+    // A path an env file or the run configuration may set selects a class not read here.
+    if (own.some(item => item.envFile)) return `${flat(node.text)}: env may select the class`;
+    if (cls?.node.type !== 'class_definition') return `${flat(node.text)}: ${path}.${member} is not a project class`;
+    // Configuration options read for the path name the option and the default it falls back to.
+    assumed.push(...own.map(item => item.option ? { ...item, note: `# assumes ${item.option.section}.${item.option.key} unset -> default ${item.option.value} ` +
+      `(${item.at.file}:${item.at.line}; env may override)` } : item));
+    return cls;
+  }
+
+  // The C3 linearization of a class, `Generic[...]`-style subscripts read as their class; bases outside the project
+  // (other than `object` and typing/abc markers, which define no methods) stand in it by their dotted name.
+  private mro(cls: Ref, depth = 0): (Ref | string)[] | undefined {
+    const bases: (Ref | string)[] = [];
+    for (const raw of children(field(cls.node, 'superclasses'))) {
+      const base = raw.type === 'subscript' ? field(raw, 'value') : raw;
+      if (!base || raw.type === 'keyword_argument' || base.text === 'object') continue;
+      const parent = depth < 12 ? this.modules.resolve(ref(cls.scope, base)) : undefined;
+      if (parent && 'external' in parent) {
+        if (!/^(?:typing(?:_extensions)?\.(?:Generic|Protocol)|abc\.ABC)$/.test(parent.external)) bases.push(parent.external);
+        continue;
+      }
+      if (!parent || !('node' in parent) || parent.node.type !== 'class_definition') return;
+      bases.push(parent);
+    }
+    const lists: (Ref | string)[][] = [];
+    for (const base of bases) { const line = typeof base === 'string' ? [base] : this.mro(base, depth + 1); if (!line) return; lists.push(line); }
+    const key = (c: Ref | string) => typeof c === 'string' ? 'ext:' + c : identity(c);
+    const sequences = [...lists, bases].map(list => list.map(key)), byKey = new Map([...lists.flat(), ...bases].map(c => [key(c), c]));
+    const result: (Ref | string)[] = [cls];
+    while (sequences.some(list => list.length)) {
+      const head = sequences.find(list => list.length && !sequences.some(other => other.indexOf(list[0]) > 0))?.[0];
+      if (!head) return;
+      result.push(byKey.get(head)!);
+      for (const list of sequences) if (list[0] === head) list.shift();
+    }
+    return result;
+  }
+
   // Runs a `for` loop over a literal collection once per element (at most 64) in source order, with the loop targets
   // bound to the element, its key or value, or the parts of a tuple element, so its registrations are ordered like
   // straight-line code. Only straight-line bodies are unrolled: expression statements, assignments to new plain names
@@ -1710,18 +1975,26 @@ class Registration {
     // The iterable and the values each iteration binds.
     let mode: string | undefined;
     let source = right;
-    if (right.type === 'call') {
+    const assumed: GuardAssumption[] = [];
+    const spread = right.type === 'call' && !/^(?:keys|values|items)$/.test(field(callee(right), 'attribute')?.text ?? '') ||
+      ['list', 'tuple'].includes(right.type) && children(right).some(element => element.type === 'list_splat') ? this.spread(scope, right, assumed) : undefined;
+    if (typeof spread === 'string') return void (this.loopMiss = spread), false;
+    if (spread) {
+      // Elements of method returns (`*mgr.get_a()`): ordered like a literal of them.
+    } else if (right.type === 'call') {
       const fn = callee(right);
       mode = field(fn, 'attribute')?.text;
       const object = unwrap(field(fn, 'object'));
       if (fn?.type !== 'attribute' || !/^(?:keys|values|items)$/.test(mode ?? '') || argumentsOf(right).length || !object) return false;
       source = object;
     }
-    const literal = this.literal(scope, loop, source);
-    if (!literal) return false;
-    const elements = children(literal.node);
+    const literal = spread ? undefined : this.literal(scope, loop, source);
+    if (!literal && !spread) return false;
+    const elements = literal ? children(literal.node) : [];
     let items: Ref[][];
-    if (['list', 'tuple'].includes(literal.node.type) && !mode) {
+    if (spread) items = spread.map(element => [element]);
+    else if (!literal) return false;
+    else if (['list', 'tuple'].includes(literal.node.type) && !mode) {
       if (elements.some(element => element.type.endsWith('splat'))) return false;
       items = elements.map(element => [ref(literal.scope, element)]);
     } else if (literal.node.type === 'dictionary') {
@@ -1746,11 +2019,18 @@ class Registration {
       if (parts.length !== names.length) return false;
       bindings.push(new Map(names.map((name, index) => [name, parts[index]])));
     }
-    bindings.forEach((args, index) => {
-      const iteration = this.modules.scope(scope.module, body, `${scope.key}#for${loop.startIndex}[${index}]`, scope, args);
-      this.loops.add(iteration);
-      this.scan(iteration, body, conditional, main);
-    });
+    // An empty iterable taken from a configuration-selected class registers nothing that could carry its assumption:
+    // another class may return entries, so the loop stays unresolved.
+    if (!bindings.length && assumed.length) return void (this.loopMiss = right.text.replace(/\s*\r?\n\s*/g, ' ')), false;
+    const outer = this.assumptions;
+    this.assumptions = [...outer, ...assumed];
+    try {
+      bindings.forEach((args, index) => {
+        const iteration = this.modules.scope(scope.module, body, `${scope.key}#for${loop.startIndex}[${index}]`, scope, args);
+        this.loops.add(iteration);
+        this.scan(iteration, body, conditional, main);
+      });
+    } finally { this.assumptions = outer; }
     // After the loop the targets and body names hold the last iteration's values: later reads stay unresolved.
     if (!this.bindings.has(scope)) this.bindings.set(scope, new Map());
     for (const name of [...names, ...pending]) {
@@ -2188,8 +2468,8 @@ function* docsRoutes(router: Router, prefix = '', path = new Set([router])): Gen
 // Reads and parses Python sources entry-first: run-config entrypoints (else FastAPI(/APIRouter( text pre-filter
 // matches) expand breadth-first over imports before unrelated runtime files; non-runtime trees go last.
 function readPythonSources(root: string, parser: Parser, backend: BackendIndex, parsed: PyModule[],
-  launches: Launch[], scripts: ScriptTarget[], entrypoint: string | null | undefined) {
-  const allFileSet = new Set(pythonFiles(root)), allFiles = [...allFileSet];
+  launches: Launch[], scripts: ScriptTarget[], entrypoint: string | null | undefined, configs: string[]) {
+  const allFileSet = new Set(pythonFiles(root, '', configs)), allFiles = [...allFileSet];
   const runtimeFiles = allFiles.filter(file => !nonRuntimePath.test(file));
   const nonRuntimeFiles = allFiles.filter(file => nonRuntimePath.test(file));
   const fileLimit = envLimit('NEORION_PYTHON_FILE_BUDGET', 4096);
@@ -2331,9 +2611,10 @@ export async function analyzeFastApi(root: string) {
   try {
     const { launches, scripts, limit } = launchCommands(root);
     const entrypoint = pyprojectEntrypoint(root);
-    readPythonSources(root, parser, backend, parsed, launches, scripts, entrypoint);
+    const configs: string[] = [];
+    readPythonSources(root, parser, backend, parsed, launches, scripts, entrypoint, configs);
     const modules = new PyModules(parsed);
-    const registration = new Registration(modules, root, hasFrontend(backend.version));
+    const registration = new Registration(modules, root, hasFrontend(backend.version), configs);
     const allModules = [...modules.modules.values()];
     for (const module of allModules) if (!nonRuntimePath.test(module.module.file)) registration.module(module);
     registration.finalize();
