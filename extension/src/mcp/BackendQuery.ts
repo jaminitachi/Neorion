@@ -3,6 +3,9 @@ import { compareGinPaths, matchGinPath, matchPath, matchStarlettePath, starlette
 import type { QueryResult, QueryRow } from './Graph';
 
 const row = (text: string, ...files: string[]): QueryRow => ({ text, files });
+const pinned = (entry: QueryRow): QueryRow => ({ ...entry, pinned: true });
+// The security scheme classes FastAPI ships (fastapi.security).
+const securityScheme = /^(?:APIKey(?:Header|Query|Cookie|Base)|HTTP(?:Bearer|Basic|Digest|Base)|OAuth2\w*|OpenIdConnect|SecurityBase)$/;
 const label = (method: string, path: string) => `${method} ${path}`;
 
 // A catch-all route (`*`, `*name`, `{*name}`, `(.*)`, a Gin `*name`, a Starlette `{name:path}` or mount) answers
@@ -133,7 +136,7 @@ export function backendWrappers(index: BackendIndex, target: string, expired: ()
   const partial = gap ? `handler unresolved: only a catch-all route matched while routes are unresolved (${gap.file}:${gap.line})` :
     endpoint ? issueRows.shift()?.[0] : undefined;
   const notes = [
-    row(`# framework: ${index.framework}${index.version.value ? ' ' + index.version.value : ''} (${index.version.basis})`),
+    pinned(row(`# framework: ${index.framework}${index.version.value ? ' ' + index.version.value : ''} (${index.version.basis})`)),
     ...index.notes?.map(note => row(note)) ?? [],
     ...endpoint?.notes?.map(note => row(note)) ?? [],
     ...issueRows.map(([reason, file]) => row(`# partial: ${reason}`, ...file ? [file] : []))
@@ -147,25 +150,56 @@ export function backendWrappers(index: BackendIndex, target: string, expired: ()
   } satisfies QueryResult };
   if (redirects.includes(endpoint)) notes.push(row(`# route accepts a trailing-slash redirect to ${alternate}`));
   const handler = endpoint.handler;
-  if (gap) notes.unshift(row(`# fallback candidate: ${handler.file}:${handler.line} ${handler.name} (registered as catch-all ` +
-    `${label(endpoint.method, endpoint.path)} at ${endpoint.site.file}:${endpoint.site.line}; unresolved routes may match first)`, handler.file));
-  else notes.unshift(row(`# route: ${endpoint.site.file}:${endpoint.site.line} ${label(endpoint.method, endpoint.path)}`, endpoint.site.file));
+  if (gap) notes.unshift(pinned(row(`# fallback candidate: ${handler.file}:${handler.line} ${handler.name} (registered as catch-all ` +
+    `${label(endpoint.method, endpoint.path)} at ${endpoint.site.file}:${endpoint.site.line}; unresolved routes may match first)`, handler.file)));
+  else notes.unshift(pinned(row(`# route: ${endpoint.site.file}:${endpoint.site.line} ${label(endpoint.method, endpoint.path)}`, endpoint.site.file)));
   // Without a handler, only app-wide layers every indexed route carries are attributed to the request.
   const shown = gap ? chain.filter(id => index.layers[id].scope === 'app' && index.endpoints.every(other => other.chain.includes(id))) : chain;
-  const rows = shown.map((id, position) => {
+  const rows = shown.map((id, position): QueryRow => {
     const layer = index.layers[id];
     const definition = layer.def ? `def ${layer.def.join(':')}` : '';
     const evidence = [layer.scope, ...layer.via ?? [], definition].filter(Boolean).join('; ');
-    return row(`${position + 1} ${layer.file}:${layer.line} ${layer.kind} ${layer.name}${layer.call ?? ''} [${evidence}]${layer.flags?.map(flag => ` [${flag}]`).join('') ?? ''}`,
-      layer.file, ...layer.def ? [layer.def[0]] : []);
+    return { ...row(`${position + 1} ${layer.file}:${layer.line} ${layer.kind} ${layer.name}${layer.call ?? ''} [${evidence}]${layer.flags?.map(flag => ` [${flag}]`).join('') ?? ''}`,
+      layer.file, ...layer.def ? [layer.def[0]] : []), ordinal: position + 1 };
   });
-  if (!gap) rows.push(row(`handler ${handler.file}:${handler.line} ${handler.name}${endpoint.flags?.includes('cond') ? ' [cond]' : ''}`, handler.file));
+  foldParameters(index, shown, rows);
+  if (!gap) rows.push(pinned(row(`handler ${handler.file}:${handler.line} ${handler.name}${endpoint.flags?.includes('cond') ? ' [cond]' : ''}`, handler.file)));
   return { result: {
-    rows, notes, title: label(method ?? endpoint.method, gap ? path : endpoint.path), ...gap ? {} : { targets: [handler.file] },
+    rows, notes, title: label(method ?? endpoint.method, gap ? path : endpoint.path), ...gap ? {} : { targets: [handler.file] }, unit: 'layers',
     count: `${shown.length} layers, ${new Set(rows.flatMap(entry => entry.files)).size} files`,
     partial,
     scope: 'indexed backend chains'
   } satisfies QueryResult };
+}
+
+// Consecutive layers that are parameters of one dependency reached through another layer (`via a > b.param`) share a
+// fold group: when the chain overflows the output cap they are shown as one summary row under their parent. The
+// endpoint's own parameters (`via handler.param`) are layers of their own and never fold.
+function foldParameters(index: BackendIndex, ids: number[], rows: QueryRow[]) {
+  const parentOf = (id: number) => {
+    const layer = index.layers[id];
+    const trail = layer.scope === 'param' ? layer.via?.find(entry => entry.startsWith('via '))?.slice(4) : undefined;
+    const dot = trail?.lastIndexOf('.') ?? -1;
+    return trail?.includes(' > ') && dot > trail.lastIndexOf(' > ') ? { path: trail.slice(0, dot), param: trail.slice(dot + 1) } : undefined;
+  };
+  for (let start = 0; start < ids.length;) {
+    const parent = parentOf(ids[start]);
+    const kind = index.layers[ids[start]].kind;
+    let end = start + 1;
+    while (parent && end < ids.length && index.layers[ids[end]].kind === kind && parentOf(ids[end])?.path === parent.path) end++;
+    if (parent && end - start > 1) {
+      const layers = ids.slice(start, end).map(id => index.layers[id]);
+      const names = [...new Set(layers.map(layer => layer.name))];
+      const owner = parent.path.slice(parent.path.lastIndexOf(' > ') + 3);
+      const what = names.every(name => securityScheme.test(name)) ? 'security schemes' : 'params';
+      const flags = [...new Set(layers.flatMap(layer => layer.flags ?? []))];
+      const summary = `${start + 1}-${end} ${layers[0].file}:${layers[0].line} ${kind} ${names.join(', ')} x${end - start} ` +
+        `(${what} of ${owner}: ${ids.slice(start, end).map(id => parentOf(id)!.param).join(', ')}) [param; via ${parent.path}]` +
+        flags.map(flag => ` [${flag}]`).join('');
+      for (const entry of rows.slice(start, end)) entry.fold = { group: `${start}`, summary };
+    }
+    start = end;
+  }
 }
 
 // Candidates of a concrete request that matched through an unresolved path piece (`<?>`) are ranked before the

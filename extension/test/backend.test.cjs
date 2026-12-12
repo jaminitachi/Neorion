@@ -1330,6 +1330,31 @@ app.include_router(router)
   assert.doesNotMatch(output, /^# complete:|me\.other/m);
 });
 
+test('FastAPI chains over the output cap fold dependency parameters and keep the route, the last layers and the handler', t => {
+  // App-wide middleware, a route dependency whose own parameters are six security schemes, a decorated endpoint.
+  const { run, query } = wasmProject(t, 'fastapi-many-layers');
+  const output = query('GET /v1/models');
+  const rows = output.split('\n');
+  assert.match(output, /^# wrappers GET \/v1\/models : 28 layers, 23 files, showing 22 of 28 layers /m, output);
+  assert.match(output, /^# route: service\/gateway_proxy\/proxy_server\.py:\d+ GET \/v1\/models$/m, output);
+  assert.match(output, /^# framework: fastapi /m, output);
+  assert.equal(rows.filter(line => /^\d+ /.test(line)).length, 22, output);
+  assert.deepEqual(rows.filter(line => /^\d+-\d+ /.test(line)), [
+    '21-26 service/gateway_proxy/auth/user_api_key_authentication.py:22 dependency APIKeyHeader x6 (security schemes of ' +
+    'user_api_key_auth: api_key, azure_api_key_header, anthropic_api_key_header, google_key_header, apim_header, custom_key_header) ' +
+    '[param; via route dependencies > user_api_key_auth]'
+  ], output);
+  assert.match(output, /^20 \S+ middleware RequestIdentifierPropagationMiddleware .*\n21-26 .*\n27 \S+ dependency user_api_key_auth \[route; .*\n28 \S+ route-middleware decorator wrapper wrapper .*\nhandler service\/gateway_proxy\/proxy_server\.py:\d+ model_list\n# more: 6 \(folded or elided to fit the output cap\)$/m, output);
+  assert.doesNotMatch(output, /# elided/, output);
+  // Still over the row limit after folding: middle rows are elided, the tail and the handler stay.
+  const limited = run('query', 'wrappers', 'GET /v1/models', '--limit', '12');
+  assert.match(limited, /^# wrappers GET \/v1\/models : 28 layers, 23 files, showing 10 of 28 layers /m, limited);
+  assert.match(limited, /^# route: /m, limited);
+  assert.deepEqual(limited.split('\n').filter(line => /^\d|^# elided|^handler /.test(line)).map(line => line.split(' ')[0] === '#' ? line : line.split(' ')[0]),
+    ['1', '2', '3', '# elided: 12 rows between #3 and #16', '16', '17', '18', '19', '20', '21-26', '27', '28', 'handler'], limited);
+  assert.match(limited, /^# more: 18 \(try .* --limit 29 /m, limited);
+});
+
 test('FastAPI follows endpoint decorators that hand the endpoint to a helper building the wrapper', t => {
   const { repo, query } = monorepoProject(t);
   const app = path.join(repo, 'backend/app');
@@ -3420,8 +3445,43 @@ function goProject(t, main, files = {}) {
   fs.writeFileSync(path.join(cwd, 'main.go'), main);
   for (const [file, source] of Object.entries(files)) fs.writeFileSync(path.join(cwd, file), source);
   const env = { ...process.env, XDG_CACHE_HOME: path.join(root, 'cache') };
-  return target => execFileSync(process.execPath, [cli, 'query', 'wrappers', target], { cwd, env, encoding: 'utf8' });
+  return (target, ...options) => execFileSync(process.execPath, [cli, 'query', 'wrappers', target, ...options], { cwd, env, encoding: 'utf8' });
 }
+
+test('Gin chains over the row limit elide middle layers and keep the route, the last layers and the handler', t => {
+  const names = Array.from({ length: 14 }, (_, index) => `Layer${index + 1}`);
+  const query = goProject(t, 'package main\n\nimport "github.com/gin-gonic/gin"\n\n' +
+    names.map(name => `func ${name}(c *gin.Context) {}\n`).join('') + 'func h(c *gin.Context) {}\n\n' +
+    'func main() {\n\tr := gin.New()\n' + names.map(name => `\tr.Use(${name})\n`).join('') + '\tr.GET("/x", h)\n\tr.Run()\n}\n');
+  const full = query('GET /x');
+  assert.equal(full.split('\n').filter(line => /^\d+ /.test(line)).length, 14, full);
+  assert.doesNotMatch(full, /showing|# elided|# more/, full);
+  const limited = query('GET /x', '--limit', '8');
+  const lines = limited.split('\n');
+  assert.match(limited, /^# wrappers GET \/x : 14 layers, 1 files, showing 7 of 14 layers /m, limited);
+  assert.match(limited, /^# route: main\.go:\d+ GET \/x$/m, limited);
+  assert.match(limited, /^# framework: gin /m, limited);
+  assert.deepEqual(lines.filter(line => /^\d+ |^# elided|^handler /.test(line)).map(line => /^\d/.test(line) ? line.split(' ')[3] : line),
+    ['Layer1', 'Layer2', '# elided: 7 rows between #2 and #10', 'Layer10', 'Layer11', 'Layer12', 'Layer13', 'Layer14', 'handler main.go:19 h'], limited);
+  assert.match(limited, /^# more: 7 \(try .* --limit 15 /m, limited);
+  assert.match(limited, /^# partial: output truncated/m, limited);
+
+  // Over the output byte cap with nothing to fold: the same elision, sized by bytes.
+  const long = Array.from({ length: 60 }, (_, index) => `Layer${index + 1}RecordsEveryRequestForTheAuditTrailOfTheService`);
+  const wide = goProject(t, 'package main\n\nimport "github.com/gin-gonic/gin"\n\n' +
+    long.map(name => `func ${name}(c *gin.Context) {}\n`).join('') + 'func h(c *gin.Context) {}\n\n' +
+    'func main() {\n\tr := gin.New()\n' + long.map(name => `\tr.Use(${name})\n`).join('') + '\tr.GET("/x", h)\n\tr.Run()\n}\n')('GET /x', '--limit', '100');
+  const shown = wide.split('\n').filter(line => /^\d+ /.test(line));
+  const [, count, before, after] = /^# elided: (\d+) rows between #(\d+) and #(\d+)$/m.exec(wide) ?? [];
+  assert.ok(count, wide);
+  assert.match(wide, new RegExp(`^# wrappers GET /x : 60 layers, 1 files, showing ${shown.length} of 60 layers `, 'm'), wide);
+  assert.equal(Number(count), 60 - shown.length, wide);
+  assert.equal(Number(after) - Number(before) - 1, Number(count), wide);
+  assert.match(shown.at(-1), /^60 .* Layer60Records/, wide);
+  assert.match(wide, /^# route: main\.go:\d+ GET \/x$/m, wide);
+  assert.match(wide, /^handler main\.go:\d+ h$/m, wide);
+  assert.ok(Buffer.byteLength(wide) < 6200, wide);
+});
 
 test('Gin applies direct writes of a router handler list in program order with Use', t => {
   const query = goProject(t, 'package main\n\nimport (\n\t"slices"\n\n\t"github.com/acme/lib"\n\t"github.com/gin-gonic/gin"\n)\n\n' +

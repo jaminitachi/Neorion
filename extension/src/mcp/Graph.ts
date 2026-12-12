@@ -37,11 +37,16 @@ export type QueryRow = {
   text: string; files: string[]; pathEnd?: number; context?: string; suffix?: string; evidence?: QueryRow[];
   locationEnd?: number;
   annotation?: { offset: number; text: string };
+  // Wrapper chains (see ChainLayout): `pinned` rows are never dropped by the output cap, rows sharing a `fold` group in
+  // a run may be shown as its summary row, `ordinal` numbers a layer for elision markers, `elision` is such a marker.
+  pinned?: true; fold?: { group: string; summary: string }; ordinal?: number; elision?: true;
 };
 export type QueryResult = {
   rows: QueryRow[]; title?: string; count?: string; targets?: string[];
   unresolvedWorkspace?: Iterable<string>;
   notes?: QueryRow[]; evidence?: QueryRow[]; limit?: number; suggestedFilter?: string; partial?: string; scope?: string;
+  // Wrapper chains: what an unpinned row is, for the header's "showing K of N" count.
+  unit?: string;
   routerTraversal?: ReadonlySet<number>;
   regenerate?: boolean;
 };

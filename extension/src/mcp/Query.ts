@@ -12,6 +12,7 @@ import { AI_SDK_TRANSPORT, CALLBACK_QUERY_REVISION, DETAIL_QUERY_REVISION, DYNAM
 import { legacyKind, legacyTargets, kinds, queryName, tools, type QueryKind } from './Tools';
 import { DependencyGraph, annotatedRow, renderSuffix, hasGraph, type QueryResult as Result, type QueryRow as Row } from './Graph';
 import { scanExcludedRequests } from './ExcludedRequests';
+import { chainLayouts, type ChainLayout } from './ChainLayout';
 import type { RenderEvidence } from '../core/analyzers/RenderEvidence';
 import { readCallableOwners, readDetailFacts, unpackGraph } from './GraphStorage';
 import { changes, validBase, type ChangeScope } from './Changes';
@@ -27,6 +28,7 @@ const graphOutputBytes = 6000;
 const expandedApiLimit = 2000;
 const evidenceOutputBytes = 2000;
 const totalOutputBytes = graphOutputBytes + evidenceOutputBytes;
+const capHint = 'only the rows within the output cap can be shown';
 const oneLine = (text: string) => text.replace(/[\x00-\x1f\x7f\u2028\u2029]/g, ' ');
 const row = (text: string, ...files: string[]): Row => ({ text, files });
 const location = (file: string, line: number) => `${file}:${line}`;
@@ -164,9 +166,9 @@ function limitHint(args: ReturnType<typeof validate>, count: number, cli?: CliRe
   }
   if (!cli) {
     return args.limit < limit ? `set limit=${limit} on the same request and keep the other arguments${narrow ? `, or ${narrow}` : ''}` :
-      narrow || 'only the rows within the output cap can be shown';
+      narrow || capHint;
   }
-  if (args.limit >= limit) return narrow || 'only the rows within the output cap can be shown';
+  if (args.limit >= limit) return narrow || capHint;
   const options = [
     ...(tool === 'search' && filter !== 'any' ? ['--kind', filter] : []),
     ...(tool === 'impact' || tool === 'callees' || tool === 'changes' || tool === 'api_consumers' && depth > 0 ? ['--depth', String(depth)] : []),
@@ -1670,20 +1672,25 @@ export class QueryEngine {
     };
     let resultBytes = 0;
     let confirmedShown = 0;
-    const confirmedTotal = result.rows.filter(entry => !entry.candidate).length;
+    // A wrapper chain (it has a pinned handler row) is fitted by folding and elision (see chainLayouts), not by
+    // cutting its tail; its counts cover the unpinned rows only.
+    const chain = result.rows.some(entry => entry.pinned);
+    const confirmedTotal = result.rows.filter(entry => !entry.candidate && !(chain && entry.pinned)).length;
     for (const [index, entry] of result.rows.entries()) {
-      if (confirmedShown >= maxRows || (expired() && renderedRows.length)) break;
+      if (!chain && (confirmedShown >= maxRows || (expired() && renderedRows.length))) break;
       // Keep candidate diagnostics in their original display window. Confirmed
       // rows can fill the remaining slots without displacing those locations.
       if (entry.candidate && index >= maxRows) continue;
       const [rendered] = renderRow(entry);
       if (!rendered) continue;
       const size = bytes(rendered.text) + (renderedRows.length ? 1 : 0);
-      if (resultBytes + size > rowOutputBytes) break;
+      if (!chain && resultBytes + size > rowOutputBytes) break;
       resultBytes += size;
       renderedRows.push(rendered);
       if (!rendered.candidate) confirmedShown++;
     }
+    const layouts: ChainLayout[] = chain ? chainLayouts(renderedRows, maxRows, entry => renderRow(entry)[0]) : [];
+    if (chain) confirmedShown = layouts[0]?.shown ?? 0;
     const notes = (result.notes ?? []).flatMap(entry => renderRow(entry));
     const modules = [...result.unresolvedWorkspace ?? []].sort();
     const workspaceIssue = [
@@ -1711,13 +1718,28 @@ export class QueryEngine {
     // Impact reserves the graph row budget before accounting for metadata or annotations.
     const outputCap = tool === 'impact' ? totalOutputBytes - omissionBytes : rowOutputBytes;
     let shown = renderedRows.length;
-    let noteCount = notes.length;
+    // Notes are dropped from the end, pinned ones never; `noteCount` counts the unpinned notes kept.
+    const unpinned = notes.filter(entry => !entry.pinned).length;
+    let noteCount = unpinned;
+    // A chain tries each layout with all notes while it keeps at least a few unpinned rows, then the same with one note
+    // fewer, and so on; with only the pinned notes left, every layout down to the pinned rows alone.
+    const attempts: [number, number][] = [];
+    for (let count = unpinned; count >= 0; count--) {
+      for (const [index, layout] of layouts.entries()) {
+        if (count && layout.kept < Math.min(4, layouts[0].kept)) break;
+        attempts.push([index, count]);
+      }
+    }
+    let attempt = 0;
     const truncation = 'output truncated';
     const truncationWithReason = [truncation, result.partial, workspaceIssue].filter(Boolean).join('; ');
     const targetResolved = result.targets ? true : undefined;
     for (;;) {
-      const visible = renderedRows.slice(0, shown);
-      const extras = notes.slice(0, noteCount);
+      if (chain) [shown, noteCount] = attempts[attempt] ?? [layouts.length - 1, 0];
+      if (chain) confirmedShown = layouts[shown]?.shown ?? 0;
+      const visible = chain ? layouts[shown]?.rows ?? [] : renderedRows.slice(0, shown);
+      let kept = 0;
+      const extras = notes.filter(entry => entry.pinned || kept++ < noteCount);
       const staleCount = new Set([...result.targets ?? [], ...[...visible, ...extras].flatMap(entry => entry.files)]
         .filter(stale)).size;
       const freshness = staleCount ? `stale ${staleCount} files; regenerate the index` : regenerate || snapshotStale ? 'stale; regenerate the index' : 'fresh';
@@ -1727,10 +1749,12 @@ export class QueryEngine {
       const titleFile = result.targets?.find(file => title.startsWith(file + '#') || title.startsWith(file + ':'));
       const titlePackage = titleFile ? this.workspaceLabel(titleFile) : '';
       const header = shorten(`# ${expired() ? 'timeout ' : ''}${ambiguous ? 'ambiguous ' : ''}${tool} ${title}${titlePackage}` +
-        ` : ${count}${omitted ? `, showing ${confirmedShown}` : ''} (index ${timestamp}, ${freshness})`)!;
-      const more = omitted ? `# more: ${omitted} (${ambiguous ? 'use path#Name or a route file path' :
-        limitHint(args, confirmedTotal, cli, legacyKind(name) === 'search' ? 'kind' : 'filter', result.suggestedFilter)})` : '';
-      const truncated = omitted || shortened || tool !== 'impact' && noteCount < (result.notes?.length ?? 0);
+        ` : ${count}${omitted ? `, showing ${confirmedShown}${chain ? ` of ${confirmedTotal}${result.unit ? ' ' + result.unit : ''}` : ''}` : ''}` +
+        ` (index ${timestamp}, ${freshness})`)!;
+      const hint = !omitted ? '' : ambiguous ? 'use path#Name or a route file path' :
+        limitHint(args, chain ? result.rows.length : confirmedTotal, cli, legacyKind(name) === 'search' ? 'kind' : 'filter', result.suggestedFilter);
+      const more = omitted ? `# more: ${omitted} (${chain && hint === capHint ? 'folded or elided to fit the output cap' : hint})` : '';
+      const truncated = omitted || shortened || tool !== 'impact' && noteCount < unpinned;
       const reason = expired() ? cliPath ? `timed out (${timeoutMs} ms budget)` : 'timed out' : ambiguous ? 'ambiguous target' :
         staleCount || snapshotStale ? 'stale index' : truncated ? truncationWithReason :
         !this.index.coverage ? 'regenerate legacy index' : [
@@ -1752,7 +1776,7 @@ export class QueryEngine {
       }
       const output = `${body}\n${footer}`;
       const outputBytes = bytes(output);
-      if (outputBytes <= outputCap) {
+      if (outputBytes <= outputCap || chain && attempt >= attempts.length - 1) {
         if (!evidenceTotal) return { text: output, targetResolved };
         let remainingEvidence = Math.min(evidenceOutputBytes, rowOutputBytes + evidenceOutputBytes - outputBytes) - omissionBytes;
         let evidenceShown = 0;
@@ -1789,7 +1813,8 @@ export class QueryEngine {
           ...(notesFirst ? [] : extras).map(entry => entry.text), ...(more ? [more] : []), ...evidenceNote, footer].join('\n');
         return { text, targetResolved };
       }
-      if (noteCount) noteCount--;
+      if (chain) attempt++;
+      else if (noteCount) noteCount--;
       else if (!renderedRows[--shown].candidate) confirmedShown--;
     }
   }
