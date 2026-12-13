@@ -97,7 +97,8 @@ function field(result: DynamicReturn, key: string) {
 // The object literals a project class's own static method returns as a dynamic module of that class
 // (`static async register() { ... return { module: AuthModule, providers }; }`, or `module: this`),
 // and the method's parameters bound to the call's arguments. Undefined unless every return statement
-// of the method is such a literal, and an object built in a variable is only returned.
+// of the method is such a literal, and an object built in a variable is only returned. `pending` when the
+// method is async and awaits, so the Promise a call returns is not yet settled when Nest awaits it.
 function ownDynamicModule(call: Node | undefined) {
   if (!Node.isCallExpression(call)) return;
   const callee = call.getExpression();
@@ -121,7 +122,18 @@ function ownDynamicModule(call: Node | undefined) {
     if (!Node.isThisExpression(module) && classValue(module) !== type) return;
     returns.push(entry);
   }
-  return { type, returns, args: bindArguments(method as unknown as FunctionNode, call.getArguments()) };
+  const pending = method.isAsync() && [...body.getDescendantsOfKind(SyntaxKind.AwaitExpression),
+    ...body.getDescendantsOfKind(SyntaxKind.ForOfStatement).filter(loop => loop.isAwaited())]
+    .some(node => node.getFirstAncestor(parent => functionScope(parent)) === method);
+  return { type, returns, pending, args: bindArguments(method as unknown as FunctionNode, call.getArguments()) };
+}
+
+// The class `forwardRef(() => Module)` names; Nest unwraps it where it compiles the module (core injector/compiler.js extractMetadata).
+function forwardRefTarget(node: Node | undefined) {
+  if (!Node.isCallExpression(node) || common(node.getExpression()) !== 'forwardRef') return;
+  const fn = node.getArguments()[0];
+  const body = Node.isArrowFunction(fn) ? fn.getBody() : undefined;
+  return body && !Node.isBlock(body) && classValue(body) ? body : undefined;
 }
 
 // A provider list that cannot register a global enhancer: classes and `{ provide: token, ... }`
@@ -254,6 +266,8 @@ export function nestModules(root: Node | undefined, model: NestModel) {
     const resolved = value(entry);
     if (inertCoreModules.has(core(resolved) ?? '')) return;
     const type = classValue(resolved);
+    const target = forwardRefTarget(resolved);
+    if (target) return visit(target, parent, spreads, insert);
     if (insert) {
       const dynamic = type ? undefined : ownDynamicModule(resolved);
       if (dynamic) register(dynamic.type, `${resolved!.getSourceFile().getFilePath()}:${resolved!.getStart()}`, dynamic.returns, dynamic.args);
@@ -263,11 +277,6 @@ export function nestModules(root: Node | undefined, model: NestModel) {
     if (!type) {
       if (Node.isCallExpression(resolved)) {
         const callee = resolved.getExpression();
-        if (common(callee) === 'forwardRef') {
-          const fn = resolved.getArguments()[0];
-          const body = Node.isArrowFunction(fn) ? fn.getBody() : undefined;
-          if (body && !Node.isBlock(body) && classValue(body)) return follow(body);
-        }
         if (Node.isPropertyAccessExpression(callee)) {
           if (core(callee.getExpression()) === 'RouterModule' && callee.getName() === 'register') {
             const routes = resolved.getArguments()[0];
@@ -411,14 +420,21 @@ export function nestModules(root: Node | undefined, model: NestModel) {
     // Inserting a dynamic module inserts the modules its returned `imports` name right away, before the scan walks
     // the class's static imports and then those (core injector/container.js addDynamicMetadata, scanner.js
     // scanForModules, 11.1.29); Nest registers modules' global enhancers and middleware in insertion order. Nested,
-    // those inserts interleave across siblings through Promise.all, so the order is left undecided there.
+    // those inserts interleave across siblings through Promise.all, so the order is left undecided there, and so it is
+    // when an entry is an un-awaited Promise that settles later (injector/compiler.js compile awaits each entry).
     const declared = (node: Node) => {
       const resolved = value(node);
-      const type = classValue(resolved);
-      return type ? !type.getSourceFile().isDeclarationFile() : !!ownDynamicModule(resolved);
+      const target = forwardRefTarget(resolved);
+      const type = classValue(target ?? resolved);
+      if (type) return type.getSourceFile().isDeclarationFile() ? undefined : 'settled';
+      const dynamic = ownDynamicModule(resolved);
+      return dynamic && (dynamic.pending ? 'pending' : 'settled');
     };
-    if (insert && dynamicImports.some(({ node }) => declared(node))) model.issue('dynamic module import order unresolved', entry);
-    else for (const { node, spreads } of dynamicImports) visit(node, type, spreads ?? [], true);
+    const inserted = dynamicImports.map(({ node }) => ({ node, state: declared(node) })).filter(({ state }) => state);
+    const pending = inserted.length > 1 ? inserted.find(({ state }) => state === 'pending') : undefined;
+    if (insert && inserted.length || pending) {
+      model.issue('dynamic module import order unresolved', pending?.node ?? entry);
+    } else for (const { node, spreads } of dynamicImports) visit(node, type, spreads ?? [], true);
     const scan = () => {
       for (const { node, spreads } of imports(prop(metadata, 'imports'))) visit(node, type, spreads);
       for (const { node, spreads } of dynamicImports) visit(node, type, spreads ?? []);

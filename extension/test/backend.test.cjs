@@ -525,6 +525,66 @@ test('Nest orders global enhancers by module insertion: a dynamic module\'s impo
   assert.doesNotMatch(nested, /# complete:/);
 });
 
+test('Nest inserts a dynamic module\'s forwardRef imports in place and leaves an un-awaited pending one unordered', t => {
+  const { edit, query } = dynamicRegisterProject(t, {
+    'src/main.ts': [
+      "import { NestFactory } from '@nestjs/core';",
+      "import { AppModule } from './app.module';",
+      'async function bootstrap() {',
+      '  const app = await NestFactory.create(await AppModule.register());',
+      '  await app.listen(3000);',
+      '}',
+      'bootstrap();', ''].join('\n'),
+    'src/auth.module.ts': [
+      "import { CanActivate, DynamicModule, Injectable, Module, forwardRef } from '@nestjs/common';",
+      "import { APP_GUARD } from '@nestjs/core';",
+      "import { UsersModule } from './users.module';",
+      '@Injectable() export class JwtAuthGuard implements CanActivate { canActivate() { return true; } }',
+      '@Module({ imports: [forwardRef(() => UsersModule)], providers: [{ provide: APP_GUARD, useClass: JwtAuthGuard }] })',
+      'export class AuthModule {',
+      '  static async register(): Promise<DynamicModule> {',
+      '    return { module: AuthModule };',
+      '  }',
+      '}', ''].join('\n'),
+    'src/users.module.ts': [
+      "import { CanActivate, Controller, Get, Injectable, Module, forwardRef } from '@nestjs/common';",
+      "import { APP_GUARD } from '@nestjs/core';",
+      "import { AuthModule } from './auth.module';",
+      '@Injectable() export class RolesGuard implements CanActivate { canActivate() { return true; } }',
+      "@Controller('users') export class UsersController { @Get() list() { return []; } }",
+      '@Module({ imports: [forwardRef(() => AuthModule)], controllers: [UsersController], providers: [{ provide: APP_GUARD, useClass: RolesGuard }] })',
+      'export class UsersModule {}', ''].join('\n'),
+    'src/app.module.ts': [
+      "import { DynamicModule, Module, forwardRef } from '@nestjs/common';",
+      "import { AuthModule } from './auth.module';",
+      "import { UsersModule } from './users.module';",
+      '@Module({})',
+      'export class AppModule {',
+      '  static async register(): Promise<DynamicModule> {',
+      '    return { module: AppModule, imports: [forwardRef(() => AuthModule), UsersModule] };',
+      '  }',
+      '}', ''].join('\n'),
+  });
+  const guards = output => output.match(/guard \w+/g);
+  // Nest unwraps forwardRef as it compiles each entry, so AuthModule is inserted in its place, before UsersModule.
+  const forward = query('GET /users');
+  assert.deepEqual(guards(forward), ['guard JwtAuthGuard', 'guard RolesGuard'], forward);
+  assert.match(forward, /^# complete:/m, forward);
+  // An async register() that never awaits returns a settled Promise: still inserted in its place. (UsersModule stops
+  // importing AuthModule, which would otherwise be a second AuthModule instance besides the dynamic one.)
+  edit('src/app.module.ts', content => content.replace('forwardRef(() => AuthModule)', 'AuthModule.register()'));
+  edit('src/users.module.ts', content => content.replace('imports: [forwardRef(() => AuthModule)], ', ''));
+  const settled = query('GET /users');
+  assert.deepEqual(guards(settled), ['guard JwtAuthGuard', 'guard RolesGuard'], settled);
+  assert.match(settled, /^# complete:/m, settled);
+  // One that awaits settles after its synchronous siblings are inserted (Promise.all): undecided, never complete.
+  edit('src/auth.module.ts', content => content.replace('    return { module: AuthModule };',
+    "    await import('node:path');\n    return { module: AuthModule };"));
+  const pending = query('GET /users');
+  assert.match(pending, /^# partial: dynamic module import order unresolved \(src\/app.module.ts:\d+\)$/m, pending);
+  assert.doesNotMatch(pending, /# complete:/);
+});
+
 test('Nest leaves an options parameter unbound when the method or the caller may change it before it is read', t => {
   const { edit, query } = dynamicRegisterProject(t, {
     'src/main.ts': [
