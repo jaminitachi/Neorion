@@ -724,8 +724,13 @@ test('Nest follows Fastify instance chains reached through the application', t =
     ['# partial: conditional registration (main.ts:45)', '# partial: conditional registration (main.ts:46)']);
   edit('main.ts', content => content.replace('  setImmediate(function () { app.useGlobalPipes(new TrimPipe()); });\n', '')
     .replace('  if (process.env.ADMIN_ONLY)', '  if (process.env.DRY) return;\n  if (process.env.ADMIN_ONLY)'));
+  // Unset, DRY does not take the return, so listen() still runs; a guard that cannot be decided keeps it conditional.
+  const dry = query('GET /items/:id');
+  assert.match(dry, /^# assumes DRY unset -> bootstrap continues \(main.ts:45; env may override\)$/m);
+  assert.doesNotMatch(dry, /conditional application initialization/);
+  edit('main.ts', content => content.replace('  if (process.env.DRY) return;\n', '  if (Date.now() < 0) return;\n'));
   assert.match(query('GET /items/:id'), /# partial: conditional application initialization \(main.ts:47\)/);
-  edit('main.ts', content => content.replace('  if (process.env.DRY) return;\n', ''));
+  edit('main.ts', content => content.replace('  if (Date.now() < 0) return;\n', ''));
   // A conditional chain keeps its hook partial.
   edit('main.ts', content => content.replace('  app\n    .getHttpAdapter()', '  if (process.env.PRE) app\n    .getHttpAdapter()'));
   const cond = query('GET /items/:id');
@@ -961,9 +966,10 @@ test('Nest workspace packages shipping TypeScript source are not inert', t => {
         'export declare class AuthModule {\n  static forRoot(): DynamicModule;\n}\n');
     }
     const output = query(target);
-    // Analyzed as project source, forRoot()'s APP_GUARD provider keeps the answer partial.
-    assert.match(output, /^# partial: (?:module (?:import|metadata) unresolved \(main\.ts:\d+\)|dynamic module providers may register global enhancers \(workspace\/auth\/src\/auth\.module\.ts:\d+\))$/m, label);
-    assert.doesNotMatch(output, /^# complete:/m, label);
+    // Analyzed as project source, forRoot()'s APP_GUARD provider is a global guard (or the import stays partial).
+    if (!/^# partial: module (?:import|metadata) unresolved \(main\.ts:\d+\)$/m.test(output)) {
+      assert.match(output, /^\d+ workspace\/auth\/src\/auth\.module\.ts:\d+ guard AuthGuard \[module; APP_GUARD; /m, label);
+    }
   }
 });
 
@@ -987,8 +993,7 @@ test('Nest local modules behind a tsconfig baseUrl alias are not judged as the s
     original.replace(/imports: \[InertModule, [^\n]*\] \}\)\nclass Inert/,
       'imports: [InertModule, InertModule.register({}), Feature, TypedModule, AppConfigModule.forRoot()] })\nclass Inert'));
   const output = query(target);
-  assert.match(output, /^# partial: dynamic module providers may register global enhancers \(config\/app-config\.module\.ts:\d+\)$/m);
-  assert.doesNotMatch(output, /^# complete:/m);
+  assert.match(output, /^1 config\/app-config\.module\.ts:7 guard ConfigGuard \[module; APP_GUARD; def config\/app-config\.module\.ts:3\]$/m);
 });
 
 test('Nest package verdicts are cached per scanned file and independent of order', t => {
