@@ -1,4 +1,4 @@
-import { Node, SyntaxKind, ts, type Expression, type Project } from 'ts-morph';
+import { Node, SyntaxKind, ts, type Expression, type MethodDeclaration, type Project } from 'ts-morph';
 import { RunEnv, type Assignment } from '../RunEnv';
 
 export function value(node: Node | undefined, seen = new Set<Node>()): Node | undefined {
@@ -10,12 +10,105 @@ export function value(node: Node | undefined, seen = new Set<Node>()): Node | un
   }
   if (Node.isIdentifier(node)) {
     const declaration = definition(node);
+    const argument = declaration && boundArguments.get(declaration);
+    if (argument) return value(argument, seen);
     if (Node.isVariableDeclaration(declaration) &&
         declaration.getVariableStatement()?.getDeclarationKind() === 'const') {
       return value(declaration.getInitializer(), seen);
     }
   }
   return node;
+}
+
+// Parameters of the function being evaluated, bound to the call's argument expressions (see withArguments).
+const boundArguments = new Map<Node, Node>();
+
+// Evaluates `run` with each parameter in `args` standing for its call-site argument: `value` follows a bound parameter
+// to its argument, and envValue reads properties of an object literal argument (`configs.FLAG`). A rest parameter, one
+// without a single argument, and one whose value may change before it is read stay unbound: the function writes to it
+// or to a field of it (`options.flag ??= true`), calls a method on it (`modules.push(X)`), or passes it, or a const the
+// argument names, where it may be changed (`Object.assign(options, defaults)`).
+export function withArguments<T>(args: Arguments | undefined, run: () => T): T {
+  const added: Node[] = [];
+  for (const [parameter, nodes] of args ?? []) {
+    if (nodes?.length !== 1 || boundArguments.has(parameter) || !Node.isParameterDeclaration(parameter) ||
+        parameter.isRestParameter()) continue;
+    const name = parameter.getNameNode();
+    if (!Node.isIdentifier(name) || !readOnly(name) || !readOnlyArgument(nodes[0])) continue;
+    boundArguments.set(parameter, nodes[0]);
+    added.push(parameter);
+  }
+  try {
+    return run();
+  } finally {
+    for (const parameter of added) boundArguments.delete(parameter);
+  }
+}
+
+// A const the argument names (`const opts = { ... }; X.register(opts)`), through to its initializer, is only read.
+function readOnlyArgument(node: Node | undefined): boolean {
+  const seen = new Set<Node>();
+  for (;;) {
+    while (Node.isParenthesizedExpression(node) || Node.isAsExpression(node) || Node.isSatisfiesExpression(node) ||
+           Node.isNonNullExpression(node)) node = node.getExpression();
+    const decl = Node.isIdentifier(node) ? definition(node) : undefined;
+    if (!Node.isVariableDeclaration(decl) || seen.has(decl)) return true;
+    seen.add(decl);
+    const name = decl.getNameNode();
+    if (!Node.isIdentifier(name) || !readOnly(name)) return false;
+    node = decl.getVariableStatement()?.getDeclarationKind() === 'const' ? decl.getInitializer() : undefined;
+  }
+}
+
+// True when no reference to `name` can change what it holds or an object it reaches: none assigns it or a member of it
+// (`options.flag ??= true`, `delete options.x`), calls a method on it (`modules.push(X)`), or passes it anywhere but
+// to a parameter of a project function that is itself read-only (`Loader.loadModules(configs)`); an alias must be too.
+function readOnly(name: Node, seen = new Set<Node>()): boolean {
+  if (seen.has(name)) return true;
+  seen.add(name);
+  if (!Node.isIdentifier(name) || seen.size > 16) return false;
+  const written = (node: Node) => {
+    const parent = node.getParent();
+    return Node.isBinaryExpression(parent) && parent.getLeft() === node &&
+      parent.getOperatorToken().getKind() >= SyntaxKind.FirstAssignment && parent.getOperatorToken().getKind() <= SyntaxKind.LastAssignment ||
+      (Node.isPrefixUnaryExpression(parent) || Node.isPostfixUnaryExpression(parent)) &&
+      [SyntaxKind.PlusPlusToken, SyntaxKind.MinusMinusToken].includes(parent.getOperatorToken()) ||
+      Node.isDeleteExpression(parent);
+  };
+  const unwrapped = (node: Node) => {
+    let parent = node.getParent();
+    while ((Node.isParenthesizedExpression(parent) || Node.isAsExpression(parent) || Node.isSatisfiesExpression(parent) ||
+            Node.isNonNullExpression(parent)) && parent.getExpression() === node) {
+      node = parent;
+      parent = node.getParent();
+    }
+    return node;
+  };
+  return name.findReferencesAsNodes().every(reference => {
+    if (reference === name) return true;
+    let node = unwrapped(reference);
+    let parent = node.getParent();
+    if (written(node)) return false;
+    if ((Node.isPropertyAccessExpression(parent) || Node.isElementAccessExpression(parent)) && parent.getExpression() === node) {
+      while ((Node.isPropertyAccessExpression(parent) || Node.isElementAccessExpression(parent)) && parent.getExpression() === node) {
+        node = unwrapped(parent);
+        parent = node.getParent();
+      }
+      return !written(node) && !(Node.isCallExpression(parent) && parent.getExpression() === node);
+    }
+    if (Node.isCallExpression(parent) && parent.getArguments().includes(node)) {
+      const fn = callable(parent.getExpression());
+      const index = parent.getArguments().indexOf(node);
+      const parameter = fn?.getParameters()[index];
+      return !!parameter && !parameter.isRestParameter() &&
+        !parent.getArguments().slice(0, index).some(arg => Node.isSpreadElement(arg)) && readOnly(parameter.getNameNode(), seen);
+    }
+    if (Node.isNewExpression(parent) && parent.getArguments().includes(node)) return false;
+    if (Node.isVariableDeclaration(parent) && parent.getInitializer() === node) {
+      return !Node.isIdentifier(parent.getNameNode()) || readOnly(parent.getNameNode(), seen);
+    }
+    return true;
+  });
 }
 
 export function definition(node: Node | undefined) {
@@ -77,6 +170,27 @@ export function envValue(node: Node | undefined, assumed: EnvAssumption, undeter
   if (Node.isTrueLiteral(resolved) || Node.isFalseLiteral(resolved)) return { value: Node.isTrueLiteral(resolved) };
   if (Node.isNullLiteral(resolved)) return { value: null };
   if (Node.isIdentifier(resolved) && resolved.getText() === 'undefined' && !definition(resolved)) return { value: undefined };
+  if (Node.isCallExpression(resolved)) {
+    const read = configRead(resolved);
+    if (!read) return;
+    const assignment = runEnvs.get(resolved.getProject())?.get(read.name, resolved.getSourceFile().getFilePath());
+    if (assignment === null) {
+      undetermined?.(read.name);
+      return;
+    }
+    const fallback = read.fallback ? envValue(read.fallback, assumed, undetermined) : { value: undefined };
+    if (!fallback) return;
+    assumed(read.name, resolved, assignment);
+    return { value: assignment ? assignment.value : fallback.value };
+  }
+  // A property of an object literal a bound parameter stands for (`configs.FLAG` in `register({ FLAG: false })`).
+  if (Node.isPropertyAccessExpression(resolved) && Node.isIdentifier(resolved.getExpression()) &&
+      boundArguments.has(definition(resolved.getExpression())!)) {
+    const object = value(resolved.getExpression());
+    if (!Node.isObjectLiteralExpression(object) || opaqueObject(object)) return;
+    const field = prop(object, resolved.getName());
+    return field ? envValue(field, assumed, undetermined) : { value: undefined };
+  }
   if (Node.isPropertyAccessExpression(resolved) || Node.isElementAccessExpression(resolved)) {
     const env = resolved.getExpression();
     const name = Node.isPropertyAccessExpression(resolved) ? resolved.getName() : literal(resolved.getArgumentExpression());
@@ -112,6 +226,67 @@ export function envValue(node: Node | undefined, assumed: EnvAssumption, undeter
   if (operator === SyntaxKind.ExclamationEqualsEqualsToken) return { value: left.value !== right.value };
   if (operator === SyntaxKind.EqualsEqualsToken) return { value: left.value == right.value };
   if (operator === SyntaxKind.ExclamationEqualsToken) return { value: left.value != right.value };
+}
+
+// `config.get('X')` or `config.get('X', fallback)` on a @nestjs/config ConfigService: ConfigService.get returns the
+// process environment value (ConfigModule loads .env files into it, which RunEnv reads too) or the fallback. Not decided
+// when a ConfigModule.forRoot `load` factory or validation option of the project may name the key (it can supply or
+// default the value), or the options cannot be read.
+function configRead(call: import('ts-morph').CallExpression): { name: string; fallback?: Node } | undefined {
+  const access = call.getExpression();
+  if (!Node.isPropertyAccessExpression(access) || access.getName() !== 'get' || !configService(access.getExpression())) return;
+  const [key, fallback, ...rest] = call.getArguments();
+  const name = literal(key);
+  if (!name || !/^[A-Za-z_]\w*$/.test(name) || rest.length || Node.isObjectLiteralExpression(value(fallback))) return;
+  const sources = configSources(call.getProject());
+  if (sources === undefined || sources.includes(name)) return;
+  return { name, fallback };
+}
+
+function configService(node: Node): boolean {
+  const decl = definition(node);
+  if (!Node.isParameterDeclaration(decl) && !Node.isVariableDeclaration(decl)) return false;
+  const type = decl.getTypeNode();
+  if (Node.isTypeReference(type) && imported(type.getTypeName(), '@nestjs/config') === 'ConfigService') return true;
+  // `const config = app.get(ConfigService)`.
+  const init = Node.isVariableDeclaration(decl) && decl.getVariableStatement()?.getDeclarationKind() === 'const' ?
+    value(decl.getInitializer()) : undefined;
+  return Node.isCallExpression(init) && member(init.getExpression())?.getName() === 'get' &&
+    imported(init.getArguments()[0], '@nestjs/config') === 'ConfigService';
+}
+
+// The text of every ConfigModule.forRoot `load`, `validate` and `validationSchema` option in the project, with the
+// declarations they name; undefined when an options object cannot be read.
+const configTexts = new WeakMap<Project, string | null>();
+function configSources(project: Project) {
+  if (!configTexts.has(project)) {
+    let text: string | null = '';
+    const named = (node: Node | undefined, depth = 0): string => {
+      if (!node || depth > 3) return '';
+      const resolved = value(node);
+      const decl = Node.isIdentifier(resolved) ? definition(resolved) : undefined;
+      if (decl && !decl.getSourceFile().isDeclarationFile()) return decl.getText();
+      if (Node.isArrayLiteralExpression(resolved)) return resolved.getElements().map(element => named(element, depth + 1)).join('\n');
+      return resolved?.getText() ?? '';
+    };
+    for (const file of project.getSourceFiles()) {
+      if (file.isDeclarationFile() || !file.getImportDeclarations().some(entry => entry.getModuleSpecifierValue() === '@nestjs/config')) continue;
+      for (const call of file.getDescendantsOfKind(SyntaxKind.CallExpression)) {
+        const access = call.getExpression();
+        if (!Node.isPropertyAccessExpression(access) || !/^forRoot(?:Async)?$/.test(access.getName()) ||
+            imported(access.getExpression(), '@nestjs/config') !== 'ConfigModule') continue;
+        const options = value(call.getArguments()[0]);
+        if (options && (!Node.isObjectLiteralExpression(options) || opaqueObject(options) || access.getName() !== 'forRoot')) {
+          text = null;
+          break;
+        }
+        for (const key of ['load', 'validate', 'validationSchema']) text += '\n' + named(prop(options, key));
+      }
+      if (text === null) break;
+    }
+    configTexts.set(project, text);
+  }
+  return configTexts.get(project) ?? undefined;
 }
 
 const metadataKeys = new Set(['controllers', 'imports', 'providers', 'exports']);
@@ -247,6 +422,16 @@ export function returned(fn: FunctionNode | undefined): Node | undefined {
   if (!Node.isReturnStatement(last) || !statements.slice(0, -1).every(statement =>
     Node.isVariableStatement(statement) && statement.getDeclarationKind() === 'const')) return;
   return last.getExpression();
+}
+
+// A local function or a static method of a project class (`Loader.loadModules`) a call names.
+export type Callable = FunctionNode | MethodDeclaration;
+export function callable(callee: Node): Callable | undefined {
+  if (!Node.isPropertyAccessExpression(callee)) return localFunction(callee);
+  const type = definition(value(callee.getExpression()));
+  if (!Node.isClassDeclaration(type) || type.getSourceFile().isDeclarationFile() || /[\\/]node_modules[\\/]/.test(type.getSourceFile().getFilePath())) return;
+  const method = type.getStaticMethod(callee.getName());
+  return method?.getBody() ? method : undefined;
 }
 
 export type Arguments = Map<Node, Node[] | undefined>;

@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { join, relative } from 'node:path';
 import { Node, SyntaxKind, type CallExpression, type SourceFile } from 'ts-morph';
-import { array, common, conditional, core, definition, functionScope, imported, literal, localFunction, member, opaqueObject, prop,
+import { array, common, conditional, core, definition, envValue, functionScope, imported, literal, localFunction, member, opaqueObject, prop,
   value } from './NestSyntax';
 import { NestModel, type Enhancer } from './NestModel';
 
@@ -232,12 +232,42 @@ function corsHook(options: Node | undefined, model: NestModel, site: Node): numb
   model.issue('Fastify CORS hook unresolved', hook);
 }
 
-// Calls placed after a return or throw of `frame` (other than its final statement) run only on some paths.
-function afterExit(body: Node, frame: Node | undefined, calls: CallExpression[]) {
-  const last = Node.isBlock(body) || Node.isSourceFile(body) ? body.getStatements().at(-1) : undefined;
+// Calls placed after a return or throw of `frame` (other than its final statement) run only on some paths
+// (`early`). An `if (guard) return;` statement of the body itself (at or after `from`) whose guard is decided
+// under the run environment (process.env and ConfigService reads with their fallbacks, see envValue) is taken
+// or not at the defaults: the calls after a taken one never run there (`dropped`), and one not taken leaves
+// the calls after it unconditional. Each decided guard records its assumption as a note.
+function afterExit(body: Node, frame: Node | undefined, calls: CallExpression[], label: string, model: NestModel, from = 0) {
+  const statements = Node.isBlock(body) || Node.isSourceFile(body) ? body.getStatements() : [];
+  const last = statements.at(-1);
+  const decided = new Set<Node>();
+  let cut: number | undefined;
+  for (const statement of statements) {
+    if (statement.getStart() < from || !Node.isIfStatement(statement) || statement.getElseStatement()) continue;
+    const then = statement.getThenStatement();
+    const exit = Node.isBlock(then) && then.getStatements().length === 1 ? then.getStatements()[0] : then;
+    if (!Node.isReturnStatement(exit)) continue;
+    const assumed: string[] = [];
+    const test = envValue(statement.getExpression(), (name, _node, assignment) =>
+      assumed.push(assignment ? `${name}=${/^[\w.-]+$/.test(assignment.value) ? assignment.value : JSON.stringify(assignment.value)}` : `${name} unset`));
+    if (!test) continue;
+    decided.add(exit);
+    if (assumed.length) {
+      const site = model.site(statement);
+      model.notes.add(`# assumes ${[...new Set(assumed)].join(', ')} -> ${label} ${test.value ? 'returns early' : 'continues'} ` +
+        `(${site.file}:${site.line}; env may override)`);
+      model.issue('env default assumed', statement);
+    }
+    if (test.value) {
+      cut = statement.getEnd();
+      break;
+    }
+  }
   const exits = [...body.getDescendantsOfKind(SyntaxKind.ReturnStatement), ...body.getDescendantsOfKind(SyntaxKind.ThrowStatement)]
-    .filter(statement => statement !== last && statement.getFirstAncestor(parent => functionScope(parent)) === frame);
-  return calls.filter(call => exits.some(statement => statement.getEnd() <= call.getStart()));
+    .filter(statement => statement !== last && !decided.has(statement) && (cut === undefined || statement.getStart() < cut) &&
+      statement.getFirstAncestor(parent => functionScope(parent)) === frame);
+  const dropped = cut === undefined ? [] : calls.filter(call => call.getStart() >= cut!);
+  return { dropped, early: calls.filter(call => !dropped.includes(call) && exits.some(statement => statement.getEnd() <= call.getStart())) };
 }
 
 // Whether the application a NestFactory.create call builds serves HTTP. Only listen() binds a port
@@ -608,9 +638,9 @@ export function nestApplication(projectRoot: string, files: SourceFile[], model:
         const cond = outer || conditional(call, boundary);
         // Registrations after an early return or throw in the helper run only on some paths.
         const inner = helperBody.getDescendantsOfKind(SyntaxKind.CallExpression);
-        const early = afterExit(helperBody, helper, inner);
+        const { early, dropped } = afterExit(helperBody, helper, inner, call.getExpression().getText(), model);
         const isParameter = (node: Node) => definition(value(node)) === parameter;
-        walk(inner.filter(entry => !early.includes(entry)), isParameter, helperBody, cond, new Set(helpers).add(helper));
+        walk(inner.filter(entry => !early.includes(entry) && !dropped.includes(entry)), isParameter, helperBody, cond, new Set(helpers).add(helper));
         walk(early, isParameter, helperBody, true, new Set(helpers).add(helper));
         continue;
       }
@@ -677,8 +707,10 @@ export function nestApplication(projectRoot: string, files: SourceFile[], model:
     }
   };
   const after = calls.filter(call => call.getSourceFile() === factory.getSourceFile() && call.getStart() > factory.getStart());
-  const exited = afterExit(body, Node.isSourceFile(body) ? undefined : body.getParent(), after);
-  walk(after.filter(call => !exited.includes(call)), onApp, body, false, new Set());
+  const frame = Node.isSourceFile(body) ? undefined : body.getParent();
+  const { early: exited, dropped } = afterExit(body, frame, after,
+    Node.isFunctionDeclaration(frame) ? frame.getName() ?? 'bootstrap' : 'bootstrap', model, factory.getStart());
+  walk(after.filter(call => !exited.includes(call) && !dropped.includes(call)), onApp, body, false, new Set());
   if (exited.length) walk(exited, onApp, body, true, new Set());
   // Nest applies the CORS option during init, before parser and module middleware registration.
   const corsOption = optionCors && model.add({ ...model.site(optionCors.getParent() ?? optionCors), scope: 'app',
