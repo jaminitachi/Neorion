@@ -10,22 +10,39 @@ type Variables = Map<string, Assignment | null | false>;
 
 export class RunEnv {
   private readonly cache = new Map<string, Variables>();
+  // The files (and `package.json <script> script`s) that mention each variable, per directory.
+  private readonly origins = new Map<string, Map<string, string[]>>();
   private readonly root: string;
 
   constructor(root: string) { this.root = resolve(root); }
 
   get(name: string, file: string) {
+    const assignment = this.at(file).get(name);
+    return assignment === false ? null : assignment;
+  }
+
+  /** Every variable name the run configuration for `file` mentions. */
+  names(file: string) { return [...this.at(file).keys()]; }
+
+  /** The run files that mention `name` for `file`. */
+  sources(name: string, file: string) { return this.origins.get(this.directory(file))?.get(name) ?? []; }
+
+  private at(file: string) { return this.variables(this.directory(file)); }
+
+  private directory(file: string) {
     const directory = dirname(resolve(this.root, file));
     const path = relative(this.root, directory);
-    const assignment = this.variables(path === '..' || path.startsWith('..' + sep) || isAbsolute(path) ? this.root : directory).get(name);
-    return assignment === false ? null : assignment;
+    return path === '..' || path.startsWith('..' + sep) || isAbsolute(path) ? this.root : directory;
   }
 
   private variables(directory: string): Variables {
     const cached = this.cache.get(directory);
     if (cached) return cached;
     const found: Variables = directory === this.root ? new Map() : new Map(this.variables(dirname(directory)));
+    const origins = new Map(directory === this.root ? [] : this.origins.get(dirname(directory)));
+    const mention = (name: string, source: string) => origins.set(name, [...origins.get(name) ?? [], source]);
     const add = (name: string, source: string, raw?: string) => {
+      mention(name, source);
       const value = raw === undefined ? undefined : literal(raw);
       const previous = found.get(name);
       if (previous === null) return;
@@ -69,11 +86,15 @@ export class RunEnv {
         }
         for (const [, key] of line.slice(end).matchAll(/(?:^|[\s;&|('"])([A-Za-z_]\w*)=/g)) {
           if (script === primary) add(key, source);
-          else if (!found.has(key)) found.set(key, false);
+          else {
+            mention(key, `${relative(this.root, manifest).split(sep).join('/')} ${script} script`);
+            if (!found.has(key)) found.set(key, false);
+          }
         }
       }
     } catch { /* Missing or invalid package manifest. */ }
     this.cache.set(directory, found);
+    this.origins.set(directory, origins);
     return found;
   }
 }

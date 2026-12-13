@@ -1,0 +1,46 @@
+core:
+  description: Core settings
+  options:
+    auth_manager:
+      description: |
+        The auth manager class to use.
+      version_added: 3.0.0
+      type: string
+      example: ~
+      default: "pkg.managers.simple.SimpleManager"
+api:
+  description: API settings
+  options:
+    access_control_allow_origins:
+      description: Allowed origins
+      type: string
+      example: ~
+      default: ""
+    access_control_allow_methods:
+      description: Allowed methods
+      type: string
+      example: ~
+      default: ""
+    access_control_allow_headers:
+      description: Allowed headers
+      type: string
+      example: ~
+      default: ~
+    base_url:
+      description: Base URL
+      type: string
+      example: ~
+      default: ~
+metrics:
+  description: Metrics settings
+  options:
+    statsd_on:
+      description: Enable statsd
+      type: boolean
+      example: ~
+      default: "False"
+    otel_on:
+      description: Enable OpenTelemetry
+      type: boolean
+      example: ~
+      default: "False"

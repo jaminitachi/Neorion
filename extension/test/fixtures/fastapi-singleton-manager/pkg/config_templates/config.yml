@@ -1,0 +1,13 @@
+core:
+  description: Core settings
+  options:
+    manager:
+      description: |
+        The manager class to use.
+      version_added: 1.0.0
+      type: string
+      example: ~
+      default: "pkg.managers.simple.SimpleManager"
+    parallelism:
+      description: Parallelism
+      default: "32"

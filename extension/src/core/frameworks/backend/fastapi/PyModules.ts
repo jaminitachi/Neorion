@@ -257,8 +257,29 @@ export class PyModules {
 
   // A module-level function a launch command calls to build the app (`uvicorn --factory`, `gunicorn 'pkg:create()'`).
   commandFunction(module: Scope, name: string): Ref | undefined {
+    const value = this.member(module, name);
+    return value?.node.type === 'function_definition' ? value : undefined;
+  }
+
+  // The local binding of a module attribute (`module.name`), following imports.
+  member(module: Scope, name: string): Ref | undefined {
     const value = module.locals.has(name) ? module.locals.get(name) : this.lookup(module, name, new Set());
-    return value && 'node' in value && value.node.type === 'function_definition' ? value : undefined;
+    return value && 'node' in value ? value : undefined;
+  }
+
+  // The expression `name` is bound to one step away: a parameter or local in the scope chain, or through imports the
+  // binding in the module that defines it. Undefined when ambiguous or not a project binding.
+  binding(scope: Scope, name: string, depth = 0): Ref | undefined {
+    for (let s: Scope | undefined = scope; s && depth < 12; s = s.parent) {
+      if (s.args?.has(name) || s.locals.has(name)) return (s.args?.has(name) ? s.args.get(name) : s.locals.get(name)) ?? undefined;
+      const imported = s.imports.get(name);
+      if (!imported) continue;
+      for (const path of imported.member ? moduleLocations(s.module.file, imported.module) : []) {
+        const local = this.moduleAt(path);
+        if (local && local.module !== s.module && (local.locals.has(imported.member!) || local.imports.has(imported.member!))) return this.binding(local, imported.member!, depth + 1);
+      }
+      return;
+    }
   }
 
   private lookup(scope: Scope, name: string, seen: Set<string>): Value | undefined {

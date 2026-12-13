@@ -1,3 +1,5 @@
+import { readFileSync, statSync } from 'node:fs';
+import { join } from 'node:path';
 import type { BackendIssue, Site } from '../BackendTypes';
 import { RunEnv } from '../RunEnv';
 import {
@@ -6,7 +8,12 @@ import {
 } from '../treesitter/PySyntax';
 import { identity, ref, site, type PyModules, type Ref, type Scope } from './PyModules';
 
-export type GuardAssumption = { note: string; at: Site; kind: 'settings' | 'env'; summary: string; envFile?: boolean };
+export type GuardAssumption = {
+  note: string; at: Site; kind: 'settings' | 'env'; summary: string; envFile?: boolean;
+  // A configuration option read at its template default or in-code fallback, shown as `value`; `examples` are
+  // deployment, CI, test or documentation files that override it (file:line), which the default run does not read.
+  option?: { section: string; key: string; value: string; examples: string[] };
+};
 export type GuardResult = { value: boolean; text: string; negatedText: string; at: Site; assumptions: GuardAssumption[]; env: boolean; detail: string };
 export interface SettingsLookup { property(value: Ref, name: string, issues: BackendIssue[]): Ref | undefined; fallback(member: Ref): Ref | undefined; }
 
@@ -15,6 +22,14 @@ type Env = Map<string, EvalVal | undefined>;
 const NEXT = Symbol('next');
 const truthy = (v: EvalVal): boolean => Array.isArray(v) || typeof v === 'string' ? v.length > 0 : typeof v === 'number' ? v !== 0 : !!v;
 const pyRepr = (v: EvalVal): string => v === null ? 'None' : typeof v === 'boolean' ? (v ? 'True' : 'False') : typeof v === 'string' ? JSON.stringify(v) : Array.isArray(v) ? `[${v.map(pyRepr).join(', ')}]` : String(v);
+// Run files that illustrate, test or deploy the app rather than run it by default: Dockerfiles, compose files, example
+// env files, and anything under CI, test, example or documentation directories.
+const exampleRun = /(?:^|\/)(?:\.github|\.circleci|\.?ci|e2e|tests?|testing|docs?|examples?|demos?|samples?|templates?)\/|(?:^|\/)(?:Dockerfile(?:[.-][\w.-]+)?|[\w.-]+\.dockerfile|(?:docker-)?compose(?:[.-][\w.-]+)?\.ya?ml|\.env\.(?:example|sample|template|dist|tests?|ci)|README[\w.-]*)$|(?:^|\/)package\.json (?:test|ci|e2e)\b[\w:-]* script$/i;
+/** Shown value of an option default: `empty` for "", [] and an empty list, `None` for null. */
+const optionValue = (v: EvalVal): string => v === '' || Array.isArray(v) && !v.length ? 'empty' : v === null ? 'None' : typeof v === 'boolean' ? (v ? 'True' : 'False') : Array.isArray(v) ? v.join(',') : String(v);
+/** `; overridden in a, b examples` for an option the default run does not override, '' without examples. */
+export const exampleNote = (option?: GuardAssumption['option']) => option?.examples.length
+  ? `; overridden in ${option.examples.slice(0, 4).join(', ')}${option.examples.length > 4 ? ` and ${option.examples.length - 4} more` : ''} examples` : '';
 const pyEq = (a: EvalVal, b: EvalVal): boolean => (typeof a === 'boolean' || typeof a === 'number') && (typeof b === 'boolean' || typeof b === 'number')
   ? Number(a) === Number(b) : Array.isArray(a) && Array.isArray(b) ? a.length === b.length && a.every((x, i) => pyEq(x, b[i])) : a === b;
 
@@ -31,7 +46,35 @@ export class ConfigGuards {
   private readonly unsafeGlobals = new WeakMap<PyModule['tree'], Set<string>>();
   private readonly constants = new Map<string, { value: EvalVal; assumptions: GuardAssumption[] }>();
   private readonly rebindCache = new WeakMap<PyModule['tree'], Map<string, { sites: PyNode[]; unsafe: boolean }>>();
-  constructor(private readonly modules: PyModules, private readonly runEnv: RunEnv, private readonly settings: SettingsLookup) {}
+  // Option declarations of each configuration template (INI `[section] key = value`, YAML `section: key: value` or
+  // `section: ...: key: default: value`), keyed `section\0key`; undefined values are not literal.
+  private declared?: Map<string, { value: string | null | undefined; at: Site }[]>;
+  // Per option: an override in the app's own runtime source (file:line), and the example files that override it.
+  private readonly overrides = new Map<string, { source?: string; examples: string[] }>();
+  // Why the last configuration read was undetermined.
+  private miss?: string;
+  constructor(private readonly modules: PyModules, private readonly runEnv: RunEnv, private readonly settings: SettingsLookup,
+    private readonly root = '', private readonly configFiles: string[] = [], private readonly exampleFiles: string[] = [],
+    private readonly runtime: (file: string) => boolean = () => true) {}
+
+  /** The string value of `node` at declared defaults and RunEnv, with the assumptions it took. */
+  text(scope: Scope, node: PyNode): { value: string; assumptions: GuardAssumption[] } | undefined {
+    const assumptions: GuardAssumption[] = [], value = this.eval(ref(scope, node), new Map(), assumptions, new Set(), 0);
+    return typeof value === 'string' ? { value, assumptions } : undefined;
+  }
+
+  /** The dotted path a configuration import helper (`conf.getimport(section, key)`) reads at declared defaults; why it
+   * is undetermined, or undefined when `node` is not such a call. */
+  importPath(scope: Scope, node: PyNode): { value: string; assumptions: GuardAssumption[] } | string | undefined {
+    const fn = node.type === 'call' ? callee(node) : undefined, recv = field(fn, 'object');
+    if (fn?.type !== 'attribute' || !/^get_?import$/.test(field(fn, 'attribute')?.text ?? '') || !recv || !this.configParser(ref(scope, recv))) return;
+    if (argumentsOf(node).some(a => a.type === 'keyword_argument' && !/^(?:section|key|option|fallback)$/.test(nameOf(a)) || a.type.endsWith('splat'))) return;
+    const assumptions: GuardAssumption[] = [], sub = (n?: PyNode) => n ? this.eval(ref(scope, n), new Map(), assumptions, new Set(), 1) : undefined;
+    this.miss = undefined;
+    const value = this.configRead(ref(scope, node), 'get', sub(positional(node) ?? keyword(node, 'section')),
+      sub(positional(node, 1) ?? keyword(node, 'key') ?? keyword(node, 'option')), keyword(node, 'fallback'), assumptions, sub);
+    return typeof value === 'string' ? { value, assumptions } : value === undefined ? this.miss ?? 'option has no literal default' : 'option is not a string';
+  }
 
   /** Evaluates `condition` under defaults/RunEnv, returning undefined when runtime or conflicting. */
   evaluate(scope: Scope, condition: PyNode | undefined): GuardResult | undefined {
@@ -100,6 +143,12 @@ export class ConfigGuards {
       case 'identifier': return this.evalName(value, env, out, seen, depth);
       case 'attribute': return this.evalAttr(value, out, seen, depth);
       case 'call': return this.evalCall(value, env, out, seen, depth);
+      case 'subscript': {
+        // `config["section"]["key"]` on a ConfigParser: the declared option, without a fallback.
+        const inner = unwrap(field(node, 'value')), recv = inner?.type === 'subscript' ? field(inner, 'value') : undefined;
+        if (!recv || !this.configParser(ref(scope, recv))) return;
+        return this.configRead(value, 'get', sub(field(inner!, 'subscript')), sub(field(node, 'subscript')), undefined, out, sub);
+      }
     }
   }
 
@@ -134,6 +183,17 @@ export class ConfigGuards {
       return this.evalBinding(resolved, local ? node.text : scope.imports.get(node.text)!.member ?? node.text, out, new Set(seen).add(key), depth + 1);
     }
     return scope.parent ? this.evalName(ref(scope.parent, node), env, out, seen, depth) : undefined;
+  }
+
+  /** Whether the name `node` reads is a parameter of an enclosing function that the body rebinds. */
+  rebound(scope: Scope, node: PyNode): boolean {
+    for (let s: Scope | undefined = scope; s?.parent; s = s.parent) {
+      if (s.locals.has(node.text) && !s.args?.has(node.text)) return false;
+      if (!s.args?.has(node.text)) continue;
+      const fn = this.owner(node, node.text), r = fn && this.rebinds(fn.fn, node.text);
+      return !!r && (r.unsafe || r.sites.length > 0);
+    }
+    return false;
   }
 
   // The function whose parameter `name` (or, given `binding`, whose local) the read at `node` refers to, and whether the
@@ -215,12 +275,15 @@ export class ConfigGuards {
     const target = resolved && 'node' in resolved && resolved.node.type === 'attribute' ? resolved : value, attr = field(target.node, 'attribute')?.text ?? '', issues: BackendIssue[] = [];
     const member = this.settings.property(target, attr, issues);
     if (!member) return;
-    for (const k of new Set([attr, attr.toUpperCase(), attr.toLowerCase()])) if (this.runEnv.get(k, target.scope.module.file) === null || this.runEnv.get(k, member.scope.module.file) === null) return;
+    let configured = false;
+    for (const k of new Set([attr, attr.toUpperCase(), attr.toLowerCase()])) for (const file of [target.scope.module.file, member.scope.module.file]) {
+      const hit = this.runEnv.get(k, file); if (hit === null) return; configured ||= !!hit;
+    }
     const fallback = this.settings.fallback(member), before = out.length, val = fallback && this.eval(fallback, new Map(), out, new Set(seen).add(identity(value)), depth + 1);
     if (val === undefined) return;
     if (out.length === before) {
       const at = site(member), lhs = value.node.text.replace(/\s*\r?\n\s*/g, ' ');
-      out.push({ note: `# assumes default ${lhs}=${pyRepr(val)} (${at.file}:${at.line}; env may override)`, at, kind: 'settings', summary: `${lhs}=${pyRepr(val)}`, envFile: issues.length > 0 });
+      out.push({ note: `# assumes default ${lhs}=${pyRepr(val)} (${at.file}:${at.line}; env may override)`, at, kind: 'settings', summary: `${lhs}=${pyRepr(val)}`, envFile: configured || issues.length > 0 });
     }
     return val;
   }
@@ -253,6 +316,12 @@ export class ConfigGuards {
     if (fnNode.type === 'attribute') {
       const recvNode = field(fnNode, 'object'), method = field(fnNode, 'attribute')?.text, mod = recvNode?.type === 'identifier' ? this.modules.resolve(ref(call.scope, recvNode)) : undefined;
       if (recvNode && method && !(mod && 'module' in mod)) {
+        if (/^get(?:boolean|int|float|list)?$/.test(method) && this.configParser(ref(call.scope, recvNode))) {
+          // ConfigParser.get(section, option, *, raw, vars, fallback), `key=` in subclasses: raw/vars change the lookup.
+          if (args.some(a => a.type === 'keyword_argument' && !/^(?:section|key|option|fallback)$/.test(nameOf(a)))) return;
+          return this.configRead(call, method, sub(positional(call.node) ?? keyword(call.node, 'section')),
+            sub(positional(call.node, 1) ?? keyword(call.node, 'key') ?? keyword(call.node, 'option')), keyword(call.node, 'fallback'), out, sub);
+        }
         const recv = sub(recvNode);
         if (typeof recv === 'string') {
           const pos = args.map(a => a.type !== 'keyword_argument' ? sub(a) : undefined);
@@ -271,6 +340,112 @@ export class ConfigGuards {
     if (!target || !body || target.node.children[0]?.type === 'async' || seen.has(fnKey!) || depth > 8 || [...descendants(body)].some(n => n.type === 'yield')) return;
     const fnEnv = this.bindParams(target, call, env, out, seen, depth), res = fnEnv && this.execBlock(body, target.scope, fnEnv, out, new Set(seen).add(fnKey!), depth + 1);
     return res === NEXT ? null : res;
+  }
+
+  // A module-level ConfigParser (or subclass) instance.
+  private configParser(recv: Ref): boolean {
+    const bound = this.modules.local(recv), fn = bound?.node.type === 'call' ? callee(bound.node) : undefined;
+    const parser = (cls: Ref, depth: number): boolean => {
+      const v = depth < 8 ? this.modules.resolve(cls) : undefined;
+      return !!v && ('external' in v ? /^configparser\.(?:Raw|Safe)?ConfigParser$/.test(v.external)
+        : 'node' in v && v.node.type === 'class_definition' && children(field(v.node, 'superclasses')).some(b => parser(ref(v.scope, b), depth + 1)));
+    };
+    return !!fn && parser(ref(bound!.scope, fn), 0);
+  }
+
+  // An option read at its configuration template default (a declared `~`/null is None), else the call's fallback. An
+  // override in the app's runtime source or its run configuration (`..._SECTION__KEY` in a `.env` or the start script),
+  // conflicting templates or a non-literal value leave it undetermined; overrides only in Dockerfiles, compose files, CI,
+  // tests, examples or docs are listed on the assumption instead.
+  private configRead(at: Ref, method: string, section: EvalVal | undefined, key: EvalVal | undefined, fallback: PyNode | undefined,
+    out: GuardAssumption[], sub: (n?: PyNode) => EvalVal | undefined): EvalVal | undefined {
+    if (typeof section !== 'string' || typeof key !== 'string' || !/^[\w.-]+$/.test(section + key)) return;
+    const option = `${section}.${key}`, file = at.scope.module.file;
+    const envName = new RegExp(`(?:^|_)${section.replace(/[.-]/g, '_')}__${key.replace(/[.-]/g, '_')}$`, 'i');
+    const sources = [...new Set(this.runEnv.names(file).filter(n => envName.test(n)).flatMap(n => this.runEnv.sources(n, file)))];
+    const run = sources.filter(source => !exampleRun.test(source));
+    if (run.length) { this.miss = `${option} set by the run configuration (${run.join(', ')})`; return; }
+    const overrides = this.overridden(section, key, sources);
+    if (overrides.source) { this.miss = `${option} overridden in app source ${overrides.source}`; return; }
+    const declared = this.templates().get(`${section}\0${key.toLowerCase()}`) ?? [];
+    const found = [...new Map(declared.filter(d => d.value !== null).map(d => [d.value, d])).values()];
+    if (found.length > 1) { this.miss = `${option} has conflicting template defaults`; return; }
+    if (found[0] && found[0].value === undefined) { this.miss = `${option} has no literal default`; return; }
+    const none = !found.length && !fallback && declared.length ? declared[0] : undefined;
+    let val: EvalVal | undefined = none ? null : found[0]?.value ?? (fallback ? sub(fallback) : undefined);
+    if (val === undefined) { this.miss = `${option} has no literal default`; return; }
+    if (method === 'getlist') val = val === null ? [] : typeof val === 'string' ? val.split(',').map(v => v.trim()).filter(Boolean) : Array.isArray(val) ? val : undefined;
+    else if ((found[0] || none) && method !== 'get' && val !== null) {
+      const t = String(val).trim().toLowerCase();
+      val = method === 'getboolean' ? (/^(?:1|yes|true|on)$/.test(t) ? true : /^(?:0|no|false|off)$/.test(t) ? false : undefined)
+        : /^-?\d+$/.test(t) ? Number(t) : undefined;
+    } else if (val === null && method !== 'get') val = undefined;
+    if (val === undefined) { this.miss = `${option} default is not a ${method.slice(3) || 'string'}`; return; }
+    const where = (none ?? found[0])?.at ?? site(at), shown = `[${section}] ${key}=${pyRepr(val)}`;
+    const opt = { section, key, value: optionValue(val), examples: overrides.examples };
+    out.push({ note: `# assumes default ${shown} (${where.file}:${where.line}; config/env may override${exampleNote(opt)})`, at: where, kind: 'settings', summary: shown,
+      option: opt });
+    return val;
+  }
+
+  // Where `section.key` is overridden outside the template: the first runtime module that names its env variable
+  // (`"PKG__SECTION__KEY"`) or sets it (`conf.set("section", "key", ...)`), and the example run files (`sources` from
+  // RunEnv, plus compose files, Dockerfiles and docs collected with the sources) that set the variable, as file:line.
+  private overridden(section: string, key: string, sources: string[]) {
+    const id = `${section}\0${key}`, cached = this.overrides.get(id);
+    if (cached) return cached;
+    const esc = (t: string) => t.replace(/[.-]/g, m => m === '.' ? '[._]' : '[-_]');
+    const env = new RegExp(`\\b[A-Za-z0-9_]*${esc(section)}__${esc(key)}\\b`, 'i');
+    const code = new RegExp(`(['"])[A-Za-z0-9_]*${esc(section)}__${esc(key)}\\1|\\.set\\(\\s*(['"])${section.replace(/\./g, '\\.')}\\2\\s*,\\s*(['"])${key.replace(/\./g, '\\.')}\\3`, 'i');
+    const line = (text: string, pattern: RegExp) => { const m = pattern.exec(text); return m ? text.slice(0, m.index).split('\n').length : 0; };
+    let source: string | undefined;
+    for (const module of this.modules.modules.values()) {
+      const { file, tree } = module.module, text = tree.rootNode.text;
+      if (this.runtime(file) && code.test(text)) { source = `${file}:${line(text, code)}`; break; }
+    }
+    const examples: string[] = [];
+    for (const file of new Set([...sources.filter(s => !s.endsWith(' script')), ...this.exampleFiles.slice(0, 256)])) {
+      let text: string;
+      try { if (statSync(join(this.root, file)).size > 1 << 20) continue; text = readFileSync(join(this.root, file), 'utf8'); } catch { continue; }
+      const at = line(text, env);
+      if (at) examples.push(`${file}:${at}`);
+    }
+    const res = { source, examples };
+    this.overrides.set(id, res);
+    return res;
+  }
+
+  private templates() {
+    if (this.declared) return this.declared;
+    const map = this.declared = new Map<string, { value: string | null | undefined; at: Site }[]>();
+    const add = (k: string, value: string | null | undefined, at: Site) => map.set(k, [...map.get(k) ?? [], { value, at }]);
+    const scalar = (raw: string) => /^(?:~|null)$/i.test(raw) ? null : /^"([^"\\]*)"$|^'([^']*)'$/.exec(raw)?.slice(1).find(v => v !== undefined) ??
+      (/^[^"'|>&*!{[%@`]/.test(raw) || raw === '' ? raw : undefined);
+    for (const file of this.configFiles.slice(0, 256)) {
+      let text: string;
+      try { if (statSync(join(this.root, file)).size > 1 << 20) continue; text = readFileSync(join(this.root, file), 'utf8'); } catch { continue; }
+      const lines = text.split(/\r?\n/);
+      if (/\.(?:cfg|ini)$/.test(file)) {
+        let section: string | undefined, last: string | undefined;
+        lines.forEach((line, i) => {
+          const head = /^\[([^\]]+)\]\s*$/.exec(line), opt = !/^[\s#;[]/.test(line) && /^([^=:]+?)\s*[=:]\s*(.*)$/.exec(line);
+          if (head) { section = head[1].trim(); last = undefined; }
+          else if (/^\s+\S/.test(line) && last) add(last, undefined, { file, line: i + 1 }); // continuation: multi-line value
+          else if (section && opt) add(last = `${section}\0${opt[1].toLowerCase()}`, /%\(|\$|\{/.test(opt[2]) ? undefined : opt[2].trim(), { file, line: i + 1 });
+        });
+        continue;
+      }
+      const stack: { indent: number; key: string }[] = [];
+      lines.forEach((line, i) => {
+        const m = /^(\s*)([A-Za-z_][\w.-]*)\s*:(?:\s+(.*?))?\s*$/.exec(line.replace(/\s+#.*$/, ''));
+        if (!m) return;
+        while (stack.length && stack[stack.length - 1].indent >= m[1].length) stack.pop();
+        stack.push({ indent: m[1].length, key: m[2] });
+        const path = stack.map(s => s.key), n = path.length, leaf = path[n - 1] === 'default' ? n - 2 : n - 1;
+        if (m[3] && leaf >= 1 && leaf <= 2) add(`${path[0]}\0${path[leaf].toLowerCase()}`, scalar(m[3]), { file, line: i + 1 });
+      });
+    }
+    return map;
   }
 
   private comp(clauses: PyNode[], body: PyNode, scope: Scope, env: Env, out: GuardAssumption[], seen: Set<string>, depth: number): EvalVal[] | undefined {

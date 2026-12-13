@@ -1,0 +1,5 @@
+services:
+  api-server:
+    image: pkg:latest
+    environment:
+      PKG__CORE__AUTH_MANAGER: pkg.managers.fab.FabManager

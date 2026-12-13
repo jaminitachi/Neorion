@@ -2930,6 +2930,356 @@ test('FastAPI treats code after a helper early return as conditional and follows
   assert.match(chain, /^# complete:/m);
 });
 
+test('FastAPI unrolls middleware loops over method returns of dotted-path classes and folds config defaults', t => {
+  const { cwd, query } = wasmProject(t, 'fastapi-review/helpers-global');
+  const put = (file, source) => { fs.mkdirSync(path.dirname(path.join(cwd, file)), { recursive: true }); fs.writeFileSync(path.join(cwd, file), source); };
+  put('pkg/__init__.py', '');
+  put('pkg/auth.py', 'from starlette.middleware.base import BaseHTTPMiddleware\n\nclass Mw1(BaseHTTPMiddleware):\n    pass\n\n' +
+    'class Mw2(BaseHTTPMiddleware):\n    pass\n\nclass Mw3(BaseHTTPMiddleware):\n    pass\n\nclass Base:\n    def get_b(self):\n' +
+    '        return [(Mw3, {})]\n\nclass Auth(Base):\n    def get_a(self):\n        return [(Mw1, {}), (Mw2, {"a": 1})]\n');
+  const main = body => put('main.py', 'from configparser import ConfigParser\nfrom fastapi import FastAPI\n' +
+    'from django.utils.module_loading import import_string\nfrom pkg.auth import Mw1, Mw2, Mw3\n\nconf = ConfigParser()\napp = FastAPI()\n' +
+    body + '\n@app.get("/y")\ndef y():\n    return {}\n');
+  main('mgr = import_string("pkg.auth.Auth")()\nfor cls, kw in mgr.get_a():\n    app.add_middleware(cls, **kw)\n');
+  const one = query('GET /y');
+  assert.match(one, /^1 main.py:10 middleware Mw2\(a=1\) .*\n2 main.py:10 middleware Mw1 /m, one);
+  assert.match(one, /^# complete:/m, one);
+  main('mgr = import_string("pkg.auth.Auth")()\nfor cls, kw in (*mgr.get_a(), *mgr.get_b()):\n    app.add_middleware(cls, **kw)\n');
+  const splat = query('GET /y');
+  assert.match(splat, /^1 .* middleware Mw3 .*\n2 .* middleware Mw2\(a=1\) .*\n3 .* middleware Mw1 /m, splat);
+  assert.match(splat, /^# complete:/m, splat);
+  main('mgr = import_string("pkg.auth.Auth")()\nfor cls, kw in (*mgr.get_a(), *mgr.get_c()):\n    app.add_middleware(cls, **kw)\n');
+  const missing = query('GET /y');
+  assert.match(missing, /^# partial: FastAPI loop element unresolved: \*mgr\.get_c\(\): Auth\.get_c is not defined \(main.py:9\)$/m, missing);
+  assert.doesNotMatch(missing, /^# complete:/m, missing);
+  // Guards read the configuration template default (else the fallback); an env var the run config sets leaves them open.
+  put('pkg/default_config.cfg', '[api]\nauth_manager = pkg.auth.Auth\ncors_origins =\nextra = on\n');
+  main('mgr = import_string(conf.get("api", "auth_manager"))()\nallow_origins = conf.get("api", "cors_origins", fallback="*")\n' +
+    'allow_methods = conf.get("api", "cors_methods", fallback="")\n\ndef get_flag():\n    return conf.getboolean("api", "extra", fallback=False)\n\n' +
+    'for cls, kw in mgr.get_a():\n    app.add_middleware(cls, **kw)\nif allow_origins or allow_methods:\n    app.add_middleware(Mw3)\n' +
+    'if get_flag():\n    app.add_middleware(Mw2, b=2)\nif conf["api"]["cors_origins"]:\n    app.add_middleware(Mw1, c=3)\n');
+  const guarded = query('GET /y');
+  assert.doesNotMatch(guarded, /middleware Mw3|Mw1\(c=3\)|\[cond\]/, guarded);
+  assert.match(guarded, /^1 main.py:\d+ middleware Mw2\(b=2\) .*\n2 .* middleware Mw2\(a=1\) .*\n3 .* middleware Mw1 /m, guarded);
+  assert.match(guarded, /^# assumes api\.auth_manager unset -> default pkg\.auth\.Auth \(pkg\/default_config\.cfg:2; env may override\)$/m, guarded);
+  assert.match(guarded, /^# assumes api\.cors_origins unset -> default empty; Mw3 not registered \(main\.py:18; default pkg\/default_config\.cfg:3; env may override\)$/m, guarded);
+  assert.match(guarded, /^# assumes api\.cors_methods unset -> default empty; Mw3 not registered \(main\.py:18; default main\.py:\d+; env may override\)$/m, guarded);
+  assert.match(guarded, /^# assumes api\.cors_origins unset -> default empty; Mw1 not registered \(main\.py:22; /m, guarded);
+  assert.match(guarded, /^# assumes default \[api\] extra=True \(pkg\/default_config\.cfg:4; /m, guarded);
+  assert.doesNotMatch(guarded, /^# complete:/m, guarded);
+  put('.env', 'APP__API__EXTRA=off\n');
+  const env = query('GET /y');
+  assert.match(env, /^1 main.py:\d+ middleware Mw2\(b=2\) .*\[cond\]$/m, env);
+  assert.doesNotMatch(env, /extra=True|^# complete:/m, env);
+});
+
+test('FastAPI keeps loops over configuration-selected classes partial when the default class returns nothing or env may select another', t => {
+  const { cwd, query } = wasmProject(t, 'fastapi-review/helpers-global');
+  const put = (file, source) => { fs.mkdirSync(path.dirname(path.join(cwd, file)), { recursive: true }); fs.writeFileSync(path.join(cwd, file), source); };
+  put('pkg/__init__.py', '');
+  put('pkg/auth.py', 'from starlette.middleware.base import BaseHTTPMiddleware\n\nclass JwtMw(BaseHTTPMiddleware):\n    pass\n\n' +
+    'class Base:\n    def get_middlewares(self):\n        return []\n\nclass Simple(Base):\n    pass\n\n' +
+    'class Jwt(Base):\n    def get_middlewares(self):\n        return [(JwtMw, {})]\n');
+  const main = head => put('main.py', 'from fastapi import FastAPI\nfrom django.utils.module_loading import import_string\n' + head +
+    '\napp = FastAPI()\nmgr = import_string(AUTH)()\nfor cls, kw in mgr.get_middlewares():\n    app.add_middleware(cls, **kw)\n\n' +
+    '@app.get("/y")\ndef y():\n    return {}\n');
+  // The template default picks a class whose list is empty: another configured class may add middleware.
+  put('pkg/default_config.cfg', '[core]\nauth_manager = pkg.auth.Simple\n');
+  main('from configparser import ConfigParser\nconf = ConfigParser()\nAUTH = conf.get("core", "auth_manager")\n');
+  const empty = query('GET /y');
+  assert.match(empty, /^# partial: FastAPI loop element unresolved: mgr\.get_middlewares\(\) \(main.py:\d+\)$/m, empty);
+  assert.doesNotMatch(empty, /^# complete:/m, empty);
+  // A settings field default an env file may override does not pick the class.
+  fs.rmSync(path.join(cwd, 'pkg/default_config.cfg'));
+  put('config.py', 'from pydantic_settings import BaseSettings, SettingsConfigDict\n\nclass Settings(BaseSettings):\n' +
+    '    model_config = SettingsConfigDict(env_file=".env")\n    AUTH_MANAGER: str = "pkg.auth.Jwt"\n\nsettings = Settings()\n');
+  put('.env', 'AUTH_MANAGER=pkg.auth.Simple\n');
+  main('from config import settings\nAUTH = settings.AUTH_MANAGER\n');
+  const env = query('GET /y');
+  assert.match(env, /^# partial: FastAPI loop element unresolved: mgr\.get_middlewares\(\)/m, env);
+  assert.doesNotMatch(env, /middleware JwtMw|^# complete:/m, env);
+});
+
+test('FastAPI expands middleware loops over methods of a configuration-selected singleton returned by a getter', t => {
+  const { cwd, query, edit } = wasmProject(t, 'fastapi-singleton-manager');
+  const put = (file, source) => { fs.mkdirSync(path.dirname(path.join(cwd, file)), { recursive: true }); fs.writeFileSync(path.join(cwd, file), source); };
+  const layers = /^1 pkg\/api\/core_app.py:9 middleware CorsMiddleware\(origins=\["\*"\]\) .*\n2 .* middleware RequestIdMiddleware\(header="X-Request-ID"\) .*\n3 .* middleware JwtRefreshMiddleware /m;
+  const unresolved = why => new RegExp(`^# partial: FastAPI loop element unresolved: \\*m\\.get_jwt_refresh_middleware\\(\\): ${why} \\(pkg/api/core_app.py:8\\)$`, 'm');
+  const app = fs.readFileSync(path.join(cwd, 'pkg/app.py'), 'utf8');
+  // Getter -> class attribute singleton -> `cls()` in another function -> local helper -> conf.getimport -> YAML template.
+  const full = query('GET /health');
+  assert.match(full, layers, full);
+  assert.match(full, /^# assumes core\.manager unset -> default pkg\.managers\.simple\.SimpleManager \(pkg\/config_templates\/config\.yml:10; env may override\)$/m, full);
+  assert.doesNotMatch(full, /loop element|conditional registration|callable unresolved|^# complete:/m, full);
+  // conf.get(section=, key=) passed to an import helper.
+  edit('pkg/app.py', text => text.replace('from pkg.configuration import conf\n', 'from django.utils.module_loading import import_string\n\nfrom pkg.configuration import conf\n')
+    .replace('conf.getimport(section="core", key="manager")', 'import_string(conf.get(section="core", key="manager"))'));
+  const imported = query('GET /health');
+  assert.match(imported, layers, imported);
+  assert.match(imported, /^# assumes core\.manager unset -> default pkg\.managers\.simple\.SimpleManager \(pkg\/config_templates\/config\.yml:10; /m, imported);
+  // A module-global singleton set under `global`, and an INI template.
+  put('pkg/app.py', app.replace(/class _State:\n    instance = None\n/, '_manager = None\n')
+    .replace('    _State.instance = cls()\n    return _State.instance', '    global _manager\n    _manager = cls()\n    return _manager')
+    .replace(/_State\.instance/g, '_manager'));
+  fs.rmSync(path.join(cwd, 'pkg/config_templates/config.yml'));
+  put('pkg/config_templates/default.cfg', '[core]\nmanager = pkg.managers.simple.SimpleManager\n');
+  const global = query('GET /health');
+  assert.match(global, layers, global);
+  assert.match(global, /^# assumes core\.manager unset -> default pkg\.managers\.simple\.SimpleManager \(pkg\/config_templates\/default\.cfg:2; env may override\)$/m, global);
+  // Test doubles assigned to the singleton do not run in the app.
+  put('pkg/app.py', app);
+  put('tests/test_app.py', 'from pkg.app import _State\n\n\nclass Fake:\n    pass\n\n\n_State.instance = Fake()\n');
+  assert.match(query('GET /health'), layers);
+  // A method choosing its list by a guard at configuration defaults; a guard on instance state stays open.
+  const base = fs.readFileSync(path.join(cwd, 'pkg/managers/base.py'), 'utf8');
+  put('pkg/managers/base.py', base.replace('from pkg.middlewares', 'from pkg.configuration import conf\nfrom pkg.middlewares')
+    .replace('        return [(RequestIdMiddleware', '        if not conf.getboolean("core", "cors", fallback=False):\n            return [(RequestIdMiddleware, {})]\n        return [(RequestIdMiddleware'));
+  const selected = query('GET /health');
+  assert.match(selected, /^1 .* middleware RequestIdMiddleware .*\n2 .* middleware JwtRefreshMiddleware /m, selected);
+  assert.match(selected, /^# assumes default \[core\] cors=False \(pkg\/managers\/base\.py:\d+; /m, selected);
+  assert.doesNotMatch(selected, /CorsMiddleware/, selected);
+  put('pkg/managers/base.py', base.replace('        return [(RequestIdMiddleware', '        return [] if self.minimal else [(RequestIdMiddleware'));
+  const open = query('GET /health');
+  assert.match(open, /^# partial: FastAPI loop element unresolved: \*m\.get_fastapi_middlewares\(\): SimpleManager\.get_fastapi_middlewares: condition self\.minimal undetermined /m, open);
+  assert.doesNotMatch(open, /^\d+ .* middleware /m, open);
+  // A method an external base may define.
+  put('pkg/managers/base.py', base);
+  put('pkg/managers/simple.py', 'from somelib import Mixin\n\nfrom pkg.managers.base import BaseManager\n\n\nclass SimpleManager(Mixin, BaseManager[dict]):\n    pass\n');
+  assert.match(query('GET /health'), unresolved('SimpleManager\\.get_jwt_refresh_middleware may come from external base somelib\\.Mixin'));
+  fs.cpSync(path.join(__dirname, 'fixtures/fastapi-singleton-manager/pkg/managers'), path.join(cwd, 'pkg/managers'), { recursive: true });
+  // Each broken step keeps the loop partial with its reason.
+  put('pkg/app.py', app.replace('    _State.instance = cls()\n', '    print(cls)\n'));
+  const unset = query('GET /health');
+  assert.match(unset, unresolved('no project assignment sets _State\\.instance'), unset);
+  assert.doesNotMatch(unset, /^\d+ .* middleware |^# complete:/m, unset);
+  put('pkg/other.py', 'class OtherManager:\n    pass\n');
+  put('pkg/app.py', app + '\n\ndef reset():\n    from pkg.other import OtherManager\n\n    _State.instance = OtherManager()\n');
+  assert.match(query('GET /health'), unresolved('_State\\.instance is SimpleManager or OtherManager'));
+  put('pkg/app.py', app);
+  put('.env', 'PKG__CORE__MANAGER=pkg.other.OtherManager\n');
+  const env = query('GET /health');
+  assert.match(env, unresolved('conf\\.getimport\\(section="core", key="manager"\\): core\\.manager set by the run configuration \\(\\.env\\)'), env);
+  assert.doesNotMatch(env, /^\d+ .* middleware |^# complete:/m, env);
+  fs.rmSync(path.join(cwd, '.env'));
+  fs.rmSync(path.join(cwd, 'pkg/config_templates/default.cfg'));
+  assert.match(query('GET /health'), unresolved('conf\\.getimport\\(section="core", key="manager"\\): core\\.manager has no literal default'));
+});
+
+test('FastAPI keeps loops over a singleton with a default instance partial when a function or classmethod may replace it', t => {
+  const { cwd, query } = wasmProject(t, 'fastapi-singleton-manager');
+  const put = (file, source) => { fs.mkdirSync(path.dirname(path.join(cwd, file)), { recursive: true }); fs.writeFileSync(path.join(cwd, file), source); };
+  const layers = /^1 pkg\/api\/core_app.py:9 middleware CorsMiddleware\(origins=\["\*"\]\) .*\n2 .* middleware RequestIdMiddleware\(header="X-Request-ID"\) .*\n3 .* middleware JwtRefreshMiddleware /m;
+  const partial = (out, why) => {
+    assert.match(out, new RegExp(`^# partial: FastAPI loop element unresolved: \\*m\\.get_jwt_refresh_middleware\\(\\): ${why} \\(pkg/api/core_app.py:8\\)$`, 'm'), out);
+    assert.doesNotMatch(out, /^\d+ .* middleware |^# complete:/m, out);
+  };
+  put('pkg/other.py', 'from pkg.managers.base import BaseManager\n\n\nclass OtherManager(BaseManager[dict]):\n    pass\n');
+  const getter = 'def get_manager():\n    return _manager\n';
+  // A module global holding a default instance that a called function rebinds under `global`.
+  const rebinding = cls => `from pkg.managers.simple import SimpleManager\n\n_manager = SimpleManager()\n\n\ndef create_manager():\n    global _manager\n    from pkg.other import OtherManager\n\n    _manager = ${cls}()\n    return _manager\n\n\n${getter}`;
+  put('pkg/app.py', rebinding('OtherManager'));
+  partial(query('GET /health'), '_manager is SimpleManager or OtherManager');
+  put('pkg/app.py', rebinding('SimpleManager'));
+  assert.match(query('GET /health'), layers);
+  // ... or that another module rebinds through the module.
+  put('pkg/app.py', `from pkg.managers.simple import SimpleManager\n\n_manager = SimpleManager()\n\n\ndef create_manager():\n    pass\n\n\n${getter}`);
+  assert.match(query('GET /health'), layers);
+  put('pkg/setup.py', 'import pkg.app\nfrom pkg.other import OtherManager\n\n\ndef configure():\n    pkg.app._manager = OtherManager()\n');
+  partial(query('GET /health'), '_manager is SimpleManager or OtherManager');
+  fs.rmSync(path.join(cwd, 'pkg/setup.py'));
+  // A class attribute holding a default instance that a classmethod replaces through `cls`.
+  const holder = write => `from pkg.managers.simple import SimpleManager\nfrom pkg.other import OtherManager\n\n\nclass _State:\n    instance = SimpleManager()\n\n    @classmethod\n    def configure(cls, manager: SimpleManager):\n        ${write}\n\n\ndef create_manager():\n    _State.configure(OtherManager())\n\n\ndef get_manager():\n    return _State.instance\n`;
+  put('pkg/app.py', holder('cls.instance = manager'));
+  partial(query('GET /health'), 'manager is unbound');
+  put('pkg/app.py', holder('cls.instance = OtherManager()'));
+  partial(query('GET /health'), '_State\\.instance is SimpleManager or OtherManager');
+});
+
+test('FastAPI keeps loops over manager methods partial when the method body, a rebound parameter or a reassigned global may change them', t => {
+  const { cwd, query } = wasmProject(t, 'fastapi-review/helpers-global');
+  const put = (file, source) => { fs.mkdirSync(path.dirname(path.join(cwd, file)), { recursive: true }); fs.writeFileSync(path.join(cwd, file), source); };
+  const partial = (out, why) => {
+    assert.match(out, new RegExp(`^# partial: FastAPI loop element unresolved: ${why} \\(main\\.py:\\d+\\)$`, 'm'), out);
+    assert.doesNotMatch(out, /^# complete:/m, out);
+  };
+  // Statements before `return [router]` that change the router (a nested include, an appended dependency).
+  const routers = body => put('main.py', 'from fastapi import APIRouter, Depends, FastAPI\n\ndef verify_token():\n    return True\n\n' +
+    'users_router = APIRouter()\n\n@users_router.get("/me")\ndef get_me():\n    return {}\n\nclass AuthManager:\n    def get_routers(self):\n' + body +
+    '\napp = FastAPI()\nmgr = AuthManager()\nfor r in mgr.get_routers():\n    app.include_router(r)\n\n' +
+    '@app.get("/auth/{provider}")\ndef oauth_provider(provider: str):\n    return {}\n');
+  routers('        router = APIRouter(prefix="/auth", dependencies=[Depends(verify_token)])\n        router.include_router(users_router)\n        return [router]\n');
+  partial(query('GET /auth/me'), 'mgr\\.get_routers\\(\\): AuthManager\\.get_routers does not return a list literal');
+  routers('        users_router.dependencies.append(Depends(verify_token))\n        return [users_router]\n');
+  partial(query('GET /me'), 'mgr\\.get_routers\\(\\): AuthManager\\.get_routers does not return a list literal');
+  routers('        """Routers."""\n        prefix = "/auth"\n        return [users_router]\n');
+  assert.match(query('GET /me'), /^handler main\.py:\d+ get_me$/m);
+  // A helper parameter the body rebinds before the loop reads it.
+  const middlewares = (setup, call) => put('main.py', 'from fastapi import FastAPI\nfrom starlette.middleware.base import BaseHTTPMiddleware\n\n' +
+    'class SimpleMw(BaseHTTPMiddleware):\n    pass\n\nclass AuditMw(BaseHTTPMiddleware):\n    pass\n\n' +
+    'class Simple:\n    def get_middlewares(self):\n        return [(SimpleMw, {})]\n\n' +
+    'class Audited:\n    def __init__(self, inner):\n        self.inner = inner\n\n    def get_middlewares(self):\n        return [(SimpleMw, {}), (AuditMw, {})]\n\n' +
+    `def setup(app, manager, audit=True):\n${setup}    for cls, kw in manager.get_middlewares():\n        app.add_middleware(cls, **kw)\n\n` +
+    `app = FastAPI()\n${call}\n\n@app.get("/y")\ndef y():\n    return {}\n`);
+  middlewares('    if audit:\n        manager = Audited(manager)\n', 'setup(app, Simple())');
+  const rebound = query('GET /y');
+  partial(rebound, 'manager\\.get_middlewares\\(\\): manager is rebound in its function');
+  assert.doesNotMatch(rebound, /^\d+ .* middleware /m, rebound);
+  middlewares('', 'setup(app, Simple())');
+  assert.match(query('GET /y'), /^1 main\.py:\d+ middleware SimpleMw /m);
+  // A module global holding a default class, or aliasing a default instance, that a setter function reassigns.
+  put('auth.py', 'from starlette.middleware.base import BaseHTTPMiddleware\n\nclass SimpleMw(BaseHTTPMiddleware):\n    pass\n\n' +
+    'class EnterpriseMw(BaseHTTPMiddleware):\n    pass\n\nclass Simple:\n    def get_middlewares(self):\n        return [(SimpleMw, {})]\n\n' +
+    'class Enterprise:\n    def get_middlewares(self):\n        return [(EnterpriseMw, {})]\n\n' +
+    'DEFAULT = Simple()\n_manager = DEFAULT\n_manager_cls = Simple\n\ndef set_manager_cls(cls):\n    global _manager_cls\n    _manager_cls = cls\n\n' +
+    'def set_manager(m):\n    global _manager\n    _manager = m\n\ndef get_manager():\n    return _manager_cls()\n\ndef current():\n    return _manager\n');
+  const global = (head, iterable) => put('main.py', `from fastapi import FastAPI\nfrom auth import Enterprise, current, get_manager, set_manager, set_manager_cls\n\n${head}\n` +
+    `app = FastAPI()\nfor cls, kw in ${iterable}:\n    app.add_middleware(cls, **kw)\n\n@app.get("/y")\ndef y():\n    return {}\n`);
+  global('set_manager_cls(Enterprise)', 'get_manager().get_middlewares()');
+  const cls = query('GET /y');
+  partial(cls, 'get_manager\\(\\)\\.get_middlewares\\(\\): _manager_cls may be reassigned by a function');
+  assert.doesNotMatch(cls, /middleware SimpleMw/, cls);
+  global('set_manager(Enterprise())', 'current().get_middlewares()');
+  const alias = query('GET /y');
+  partial(alias, 'current\\(\\)\\.get_middlewares\\(\\): _manager may be reassigned by a function');
+  assert.doesNotMatch(alias, /middleware SimpleMw/, alias);
+});
+
+test('FastAPI keeps loops partial when a returned router variable is changed first or a module attribute reads a reassigned global', t => {
+  const { cwd, query } = wasmProject(t, 'fastapi-review/helpers-global');
+  const put = (file, source) => { fs.mkdirSync(path.dirname(path.join(cwd, file)), { recursive: true }); fs.writeFileSync(path.join(cwd, file), source); };
+  const partial = (out, why) => {
+    assert.match(out, new RegExp(`^# partial: FastAPI loop element unresolved: ${why} \\(main\\.py:\\d+\\)$`, 'm'), out);
+    assert.doesNotMatch(out, /^# complete:/m, out);
+  };
+  // `routers = [router]; return routers` after statements that change the router.
+  const routers = body => put('main.py', 'from fastapi import APIRouter, Depends, FastAPI\n\ndef verify_token():\n    return True\n\n' +
+    'users_router = APIRouter(prefix="/users")\n\n@users_router.get("/me")\ndef get_me():\n    return {}\n\nclass AuthManager:\n    def get_routers(self) -> list[APIRouter]:\n' + body +
+    '\napp = FastAPI()\nmgr = AuthManager()\nfor r in mgr.get_routers():\n    app.include_router(r)\n');
+  routers('        users_router.dependencies.append(Depends(verify_token))\n        routers = [users_router]\n        return routers\n');
+  partial(query('GET /users/me'), 'mgr\\.get_routers\\(\\): AuthManager\\.get_routers does not return a list literal');
+  routers('        auth_router = APIRouter(prefix="/auth", dependencies=[Depends(verify_token)])\n        auth_router.include_router(users_router)\n' +
+    '        routers = [auth_router]\n        return routers\n');
+  partial(query('GET /auth/users/me'), 'mgr\\.get_routers\\(\\): AuthManager\\.get_routers does not return a list literal');
+  routers('        """Routers."""\n        routers = [users_router]\n        return routers\n');
+  assert.match(query('GET /users/me'), /^handler main\.py:\d+ get_me$/m);
+  // `auth.current_manager` / `auth.manager_cls()` read the module global a setter reassigns, not its default.
+  put('auth.py', 'from starlette.middleware.base import BaseHTTPMiddleware\n\nclass SimpleMw(BaseHTTPMiddleware):\n    pass\n\n' +
+    'class EnterpriseMw(BaseHTTPMiddleware):\n    pass\n\nclass Simple:\n    def get_middlewares(self):\n        return [(SimpleMw, {})]\n\n' +
+    'class Enterprise:\n    def get_middlewares(self):\n        return [(SimpleMw, {}), (EnterpriseMw, {})]\n\n' +
+    'DEFAULT = Simple()\ncurrent_manager = DEFAULT\nmanager_cls = Simple\n\ndef set_manager(m):\n    global current_manager\n    current_manager = m\n\n' +
+    'def set_manager_cls(cls):\n    global manager_cls\n    manager_cls = cls\n');
+  const middlewares = (head, iterable) => put('main.py', `from fastapi import FastAPI\nimport auth\n\n${head}\napp = FastAPI()\nfor cls, kw in ${iterable}:\n` +
+    '    app.add_middleware(cls, **kw)\n\n@app.get("/y")\ndef y():\n    return {}\n');
+  middlewares('auth.set_manager(auth.Enterprise())', 'auth.current_manager.get_middlewares()');
+  const alias = query('GET /y');
+  partial(alias, 'auth\\.current_manager\\.get_middlewares\\(\\): current_manager may be reassigned by a function');
+  assert.doesNotMatch(alias, /middleware SimpleMw/, alias);
+  middlewares('auth.set_manager_cls(auth.Enterprise)', 'auth.manager_cls().get_middlewares()');
+  const cls = query('GET /y');
+  partial(cls, 'auth\\.manager_cls\\(\\)\\.get_middlewares\\(\\): manager_cls may be reassigned by a function');
+  assert.doesNotMatch(cls, /middleware SimpleMw/, cls);
+  // Without a setter, the module attribute resolves to its default.
+  put('auth.py', fs.readFileSync(path.join(cwd, 'auth.py'), 'utf8').replace(/\ndef set_manager[\s\S]*$/, '\n'));
+  middlewares('', 'auth.current_manager.get_middlewares()');
+  assert.match(query('GET /y'), /^1 main\.py:\d+ middleware SimpleMw /m);
+});
+
+test('FastAPI keeps every route of an app partial when a configuration-selected class includes routers into it', t => {
+  const { cwd, query } = wasmProject(t, 'fastapi-review/helpers-global');
+  const put = (file, source) => { fs.mkdirSync(path.dirname(path.join(cwd, file)), { recursive: true }); fs.writeFileSync(path.join(cwd, file), source); };
+  put('pkg/__init__.py', '');
+  put('pkg/default_config.cfg', '[core]\nauth_manager = pkg.auth.Simple\n');
+  put('pkg/auth.py', 'from fastapi import APIRouter\n\nsimple_router = APIRouter()\n\n@simple_router.post("/token")\ndef token():\n    return {}\n\n' +
+    'class Simple:\n    def get_routers(self):\n        return [simple_router]\n');
+  put('main.py', 'from configparser import ConfigParser\nfrom fastapi import FastAPI\nfrom django.utils.module_loading import import_string\n\n' +
+    'conf = ConfigParser()\napp = FastAPI()\nmgr = import_string(conf.get("core", "auth_manager"))()\nfor r in mgr.get_routers():\n    app.include_router(r)\n\n' +
+    '@app.get("/users")\ndef users():\n    return []\n');
+  // Another configured class may include a router that shadows `GET /users`.
+  const users = query('GET /users');
+  assert.match(users, /^handler main\.py:\d+ users$/m, users);
+  assert.match(users, /^# assumes core\.auth_manager unset -> default pkg\.auth\.Simple \(pkg\/default_config\.cfg:2; env may override\)$/m, users);
+  assert.match(users, /^# partial: settings default assumed \(pkg\/default_config\.cfg:2\)$/m, users);
+  assert.doesNotMatch(users, /^# complete:/m, users);
+  assert.match(query('POST /token'), /^handler pkg\/auth\.py:\d+ token$/m);
+});
+
+test('FastAPI keeps an app partial when a loop includes routers with spread arguments or into a router it includes', t => {
+  const { cwd, query } = wasmProject(t, 'fastapi-review/helpers-global');
+  const put = (file, source) => { fs.mkdirSync(path.dirname(path.join(cwd, file)), { recursive: true }); fs.writeFileSync(path.join(cwd, file), source); };
+  // `include_router(router, **kwargs)` may set any prefix: the included routes may shadow `GET /users/{user_id}`.
+  put('auth.py', 'from fastapi import APIRouter, Depends\n\ndef require_auth():\n    return True\n\nprofile_router = APIRouter()\n\n' +
+    '@profile_router.get("/me", dependencies=[Depends(require_auth)])\ndef get_me():\n    return {}\n\n' +
+    'class AuthManager:\n    def get_routers(self):\n        return [(profile_router, {"prefix": "/users", "tags": ["auth"]})]\n');
+  put('users.py', 'from fastapi import APIRouter\n\nusers_router = APIRouter(prefix="/users")\n\n@users_router.get("/{user_id}")\ndef get_user(user_id: str):\n    return {}\n');
+  put('main.py', 'from fastapi import FastAPI\nfrom auth import AuthManager\nfrom users import users_router\n\napp = FastAPI()\nmgr = AuthManager()\n' +
+    'for router, kwargs in mgr.get_routers():\n    app.include_router(router, **kwargs)\napp.include_router(users_router)\n');
+  const me = query('GET /users/me');
+  assert.match(me, /^# partial: include_router arguments unresolved \(main\.py:8\)$/m, me);
+  assert.doesNotMatch(me, /^# complete:/m, me);
+  // A configuration-selected class including routers into an APIRouter the app includes: the app's other routes hold
+  // only under the selection's assumptions too.
+  fs.rmSync(path.join(cwd, 'auth.py'));
+  fs.rmSync(path.join(cwd, 'users.py'));
+  put('pkg/__init__.py', '');
+  put('pkg/default_config.cfg', '[core]\nauth_manager = pkg.auth.Simple\n');
+  put('pkg/auth.py', 'from fastapi import APIRouter\n\nsimple_router = APIRouter()\n\n@simple_router.post("/token")\ndef token():\n    return {}\n\n' +
+    'class Simple:\n    def get_routers(self):\n        return [simple_router]\n');
+  put('main.py', 'from configparser import ConfigParser\nfrom fastapi import FastAPI, APIRouter\nfrom django.utils.module_loading import import_string\n\n' +
+    'conf = ConfigParser()\napp = FastAPI()\napi_router = APIRouter(prefix="/api")\nmgr = import_string(conf.get("core", "auth_manager"))()\n' +
+    'for r in mgr.get_routers():\n    api_router.include_router(r)\napp.include_router(api_router)\n\n@app.get("/users")\ndef users():\n    return []\n');
+  const users = query('GET /users');
+  assert.match(users, /^handler main\.py:\d+ users$/m, users);
+  assert.match(users, /^# assumes core\.auth_manager unset -> default pkg\.auth\.Simple \(pkg\/default_config\.cfg:2; env may override\)$/m, users);
+  assert.match(users, /^# partial: settings default assumed \(pkg\/default_config\.cfg:2\)$/m, users);
+  assert.doesNotMatch(users, /^# complete:/m, users);
+  assert.match(query('POST /api/token'), /^handler pkg\/auth\.py:\d+ token$/m);
+});
+
+test('FastAPI resolves configuration-selected loops and guards at template defaults past example overrides', t => {
+  const { cwd, query } = wasmProject(t, 'fastapi-config-defaults');
+  const put = (file, source) => { fs.mkdirSync(path.dirname(path.join(cwd, file)), { recursive: true }); fs.writeFileSync(path.join(cwd, file), source); };
+  const loopPartial = why => new RegExp(`^# partial: FastAPI loop element unresolved: \\*mgr\\.get_refresh_middleware\\(\\): conf\\.getimport\\(section="core", key="auth_manager"\\): ${why} \\(pkg/api/core_api/app.py:13\\)$`, 'm');
+  // Overrides only in a CI Dockerfile and a docs compose file: the template default selects the class; the base method's
+  // in-body import and f-string kwargs expand at the loop position, the empty second list adds nothing.
+  const out = query('GET /health');
+  assert.match(out, /^1 pkg\/api\/core_api\/app.py:15 middleware GZipLikeMiddleware .*\n2 pkg\/api\/core_api\/app.py:14 middleware JWTRefreshMiddleware\(skip_path_prefixes=\(f"\{API_ROOT\}\/auth\/token", "\/health"\)\) \[app; add_middleware; def pkg\/middlewares.py:4\]\nhandler /m, out);
+  assert.match(out, /^# assumes core\.auth_manager unset -> default pkg\.managers\.simple\.SimpleManager \(pkg\/config_templates\/config\.yml:10; env may override; overridden in Dockerfile\.ci:2, docs\/howto\/docker-compose\.yaml:5 examples\)$/m, out);
+  // CORS behind `a or b or c or d` of getlist/get(fallback="") reads and metrics behind an early return on a helper
+  // predicate in another module are off at the defaults: dropped, each option noted.
+  for (const [option, value, at] of [['api.access_control_allow_origins', 'empty', 'pkg/config_templates/config.yml:18'],
+    ['api.access_control_allow_methods', 'empty', 'pkg/config_templates/config.yml:23'], ['api.access_control_allow_headers', 'empty', 'pkg/config_templates/config.yml:28'],
+    ['api.base_url', 'empty', 'pkg/api/core_api/app.py:22']]) {
+    assert.ok(out.includes(`# assumes ${option} unset -> default ${value}; CORSMiddleware not registered (pkg/api/core_api/app.py:24; default ${at}; env may override)\n`), out);
+  }
+  for (const [option, at] of [['metrics.statsd_on', 41], ['metrics.otel_on', 46]]) {
+    assert.ok(out.includes(`# assumes ${option} unset -> default False; MetricsMiddleware not registered (pkg/api/core_api/app.py:35; default pkg/config_templates/config.yml:${at}; env may override)\n`), out);
+  }
+  assert.doesNotMatch(out, /middleware (?:CORSMiddleware|MetricsMiddleware)|\[cond\]|loop element|conditional registration|^# complete:/m, out);
+  // A non-empty default runs the guarded registration.
+  const template = fs.readFileSync(path.join(cwd, 'pkg/config_templates/config.yml'), 'utf8');
+  put('pkg/config_templates/config.yml', template.replace('default: "False"', 'default: "True"'));
+  const metrics = query('GET /health');
+  assert.match(metrics, /^1 pkg\/api\/core_api\/app.py:35 middleware MetricsMiddleware /m, metrics);
+  assert.doesNotMatch(metrics, /MetricsMiddleware not registered/, metrics);
+  put('pkg/config_templates/config.yml', template);
+  // An override in the app's own source or its run configuration keeps the loop partial.
+  put('pkg/boot.py', 'import os\n\nos.environ.setdefault("PKG__CORE__AUTH_MANAGER", "pkg.managers.fab.FabManager")\n');
+  const source = query('GET /health');
+  assert.match(source, loopPartial('core\\.auth_manager overridden in app source pkg/boot\\.py:3'), source);
+  assert.doesNotMatch(source, /JWTRefreshMiddleware|^# complete:/m, source);
+  put('pkg/boot.py', 'from pkg.configuration import conf\n\nconf.set("core", "auth_manager", "pkg.managers.fab.FabManager")\n');
+  assert.match(query('GET /health'), loopPartial('core\\.auth_manager overridden in app source pkg/boot\\.py:3'));
+  fs.rmSync(path.join(cwd, 'pkg/boot.py'));
+  put('.env', 'PKG__CORE__AUTH_MANAGER=pkg.managers.fab.FabManager\n');
+  const env = query('GET /health');
+  assert.match(env, loopPartial('core\\.auth_manager set by the run configuration \\(\\.env\\)'), env);
+  assert.doesNotMatch(env, /JWTRefreshMiddleware|^# complete:/m, env);
+  fs.rmSync(path.join(cwd, '.env'));
+  // Overrides in tests do not count as app source.
+  put('tests/test_auth.py', 'import os\n\nos.environ["PKG__CORE__AUTH_MANAGER"] = "pkg.managers.fab.FabManager"\n');
+  assert.match(query('GET /health'), /^2 .* middleware JWTRefreshMiddleware\(/m);
+});
+
 test('Gin keeps early returns, short-circuit operands, captured engines and build-tagged constants partial', t => {
   const { cwd, query } = wasmProject(t, 'gin-cond');
   const write = (body, files = {}) => {
