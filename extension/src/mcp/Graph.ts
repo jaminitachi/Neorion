@@ -40,6 +40,9 @@ export type QueryRow = {
   // Wrapper chains (see ChainLayout): `pinned` rows are never dropped by the output cap, rows sharing a `fold` group in
   // a run may be shown as its summary row, `ordinal` numbers a layer for elision markers, `elision` is such a marker.
   pinned?: true; fold?: { group: string; summary: string }; ordinal?: number; elision?: true;
+  // A wrapper chain note not tied to the matched route (an issue elsewhere in the app): folded into one count line,
+  // grouped by this kind, before any layer row is folded or elided.
+  unrelated?: string;
 };
 export type QueryResult = {
   rows: QueryRow[]; title?: string; count?: string; targets?: string[];

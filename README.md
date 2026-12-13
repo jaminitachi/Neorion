@@ -179,6 +179,8 @@ the indexed pattern, such as `'/blog/[slug]'`.
 `wrappers` includes third-party components on the page’s wrapper chain and labels
 them with their package. Pass `--no-external` in the CLI or set `includeExternal: false`
 in MCP to hide third-party non-provider wrappers. Providers stay visible.
+For a backend route, a chain over the output cap keeps every layer row and folds notes about
+other routes into one count line. Pass `--all` in the CLI or set `all: true` in MCP to list them.
 
 `api_consumers` lists caller files and lines for API routes, server actions, and
 tRPC procedures. Pass a route URL, `signOut`, or a dotted procedure path such as
