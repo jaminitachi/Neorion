@@ -378,6 +378,9 @@ class Registration {
   // into the helpers they call (a helper body runs only when its call does). Factory and module bodies start without.
   private gate?: Gate;
   private assumptions: GuardAssumption[] = [];
+  // Assumptions that chose the class whose method a loop iterates (see unroll): what it registers stands for
+  // whatever another class registers.
+  private selected: GuardAssumption[] = [];
   // Depth of if/elif/else branches (decided at the default config) around the statement being scanned.
   private branchDepth = 0;
   // The module file currently running top-level statements (preserved across helper/factory calls made from it).
@@ -555,10 +558,20 @@ class Registration {
   }
 
   private withoutGuard<T>(fn: () => T): T {
-    const gate = this.gate, assumptions = this.assumptions;
+    const gate = this.gate, assumptions = this.assumptions, selected = this.selected;
     this.gate = undefined;
     this.assumptions = [];
-    try { return fn(); } finally { this.gate = gate; this.assumptions = assumptions; }
+    this.selected = [];
+    try { return fn(); } finally { this.gate = gate; this.assumptions = assumptions; this.selected = selected; }
+  }
+
+  // A router or app a configuration-selected class includes or mounts may, for another class, be one that shadows
+  // the other routes of `router`: all of them hold only under the selection's assumptions.
+  private selectedOn(router: Router) {
+    if (!this.selected.length || this.gate) return;
+    const saved = this.assumptions;
+    this.assumptions = this.selected;
+    try { this.applyGuard(router.notes, router.issues, true); } finally { this.assumptions = saved; }
   }
 
   // Records the assumptions a registration took; one that does not run at the default config (`dropped`) names, for each
@@ -798,6 +811,7 @@ class Registration {
         (this.gate.env ? '; env may override' : '') };
     }
     this.applyGuard(entry.notes, entry.issues);
+    this.selectedOn(router);
     const argument = app && ref(binding.scope, app);
     const value = this.value(argument);
     if (value?.node.type === 'call' && /^(?:starlette|fastapi)\.staticfiles\.StaticFiles$/.test(this.modules.constructorName(value) ?? '')) {
@@ -835,7 +849,16 @@ class Registration {
     if (!local || !body || last?.type !== 'return_statement' || [...returns(body)].length !== 1) return;
     const value = unwrap(children(last)[0]);
     if (!value) return;
-    if (['list', 'tuple'].includes(value.type)) return children(value).map(node => ref(local, node));
+    if (['list', 'tuple'].includes(value.type)) {
+      // Statements before the return (`router.include_router(...)`, `x.dependencies.append(...)`) may change what the
+      // returned elements hold: only docstrings, imports, `pass` and plain `name = value` bindings may precede it.
+      const inert = (node: PyNode) => {
+        if (/^(?:import_statement|import_from_statement|pass_statement)$/.test(node.type)) return true;
+        const inner = node.type === 'expression_statement' && children(node).length === 1 ? children(node)[0] : undefined;
+        return inner?.type === 'string' || inner?.type === 'assignment' && field(inner, 'left')?.type === 'identifier' && field(inner, 'right')?.type !== 'assignment';
+      };
+      return top.slice(0, -1).every(inert) ? children(value).map(node => ref(local, node)) : undefined;
+    }
     if (value.type !== 'identifier' || local.args?.has(value.text)) return;
     const name = value.text;
     let literal: PyNode | undefined;
@@ -1396,6 +1419,7 @@ class Registration {
       const dependencies = this.dependencies(binding, 'router', issues);
       if (argumentsOf(node).some(arg => arg.type.endsWith('_splat'))) this.issue(issues, 'include_router arguments unresolved', binding);
       this.applyGuard(notes, issues);
+      this.selectedOn(router);
       const callerModule = this.activeModule ?? scope.module.file;
       router.steps.push({
         kind: 'include', module: callerModule,
@@ -1747,6 +1771,8 @@ class Registration {
   private classOf(value: Ref, instance: boolean, assumed: GuardAssumption[], depth = 0): Ref | string {
     const shown = flat(value.node.text);
     if (depth > 12) return `${shown}: resolution too deep`;
+    const moved = this.aliasRebound(value, instance);
+    if (moved) return moved;
     if (!instance) { const cls = this.dottedClass(value, assumed); if (cls) return cls; }
     const target = this.modules.resolve(value);
     if (!target || !('node' in target)) return `${shown} is ${target && 'external' in target ? `external ${target.external}` : 'unbound'}`;
@@ -1756,6 +1782,23 @@ class Registration {
       return this.agreeing([target, ...rebound.writes], true, assumed, depth + 1, rebound.label, (v, own) => v === target ? this.targetClass(v, true, own, depth + 1, shown) : this.classOf(v, true, own, depth + 1));
     }
     return this.targetClass(target, instance, assumed, depth, shown);
+  }
+
+  // Why a name may hold something other than what it is first bound to: a parameter its function rebinds, or a module
+  // global functions reassign (`global _x; _x = ...`, `module._x = ...`) that is an alias (`_x = DEFAULT`) or a class
+  // (`_cls = Simple`). An instance global's last binding is read from all its writes instead (see classOf).
+  private aliasRebound(value: Ref, instance: boolean): string | undefined {
+    let current = value;
+    for (let step = 0; step < 12; step++) {
+      const node = unwrap(current.node);
+      if (node?.type !== 'identifier') return;
+      if (this.guards.rebound(current.scope, node)) return `${node.text} is rebound in its function`;
+      const next = this.modules.binding(current.scope, node.text);
+      if (!next) return;
+      const alias = unwrap(next.node)?.type === 'identifier';
+      if ((alias || !instance) && this.globalWrites(next)?.writes.length) return `${node.text} may be reassigned by a function`;
+      current = next;
+    }
   }
 
   private targetClass(target: Ref, instance: boolean, assumed: GuardAssumption[], depth: number, shown: string): Ref | string {
@@ -2040,15 +2083,16 @@ class Registration {
     // An empty iterable taken from a configuration-selected class registers nothing that could carry its assumption:
     // another class may return entries, so the loop stays unresolved.
     if (!bindings.length && assumed.length) return void (this.loopMiss = right.text.replace(/\s*\r?\n\s*/g, ' ')), false;
-    const outer = this.assumptions;
+    const outer = this.assumptions, outerSelected = this.selected;
     this.assumptions = [...outer, ...assumed];
+    this.selected = [...outerSelected, ...assumed];
     try {
       bindings.forEach((args, index) => {
         const iteration = this.modules.scope(scope.module, body, `${scope.key}#for${loop.startIndex}[${index}]`, scope, args);
         this.loops.add(iteration);
         this.scan(iteration, body, conditional, main);
       });
-    } finally { this.assumptions = outer; }
+    } finally { this.assumptions = outer; this.selected = outerSelected; }
     // After the loop the targets and body names hold the last iteration's values: later reads stay unresolved.
     if (!this.bindings.has(scope)) this.bindings.set(scope, new Map());
     for (const name of [...names, ...pending]) {

@@ -185,6 +185,17 @@ export class ConfigGuards {
     return scope.parent ? this.evalName(ref(scope.parent, node), env, out, seen, depth) : undefined;
   }
 
+  /** Whether the name `node` reads is a parameter of an enclosing function that the body rebinds. */
+  rebound(scope: Scope, node: PyNode): boolean {
+    for (let s: Scope | undefined = scope; s?.parent; s = s.parent) {
+      if (s.locals.has(node.text) && !s.args?.has(node.text)) return false;
+      if (!s.args?.has(node.text)) continue;
+      const fn = this.owner(node, node.text), r = fn && this.rebinds(fn.fn, node.text);
+      return !!r && (r.unsafe || r.sites.length > 0);
+    }
+    return false;
+  }
+
   // The function whose parameter `name` (or, given `binding`, whose local) the read at `node` refers to, and whether the
   // read sits in a nested def/lambda/class (a closure sees the last rebinding, not the one before the read).
   private owner(node: PyNode, name: string, binding?: PyNode): { fn: PyNode; closure: boolean } | undefined {
