@@ -8,7 +8,8 @@ export type ChainLayout = { rows: Row[]; shown: number; kept: number };
 // always stay. Layouts come in decreasing detail: every row; then each run of rows sharing a fold group (the parameters
 // of one dependency) as its one summary row; then more and more rows elided from the middle, about a third of the
 // remaining rows kept before the gap and the rest after it, with a marker in the gap. Layouts with more rows than
-// `maxRows` (the marker not counted) are skipped.
+// `maxRows` (the marker not counted) are skipped. When every row fits within `maxRows`, that full layout is the only one:
+// rows are folded or elided for the row count alone, never for the output bytes.
 export function chainLayouts(rows: Row[], maxRows: number, render: (row: Row) => Row | undefined): ChainLayout[] {
   const singles = rows.map(row => ({ row, members: [row], pinned: !!row.pinned }));
   const units: Unit[] = [];
@@ -46,6 +47,7 @@ export function chainLayouts(rows: Row[], maxRows: number, render: (row: Row) =>
     return { rows: result, shown, kept };
   };
   const layouts = [layout(singles, 0)];
+  if (rows.length <= maxRows) return layouts;
   const open = units.filter(unit => !unit.pinned).length;
   for (let elide = 0; elide <= open; elide++) {
     if (elide || units.length !== singles.length) layouts.push(layout(units, elide));
