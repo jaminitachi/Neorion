@@ -29,6 +29,7 @@ const expandedApiLimit = 2000;
 const evidenceOutputBytes = 2000;
 const totalOutputBytes = graphOutputBytes + evidenceOutputBytes;
 const capHint = 'only the rows within the output cap can be shown';
+const chainRows = 60;
 const oneLine = (text: string) => text.replace(/[\x00-\x1f\x7f\u2028\u2029]/g, ' ');
 const row = (text: string, ...files: string[]): Row => ({ text, files });
 const location = (file: string, line: number) => `${file}:${line}`;
@@ -105,7 +106,7 @@ function validate(name: string, value: unknown) {
   const targetKey = legacy ? legacyTargets[legacy] : 'target';
   const filterKey = legacy ? 'kind' : 'filter';
   const options = {
-    who_renders: ['direct'], wrappers: ['includeExternal'], rename_impact: ['includeTests'],
+    who_renders: ['direct'], wrappers: ['includeExternal', 'all'], rename_impact: ['includeTests'],
     api_consumers: ['callers', 'depth', 'includeTests'], search: [filterKey],
     impact: ['depth', 'includeTests'], callees: ['depth', 'uses'], path: ['to'], changes: ['scope', 'base', 'depth'], facts: []
   }[tool];
@@ -138,11 +139,11 @@ function validate(name: string, value: unknown) {
   if (!integerInRange(depth, tool === 'api_consumers' && input.depth === undefined ? 0 : 1, tool === 'callees' ? 3 : 6)) throw new Error('Invalid argument depth.');
   if (tool === 'search' && ((rawFilter === null) || typeof filter !== 'string' ||
       !tools[0].inputSchema.properties.filter.enum.includes(filter))) throw new Error('Invalid search filter.');
-  for (const key of ['direct', 'includeExternal', 'includeTests', 'uses']) {
+  for (const key of ['direct', 'includeExternal', 'includeTests', 'uses', 'all']) {
     if (input[key] !== undefined && typeof input[key] !== 'boolean') throw new Error(`Invalid argument ${key}.`);
   }
   return { tool, target, to, limit, maxLimit, direct, includeExternal, includeTests, filter: String(filter), depth,
-    uses: !!uses, scope: scope as ChangeScope, base };
+    uses: !!uses, scope: scope as ChangeScope, base, all: input.all === true, limitGiven: input.limit !== undefined };
 }
 
 function limitHint(args: ReturnType<typeof validate>, count: number, cli?: CliReplay, mcpFilterKey = 'filter', suggestedFilter?: string) {
@@ -1651,8 +1652,12 @@ export class QueryEngine {
       }
       return !!status.get(file);
     };
-    const maxRows = result.limit ?? args.limit;
-    const rowOutputBytes = args.limit > 100 ? args.limit * 400 + graphOutputBytes : graphOutputBytes;
+    // A wrapper chain (it has a pinned handler row) is fitted by folding and elision (see chainLayouts), not by
+    // cutting its tail; its counts cover the unpinned rows only. Without an explicit limit it keeps up to
+    // `chainRows` layer rows. `all` (wrappers only) lists every row and note without the output cap.
+    const chain = result.rows.some(entry => entry.pinned);
+    const maxRows = args.all ? Infinity : result.limit ?? (chain && !args.limitGiven ? chainRows : args.limit);
+    const rowOutputBytes = args.all ? Infinity : args.limit > 100 ? args.limit * 400 + graphOutputBytes : graphOutputBytes;
     const notesFirst = tool === 'wrappers';
     const renderedRows: Row[] = [];
     let shortened = false;
@@ -1672,9 +1677,6 @@ export class QueryEngine {
     };
     let resultBytes = 0;
     let confirmedShown = 0;
-    // A wrapper chain (it has a pinned handler row) is fitted by folding and elision (see chainLayouts), not by
-    // cutting its tail; its counts cover the unpinned rows only.
-    const chain = result.rows.some(entry => entry.pinned);
     const confirmedTotal = result.rows.filter(entry => !entry.candidate && !(chain && entry.pinned)).length;
     for (const [index, entry] of result.rows.entries()) {
       if (!chain && (confirmedShown >= maxRows || (expired() && renderedRows.length))) break;
@@ -1721,25 +1723,49 @@ export class QueryEngine {
     // Notes are dropped from the end, pinned ones never; `noteCount` counts the unpinned notes kept.
     const unpinned = notes.filter(entry => !entry.pinned).length;
     let noteCount = unpinned;
-    // A chain tries each layout with all notes while it keeps at least a few unpinned rows, then the same with one note
-    // fewer, and so on; with only the pinned notes left, every layout down to the pinned rows alone.
-    const attempts: [number, number][] = [];
-    for (let count = unpinned; count >= 0; count--) {
-      for (const [index, layout] of layouts.entries()) {
-        if (count && layout.kept < Math.min(4, layouts[0].kept)) break;
-        attempts.push([index, count]);
-      }
-    }
+    // A chain gives its layer rows priority over notes. Each layout, from every row on, is tried with all notes, then
+    // with the notes not tied to the route folded into one count line, then with notes on the route dropped from the
+    // end too, and last with the `# assumes`, `# registered via` and verdict notes also folded; the pinned notes (route,
+    // framework) and the footer verdict always stay. Only when the rows do not fit with the pinned notes alone does the
+    // next layout fold or elide rows.
+    const lasting = (entry: Row) => /^# (?:assumes|registered via|complete|not complete)\b/.test(entry.text);
+    const droppable = notes.filter(entry => !entry.pinned && !entry.unrelated && !lasting(entry));
+    const unrelated = notes.filter(entry => entry.unrelated);
+    const kept = notes.filter(entry => !entry.pinned && !entry.unrelated && lasting(entry));
+    const levels = droppable.length + 2 + Number(!!kept.length);
+    const attempts: [number, number][] = layouts.flatMap((_, index) =>
+      Array.from({ length: levels }, (_, level): [number, number] => [index, level])
+        .filter(([, level]) => level !== 1 || unrelated.length));
+    const foldNote = (dropped: Row[]): Row[] => {
+      if (!dropped.length) return [];
+      const kinds = new Map<string, number>();
+      for (const entry of dropped) if (entry.unrelated) kinds.set(entry.unrelated, (kinds.get(entry.unrelated) ?? 0) + 1);
+      const groups = [...kinds].sort((a, b) => b[1] - a[1]);
+      const tied = dropped.length - unrelated.length;
+      // Notes on the route folded too: the line stays short, the space goes to the rows.
+      const list = tied ? '' : groups.slice(0, 3).map(([kind, count]) => `${count} ${kind}`).join(', ') + (groups.length > 3 ? ', ...' : '');
+      const text = `# partial: ${dropped.length} more note${dropped.length === 1 ? '' : 's'} ` +
+        (tied ? `(${tied} on this route) folded to fit the output cap` : 'not tied to this route') +
+        ` (${list ? list + '; ' : ''}${cli ? 'use --all' : 'set all=true'} to list)`;
+      return renderRow(row(text));
+    };
     let attempt = 0;
     const truncation = 'output truncated';
     const truncationWithReason = [truncation, result.partial, workspaceIssue].filter(Boolean).join('; ');
     const targetResolved = result.targets ? true : undefined;
     for (;;) {
-      if (chain) [shown, noteCount] = attempts[attempt] ?? [layouts.length - 1, 0];
+      let level = 0;
+      if (chain) [shown, level] = attempts[attempt] ?? [layouts.length - 1, levels - 1];
       if (chain) confirmedShown = layouts[shown]?.shown ?? 0;
       const visible = chain ? layouts[shown]?.rows ?? [] : renderedRows.slice(0, shown);
-      let kept = 0;
-      const extras = notes.filter(entry => entry.pinned || kept++ < noteCount);
+      let taken = 0;
+      const dropped = new Set([...level ? unrelated : [], ...droppable.slice(droppable.length - Math.min(droppable.length, Math.max(0, level - 1))),
+        ...level > droppable.length + 1 ? kept : []]);
+      // The fold line stands in for the notes it folds and is not charged to the output cap.
+      const folded = chain ? foldNote([...dropped]) : [];
+      const extras = chain ? [...notes.filter(entry => !dropped.has(entry)), ...folded] :
+        notes.filter(entry => entry.pinned || taken++ < noteCount);
+      if (chain) noteCount = unpinned - dropped.size;
       const staleCount = new Set([...result.targets ?? [], ...[...visible, ...extras].flatMap(entry => entry.files)]
         .filter(stale)).size;
       const freshness = staleCount ? `stale ${staleCount} files; regenerate the index` : regenerate || snapshotStale ? 'stale; regenerate the index' : 'fresh';
@@ -1775,10 +1801,10 @@ export class QueryEngine {
         footer = `# partial: ${[truncation, result.partial === DYNAMIC_RENDER_ISSUE ? 'dynamic ref' : undefined, workspaceIssue].filter(Boolean).join('; ')}`;
       }
       const output = `${body}\n${footer}`;
-      const outputBytes = bytes(output);
+      const outputBytes = bytes(output) - folded.reduce((sum, entry) => sum + bytes(entry.text) + 1, 0);
       if (outputBytes <= outputCap || chain && attempt >= attempts.length - 1) {
         if (!evidenceTotal) return { text: output, targetResolved };
-        let remainingEvidence = Math.min(evidenceOutputBytes, rowOutputBytes + evidenceOutputBytes - outputBytes) - omissionBytes;
+        let remainingEvidence = Math.min(evidenceOutputBytes, rowOutputBytes + evidenceOutputBytes - bytes(output)) - omissionBytes;
         let evidenceShown = 0;
         const evidenceLines = (entries: Row[]) => {
           const lines: string[] = [];

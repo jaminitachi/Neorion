@@ -3483,6 +3483,145 @@ test('Gin chains over the row limit elide middle layers and keep the route, the 
   assert.ok(Buffer.byteLength(wide) < 6200, wide);
 });
 
+// A chain whose notes overflow the output cap: every layer row and the handler stay, the notes not tied to the route
+// are folded into one count line, the notes on the route and the verdict stay, and --all lists every note.
+function assertNotesFolded(output, all, { layers, handler, kind, count, kept, verdict }) {
+  const rows = output.split('\n').filter(line => /^\d+ /.test(line));
+  assert.deepEqual(rows.map(line => Number(line.split(' ')[0])), Array.from({ length: layers }, (_, index) => index + 1), output);
+  assert.match(output, new RegExp(`^handler ${handler}$`, 'm'), output);
+  assert.doesNotMatch(output, /showing|^# elided|^# more|^\d+-\d+ /m, output);
+  assert.deepEqual(output.match(/^# partial: \d+ more notes? .*$/gm),
+    [`# partial: ${count} more notes not tied to this route (${count} ${kind}; use --all to list)`], output);
+  assert.equal(output.split('\n').filter(line => line.startsWith(`# partial: ${kind} (`)).length, kept.length, output);
+  for (const note of kept) assert.match(output, note, output);
+  assert.match(output.trimEnd().split('\n').at(-1), new RegExp(`^# partial: output truncated; ${verdict}`), output);
+  assert.ok(Buffer.byteLength(output) <= 6100, output);
+  assert.equal(all.split('\n').filter(line => /^\d+ /.test(line)).length, layers, all);
+  // The tied note named by the verdict line is listed there, not as a note.
+  assert.equal(all.split('\n').filter(line => line.startsWith(`# partial: ${kind} (`)).length, count + kept.length + 1, all);
+  assert.doesNotMatch(all, /more notes? not tied|output truncated/, all);
+}
+
+test('Gin chains keep every layer row and fold the notes not tied to the route when notes overflow the output cap', t => {
+  const names = ['Recovery', 'Metrics', 'RequestID', 'Locale', 'Session', 'CSRF', 'Throttle', 'Audit', 'Cors', 'Secure', 'Gzip'];
+  // A closure handed down twelve calls: the registration inside is past the call depth.
+  const deep = (prefix, body) => Array.from({ length: 11 }, (_, index) =>
+    `func ${prefix}${index + 1}(cb func()) { ${prefix}${index + 2}(cb) }\n`).join('') + `func ${prefix}12(cb func()) { cb() }\n` +
+    `func ${prefix}Register(r *gin.Engine) {\n\t${prefix}1(func() { ${body} })\n}\n`;
+  const files = Object.fromEntries(Array.from({ length: 43 }, (_, index) => [
+    `internal_web_service_inbound_traffic_component_${index}_registration.go`,
+    `package main\n\nimport "github.com/gin-gonic/gin"\n\nfunc h${index}(c *gin.Context) {}\n` +
+    deep(`area${index}f`, `r.Group("/area${index}").GET("/x", h${index})`)
+  ]));
+  const query = goProject(t, 'package main\n\nimport "github.com/gin-gonic/gin"\n\n' +
+    names.map(name => `func ${name}(c *gin.Context) {}\n`).join('') +
+    'func MaxBody(n int) gin.HandlerFunc { return func(c *gin.Context) {} }\nfunc login(c *gin.Context) {}\n' +
+    deep('admin', 'r.Group("/admin").GET("/x", login)') + deep('ops', 'r.Group("/ops").GET("/x", login)') +
+    '\nfunc main() {\n\tr := gin.New()\n\tr.Use(gin.Logger())\n' + names.slice(0, 9).map(name => `\tr.Use(${name})\n`).join('') +
+    '\tg := r.Group("/web")\n\tg.Use(Secure, Gzip)\n\tg.POST("/login", MaxBody(16<<10), login)\n' +
+    Array.from({ length: 43 }, (_, index) => `\tarea${index}fRegister(r)\n`).join('') +
+    '\tadminRegister(r)\n\topsRegister(r)\n\tr.Run()\n}\n', files);
+  const output = query('POST /web/login');
+  assert.match(output, /^# wrappers POST \/web\/login : 13 layers, 1 files \(/m, output);
+  assert.match(output, /^# route: main\.go:\d+ POST \/web\/login\n# framework: gin /m, output);
+  assert.match(output, /^1 main\.go:\d+ engine-middleware gin\.Logger\(\) .*\n(?:.*\n){11}13 main\.go:\d+ route-middleware MaxBody\(16<<10\) /m, output);
+  assertNotesFolded(output, query('POST /web/login', '--all'), {
+    layers: 13, handler: 'main\\.go:\\d+ login', kind: 'Gin registration call depth exceeded', count: 43,
+    kept: [/^# partial: Gin registration call depth exceeded \(main\.go:\d+\)$/m],
+    verdict: 'Gin registration call depth exceeded \\(main\\.go:\\d+\\)'
+  });
+});
+
+test('FastAPI chains keep every layer row, security scheme params unfolded, when unrelated notes overflow the output cap', t => {
+  const { run, cwd, edit } = wasmProject(t, 'fastapi-many-layers');
+  const server = 'service/gateway_proxy/proxy_server.py';
+  const dropped = ['ForwardedProxyHeaders', 'PrometheusRequestMetrics', 'SessionActivityRefresh', 'FeatureFlagEvaluation',
+    'OpenTelemetryRequestLifecycle', 'StrictTransportSecurityHeaders'];
+  fs.mkdirSync(path.join(cwd, 'service/gateway_proxy/routers'));
+  fs.writeFileSync(path.join(cwd, 'service/gateway_proxy/routers/__init__.py'), '');
+  for (let index = 0; index < 38; index++) {
+    fs.writeFileSync(path.join(cwd, `service/gateway_proxy/routers/partner_integration_area_${index}_endpoints.py`),
+      `from fastapi import APIRouter\n\nfrom partner_plugins import load_router\n\nrouter = APIRouter()\n` +
+      `router.include_router(load_router("area_${index}"))\n`);
+  }
+  edit(server, source => dropped.reduce((text, name) => text.replace(`app.add_middleware(${name}Middleware)\n`, ''), source)
+    .replace('from .tracing import span_wrapper\n', 'from .tracing import span_wrapper\nfrom partner_plugins import load_router\n' +
+      Array.from({ length: 38 }, (_, index) => `from .routers import partner_integration_area_${index}_endpoints\n`).join('')) +
+    Array.from({ length: 38 }, (_, index) =>
+      `app.include_router(partner_integration_area_${index}_endpoints.router, prefix="/area${index}")\n`).join('') +
+    'app.include_router(load_router("core"))\napp.include_router(load_router("admin"))\n');
+  const query = (...options) => run('query', 'wrappers', 'GET /v1/models', ...options);
+  const output = query();
+  assert.match(output, /^# wrappers GET \/v1\/models : 22 layers, \d+ files \(/m, output);
+  assert.match(output, /^# route: service\/gateway_proxy\/proxy_server\.py:\d+ GET \/v1\/models$/m, output);
+  assert.equal(output.split('\n').filter(line => / dependency APIKeyHeader\(/.test(line)).length, 6, output);
+  assertNotesFolded(output, query('--all'), {
+    layers: 22, handler: 'service/gateway_proxy/proxy_server\\.py:\\d+ model_list', kind: 'included router unresolved', count: 38,
+    kept: [/^# partial: included router unresolved \(service\/gateway_proxy\/proxy_server\.py:\d+\)$/m],
+    verdict: 'included router unresolved \\(service/gateway_proxy/proxy_server\\.py:\\d+\\)'
+  });
+  // Still over the cap with every note folded: the security scheme params fold into one row before any row is elided.
+  const limited = query('--limit', '18');
+  assert.match(limited, /^15-20 \S+ dependency APIKeyHeader x6 \(security schemes of user_api_key_auth: /m, limited);
+  assert.doesNotMatch(limited, /^# elided/m, limited);
+});
+
+test('Nest chains keep every layer row and fold the notes not tied to the route when notes overflow the output cap', t => {
+  const { cwd, run } = project(t);
+  const folder = 'features/partner-integrations/inbound-traffic-adapters/regional-edge-gateways';
+  fs.mkdirSync(path.join(cwd, folder), { recursive: true });
+  const modules = Array.from({ length: 30 }, (_, index) => `PartnerIntegrationArea${index}Module`);
+  modules.forEach((name, index) => fs.writeFileSync(path.join(cwd, folder, `partner-integration-area-${index}-registration.module.ts`),
+    `import { Module } from '@nestjs/common';\nimport { loadPartnerModules } from 'partner-plugins';\n\n` +
+    `@Module({ imports: loadPartnerModules('area-${index}') })\nexport class ${name} {}\n`));
+  const passes = (names, body) => names.map(name => `class ${name} ${body}\n`).join('');
+  fs.writeFileSync(path.join(cwd, 'main.ts'), `import { Controller, MiddlewareConsumer, Module, NestModule, Post, UseGuards, UseInterceptors } from '@nestjs/common';
+import { APP_GUARD, APP_INTERCEPTOR, NestFactory } from '@nestjs/core';
+import { loadPartnerModules } from 'partner-plugins';
+${modules.map((name, index) => `import { ${name} } from './${folder}/partner-integration-area-${index}-registration.module';\n`).join('')}
+${passes(['RequestIdMiddleware', 'CorsMiddleware', 'LocaleMiddleware'], '{ use(req: unknown, res: unknown, next: () => void) { next(); } }')}
+${passes(['SessionGuard', 'ThrottleGuard', 'CsrfGuard', 'RolesGuard', 'TenantGuard', 'AuditInterceptor', 'TimingInterceptor', 'CacheInterceptor', 'EnvelopeInterceptor'], '{}')}
+@Module({ imports: loadPartnerModules('core') })
+class CoreModule {}
+
+@Controller('web')
+@UseGuards(CsrfGuard, RolesGuard, TenantGuard)
+@UseInterceptors(CacheInterceptor)
+class IndexController {
+  @Post('login')
+  @UseInterceptors(EnvelopeInterceptor)
+  login() {}
+}
+
+@Module({
+  imports: [CoreModule, ${modules.join(', ')}],
+  controllers: [IndexController],
+  providers: [{ provide: APP_GUARD, useClass: ThrottleGuard }, { provide: APP_INTERCEPTOR, useClass: TimingInterceptor }]
+})
+class AppModule implements NestModule {
+  configure(consumer: MiddlewareConsumer) {
+    consumer.apply(RequestIdMiddleware, CorsMiddleware, LocaleMiddleware).forRoutes('*');
+  }
+}
+
+async function bootstrap() {
+  const app = await NestFactory.create(AppModule);
+  app.useGlobalGuards(new SessionGuard());
+  app.useGlobalInterceptors(new AuditInterceptor());
+  await app.listen(3000);
+}
+bootstrap();
+`);
+  const query = (...options) => run('query', 'wrappers', 'POST /web/login', ...options);
+  const output = query();
+  assert.match(output, /^# wrappers POST \/web\/login : 12 layers, 1 files \(/m, output);
+  assert.match(output, /^12 main\.ts:\d+ interceptor EnvelopeInterceptor \[method; /m, output);
+  assertNotesFolded(output, query('--all'), {
+    layers: 12, handler: 'main\\.ts:\\d+ IndexController\\.login', kind: 'module imports unresolved', count: 30,
+    kept: [], verdict: 'module imports unresolved \\(main\\.ts:\\d+\\)'
+  });
+});
+
 test('Gin applies direct writes of a router handler list in program order with Use', t => {
   const query = goProject(t, 'package main\n\nimport (\n\t"slices"\n\n\t"github.com/acme/lib"\n\t"github.com/gin-gonic/gin"\n)\n\n' +
     'func A(c *gin.Context) {}\nfunc B(c *gin.Context) {}\nfunc C(c *gin.Context) {}\nfunc D(c *gin.Context) {}\n' +

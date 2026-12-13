@@ -41,6 +41,10 @@
           "default": true,
           "description": "For wrappers, include third-party components on the page’s wrapper chain. Set false to hide only third-party non-providers."
         },
+        "all": {
+          "type": "boolean",
+          "description": "For wrappers, list every layer and note without the output cap."
+        },
         "includeTests": {
           "type": "boolean"
         },

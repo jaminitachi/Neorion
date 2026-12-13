@@ -11,7 +11,7 @@ const help = `Usage:
   neorion graph [dir] [--app name | --all-apps] [--mcp-config]
   neorion query <kind> <target> [--limit n] [--root dir] [--app name]
   neorion query search <text> [--kind filter] [--limit n]
-  neorion query wrappers <route | 'METHOD /path'> [--no-external | --include-external]
+  neorion query wrappers <route | 'METHOD /path'> [--no-external | --include-external] [--all]
   neorion query who_renders <component> [--direct]
   neorion query api_consumers <route> [--depth n]
   neorion query impact <symbol|file> [--depth n] [--include-tests]
@@ -37,6 +37,7 @@ Facts:
 Wrapper flags:
   --no-external hides third-party non-provider wrappers. Providers stay visible.
   --include-external includes third-party wrappers (default).
+  --all lists every layer and note without the output cap.
 
 Setup:
   claude adds an advisory Grep/Glob hook to project settings (Claude Code 2.1.295+).
@@ -195,7 +196,8 @@ async function main([command, ...args]: string[]) {
       staged: { type: 'boolean' as const },
       unstaged: { type: 'boolean' as const },
       'no-external': { type: 'boolean' as const },
-      'include-external': { type: 'boolean' as const }
+      'include-external': { type: 'boolean' as const },
+      all: { type: 'boolean' as const }
     } : {}) },
     allowPositionals: query
   });
@@ -223,6 +225,7 @@ async function main([command, ...args]: string[]) {
   const externalOption = values['no-external'] ? { includeExternal: false } :
     values['include-external'] ? { includeExternal: true } : {};
   if (kind !== 'wrappers' && 'includeExternal' in externalOption) throw new Error('External wrapper flags require the wrappers query.');
+  if (kind !== 'wrappers' && values.all) throw new Error('--all requires the wrappers query.');
   const discovered = selectProject(root, confirm && values.app === undefined);
   if (!discovered) throw new Error(missingProject(root));
   const selection = values.app === undefined ? discovered : selectedApp(discovered, String(values.app));
@@ -238,7 +241,8 @@ async function main([command, ...args]: string[]) {
     ...(values.depth === undefined ? {} : { depth: Number(values.depth) }),
     ...(values.direct === undefined ? {} : { direct: values.direct }),
     ...(values['include-tests'] === undefined ? {} : { includeTests: values['include-tests'] }),
-    ...(values.uses === undefined ? {} : { uses: values.uses })
+    ...(values.uses === undefined ? {} : { uses: values.uses }),
+    ...(values.all ? { all: true } : {})
   };
   const installed = basename(process.argv[1]) === 'neorion' && !isTemporaryCliInstall(__filename) && runsCurrentEntry();
   const invocation = installed ? ['neorion'] : [process.execPath, __filename];

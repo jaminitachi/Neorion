@@ -109,6 +109,15 @@ export function backendWrappers(index: BackendIndex, target: string, expired: ()
   const issueRows = [...new Map([...issues, ...before.map(other => other.shadow!)].map(issue => [
     `${issue.reason} (${issue.file}:${issue.line})`, issue.file
   ])).entries()];
+  // An issue is tied to the answer when it names the endpoint, is a shadow that may take the request, lies in a file of
+  // the route's registration, handler or layers, or can add routes under a literal prefix of the route's path. Any other
+  // issue (an unresolved registration elsewhere in the app) is folded first when the chain overflows the output cap.
+  const routeFiles = new Set(endpoint ? [endpoint.site.file, endpoint.handler.file, endpoint.app?.file, endpoint.command?.site.file,
+    ...chain.flatMap(id => [index.layers[id].file, index.layers[id].def?.[0]])] : []);
+  const routeSegments = endpoint?.path.split('/').filter(Boolean) ?? [];
+  const untied = new Map(issues.filter(issue => endpoint && !issue.endpoints && !routeFiles.has(issue.file) &&
+    !(issue.prefix && issue.prefix.split('/').filter(Boolean).every((segment, position) => segment === routeSegments[position])))
+    .map(issue => [`${issue.reason} (${issue.file}:${issue.line})`, issueKind(issue.reason)]));
   if (commandNote && endpoint?.command) issueRows.unshift([`${commandNote} (${endpoint.command.site.file}:${endpoint.command.site.line})`, endpoint.command.site.file]);
   // A non-canonical UUID segment matches only on some Starlette versions.
   if (starlette && index.endpoints.some(entry => [path, alternate].some(candidate =>
@@ -133,13 +142,16 @@ export function backendWrappers(index: BackendIndex, target: string, expired: ()
   // A ranking that set aside routes matched through an unresolved path piece never makes the answer complete.
   if (endpoint && ranked.length) issueRows.push([`chosen over ${ranked.length} route${ranked.length > 1 ? 's' : ''} matched ` +
     `through an unresolved path (${ranked.slice(0, 3).map(other => `${other.site.file}:${other.site.line}`).join(', ')})`, ranked[0].site.file]);
+  // The footer names a tied issue first: it is what makes this answer partial.
+  const first = Math.max(0, issueRows.findIndex(([reason]) => !untied.has(reason)));
   const partial = gap ? `handler unresolved: only a catch-all route matched while routes are unresolved (${gap.file}:${gap.line})` :
-    endpoint ? issueRows.shift()?.[0] : undefined;
+    endpoint ? issueRows.splice(first, 1)[0]?.[0] : undefined;
   const notes = [
     pinned(row(`# framework: ${index.framework}${index.version.value ? ' ' + index.version.value : ''} (${index.version.basis})`)),
     ...index.notes?.map(note => row(note)) ?? [],
     ...endpoint?.notes?.map(note => row(note)) ?? [],
-    ...issueRows.map(([reason, file]) => row(`# partial: ${reason}`, ...file ? [file] : []))
+    ...issueRows.map(([reason, file]): QueryRow => ({ ...row(`# partial: ${reason}`, ...file ? [file] : []),
+      ...untied.has(reason) ? { unrelated: untied.get(reason) } : {} }))
   ];
   if (!endpoint) return { ambiguous, result: {
     rows: (method && apps || matches).map(match => row(`route ${match.site.file}:${match.site.line} ${label(match.method, match.path)}` +
@@ -171,6 +183,10 @@ export function backendWrappers(index: BackendIndex, target: string, expired: ()
     scope: 'indexed backend chains'
   } satisfies QueryResult };
 }
+
+// An issue's kind for counting folded notes: its reason with names, paths and values masked.
+const issueKind = (reason: string) => reason.split(' ').map(word => /[^\w-]|\d/.test(word) ? '...' : word).join(' ')
+  .replace(/\.\.\.(?: \.\.\.)+/g, '...');
 
 // Consecutive layers that are parameters of one dependency reached through another layer (`via a > b.param`) share a
 // fold group: when the chain overflows the output cap they are shown as one summary row under their parent. The

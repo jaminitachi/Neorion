@@ -14,6 +14,7 @@ export const tools = [{
       limit: { type: 'integer', minimum: 1, maximum: 2000, description: 'Limits above 100 require api_consumers with includeTests explicitly enabled.' },
       direct: { type: 'boolean' },
       includeExternal: { type: 'boolean', default: true, description: 'For wrappers, include third-party components on the page’s wrapper chain. Set false to hide only third-party non-providers.' },
+      all: { type: 'boolean', description: 'For wrappers, list every layer and note without the output cap.' },
       includeTests: { type: 'boolean' },
       depth: { type: 'integer', minimum: 1, maximum: 6, description: 'Impact or changes depth (default 3), callees depth (default 1, maximum 3), or API route caller depth (default 1).' },
       uses: { type: 'boolean', description: 'For callees, include symbols used as values.' },
