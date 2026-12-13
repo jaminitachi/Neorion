@@ -160,6 +160,8 @@ export function nestModules(root: Node | undefined, model: NestModel) {
   const globals: Record<Enhancer, number[]> = { guard: [], interceptor: [], pipe: [] };
   const scoped: Record<Enhancer, number[]> = { guard: [], interceptor: [], pipe: [] };
   const visited = new Set<ClassDeclaration>();
+  // Modules inserted ahead of their scan (see visitModule), each with the scan of its imports still to run.
+  const unscanned = new Map<ClassDeclaration, () => void>();
   type ImportEdge = { type: ClassDeclaration; spreads: UndeterminedSpread[] };
   const edges = new Map<ClassDeclaration | undefined, ImportEdge[]>();
   const spreadStarts = new Map<UndeterminedSpread, number>();
@@ -239,18 +241,25 @@ export function nestModules(root: Node | undefined, model: NestModel) {
     return true;
   };
 
-  const visit = (entry: Node, parent?: ClassDeclaration, spreads: UndeterminedSpread[] = []): void => {
+  // `insert` only adds a module the project declares, leaving the scan of its imports for when the scan reaches it.
+  const visit = (entry: Node, parent?: ClassDeclaration, spreads: UndeterminedSpread[] = [], insert = false): void => {
     const follow = (entry: Node) => visit(entry, parent, spreads);
     const register = (type: ClassDeclaration, via: string, returns?: DynamicReturn[], args?: Arguments) => {
       const imports = edges.get(parent) ?? [];
       imports.push({ type, spreads });
       edges.set(parent, imports);
       for (const spread of spreads) if (!spreadStarts.has(spread)) spreadStarts.set(spread, modules.length);
-      visitModule(type, entry, via, returns, args);
+      visitModule(type, entry, via, returns, args, insert);
     };
     const resolved = value(entry);
     if (inertCoreModules.has(core(resolved) ?? '')) return;
     const type = classValue(resolved);
+    if (insert) {
+      const dynamic = type ? undefined : ownDynamicModule(resolved);
+      if (dynamic) register(dynamic.type, `${resolved!.getSourceFile().getFilePath()}:${resolved!.getStart()}`, dynamic.returns, dynamic.args);
+      else if (type && !type.getSourceFile().isDeclarationFile()) register(type, 'static');
+      return;
+    }
     if (!type) {
       if (Node.isCallExpression(resolved)) {
         const callee = resolved.getExpression();
@@ -287,13 +296,20 @@ export function nestModules(root: Node | undefined, model: NestModel) {
   // Nest merges a dynamic module's returned metadata after the class's static @Module metadata
   // (core scanner.js reflectImports/reflectProviders/reflectControllers, 11.1.29:113-137), and awaits
   // a Promise of one (scanner.js:47, injector/compiler.js:12).
-  const visitModule = (type: ClassDeclaration, entry: Node, via: string, returns?: DynamicReturn[], args?: Arguments) => {
+  const visitModule = (type: ClassDeclaration, entry: Node, via: string, returns?: DynamicReturn[], args?: Arguments, insert = false) => {
     // The class itself and each distinct dynamic module of it are separate module instances, each
     // registering the class's controllers and middleware.
     const previous = reached.get(type);
     if (previous !== undefined && previous !== via) model.issue('module imported as more than one module instance', entry);
     if (previous === undefined) reached.set(type, via);
-    if (visited.has(type)) return;
+    if (visited.has(type)) {
+      const scan = !insert && unscanned.get(type);
+      if (scan) {
+        unscanned.delete(type);
+        scan();
+      }
+      return;
+    }
     visited.add(type);
     const decorator = type.getDecorators().find(decorator => common(decorator.getCallExpression()?.getExpression()) === 'Module');
     const metadata = value(decorator?.getArguments()[0]);
@@ -392,8 +408,23 @@ export function nestModules(root: Node | undefined, model: NestModel) {
       } else if (!classValue(provider)) model.issue('provider unresolved', node);
     };
     withArguments(args, () => providers.forEach(bindProvider));
-    for (const { node, spreads } of imports(prop(metadata, 'imports'))) visit(node, type, spreads);
-    for (const { node, spreads } of dynamicImports) visit(node, type, spreads ?? []);
+    // Inserting a dynamic module inserts the modules its returned `imports` name right away, before the scan walks
+    // the class's static imports and then those (core injector/container.js addDynamicMetadata, scanner.js
+    // scanForModules, 11.1.29); Nest registers modules' global enhancers and middleware in insertion order. Nested,
+    // those inserts interleave across siblings through Promise.all, so the order is left undecided there.
+    const declared = (node: Node) => {
+      const resolved = value(node);
+      const type = classValue(resolved);
+      return type ? !type.getSourceFile().isDeclarationFile() : !!ownDynamicModule(resolved);
+    };
+    if (insert && dynamicImports.some(({ node }) => declared(node))) model.issue('dynamic module import order unresolved', entry);
+    else for (const { node, spreads } of dynamicImports) visit(node, type, spreads ?? [], true);
+    const scan = () => {
+      for (const { node, spreads } of imports(prop(metadata, 'imports'))) visit(node, type, spreads);
+      for (const { node, spreads } of dynamicImports) visit(node, type, spreads ?? []);
+    };
+    if (insert) unscanned.set(type, scan);
+    else scan();
   };
   if (root) visit(root);
   // A branch can pull a shared module ahead of its position on another import path.

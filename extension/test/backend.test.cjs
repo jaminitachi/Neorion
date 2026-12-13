@@ -448,6 +448,140 @@ test('Nest follows an awaited register() and its loader, and binds the root dyna
   assert.match(unresolved, /guard McpDelegationGuard/);
 });
 
+// Replaces the dynamic-register fixture's sources with `files`.
+function dynamicRegisterProject(t, files) {
+  const result = project(t, dynamicRegister);
+  fs.rmSync(path.join(result.cwd, 'src'), { recursive: true });
+  for (const [file, content] of Object.entries(files)) {
+    fs.mkdirSync(path.dirname(path.join(result.cwd, file)), { recursive: true });
+    fs.writeFileSync(path.join(result.cwd, file), content);
+  }
+  return result;
+}
+
+test('Nest orders global enhancers by module insertion: a dynamic module\'s imports before the static imports they bring', t => {
+  const { edit, query } = dynamicRegisterProject(t, {
+    'src/main.ts': [
+      "import { NestFactory } from '@nestjs/core';",
+      "import { AppModule } from './app.module';",
+      'async function bootstrap() {',
+      '  const app = await NestFactory.create(await AppModule.register({ IS_GET_CONTEXT: false }));',
+      '  await app.listen(3000);',
+      '}',
+      'bootstrap();', ''].join('\n'),
+    'src/core.module.ts': [
+      "import { CanActivate, DynamicModule, Injectable, Module } from '@nestjs/common';",
+      "import { APP_GUARD } from '@nestjs/core';",
+      '@Injectable() export class JwtAuthGuard implements CanActivate { canActivate() { return true; } }',
+      '@Module({ providers: [{ provide: APP_GUARD, useClass: JwtAuthGuard }] }) export class AuthModule {}',
+      '@Module({ imports: [AuthModule] }) export class CoreModule {',
+      '  static forRoot(): DynamicModule { return { module: CoreModule, imports: [AuthModule] }; }',
+      '}', ''].join('\n'),
+    'src/users.module.ts': [
+      "import { CanActivate, Controller, Get, Injectable, Module, Param } from '@nestjs/common';",
+      "import { APP_GUARD } from '@nestjs/core';",
+      '@Injectable() export class RolesGuard implements CanActivate { canActivate() { return true; } }',
+      "@Controller('users') export class UsersController { @Get(':id') findOne(@Param('id') id: string) { return id; } }",
+      '@Module({ controllers: [UsersController], providers: [{ provide: APP_GUARD, useClass: RolesGuard }] })',
+      'export class UsersModule {}', ''].join('\n'),
+    'src/app-module.loader.ts': [
+      "import { CoreModule } from './core.module';",
+      "import { UsersModule } from './users.module';",
+      'export class AppModuleLoader {',
+      '  static async loadModules(configs: { IS_GET_CONTEXT: boolean }) {',
+      '    if (configs.IS_GET_CONTEXT) return [];',
+      '    return [CoreModule, UsersModule];',
+      '  }',
+      '}', ''].join('\n'),
+    'src/app.module.ts': [
+      "import { DynamicModule, Module } from '@nestjs/common';",
+      "import { AppModuleLoader } from './app-module.loader';",
+      '@Module({})',
+      'export class AppModule {',
+      '  static async register(configs: { IS_GET_CONTEXT: boolean }): Promise<DynamicModule> {',
+      '    const modules = await AppModuleLoader.loadModules(configs);',
+      '    return { module: AppModule, imports: [...modules] };',
+      '  }',
+      '}', ''].join('\n'),
+  });
+  const guards = output => output.match(/guard \w+/g);
+  // Inserting AppModule inserts CoreModule and UsersModule; AuthModule comes when the scan reaches CoreModule.
+  const inserted = query('GET /users/:id');
+  assert.deepEqual(guards(inserted), ['guard RolesGuard', 'guard JwtAuthGuard'], inserted);
+  assert.match(inserted, /^# complete:/m);
+  // Imported statically, the modules are inserted as the scan reaches them, depth-first.
+  edit('src/app.module.ts', content => content.replace("import { AppModuleLoader } from './app-module.loader';",
+    "import { CoreModule } from './core.module';\nimport { UsersModule } from './users.module';")
+    .replace('@Module({})', '@Module({ imports: [CoreModule, UsersModule] })')
+    .replace('    const modules = await AppModuleLoader.loadModules(configs);\n', '').replace('imports: [...modules]', 'imports: []'));
+  const scanned = query('GET /users/:id');
+  assert.deepEqual(guards(scanned), ['guard JwtAuthGuard', 'guard RolesGuard'], scanned);
+  assert.match(scanned, /^# complete:/m);
+  // A dynamic module among dynamic imports inserts its own imports interleaved with its siblings: undecided.
+  edit('src/app.module.ts', content => content.replace('@Module({ imports: [CoreModule, UsersModule] })', '@Module({})')
+    .replace('imports: []', 'imports: [CoreModule.forRoot(), UsersModule]'));
+  const nested = query('GET /users/:id');
+  assert.match(nested, /^# partial: dynamic module import order unresolved \(src\/app.module.ts:\d+\)$/m, nested);
+  assert.doesNotMatch(nested, /# complete:/);
+});
+
+test('Nest leaves an options parameter unbound when the method or the caller may change it before it is read', t => {
+  const { edit, query } = dynamicRegisterProject(t, {
+    'src/main.ts': [
+      "import { NestFactory } from '@nestjs/core';",
+      "import { AppModule } from './app.module';",
+      'async function bootstrap() {',
+      '  const app = await NestFactory.create(AppModule.register());',
+      '  await app.listen(3000);',
+      '}',
+      'bootstrap();', ''].join('\n'),
+    'src/app.module.ts': [
+      "import { CanActivate, Controller, DynamicModule, Get, Injectable, Module } from '@nestjs/common';",
+      "import { APP_GUARD } from '@nestjs/core';",
+      '@Injectable() export class AuthGuard implements CanActivate { canActivate() { return true; } }',
+      "@Controller() export class UsersController { @Get('users') list() { return []; } }",
+      'function withDefaults(options: { enableAuth?: boolean }) { return options; }',
+      '@Module({ controllers: [UsersController] })',
+      'export class AppModule {',
+      '  static register(options: { enableAuth?: boolean } = {}): DynamicModule {',
+      '    options.enableAuth ??= true;',
+      '    return {',
+      '      module: AppModule,',
+      '      providers: [',
+      '        ...(options.enableAuth ? [{ provide: APP_GUARD, useClass: AuthGuard }] : []),',
+      '      ],',
+      '    };',
+      '  }',
+      '}', ''].join('\n'),
+  });
+  const partial = (output, label) => {
+    assert.doesNotMatch(output, /# complete:/, label);
+    assert.match(output, /^# partial: dynamic module providers may register global enhancers \(src\/app.module.ts:\d+\)$/m, label);
+  };
+  // A field the method sets before reading it.
+  partial(query('GET /users'), 'field write');
+  // An argument passed where it may be changed (Object.assign is not project code).
+  edit('src/app.module.ts', content => content.replace('options.enableAuth ??= true;', 'Object.assign(options, { enableAuth: true });'));
+  partial(query('GET /users'), 'Object.assign');
+  // Passed to a project helper that only reads it, the default `{}` still decides the branch.
+  edit('src/app.module.ts', content => content.replace('Object.assign(options, { enableAuth: true });', 'withDefaults(options);'));
+  const read = query('GET /users');
+  assert.doesNotMatch(read, /guard AuthGuard/, read);
+  assert.match(read, /^# complete:/m, read);
+  // A const at the call site changed before the call.
+  edit('src/app.module.ts', content => content.replace('    withDefaults(options);\n', ''));
+  edit('src/main.ts', content => content.replace('  const app = await NestFactory.create(AppModule.register());',
+    '  const opts = { enableAuth: false };\n  opts.enableAuth = true;\n  const app = await NestFactory.create(AppModule.register(opts));'));
+  partial(query('GET /users'), 'call-site write');
+  // Only read, the const decides the branch.
+  edit('src/main.ts', content => content.replace('  opts.enableAuth = true;\n', ''));
+  const decided = query('GET /users');
+  assert.doesNotMatch(decided, /guard AuthGuard/, decided);
+  assert.match(decided, /^# complete:/m, decided);
+  edit('src/main.ts', content => content.replace('{ enableAuth: false }', '{ enableAuth: true }'));
+  assert.match(query('GET /users'), /^1 src\/app.module.ts:\d+ guard AuthGuard /m);
+});
+
 test('Nest keeps dynamic module lists built with push() partial', t => {
   const { edit, query } = project(t, dynamicModules);
   const use = module => edit('main.ts', content => content.replace(/OtherModule\.register\(\)\]|\w+Module\.forRoot\(true\)\]|ListModule\.forRoot\(\)\]/, `${module}]`));

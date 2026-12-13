@@ -1,4 +1,4 @@
-import { Node, SyntaxKind, ts, type Expression, type Project } from 'ts-morph';
+import { Node, SyntaxKind, ts, type Expression, type MethodDeclaration, type Project } from 'ts-morph';
 import { RunEnv, type Assignment } from '../RunEnv';
 
 export function value(node: Node | undefined, seen = new Set<Node>()): Node | undefined {
@@ -25,20 +25,16 @@ const boundArguments = new Map<Node, Node>();
 
 // Evaluates `run` with each parameter in `args` standing for its call-site argument: `value` follows a bound parameter
 // to its argument, and envValue reads properties of an object literal argument (`configs.FLAG`). A rest parameter, one
-// without a single argument, and one the function assigns to stay unbound.
+// without a single argument, and one whose value may change before it is read stay unbound: the function writes to it
+// or to a field of it (`options.flag ??= true`), calls a method on it (`modules.push(X)`), or passes it, or a const the
+// argument names, where it may be changed (`Object.assign(options, defaults)`).
 export function withArguments<T>(args: Arguments | undefined, run: () => T): T {
   const added: Node[] = [];
   for (const [parameter, nodes] of args ?? []) {
     if (nodes?.length !== 1 || boundArguments.has(parameter) || !Node.isParameterDeclaration(parameter) ||
         parameter.isRestParameter()) continue;
     const name = parameter.getNameNode();
-    if (!Node.isIdentifier(name) || name.findReferencesAsNodes().some(reference => {
-      const parent = reference.getParent();
-      return Node.isBinaryExpression(parent) && parent.getLeft() === reference &&
-        parent.getOperatorToken().getKind() >= SyntaxKind.FirstAssignment && parent.getOperatorToken().getKind() <= SyntaxKind.LastAssignment ||
-        (Node.isPrefixUnaryExpression(parent) || Node.isPostfixUnaryExpression(parent)) &&
-        [SyntaxKind.PlusPlusToken, SyntaxKind.MinusMinusToken].includes(parent.getOperatorToken());
-    })) continue;
+    if (!Node.isIdentifier(name) || !readOnly(name) || !readOnlyArgument(nodes[0])) continue;
     boundArguments.set(parameter, nodes[0]);
     added.push(parameter);
   }
@@ -47,6 +43,72 @@ export function withArguments<T>(args: Arguments | undefined, run: () => T): T {
   } finally {
     for (const parameter of added) boundArguments.delete(parameter);
   }
+}
+
+// A const the argument names (`const opts = { ... }; X.register(opts)`), through to its initializer, is only read.
+function readOnlyArgument(node: Node | undefined): boolean {
+  const seen = new Set<Node>();
+  for (;;) {
+    while (Node.isParenthesizedExpression(node) || Node.isAsExpression(node) || Node.isSatisfiesExpression(node) ||
+           Node.isNonNullExpression(node)) node = node.getExpression();
+    const decl = Node.isIdentifier(node) ? definition(node) : undefined;
+    if (!Node.isVariableDeclaration(decl) || seen.has(decl)) return true;
+    seen.add(decl);
+    const name = decl.getNameNode();
+    if (!Node.isIdentifier(name) || !readOnly(name)) return false;
+    node = decl.getVariableStatement()?.getDeclarationKind() === 'const' ? decl.getInitializer() : undefined;
+  }
+}
+
+// True when no reference to `name` can change what it holds or an object it reaches: none assigns it or a member of it
+// (`options.flag ??= true`, `delete options.x`), calls a method on it (`modules.push(X)`), or passes it anywhere but
+// to a parameter of a project function that is itself read-only (`Loader.loadModules(configs)`); an alias must be too.
+function readOnly(name: Node, seen = new Set<Node>()): boolean {
+  if (seen.has(name)) return true;
+  seen.add(name);
+  if (!Node.isIdentifier(name) || seen.size > 16) return false;
+  const written = (node: Node) => {
+    const parent = node.getParent();
+    return Node.isBinaryExpression(parent) && parent.getLeft() === node &&
+      parent.getOperatorToken().getKind() >= SyntaxKind.FirstAssignment && parent.getOperatorToken().getKind() <= SyntaxKind.LastAssignment ||
+      (Node.isPrefixUnaryExpression(parent) || Node.isPostfixUnaryExpression(parent)) &&
+      [SyntaxKind.PlusPlusToken, SyntaxKind.MinusMinusToken].includes(parent.getOperatorToken()) ||
+      Node.isDeleteExpression(parent);
+  };
+  const unwrapped = (node: Node) => {
+    let parent = node.getParent();
+    while ((Node.isParenthesizedExpression(parent) || Node.isAsExpression(parent) || Node.isSatisfiesExpression(parent) ||
+            Node.isNonNullExpression(parent)) && parent.getExpression() === node) {
+      node = parent;
+      parent = node.getParent();
+    }
+    return node;
+  };
+  return name.findReferencesAsNodes().every(reference => {
+    if (reference === name) return true;
+    let node = unwrapped(reference);
+    let parent = node.getParent();
+    if (written(node)) return false;
+    if ((Node.isPropertyAccessExpression(parent) || Node.isElementAccessExpression(parent)) && parent.getExpression() === node) {
+      while ((Node.isPropertyAccessExpression(parent) || Node.isElementAccessExpression(parent)) && parent.getExpression() === node) {
+        node = unwrapped(parent);
+        parent = node.getParent();
+      }
+      return !written(node) && !(Node.isCallExpression(parent) && parent.getExpression() === node);
+    }
+    if (Node.isCallExpression(parent) && parent.getArguments().includes(node)) {
+      const fn = callable(parent.getExpression());
+      const index = parent.getArguments().indexOf(node);
+      const parameter = fn?.getParameters()[index];
+      return !!parameter && !parameter.isRestParameter() &&
+        !parent.getArguments().slice(0, index).some(arg => Node.isSpreadElement(arg)) && readOnly(parameter.getNameNode(), seen);
+    }
+    if (Node.isNewExpression(parent) && parent.getArguments().includes(node)) return false;
+    if (Node.isVariableDeclaration(parent) && parent.getInitializer() === node) {
+      return !Node.isIdentifier(parent.getNameNode()) || readOnly(parent.getNameNode(), seen);
+    }
+    return true;
+  });
 }
 
 export function definition(node: Node | undefined) {
@@ -360,6 +422,16 @@ export function returned(fn: FunctionNode | undefined): Node | undefined {
   if (!Node.isReturnStatement(last) || !statements.slice(0, -1).every(statement =>
     Node.isVariableStatement(statement) && statement.getDeclarationKind() === 'const')) return;
   return last.getExpression();
+}
+
+// A local function or a static method of a project class (`Loader.loadModules`) a call names.
+export type Callable = FunctionNode | MethodDeclaration;
+export function callable(callee: Node): Callable | undefined {
+  if (!Node.isPropertyAccessExpression(callee)) return localFunction(callee);
+  const type = definition(value(callee.getExpression()));
+  if (!Node.isClassDeclaration(type) || type.getSourceFile().isDeclarationFile() || /[\\/]node_modules[\\/]/.test(type.getSourceFile().getFilePath())) return;
+  const method = type.getStaticMethod(callee.getName());
+  return method?.getBody() ? method : undefined;
 }
 
 export type Arguments = Map<Node, Node[] | undefined>;

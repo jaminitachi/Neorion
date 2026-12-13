@@ -1,6 +1,6 @@
-import { Node, SyntaxKind, type Identifier, type MethodDeclaration, type Statement } from 'ts-morph';
+import { Node, SyntaxKind, type Identifier, type Statement } from 'ts-morph';
 import type { Assignment } from '../RunEnv';
-import { bindArguments, definition, envValue, functionScope, literal, localFunction, value, withArguments, type FunctionNode } from './NestSyntax';
+import { bindArguments, callable, type Callable, definition, envValue, functionScope, literal, localFunction, value, withArguments, type FunctionNode } from './NestSyntax';
 
 // An environment variable whose literal fallback decided a static value.
 export type EnvDefault = { name: string; fallback?: string; assignment?: Assignment; node: Node };
@@ -79,16 +79,6 @@ function list(node: Node, env: Env, defaults: ListNote[], depth: number, branch 
     return withArguments(args, () => run(fn, defaults, depth + 1));
   }
   return failed;
-}
-
-// A local function or a static method of a project class (`Loader.loadModules`) a call names.
-type Callable = FunctionNode | MethodDeclaration;
-function callable(callee: Node): Callable | undefined {
-  if (!Node.isPropertyAccessExpression(callee)) return localFunction(callee);
-  const type = definition(value(callee.getExpression()));
-  if (!Node.isClassDeclaration(type) || type.getSourceFile().isDeclarationFile() || /[\\/]node_modules[\\/]/.test(type.getSourceFile().getFilePath())) return;
-  const method = type.getStaticMethod(callee.getName());
-  return method?.getBody() ? method : undefined;
 }
 
 // An expression that is an awaited call, directly or through a const holding one.
