@@ -1,6 +1,6 @@
-import { Node, SyntaxKind, type Identifier, type Statement } from 'ts-morph';
+import { Node, SyntaxKind, type Identifier, type MethodDeclaration, type Statement } from 'ts-morph';
 import type { Assignment } from '../RunEnv';
-import { bindArguments, definition, envValue, functionScope, literal, localFunction, value, type FunctionNode } from './NestSyntax';
+import { bindArguments, definition, envValue, functionScope, literal, localFunction, value, withArguments, type FunctionNode } from './NestSyntax';
 
 // An environment variable whose literal fallback decided a static value.
 export type EnvDefault = { name: string; fallback?: string; assignment?: Assignment; node: Node };
@@ -11,10 +11,11 @@ type ListNote = EnvDefault | { node: Node };
 const failed = Symbol('unresolved');
 
 // Statically evaluates a module `imports:` list: array literals with spreads of const arrays and
-// of local functions that build an array from const/let arrays, `push` calls and a `switch` on a
-// literal or on `process.env.X || 'default'` (evaluated for the default and reported through
-// `defaults`, so callers mark the answer partial). Anything else is reported through `unknown`
-// and may contribute entries from multiple branches.
+// of local functions or static methods of project classes (awaited when async, their parameters
+// bound to the call's arguments) that build an array from const/let arrays, `push` calls, an `if`
+// or a `switch` on a literal, a bound argument or `process.env.X || 'default'` (evaluated for the
+// default and reported through `defaults`, so callers mark the answer partial). Anything else is
+// reported through `unknown` and may contribute entries from multiple branches.
 export function staticModules(node: Node | undefined, unknown: (node: Node) => void, defaults: EnvDefault[]): ImportEntry[] {
   if (!node) return [];
   const notes: ListNote[] = [];
@@ -71,12 +72,36 @@ function list(node: Node, env: Env, defaults: ListNote[], depth: number, branch 
     });
   }
   if (Node.isCallExpression(resolved)) {
-    const fn = localFunction(resolved.getExpression());
-    if (!fn || resolved.getArguments().length || fn.getParameters().length && !bindArguments(fn, [])) return failed;
-    return run(fn, defaults, depth + 1);
+    const fn = callable(resolved.getExpression());
+    // An async function's array is only the spread value once awaited.
+    const args = fn && (!fn.isAsync() || awaited(spread)) ? bindArguments(fn as FunctionNode, resolved.getArguments()) : undefined;
+    if (!fn || !args) return failed;
+    return withArguments(args, () => run(fn, defaults, depth + 1));
   }
   return failed;
 }
+
+// A local function or a static method of a project class (`Loader.loadModules`) a call names.
+type Callable = FunctionNode | MethodDeclaration;
+function callable(callee: Node): Callable | undefined {
+  if (!Node.isPropertyAccessExpression(callee)) return localFunction(callee);
+  const type = definition(value(callee.getExpression()));
+  if (!Node.isClassDeclaration(type) || type.getSourceFile().isDeclarationFile() || /[\\/]node_modules[\\/]/.test(type.getSourceFile().getFilePath())) return;
+  const method = type.getStaticMethod(callee.getName());
+  return method?.getBody() ? method : undefined;
+}
+
+// An expression that is an awaited call, directly or through a const holding one.
+function awaited(node: Node | undefined): boolean {
+  while (Node.isParenthesizedExpression(node) || Node.isAsExpression(node) || Node.isSatisfiesExpression(node) ||
+         Node.isNonNullExpression(node)) node = node.getExpression();
+  if (Node.isAwaitExpression(node)) return true;
+  const decl = Node.isIdentifier(node) ? definition(node) : undefined;
+  return Node.isVariableDeclaration(decl) && decl.getVariableStatement()?.getDeclarationKind() === 'const' && awaited(decl.getInitializer());
+}
+
+// `import('./x')`: binding its result (`const { XModule } = await import('./x')`) runs only the module's top level.
+const dynamicImport = (node: Node | undefined) => Node.isCallExpression(node) && node.getExpression().getKind() === SyntaxKind.ImportKeyword;
 
 // True when every variable a list name resolves through (`const extra = modules`) is only read:
 // spread into an array literal, used as an `imports:` value, returned, imported/exported under the
@@ -116,9 +141,10 @@ function unshared(node: Identifier, env: Env): boolean {
   return true;
 }
 
-function run(fn: FunctionNode, defaults: ListNote[], depth: number): ImportEntry[] | typeof failed {
-  // A generator's spread yields its `yield`ed values, not the array it returns.
-  if (fn.isAsync() || fn.getParameters().length || !Node.isArrowFunction(fn) && fn.isGenerator()) return failed;
+function run(fn: Callable, defaults: ListNote[], depth: number): ImportEntry[] | typeof failed {
+  // A generator's spread yields its `yield`ed values, not the array it returns. Parameters not bound to an
+  // argument evaluate to nothing known.
+  if (!Node.isArrowFunction(fn) && fn.isGenerator()) return failed;
   const body = fn.getBody();
   if (!body) return failed;
   if (!Node.isBlock(body)) return list(body, new Map(), defaults, depth);
@@ -144,10 +170,11 @@ function step(statement: Statement, env: Env, defaults: ListNote[], depth: numbe
   if (Node.isVariableStatement(statement)) {
     for (const decl of statement.getDeclarations()) {
       const init = decl.getInitializer();
+      const resolved = value(init);
+      if (dynamicImport(resolved) && statement.getDeclarationKind() === 'const') continue;
       if (!Node.isIdentifier(decl.getNameNode())) return { kind: 'fail' };
       if (!init) continue;
-      const resolved = value(init);
-      if (Node.isArrayLiteralExpression(resolved) || Node.isCallExpression(resolved) && localFunction(resolved.getExpression())) {
+      if (Node.isArrayLiteralExpression(resolved) || Node.isCallExpression(resolved) && callable(resolved.getExpression())) {
         const entries = list(init, env, defaults, depth + 1);
         if (entries === failed) return { kind: 'fail' };
         env.set(decl, entries);
@@ -171,6 +198,12 @@ function step(statement: Statement, env: Env, defaults: ListNote[], depth: numbe
     return { kind: 'next' };
   }
   if (Node.isBlock(statement)) return execute(statement.getStatements(), env, defaults, depth);
+  if (Node.isIfStatement(statement)) {
+    const test = envValue(statement.getExpression(), (name, node, assignment) => defaults.push({ name, node, assignment }));
+    if (!test) return { kind: 'fail' };
+    const branch = test.value ? statement.getThenStatement() : statement.getElseStatement();
+    return branch ? step(branch, env, defaults, depth) : { kind: 'next' };
+  }
   if (Node.isBreakStatement(statement)) return statement.getLabel() ? { kind: 'fail' } : { kind: 'break' };
   if (Node.isReturnStatement(statement)) {
     const expression = statement.getExpression();

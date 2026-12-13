@@ -25,7 +25,7 @@ const catchAll = /(?:^|\/)(?:\*\w*|\{\*\w*\}|:?\w*\(\.\*\)|\{\w+:path\})(?:\/|$)
 // overlaps a catch-all registered on the root itself, not one in a group. Only an issue that can add unknown routes
 // (an unresolved registration call, include or mount target) counts there; one that only leaves the semantics of
 // indexed routes unverified (a router subclass member or constructor arguments) cannot shadow such a route.
-const moduleGap = /^(?:controllers? (?:decorator |metadata )?unresolved|inherited (?:module configuration|controller routes) unresolved|module (?:imports?|metadata) unresolved|(?:module imports|controllers) assume |dynamic module metadata depends on runtime)/;
+const moduleGap = /^(?:controllers? (?:decorator |metadata )?unresolved|inherited (?:module configuration|controller routes) unresolved|(?:dynamic )?module (?:imports?|metadata) unresolved|(?:module imports|controllers) assume |dynamic module metadata depends on runtime)/;
 const ginCall = /^unresolved registration call /;
 const addsRoutes = /^(?:RouterModule (?:paths?|module) unresolved|unresolved registration call |included router unresolved|router passed to an unresolved call|mounted sub-application not indexed)/;
 const routerGap = /^(?:RouterModule (?:paths?|module) unresolved|unresolved registration call |included router unresolved|router passed to an unresolved call|mounted sub-application not indexed|router constructor arguments unresolved|APIRouter subclass .+ (?:not resolved|call arguments unresolved)$)/;

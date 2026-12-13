@@ -1,4 +1,4 @@
-import { Node, SyntaxKind, type CallExpression, type ClassDeclaration, type Decorator } from 'ts-morph';
+import { Node, SyntaxKind, ts, type CallExpression, type ClassDeclaration, type Decorator } from 'ts-morph';
 import { unresolvedImport } from './NestTsconfig';
 import type { BackendIssue, BackendLayer, Site } from '../BackendTypes';
 import { bindArguments, common, core, definition, elements, imported, literal, localFunction, opaqueObject, prop, returned,
@@ -249,6 +249,30 @@ export class NestModel {
 
 export function classValue(node: Node | undefined): ClassDeclaration | undefined {
   const resolved = value(node);
-  const decl = definition(resolved);
+  let decl = definition(resolved);
+  // `(await import('./x')).XModule`, `mod.XModule` with `const mod = await import('./x')`, and
+  // `const { XModule } = await import('./x')`.
+  if (Node.isPropertyAccessExpression(resolved) && !Node.isClassDeclaration(decl)) {
+    decl = dynamicExport(value(resolved.getExpression()), resolved.getName()) ?? decl;
+  } else if (Node.isBindingElement(decl) && !decl.getDotDotDotToken()) {
+    const holder = decl.getParent()?.getParent();
+    if (Node.isObjectBindingPattern(decl.getParent()) && Node.isVariableDeclaration(holder) &&
+        holder.getVariableStatement()?.getDeclarationKind() === 'const') {
+      decl = dynamicExport(value(holder.getInitializer()), decl.getPropertyNameNode()?.getText() ?? decl.getName());
+    }
+  }
   if (Node.isClassDeclaration(decl)) return decl;
+}
+
+// The declaration a project file exports as `name`, for `import(path)` with a literal or const path.
+function dynamicExport(call: Node | undefined, name: string) {
+  if (!Node.isCallExpression(call) || call.getExpression().getKind() !== SyntaxKind.ImportKeyword) return;
+  const specifier = literal(call.getArguments()[0]);
+  if (specifier === undefined) return;
+  const file = call.getSourceFile();
+  const project = file.getProject();
+  const resolved = ts.resolveModuleName(specifier, file.getFilePath(), project.getCompilerOptions(), ts.sys).resolvedModule;
+  const target = resolved && project.getSourceFile(resolved.resolvedFileName);
+  if (!target || target.isDeclarationFile()) return;
+  return target.getExportedDeclarations().get(name)?.[0];
 }

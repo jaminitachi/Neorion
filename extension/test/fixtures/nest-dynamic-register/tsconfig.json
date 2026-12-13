@@ -1,0 +1,1 @@
+{"compilerOptions":{"module":"commonjs","target":"es2021","experimentalDecorators":true,"emitDecoratorMetadata":true,"esModuleInterop":true},"include":["src/**/*.ts"]}

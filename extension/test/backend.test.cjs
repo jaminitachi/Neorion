@@ -378,6 +378,76 @@ test('Nest keeps the static metadata of modules imported through their own regis
   assert.match(query('GET /auth/me'), /# partial: module import unresolved/);
 });
 
+const dynamicRegister = path.join(__dirname, 'fixtures/nest-dynamic-register');
+
+test('Nest follows an awaited register() and its loader, and binds the root dynamic module\'s APP_* providers as global layers', t => {
+  const { cwd, edit, query } = project(t, dynamicRegister);
+  const users = query('GET /users/:id');
+  // Middleware, then guards, then interceptors, in the order the returned providers list them.
+  assert.match(users, new RegExp([
+    '^1 src/main.ts:11 middleware requestLogger \\[app; app.use; def src/request-logger.ts:1\\]',
+    '2 src/app.module.ts:26 guard McpDelegationGuard \\[module; APP_GUARD; def src/mcp-delegation.guard.ts:3\\]',
+    '3 src/app.module.ts:27 interceptor McpOAuthScopeInterceptor \\[module; APP_INTERCEPTOR; def src/scope.interceptors.ts:3\\]',
+    '4 src/app.module.ts:28 interceptor PatScopeInterceptor \\[module; APP_INTERCEPTOR; def src/scope.interceptors.ts:8\\]',
+    'handler src/users/users.module.ts:6 UsersController.findOne$'].join('\n'), 'm'), users);
+  assert.doesNotMatch(users, /may register global enhancers|module imports? unresolved|module import unresolved/);
+  // The setup helper returns at its first guard when the environment is unset, so its app.use never runs.
+  assert.doesNotMatch(users, /csrf-origin-check\.ts:\d+ middleware/);
+  assert.match(users, /^# assumes ENABLE_CUSTOM_DOMAINS unset -> setupCsrfOriginCheck returns early \(src\/csrf-origin-check.ts:5; env may override\)$/m);
+  // A module the loader binds from `await import('./reports/reports.module')`.
+  assert.match(query('GET /reports'), /^handler src\/reports\/reports.module.ts:6 ReportsController.list$/m);
+  assert.match(query('GET /migration-runs'), /^4 src\/app.module.ts:28 interceptor PatScopeInterceptor /m);
+
+  // Set in the run environment, the first guard falls through and the second (ENABLE_CORS unset) too.
+  fs.writeFileSync(path.join(cwd, '.env'), 'ENABLE_CUSTOM_DOMAINS=true\n');
+  const enabled = query('GET /users/:id');
+  assert.match(enabled, /^2 src\/csrf-origin-check.ts:8 middleware /m, enabled);
+  assert.doesNotMatch(enabled, /^2 src\/csrf-origin-check.ts:8 middleware .*\[cond\]$/m);
+  assert.match(enabled, /^# assumes ENABLE_CUSTOM_DOMAINS=true -> setupCsrfOriginCheck continues \(src\/csrf-origin-check.ts:5; env may override\)$/m);
+  assert.match(enabled, /^# assumes ENABLE_CORS unset -> setupCsrfOriginCheck continues \(src\/csrf-origin-check.ts:6; env may override\)$/m);
+  fs.rmSync(path.join(cwd, '.env'));
+  // A guard that cannot be decided keeps the layer conditional.
+  edit('src/csrf-origin-check.ts', content => content.replace("configService.get<string>('ENABLE_CUSTOM_DOMAINS') !== 'true'", 'Date.now() < 0'));
+  const undecided = query('GET /users/:id');
+  assert.match(undecided, /^2 src\/csrf-origin-check.ts:8 middleware .*\[cond\]$/m, undecided);
+  assert.doesNotMatch(undecided, /ENABLE_CUSTOM_DOMAINS/);
+  assert.doesNotMatch(undecided, /# complete:/);
+  // A ConfigModule load factory may supply the key, so ConfigService.get is not decided either.
+  edit('src/csrf-origin-check.ts', content => content.replace('Date.now() < 0', "configService.get<string>('ENABLE_CUSTOM_DOMAINS') !== 'true'"));
+  edit('src/app.module.ts', content => content.replace('ConfigModule.forRoot({ isGlobal: true })',
+    "ConfigModule.forRoot({ isGlobal: true, load: [() => ({ ENABLE_CUSTOM_DOMAINS: 'true' })] })"));
+  assert.match(query('GET /users/:id'), /^2 src\/csrf-origin-check.ts:8 middleware .*\[cond\]$/m);
+  edit('src/app.module.ts', content => content.replace(", load: [() => ({ ENABLE_CUSTOM_DOMAINS: 'true' })]", ''));
+  // The same guard in the bootstrap body itself.
+  edit('src/main.ts', content => content.replace('  app.use(requestLogger);\n',
+    "  if (configService.get('REQUEST_LOGS', 'off') === 'off') return;\n  app.use(requestLogger);\n"));
+  const bootstrap = query('GET /users/:id');
+  assert.doesNotMatch(bootstrap, /middleware requestLogger/);
+  assert.match(bootstrap, /^# assumes REQUEST_LOGS unset -> bootstrap returns early \(src\/main.ts:11; env may override\)$/m);
+  edit('src/main.ts', content => content.replace("  if (configService.get('REQUEST_LOGS', 'off') === 'off') return;\n", ''));
+
+  // Without environment reads the answer is complete: the dynamic providers leave nothing unresolved.
+  edit('src/main.ts', content => content.replace('  setupCsrfOriginCheck(app, configService);\n', ''));
+  edit('src/app.module.ts', content => content.replace("      ...(process.env.ENABLE_DEBUG_ROUTES === 'true' ? [DebugModule] : []),\n", ''));
+  const complete = query('GET /users/:id');
+  assert.match(complete, /^# complete:/m, complete);
+  assert.match(complete, /^2 src\/app.module.ts:\d+ guard McpDelegationGuard /m);
+  // `return { ...base, providers }` and a const object that is only returned read the same.
+  edit('src/app.module.ts', content => content.replace('    return {\n      module: AppModule,\n      imports:',
+    '    const base = { module: AppModule };\n    const dynamic = {\n      ...base,\n      imports:').replace('      ],\n    };\n', '      ],\n    };\n    return dynamic;\n'));
+  const spread = query('GET /users/:id');
+  assert.match(spread, /^2 src\/app.module.ts:\d+ guard McpDelegationGuard /m, spread);
+  assert.match(spread, /^# complete:/m, spread);
+
+  // A loader whose result cannot be followed leaves the imports partial, never complete.
+  edit('src/app-module.loader.ts', content => content.replace('    return [UsersModule, ReportsModule];',
+    "    return require('fs').readdirSync(__dirname).map((file: string) => require(file).default);"));
+  const unresolved = query('GET /migration-runs');
+  assert.match(unresolved, /^# partial: dynamic module imports unresolved \(src\/app.module.ts:16\)$/m, unresolved);
+  assert.doesNotMatch(unresolved, /# complete:/);
+  assert.match(unresolved, /guard McpDelegationGuard/);
+});
+
 test('Nest keeps dynamic module lists built with push() partial', t => {
   const { edit, query } = project(t, dynamicModules);
   const use = module => edit('main.ts', content => content.replace(/OtherModule\.register\(\)\]|\w+Module\.forRoot\(true\)\]|ListModule\.forRoot\(\)\]/, `${module}]`));
