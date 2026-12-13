@@ -3203,6 +3203,38 @@ test('FastAPI keeps every route of an app partial when a configuration-selected 
   assert.match(query('POST /token'), /^handler pkg\/auth\.py:\d+ token$/m);
 });
 
+test('FastAPI keeps an app partial when a loop includes routers with spread arguments or into a router it includes', t => {
+  const { cwd, query } = wasmProject(t, 'fastapi-review/helpers-global');
+  const put = (file, source) => { fs.mkdirSync(path.dirname(path.join(cwd, file)), { recursive: true }); fs.writeFileSync(path.join(cwd, file), source); };
+  // `include_router(router, **kwargs)` may set any prefix: the included routes may shadow `GET /users/{user_id}`.
+  put('auth.py', 'from fastapi import APIRouter, Depends\n\ndef require_auth():\n    return True\n\nprofile_router = APIRouter()\n\n' +
+    '@profile_router.get("/me", dependencies=[Depends(require_auth)])\ndef get_me():\n    return {}\n\n' +
+    'class AuthManager:\n    def get_routers(self):\n        return [(profile_router, {"prefix": "/users", "tags": ["auth"]})]\n');
+  put('users.py', 'from fastapi import APIRouter\n\nusers_router = APIRouter(prefix="/users")\n\n@users_router.get("/{user_id}")\ndef get_user(user_id: str):\n    return {}\n');
+  put('main.py', 'from fastapi import FastAPI\nfrom auth import AuthManager\nfrom users import users_router\n\napp = FastAPI()\nmgr = AuthManager()\n' +
+    'for router, kwargs in mgr.get_routers():\n    app.include_router(router, **kwargs)\napp.include_router(users_router)\n');
+  const me = query('GET /users/me');
+  assert.match(me, /^# partial: include_router arguments unresolved \(main\.py:8\)$/m, me);
+  assert.doesNotMatch(me, /^# complete:/m, me);
+  // A configuration-selected class including routers into an APIRouter the app includes: the app's other routes hold
+  // only under the selection's assumptions too.
+  fs.rmSync(path.join(cwd, 'auth.py'));
+  fs.rmSync(path.join(cwd, 'users.py'));
+  put('pkg/__init__.py', '');
+  put('pkg/default_config.cfg', '[core]\nauth_manager = pkg.auth.Simple\n');
+  put('pkg/auth.py', 'from fastapi import APIRouter\n\nsimple_router = APIRouter()\n\n@simple_router.post("/token")\ndef token():\n    return {}\n\n' +
+    'class Simple:\n    def get_routers(self):\n        return [simple_router]\n');
+  put('main.py', 'from configparser import ConfigParser\nfrom fastapi import FastAPI, APIRouter\nfrom django.utils.module_loading import import_string\n\n' +
+    'conf = ConfigParser()\napp = FastAPI()\napi_router = APIRouter(prefix="/api")\nmgr = import_string(conf.get("core", "auth_manager"))()\n' +
+    'for r in mgr.get_routers():\n    api_router.include_router(r)\napp.include_router(api_router)\n\n@app.get("/users")\ndef users():\n    return []\n');
+  const users = query('GET /users');
+  assert.match(users, /^handler main\.py:\d+ users$/m, users);
+  assert.match(users, /^# assumes core\.auth_manager unset -> default pkg\.auth\.Simple \(pkg\/default_config\.cfg:2; env may override\)$/m, users);
+  assert.match(users, /^# partial: settings default assumed \(pkg\/default_config\.cfg:2\)$/m, users);
+  assert.doesNotMatch(users, /^# complete:/m, users);
+  assert.match(query('POST /api/token'), /^handler pkg\/auth\.py:\d+ token$/m);
+});
+
 test('FastAPI resolves configuration-selected loops and guards at template defaults past example overrides', t => {
   const { cwd, query } = wasmProject(t, 'fastapi-config-defaults');
   const put = (file, source) => { fs.mkdirSync(path.dirname(path.join(cwd, file)), { recursive: true }); fs.writeFileSync(path.join(cwd, file), source); };

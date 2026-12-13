@@ -79,6 +79,8 @@ type Router = {
   docs: string[];
   // Handler wrappers of the router's route_class, given to every APIRoute it registers (see routeClass).
   routeClass?: BackendLayer[];
+  // Issues and notes that hold for every route of this router and of every router that includes it (see widen).
+  wide?: { issues: BackendIssue[]; notes: string[] };
 };
 // Arguments of a call as Python binds them to parameters: positional values in order and keyword values by name.
 type CallArguments = { positional: Ref[]; keywords: Map<string, Ref> };
@@ -569,9 +571,25 @@ class Registration {
   // the other routes of `router`: all of them hold only under the selection's assumptions.
   private selectedOn(router: Router) {
     if (!this.selected.length || this.gate) return;
-    const saved = this.assumptions;
+    const saved = this.assumptions, notes: string[] = [], issues: BackendIssue[] = [];
     this.assumptions = this.selected;
-    try { this.applyGuard(router.notes, router.issues, true); } finally { this.assumptions = saved; }
+    try { this.applyGuard(notes, issues, true); } finally { this.assumptions = saved; }
+    this.widen(router, issues, notes);
+  }
+
+  // Records issues on `router` that also hold for every route of a router it is included in: a router it includes may,
+  // under another class or prefix, register routes that shadow those of the including router as well.
+  private widen(router: Router, issues: BackendIssue[], notes: string[] = []) {
+    const wide = router.wide ??= { issues: [], notes: [] };
+    const same = (a: BackendIssue) => (b: BackendIssue) => a.file === b.file && a.line === b.line && a.reason === b.reason;
+    for (const issue of issues) {
+      if (!wide.issues.some(same(issue))) wide.issues.push(issue);
+      if (!router.issues.some(same(issue))) router.issues.push(issue);
+    }
+    for (const note of notes) {
+      if (!wide.notes.includes(note)) wide.notes.push(note);
+      if (!router.notes.includes(note)) router.notes.push(note);
+    }
   }
 
   // Records the assumptions a registration took; one that does not run at the default config (`dropped`) names, for each
@@ -1417,7 +1435,11 @@ class Registration {
       const path = this.path(prefix && ref(scope, prefix), issues, notes, 'prefix');
       const override = this.settingsPrefix(notes, 0, binding);
       const dependencies = this.dependencies(binding, 'router', issues);
-      if (argumentsOf(node).some(arg => arg.type.endsWith('_splat'))) this.issue(issues, 'include_router arguments unresolved', binding);
+      // Spread arguments may set any prefix: the included routes may then shadow any other route of the app.
+      if (argumentsOf(node).some(arg => arg.type.endsWith('_splat'))) {
+        this.issue(issues, 'include_router arguments unresolved', binding);
+        this.widen(router, [{ ...site(binding), reason: 'include_router arguments unresolved' }]);
+      }
       this.applyGuard(notes, issues);
       this.selectedOn(router);
       const callerModule = this.activeModule ?? scope.module.file;
@@ -1499,6 +1521,7 @@ class Registration {
     }
     const notes: string[] = [];
     this.applyGuard(notes, issues);
+    this.selectedOn(router);
     if (argumentsOf(node).some(arg => arg.type.endsWith('_splat'))) this.issue(issues, 'route arguments unresolved', binding);
     const path = positional(node) ?? keyword(node, 'path');
     if (!path) this.issue(issues, 'route path unresolved', binding);
@@ -2409,6 +2432,7 @@ class Registration {
             continue;
           }
           const child = materialize(included);
+          if (included.wide) this.widen(router, included.wide.issues, included.wide.notes);
           const childRoutes = child.items.filter((item): item is Extract<MaterializedItem, { kind: 'route' }> =>
             item.kind === 'route' && !(item.stepIndex >= include.at && item.module === include.callerModule));
           const includedModules = this.issueModules.get(included.issues) ?? [];
