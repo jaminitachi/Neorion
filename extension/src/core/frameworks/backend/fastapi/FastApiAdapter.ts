@@ -849,16 +849,14 @@ class Registration {
     if (!local || !body || last?.type !== 'return_statement' || [...returns(body)].length !== 1) return;
     const value = unwrap(children(last)[0]);
     if (!value) return;
-    if (['list', 'tuple'].includes(value.type)) {
-      // Statements before the return (`router.include_router(...)`, `x.dependencies.append(...)`) may change what the
-      // returned elements hold: only docstrings, imports, `pass` and plain `name = value` bindings may precede it.
-      const inert = (node: PyNode) => {
-        if (/^(?:import_statement|import_from_statement|pass_statement)$/.test(node.type)) return true;
-        const inner = node.type === 'expression_statement' && children(node).length === 1 ? children(node)[0] : undefined;
-        return inner?.type === 'string' || inner?.type === 'assignment' && field(inner, 'left')?.type === 'identifier' && field(inner, 'right')?.type !== 'assignment';
-      };
-      return top.slice(0, -1).every(inert) ? children(value).map(node => ref(local, node)) : undefined;
-    }
+    // Statements before the return (`router.include_router(...)`, `x.dependencies.append(...)`) may change what the
+    // returned elements hold: only docstrings, imports, `pass` and plain `name = value` bindings may precede it.
+    const inert = (node: PyNode) => {
+      if (/^(?:import_statement|import_from_statement|pass_statement)$/.test(node.type)) return true;
+      const inner = node.type === 'expression_statement' && children(node).length === 1 ? children(node)[0] : undefined;
+      return inner?.type === 'string' || inner?.type === 'assignment' && field(inner, 'left')?.type === 'identifier' && field(inner, 'right')?.type !== 'assignment';
+    };
+    if (['list', 'tuple'].includes(value.type)) return top.slice(0, -1).every(inert) ? children(value).map(node => ref(local, node)) : undefined;
     if (value.type !== 'identifier' || local.args?.has(value.text)) return;
     const name = value.text;
     let literal: PyNode | undefined;
@@ -883,7 +881,9 @@ class Registration {
             !/^(?:starlette|fastapi)\.middleware\.Middleware$/.test(this.modules.constructorName(ref(local, entry)) ?? '')) return;
         appended.push(entry);
         allowed.add(object.id);
+        continue;
       }
+      if (!inert(statement)) return;
     }
     if (!literal) return;
     const used = (node: PyNode): boolean => children(node).some(child => {
@@ -1791,12 +1791,20 @@ class Registration {
     let current = value;
     for (let step = 0; step < 12; step++) {
       const node = unwrap(current.node);
-      if (node?.type !== 'identifier') return;
-      if (this.guards.rebound(current.scope, node)) return `${node.text} is rebound in its function`;
-      const next = this.modules.binding(current.scope, node.text);
-      if (!next) return;
-      const alias = unwrap(next.node)?.type === 'identifier';
-      if ((alias || !instance) && this.globalWrites(next)?.writes.length) return `${node.text} may be reassigned by a function`;
+      let next: Ref | undefined, name: string | undefined;
+      if (node?.type === 'identifier') {
+        if (this.guards.rebound(current.scope, node)) return `${node.text} is rebound in its function`;
+        name = node.text;
+        next = this.modules.binding(current.scope, name);
+      } else if (node?.type === 'attribute') {
+        // A module attribute (`auth.current_manager`) reads the global's latest value, not its first binding.
+        const object = field(node, 'object'), mod = object && this.modules.resolve(ref(current.scope, object));
+        name = field(node, 'attribute')?.text;
+        next = mod && 'module' in mod && name ? this.modules.binding(mod.module, name) : undefined;
+      }
+      if (!next || !name) return;
+      const alias = /^(?:identifier|attribute)$/.test(unwrap(next.node)?.type ?? '');
+      if ((alias || !instance) && this.globalWrites(next)?.writes.length) return `${name} may be reassigned by a function`;
       current = next;
     }
   }

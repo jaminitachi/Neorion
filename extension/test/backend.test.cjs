@@ -3144,6 +3144,46 @@ test('FastAPI keeps loops over manager methods partial when the method body, a r
   assert.doesNotMatch(alias, /middleware SimpleMw/, alias);
 });
 
+test('FastAPI keeps loops partial when a returned router variable is changed first or a module attribute reads a reassigned global', t => {
+  const { cwd, query } = wasmProject(t, 'fastapi-review/helpers-global');
+  const put = (file, source) => { fs.mkdirSync(path.dirname(path.join(cwd, file)), { recursive: true }); fs.writeFileSync(path.join(cwd, file), source); };
+  const partial = (out, why) => {
+    assert.match(out, new RegExp(`^# partial: FastAPI loop element unresolved: ${why} \\(main\\.py:\\d+\\)$`, 'm'), out);
+    assert.doesNotMatch(out, /^# complete:/m, out);
+  };
+  // `routers = [router]; return routers` after statements that change the router.
+  const routers = body => put('main.py', 'from fastapi import APIRouter, Depends, FastAPI\n\ndef verify_token():\n    return True\n\n' +
+    'users_router = APIRouter(prefix="/users")\n\n@users_router.get("/me")\ndef get_me():\n    return {}\n\nclass AuthManager:\n    def get_routers(self) -> list[APIRouter]:\n' + body +
+    '\napp = FastAPI()\nmgr = AuthManager()\nfor r in mgr.get_routers():\n    app.include_router(r)\n');
+  routers('        users_router.dependencies.append(Depends(verify_token))\n        routers = [users_router]\n        return routers\n');
+  partial(query('GET /users/me'), 'mgr\\.get_routers\\(\\): AuthManager\\.get_routers does not return a list literal');
+  routers('        auth_router = APIRouter(prefix="/auth", dependencies=[Depends(verify_token)])\n        auth_router.include_router(users_router)\n' +
+    '        routers = [auth_router]\n        return routers\n');
+  partial(query('GET /auth/users/me'), 'mgr\\.get_routers\\(\\): AuthManager\\.get_routers does not return a list literal');
+  routers('        """Routers."""\n        routers = [users_router]\n        return routers\n');
+  assert.match(query('GET /users/me'), /^handler main\.py:\d+ get_me$/m);
+  // `auth.current_manager` / `auth.manager_cls()` read the module global a setter reassigns, not its default.
+  put('auth.py', 'from starlette.middleware.base import BaseHTTPMiddleware\n\nclass SimpleMw(BaseHTTPMiddleware):\n    pass\n\n' +
+    'class EnterpriseMw(BaseHTTPMiddleware):\n    pass\n\nclass Simple:\n    def get_middlewares(self):\n        return [(SimpleMw, {})]\n\n' +
+    'class Enterprise:\n    def get_middlewares(self):\n        return [(SimpleMw, {}), (EnterpriseMw, {})]\n\n' +
+    'DEFAULT = Simple()\ncurrent_manager = DEFAULT\nmanager_cls = Simple\n\ndef set_manager(m):\n    global current_manager\n    current_manager = m\n\n' +
+    'def set_manager_cls(cls):\n    global manager_cls\n    manager_cls = cls\n');
+  const middlewares = (head, iterable) => put('main.py', `from fastapi import FastAPI\nimport auth\n\n${head}\napp = FastAPI()\nfor cls, kw in ${iterable}:\n` +
+    '    app.add_middleware(cls, **kw)\n\n@app.get("/y")\ndef y():\n    return {}\n');
+  middlewares('auth.set_manager(auth.Enterprise())', 'auth.current_manager.get_middlewares()');
+  const alias = query('GET /y');
+  partial(alias, 'auth\\.current_manager\\.get_middlewares\\(\\): current_manager may be reassigned by a function');
+  assert.doesNotMatch(alias, /middleware SimpleMw/, alias);
+  middlewares('auth.set_manager_cls(auth.Enterprise)', 'auth.manager_cls().get_middlewares()');
+  const cls = query('GET /y');
+  partial(cls, 'auth\\.manager_cls\\(\\)\\.get_middlewares\\(\\): manager_cls may be reassigned by a function');
+  assert.doesNotMatch(cls, /middleware SimpleMw/, cls);
+  // Without a setter, the module attribute resolves to its default.
+  put('auth.py', fs.readFileSync(path.join(cwd, 'auth.py'), 'utf8').replace(/\ndef set_manager[\s\S]*$/, '\n'));
+  middlewares('', 'auth.current_manager.get_middlewares()');
+  assert.match(query('GET /y'), /^1 main\.py:\d+ middleware SimpleMw /m);
+});
+
 test('FastAPI keeps every route of an app partial when a configuration-selected class includes routers into it', t => {
   const { cwd, query } = wasmProject(t, 'fastapi-review/helpers-global');
   const put = (file, source) => { fs.mkdirSync(path.dirname(path.join(cwd, file)), { recursive: true }); fs.writeFileSync(path.join(cwd, file), source); };
