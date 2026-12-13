@@ -525,7 +525,7 @@ test('Nest orders global enhancers by module insertion: a dynamic module\'s impo
   assert.doesNotMatch(nested, /# complete:/);
 });
 
-test('Nest inserts a dynamic module\'s forwardRef imports in place and leaves an un-awaited pending one unordered', t => {
+test('Nest leaves a dynamic module\'s forwardRef or un-awaited pending imports unordered and inserts settled ones in place', t => {
   const { edit, query } = dynamicRegisterProject(t, {
     'src/main.ts': [
       "import { NestFactory } from '@nestjs/core';",
@@ -566,10 +566,11 @@ test('Nest inserts a dynamic module\'s forwardRef imports in place and leaves an
       '}', ''].join('\n'),
   });
   const guards = output => output.match(/guard \w+/g);
-  // Nest unwraps forwardRef as it compiles each entry, so AuthModule is inserted in its place, before UsersModule.
+  // Where a forwardRef entry is inserted depends on the Nest version (11.1.29 keys it twice, 11.2+ awaits it after
+  // its synchronous siblings): undecided, never complete.
   const forward = query('GET /users');
-  assert.deepEqual(guards(forward), ['guard JwtAuthGuard', 'guard RolesGuard'], forward);
-  assert.match(forward, /^# complete:/m, forward);
+  assert.match(forward, /^# partial: dynamic module import order unresolved \(src\/app.module.ts:\d+\)$/m, forward);
+  assert.doesNotMatch(forward, /# complete:/);
   // An async register() that never awaits returns a settled Promise: still inserted in its place. (UsersModule stops
   // importing AuthModule, which would otherwise be a second AuthModule instance besides the dynamic one.)
   edit('src/app.module.ts', content => content.replace('forwardRef(() => AuthModule)', 'AuthModule.register()'));
@@ -583,6 +584,49 @@ test('Nest inserts a dynamic module\'s forwardRef imports in place and leaves an
   const pending = query('GET /users');
   assert.match(pending, /^# partial: dynamic module import order unresolved \(src\/app.module.ts:\d+\)$/m, pending);
   assert.doesNotMatch(pending, /# complete:/);
+});
+
+test('Nest leaves a lone forwardRef import of a dynamic module unordered beside the same static import', t => {
+  const { query } = dynamicRegisterProject(t, {
+    'src/main.ts': [
+      "import { NestFactory } from '@nestjs/core';",
+      "import { AppModule } from './app.module';",
+      'async function bootstrap() {',
+      '  const app = await NestFactory.create(AppModule);',
+      '  await app.listen(3000);',
+      '}',
+      'bootstrap();', ''].join('\n'),
+    'src/auth.module.ts': [
+      "import { CanActivate, DynamicModule, Global, Injectable, Module, forwardRef } from '@nestjs/common';",
+      "import { APP_GUARD } from '@nestjs/core';",
+      "import { UsersModule } from './users.module';",
+      '@Injectable() export class JwtAuthGuard implements CanActivate { canActivate() { return true; } }',
+      '@Global()',
+      '@Module({})',
+      'export class AuthModule {',
+      '  static forRoot(): DynamicModule {',
+      '    return { module: AuthModule, imports: [forwardRef(() => UsersModule)], providers: [{ provide: APP_GUARD, useClass: JwtAuthGuard }] };',
+      '  }',
+      '}', ''].join('\n'),
+    'src/users.module.ts': [
+      "import { Controller, Get, MiddlewareConsumer, Module, NestModule } from '@nestjs/common';",
+      'export function auditMiddleware(req: any, res: any, next: () => void) { next(); }',
+      "@Controller('users') export class UsersController { @Get() list() { return []; } }",
+      '@Module({ controllers: [UsersController] })',
+      'export class UsersModule implements NestModule {',
+      '  configure(consumer: MiddlewareConsumer) { consumer.apply(auditMiddleware).forRoutes(UsersController); }',
+      '}', ''].join('\n'),
+    'src/app.module.ts': [
+      "import { Module } from '@nestjs/common';",
+      "import { AuthModule } from './auth.module';",
+      "import { UsersModule } from './users.module';",
+      '@Module({ imports: [AuthModule.forRoot(), UsersModule] })',
+      'export class AppModule {}', ''].join('\n'),
+  });
+  // Nest 11.1.29 keys the forwardRef wrapper and UsersModule apart (its middleware runs twice); 11.2+ inserts it later.
+  const output = query('GET /users');
+  assert.match(output, /^# partial: dynamic module import order unresolved \(src\/auth.module.ts:\d+\)$/m, output);
+  assert.doesNotMatch(output, /# complete:/);
 });
 
 test('Nest leaves an options parameter unbound when the method or the caller may change it before it is read', t => {

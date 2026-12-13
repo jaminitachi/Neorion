@@ -422,16 +422,18 @@ export function nestModules(root: Node | undefined, model: NestModel) {
     // scanForModules, 11.1.29); Nest registers modules' global enhancers and middleware in insertion order. Nested,
     // those inserts interleave across siblings through Promise.all, so the order is left undecided there, and so it is
     // when an entry is an un-awaited Promise that settles later (injector/compiler.js compile awaits each entry).
+    // A `forwardRef` entry differs by version: 11.1.29 keys the wrapper and the class apart (two instances), 11.2+
+    // awaits its resolution (inserted after sync siblings), and 7-9 do not unwrap it in compile at all.
     const declared = (node: Node) => {
       const resolved = value(node);
       const target = forwardRefTarget(resolved);
       const type = classValue(target ?? resolved);
-      if (type) return type.getSourceFile().isDeclarationFile() ? undefined : 'settled';
+      if (type) return type.getSourceFile().isDeclarationFile() ? undefined : target ? 'pending' : 'settled';
       const dynamic = ownDynamicModule(resolved);
       return dynamic && (dynamic.pending ? 'pending' : 'settled');
     };
     const inserted = dynamicImports.map(({ node }) => ({ node, state: declared(node) })).filter(({ state }) => state);
-    const pending = inserted.length > 1 ? inserted.find(({ state }) => state === 'pending') : undefined;
+    const pending = inserted.find(({ node, state }) => state === 'pending' && (inserted.length > 1 || forwardRefTarget(value(node))));
     if (insert && inserted.length || pending) {
       model.issue('dynamic module import order unresolved', pending?.node ?? entry);
     } else for (const { node, spreads } of dynamicImports) visit(node, type, spreads ?? [], true);
