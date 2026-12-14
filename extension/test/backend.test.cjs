@@ -1643,22 +1643,20 @@ app.include_router(router)
   assert.doesNotMatch(output, /^# complete:|me\.other/m);
 });
 
-test('FastAPI chains over the output cap fold dependency parameters and keep the route, the last layers and the handler', t => {
+test('FastAPI chains below the row cap list every layer; over the row limit they fold dependency parameters first', t => {
   // App-wide middleware, a route dependency whose own parameters are six security schemes, a decorated endpoint.
   const { run, query } = wasmProject(t, 'fastapi-many-layers');
   const output = query('GET /v1/models');
   const rows = output.split('\n');
-  assert.match(output, /^# wrappers GET \/v1\/models : 28 layers, 23 files, showing 22 of 28 layers /m, output);
+  assert.match(output, /^# wrappers GET \/v1\/models : 28 layers, 23 files \(/m, output);
   assert.match(output, /^# route: service\/gateway_proxy\/proxy_server\.py:\d+ GET \/v1\/models$/m, output);
   assert.match(output, /^# framework: fastapi /m, output);
-  assert.equal(rows.filter(line => /^\d+ /.test(line)).length, 22, output);
-  assert.deepEqual(rows.filter(line => /^\d+-\d+ /.test(line)), [
-    '21-26 service/gateway_proxy/auth/user_api_key_authentication.py:22 dependency APIKeyHeader x6 (security schemes of ' +
-    'user_api_key_auth: api_key, azure_api_key_header, anthropic_api_key_header, google_key_header, apim_header, custom_key_header) ' +
-    '[param; via route dependencies > user_api_key_auth]'
-  ], output);
-  assert.match(output, /^20 \S+ middleware RequestIdentifierPropagationMiddleware .*\n21-26 .*\n27 \S+ dependency user_api_key_auth \[route; .*\n28 \S+ route-middleware decorator wrapper wrapper .*\nhandler service\/gateway_proxy\/proxy_server\.py:\d+ model_list\n# more: 6 \(folded or elided to fit the output cap\)$/m, output);
-  assert.doesNotMatch(output, /# elided/, output);
+  assert.deepEqual(rows.filter(line => /^\d+ /.test(line)).map(line => Number(line.split(' ')[0])),
+    Array.from({ length: 28 }, (_, index) => index + 1), output);
+  assert.deepEqual(rows.filter(line => / dependency APIKeyHeader\(/.test(line)).map(line => Number(line.split(' ')[0])),
+    [21, 22, 23, 24, 25, 26], output);
+  assert.match(output, /^20 \S+ middleware RequestIdentifierPropagationMiddleware .*\n(?:.*\n){6}27 \S+ dependency user_api_key_auth \[route; .*\n28 \S+ route-middleware decorator wrapper wrapper .*\nhandler service\/gateway_proxy\/proxy_server\.py:\d+ model_list\n# (?:complete|partial): /m, output);
+  assert.doesNotMatch(output, /showing|^# elided|^# more|^\d+-\d+ /m, output);
   // Still over the row limit after folding: middle rows are elided, the tail and the handler stay.
   const limited = run('query', 'wrappers', 'GET /v1/models', '--limit', '12');
   assert.match(limited, /^# wrappers GET \/v1\/models : 28 layers, 23 files, showing 10 of 28 layers /m, limited);
@@ -3779,21 +3777,29 @@ test('Gin chains over the row limit elide middle layers and keep the route, the 
   assert.match(limited, /^# more: 7 \(try .* --limit 15 /m, limited);
   assert.match(limited, /^# partial: output truncated/m, limited);
 
-  // Over the output byte cap with nothing to fold: the same elision, sized by bytes.
-  const long = Array.from({ length: 60 }, (_, index) => `Layer${index + 1}RecordsEveryRequestForTheAuditTrailOfTheService`);
-  const wide = goProject(t, 'package main\n\nimport "github.com/gin-gonic/gin"\n\n' +
-    long.map(name => `func ${name}(c *gin.Context) {}\n`).join('') + 'func h(c *gin.Context) {}\n\n' +
-    'func main() {\n\tr := gin.New()\n' + long.map(name => `\tr.Use(${name})\n`).join('') + '\tr.GET("/x", h)\n\tr.Run()\n}\n')('GET /x', '--limit', '100');
+  // Long rows over the output byte cap but within the row cap: every row is listed.
+  const layer = index => `Layer${index + 1}RecordsEveryRequestForTheAuditTrailOfTheService`;
+  const chain = count => goProject(t, 'package main\n\nimport "github.com/gin-gonic/gin"\n\n' +
+    Array.from({ length: count }, (_, index) => `func ${layer(index)}(c *gin.Context) {}\n`).join('') + 'func h(c *gin.Context) {}\n\n' +
+    'func main() {\n\tr := gin.New()\n' + Array.from({ length: count }, (_, index) => `\tr.Use(${layer(index)})\n`).join('') +
+    '\tr.GET("/x", h)\n\tr.Run()\n}\n');
+  const long = chain(50)('GET /x');
+  assert.ok(Buffer.byteLength(long) > 6000, long);
+  assert.equal(long.split('\n').filter(line => /^\d+ /.test(line)).length, 50, long);
+  assert.doesNotMatch(long, /showing|^# elided|^# more/m, long);
+  // Over the hard row cap: middle rows are elided, the counts and the marker stay truthful.
+  const wide = chain(70)('GET /x');
   const shown = wide.split('\n').filter(line => /^\d+ /.test(line));
   const [, count, before, after] = /^# elided: (\d+) rows between #(\d+) and #(\d+)$/m.exec(wide) ?? [];
   assert.ok(count, wide);
-  assert.match(wide, new RegExp(`^# wrappers GET /x : 60 layers, 1 files, showing ${shown.length} of 60 layers `, 'm'), wide);
-  assert.equal(Number(count), 60 - shown.length, wide);
+  assert.ok(shown.length < 60, wide);
+  assert.match(wide, new RegExp(`^# wrappers GET /x : 70 layers, 1 files, showing ${shown.length} of 70 layers `, 'm'), wide);
+  assert.equal(Number(count), 70 - shown.length, wide);
   assert.equal(Number(after) - Number(before) - 1, Number(count), wide);
-  assert.match(shown.at(-1), /^60 .* Layer60Records/, wide);
+  assert.match(shown.at(-1), /^70 .* Layer70Records/, wide);
   assert.match(wide, /^# route: main\.go:\d+ GET \/x$/m, wide);
   assert.match(wide, /^handler main\.go:\d+ h$/m, wide);
-  assert.ok(Buffer.byteLength(wide) < 6200, wide);
+  assert.match(wide, new RegExp(`^# more: ${count} \\(try .* --limit 71 `, 'm'), wide);
 });
 
 // A chain whose notes overflow the output cap: every layer row and the handler stay, the notes not tied to the route
@@ -3877,6 +3883,58 @@ test('FastAPI chains keep every layer row, security scheme params unfolded, when
   const limited = query('--limit', '18');
   assert.match(limited, /^15-20 \S+ dependency APIKeyHeader x6 \(security schemes of user_api_key_auth: /m, limited);
   assert.doesNotMatch(limited, /^# elided/m, limited);
+});
+
+test('FastAPI chains below the row cap print every param row and fold the cached notes when notes overflow the output cap', t => {
+  // Fifteen app middleware, a route dependency with six module-level security schemes as params, a decorated endpoint
+  // reusing five of them (cached), and forty unresolved router registrations elsewhere in the app. Before, the six
+  // param rows were folded into one to fit the output bytes.
+  const { run, cwd, edit } = wasmProject(t, 'fastapi-many-layers');
+  const server = 'service/gateway_proxy/proxy_server.py';
+  const removed = ['ForwardedProxyHeaders', 'PrometheusRequestMetrics', 'SessionActivityRefresh', 'FeatureFlagEvaluation',
+    'OpenTelemetryRequestLifecycle'];
+  fs.mkdirSync(path.join(cwd, 'service/gateway_proxy/routers'));
+  fs.writeFileSync(path.join(cwd, 'service/gateway_proxy/routers/__init__.py'), '');
+  for (let index = 0; index < 40; index++) {
+    fs.writeFileSync(path.join(cwd, `service/gateway_proxy/routers/partner_integration_area_${index}_endpoints.py`),
+      `from fastapi import APIRouter\n\nfrom partner_plugins import load_router\n\nrouter = APIRouter()\n` +
+      `router.include_router(load_router("area_${index}"))\n`);
+  }
+  edit(server, source => removed.reduce((text, name) => text.replace(`app.add_middleware(${name}Middleware)\n`, ''), source)
+    .replace('from fastapi import APIRouter, Depends, FastAPI\n', 'from fastapi import APIRouter, Depends, FastAPI, Security\n')
+    .replace('from .auth.user_api_key_authentication import user_api_key_auth\n', 'from .auth.user_api_key_authentication import (\n' +
+      '    anthropic_api_key_header, api_key_header, apim_header, azure_api_key_header, google_key_header, user_api_key_auth,\n)\n')
+    .replace('async def model_list():', 'async def model_list(\n' +
+      '    a: str = Security(api_key_header), b: str = Security(azure_api_key_header), c: str = Security(anthropic_api_key_header),\n' +
+      '    d: str = Security(google_key_header), e: str = Security(apim_header),\n):')
+    .replace('from .tracing import span_wrapper\n', 'from .tracing import span_wrapper\nfrom partner_plugins import load_router\n' +
+      Array.from({ length: 40 }, (_, index) => `from .routers import partner_integration_area_${index}_endpoints\n`).join('')) +
+    Array.from({ length: 40 }, (_, index) =>
+      `app.include_router(partner_integration_area_${index}_endpoints.router, prefix="/area${index}")\n`).join(''));
+  // Long multi-line scheme expressions: the rows alone pass the output byte cap once the notes are folded.
+  edit('service/gateway_proxy/auth/user_api_key_authentication.py', source => source.replace(/APIKeyHeader\(name="([^"]+)", auto_error=False\)/g,
+    (_, name) => `APIKeyHeader(\n    name="${name}",\n    auto_error=False,\n    description="Bearer token or virtual key accepted by ` +
+      'the gateway proxy for every authenticated route; send it as the bearer value in the header named here, or in one of the ' +
+      'provider specific headers",\n)'));
+  const query = (...options) => run('query', 'wrappers', 'GET /v1/models', ...options);
+  const output = query();
+  const rows = output.split('\n');
+  const [, total, shown] = /^# wrappers GET \/v1\/models : (\d+) layers, \d+ files(?:, showing (\d+) of \d+ layers)? \(/m.exec(output) ?? [];
+  assert.equal(total, '23', output);
+  assert.ok(shown === undefined || shown === total, output);
+  assert.match(output, /^# route: service\/gateway_proxy\/proxy_server\.py:\d+ GET \/v1\/models$/m, output);
+  assert.deepEqual(rows.filter(line => /^\d+ /.test(line)).map(line => Number(line.split(' ')[0])),
+    Array.from({ length: 23 }, (_, index) => index + 1), output);
+  assert.equal(rows.filter(line => / middleware \S+Middleware \[app; add_middleware;/.test(line)).length, 15, output);
+  assert.deepEqual(rows.filter(line => / dependency APIKeyHeader\(/.test(line)).map(line => Number(line.split(' ')[0])),
+    [16, 17, 18, 19, 20, 21], output);
+  assert.match(output, /^22 \S+ dependency user_api_key_auth \[route; .*\n23 \S+ route-middleware decorator wrapper wrapper .*\nhandler service\/gateway_proxy\/proxy_server\.py:\d+ model_list$/m, output);
+  assert.doesNotMatch(output, /^\d+-\d+ |^# elided|^# more/m, output);
+  assert.deepEqual(output.match(/^# cached: .*$/gm), ['# cached: 5 reused expressions (use --all to list)'], output);
+  assert.match(output, /^# partial: \d+ more notes .*\(use --all to list\)$/m, output);
+  const all = query('--all');
+  assert.equal(all.split('\n').filter(line => /^# cached: APIKeyHeader\( name=/.test(line)).length, 5, all);
+  assert.equal(all.split('\n').filter(line => /^\d+ /.test(line)).length, 23, all);
 });
 
 test('Nest chains keep every layer row and fold the notes not tied to the route when notes overflow the output cap', t => {

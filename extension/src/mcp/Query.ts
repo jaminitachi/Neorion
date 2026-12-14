@@ -1724,18 +1724,23 @@ export class QueryEngine {
     const unpinned = notes.filter(entry => !entry.pinned).length;
     let noteCount = unpinned;
     // A chain gives its layer rows priority over notes. Each layout, from every row on, is tried with all notes, then
-    // with the notes not tied to the route folded into one count line, then with notes on the route dropped from the
-    // end too, and last with the `# assumes`, `# registered via` and verdict notes also folded; the pinned notes (route,
+    // with the `# cached` notes (their expression is already a visible row) folded into one count line, then with the
+    // notes not tied to the route folded into one count line too, then with notes on the route dropped from the end,
+    // and last with the `# assumes`, `# registered via` and verdict notes also folded; the pinned notes (route,
     // framework) and the footer verdict always stay. Only when the rows do not fit with the pinned notes alone does the
-    // next layout fold or elide rows.
+    // next layout fold or elide rows (see chainLayouts: below the row cap there is no next layout).
     const lasting = (entry: Row) => /^# (?:assumes|registered via|complete|not complete)\b/.test(entry.text);
-    const droppable = notes.filter(entry => !entry.pinned && !entry.unrelated && !lasting(entry));
+    const cachedNote = (entry: Row) => !entry.pinned && !entry.unrelated && entry.text.startsWith('# cached: ');
+    const cached = notes.filter(cachedNote);
+    const droppable = notes.filter(entry => !entry.pinned && !entry.unrelated && !lasting(entry) && !cachedNote(entry));
     const unrelated = notes.filter(entry => entry.unrelated);
     const kept = notes.filter(entry => !entry.pinned && !entry.unrelated && lasting(entry));
-    const levels = droppable.length + 2 + Number(!!kept.length);
+    const levels = droppable.length + 3 + Number(!!kept.length);
     const attempts: [number, number][] = layouts.flatMap((_, index) =>
       Array.from({ length: levels }, (_, level): [number, number] => [index, level])
-        .filter(([, level]) => level !== 1 || unrelated.length));
+        .filter(([, level]) => (level !== 1 || cached.length) && (level !== 2 || unrelated.length)));
+    const cachedFold = cached.length ? renderRow(row(`# cached: ${cached.length} reused expression${cached.length === 1 ? '' : 's'} ` +
+      `(${cli ? 'use --all' : 'set all=true'} to list)`)) : [];
     const foldNote = (dropped: Row[]): Row[] => {
       if (!dropped.length) return [];
       const kinds = new Map<string, number>();
@@ -1759,13 +1764,14 @@ export class QueryEngine {
       if (chain) confirmedShown = layouts[shown]?.shown ?? 0;
       const visible = chain ? layouts[shown]?.rows ?? [] : renderedRows.slice(0, shown);
       let taken = 0;
-      const dropped = new Set([...level ? unrelated : [], ...droppable.slice(droppable.length - Math.min(droppable.length, Math.max(0, level - 1))),
-        ...level > droppable.length + 1 ? kept : []]);
-      // The fold line stands in for the notes it folds and is not charged to the output cap.
-      const folded = chain ? foldNote([...dropped]) : [];
-      const extras = chain ? [...notes.filter(entry => !dropped.has(entry)), ...folded] :
+      const dropped = new Set([...level > 1 ? unrelated : [], ...droppable.slice(droppable.length - Math.min(droppable.length, Math.max(0, level - 2))),
+        ...level > droppable.length + 2 ? kept : []]);
+      const foldCached = level > 0 && cached.length > 0;
+      // The fold lines stand in for the notes they fold and are not charged to the output cap.
+      const folded = chain ? [...foldCached ? cachedFold : [], ...foldNote([...dropped])] : [];
+      const extras = chain ? [...notes.filter(entry => !dropped.has(entry) && !(foldCached && cachedNote(entry))), ...folded] :
         notes.filter(entry => entry.pinned || taken++ < noteCount);
-      if (chain) noteCount = unpinned - dropped.size;
+      if (chain) noteCount = unpinned - dropped.size - (foldCached ? cached.length : 0);
       const staleCount = new Set([...result.targets ?? [], ...[...visible, ...extras].flatMap(entry => entry.files)]
         .filter(stale)).size;
       const freshness = staleCount ? `stale ${staleCount} files; regenerate the index` : regenerate || snapshotStale ? 'stale; regenerate the index' : 'fresh';
