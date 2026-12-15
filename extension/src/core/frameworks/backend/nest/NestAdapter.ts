@@ -259,6 +259,14 @@ export function analyzeNest(root: string, project: Project, config?: EntryConfig
     const mounted = [
       ...app.hooks.early,
       ...app.mounted.flatMap(mount => {
+        // A route on the outer Express server answers only its own method and path (case-insensitive, non-strict).
+        if (mount.exact) {
+          if (mount.method !== '*' && mount.method !== endpoint.method || !mount.path || endpoint.path.includes('<?>') ||
+              !matchPath(mount.path, endpoint.path, false, true)) return [];
+          const conditional = mount.ids.find(id => model.layers[id]?.flags?.includes('cond'));
+          if (conditional !== undefined) model.issue('conditional outer server registration', model.layers[conditional], [endpoint.id]);
+          return mount.ids;
+        }
         if (!mount.path || !endpoint.path.includes('<?>') && matchPath(mount.path, endpoint.path, true, true)) return mount.ids;
         if (endpoint.path.includes('<?>') || matchPath(endpoint.path, mount.path, true, true)) {
           const layer = model.layers[mount.ids[0]];

@@ -171,6 +171,13 @@ export function envValue(node: Node | undefined, assumed: EnvAssumption, undeter
   if (Node.isNullLiteral(resolved)) return { value: null };
   if (Node.isIdentifier(resolved) && resolved.getText() === 'undefined' && !definition(resolved)) return { value: undefined };
   if (Node.isCallExpression(resolved)) {
+    // `value.startsWith('http')` on a folded string (String.prototype startsWith/endsWith/includes).
+    const method = Node.isPropertyAccessExpression(resolved.getExpression()) ? (resolved.getExpression() as import('ts-morph').PropertyAccessExpression) : undefined;
+    if (method && ['startsWith', 'endsWith', 'includes'].includes(method.getName()) && resolved.getArguments().length === 1) {
+      const argument = literal(resolved.getArguments()[0]);
+      const receiver = argument === undefined ? undefined : envValue(method.getExpression(), assumed, undetermined);
+      return typeof receiver?.value === 'string' ? { value: (receiver.value as any)[method.getName()](argument) } : undefined;
+    }
     const read = configRead(resolved);
     if (!read) return;
     const assignment = runEnvs.get(resolved.getProject())?.get(read.name, resolved.getSourceFile().getFilePath());

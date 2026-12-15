@@ -110,7 +110,7 @@ test('Nest preserves plain fluent registrations and applies object CORS options 
   golden('nest-fluent', query('GET /api/records/member/read'));
 });
 
-test('Nest reports middleware on a supplied HTTP instance as unresolved', t => {
+test('Nest links earlier middleware of a supplied Express server and reports other HTTP instances as unresolved', t => {
   const { edit, query } = project(t);
   edit('main.ts', content => content
     .replace('import {', "import express from 'express';\nimport { ExpressAdapter } from '@nestjs/platform-express';\nimport {")
@@ -118,6 +118,11 @@ test('Nest reports middleware on a supplied HTTP instance as unresolved', t => {
       'const server = express();\n  server.use(startup);\n  const app = await NestFactory.create(Root, new ExpressAdapter(server), appOptions);'));
   const target = 'GET /api/records/member/read';
   golden('nest-external-server', query(target));
+  // A use between create and init interleaves with the Nest application's own registrations.
+  edit('main.ts', content => content.replace('const app = await NestFactory.create(Root, new ExpressAdapter(server), appOptions);',
+    'const app = await NestFactory.create(Root, new ExpressAdapter(server), appOptions);\n  server.use(mounted);'));
+  assert.match(query(target), /# partial: outer server registration order unresolved: use \(main.ts:\d+\)/);
+  edit('main.ts', content => content.replace('\n  server.use(mounted);', ''));
   edit('main.ts', content => content.replace('new ExpressAdapter(server)', 'new ExpressAdapter()'));
   assert.match(query(target), /# complete:/);
   edit('main.ts', content => content.replace('const server = express();', 'const server = new ExpressAdapter();')
@@ -6338,4 +6343,75 @@ test('FastAPI stays partial for apps bound in a decided branch and for guards in
     'def create_app(api_prefix: str = "") -> FastAPI:\n    app = FastAPI()\n    api_prefix = api_prefix or "/api/v1"\n' +
     '    if api_prefix == "/api/v1":\n        app.include_router(router, prefix=api_prefix)\n    return app\n\napp = create_app()\n' }, 'GET /api/v1/items');
   assert.doesNotMatch(prefix, /^# complete/m, prefix);
+});
+
+const outerServer = path.join(__dirname, 'fixtures/nest-outer-server');
+const outerRows = output => output.match(/^\d+ .*\[app; outer server;.*$/gm) ?? [];
+
+test('Nest links the outer Express server of the production bundler entry ahead of the Nest layers', t => {
+  const { query } = project(t, outerServer);
+  const health = query('GET /api/v1/health');
+  golden('nest-outer-server', health);
+  const rows = health.match(/^\d+ .*$/gm);
+  assert.deepEqual(rows.slice(0, 5).map(row => row.replace(/ \[.*$/, '')), [
+    '1 src/run/prod.ts:12 middleware stripPrefixMiddleware()',
+    '2 src/run/prod.ts:13 middleware cors()',
+    '3 src/run/prod.ts:27 middleware staticCompression()',
+    '4 src/run/prod.ts:28 middleware (req, res, next) => {...}',
+    "5 src/Core.ts:20 middleware express.static(path.join(__dirname, 'public'), staticOptions)"
+  ]);
+  assert.match(rows[5], /^6 src\/Core\.ts:13 middleware \(req: any/);
+  assert.match(rows[6], /^7 src\/Core\.ts:17 middleware cookieParser\(\)/);
+  assert.match(health, /^# entry: src\/run\/prod\.ts \(bundler\.prod\.config\.js; run by docker\/start\.sh\)$/m);
+  assert.match(health, /^# assumes DASHBOARD_URL unset -> server\.use path "\/" \(src\/run\/prod\.ts:26; env may override\)$/m);
+  // The dev entry's cors with options, the outer routes and the settings calls are not layers of this request.
+  assert.doesNotMatch(health, /^\d+ .*server\.get/m);
+  assert.doesNotMatch(health, /exposedHeaders|x-powered-by|application reference unresolved|application passed to unresolved call|bootstrap execution unresolved|getHttpAdapter/);
+  const events = query('POST /api/v1/events');
+  assert.deepEqual(outerRows(events), outerRows(health));
+  assert.match(events, /^handler src\/health\/health\.controller\.ts:\d+ HealthController\.track$/m);
+});
+
+test('Nest keeps outer Express registrations after the attach out and unresolved outer pieces partial', t => {
+  const { query, edit } = project(t, outerServer);
+  const target = 'GET /api/v1/health';
+  // A use after the attach runs after the Nest instance and never wraps its routes.
+  edit('src/run/prod.ts', content => content.replace('server.use(await Core.init({}, httpServer, server));',
+    "server.use(await Core.init({}, httpServer, server));\n    server.use(cors({ origin: 'late' }));"));
+  const late = query(target);
+  assert.equal(outerRows(late).length, 5);
+  assert.doesNotMatch(late, /origin: 'late'/);
+  // A mount path that is neither a literal nor an env read: the rows stay conditional and the answer partial.
+  edit('src/run/prod.ts', content => content.replace("process.env.DASHBOARD_URL ?? '/',", 'getBasePath(),'));
+  const dynamic = query(target);
+  assert.match(dynamic, /^3 src\/run\/prod\.ts:27 middleware staticCompression\(\) .*\[cond\]$/m);
+  assert.match(dynamic, /^# partial: outer server\.use path unresolved: getBasePath\(\) \(src\/run\/prod\.ts:26\)$/m);
+  assert.doesNotMatch(dynamic, /^# complete/m);
+  // A sub-router and a handler value it cannot see into.
+  edit('src/run/prod.ts', content => content.replace('server.use(cors());', 'server.use(cors());\nserver.use(express.Router());\nserver.use(handlers[0]);')
+    .replace('const server = express();', 'const server = express();\nconst handlers: any[] = [];'));
+  const opaque = query(target);
+  assert.match(opaque, /# partial: outer server sub-router unresolved: express\.Router\(\)/);
+  assert.match(opaque, /outer server handler unresolved: handlers\[0\]/);
+  // An attach through a value it cannot resolve, and an un-awaited attach, never complete.
+  edit('src/run/prod.ts', content => content.replace('server.use(await Core.init({}, httpServer, server));',
+    'const init = (globalThis as any).init ?? Core.init;\n    server.use(await init({}, httpServer, server));'));
+  const unknown = query(target);
+  assert.doesNotMatch(unknown, /outer server;|^# complete/m);
+  assert.match(unknown, /# partial: bootstrap execution unresolved \(src\/Core\.ts:\d+\)/);
+  edit('src/run/prod.ts', content => content.replace('const init = (globalThis as any).init ?? Core.init;\n    server.use(await init(',
+    'server.use(Core.init('));
+  const unawaited = query(target);
+  assert.doesNotMatch(unawaited, /outer server;|^# complete/m);
+  assert.match(unawaited, /# partial: outer server attach point unresolved: application promise not awaited \(src\/run\/prod\.ts:\d+\)/);
+});
+
+test('Nest never picks a library-only entry and falls back to src/main.ts without a production bundler entry', t => {
+  const { query, cwd } = project(t, outerServer);
+  fs.rmSync(path.join(cwd, 'bundler.prod.config.js'));
+  const output = query('GET /api/v1/health');
+  assert.match(output, /^# entry: src\/main\.ts \(default\)$/m);
+  assert.match(output, /^1 src\/main\.ts:7 middleware cors\(\{ exposedHeaders: 'x-request-id' \}\) \[app; outer server; server\.use; library cors\]$/m);
+  assert.doesNotMatch(output, /src\/index\.ts|stripPrefixMiddleware/);
+  assert.match(output, /^2 src\/Core\.ts:20 middleware express\.static/m);
 });
