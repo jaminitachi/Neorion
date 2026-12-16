@@ -2,6 +2,7 @@ import { readdirSync, readFileSync, statSync } from 'node:fs';
 import { basename, join, relative } from 'node:path';
 import { Node, SyntaxKind, ts, type CallExpression, type SourceFile, type VariableDeclaration } from 'ts-morph';
 import { joinPath } from '../PathMatch';
+import { unresolvedImport } from './NestTsconfig';
 import { callable, conditional, type Callable, definition, envValue, functionScope, imported, listRead, literal, member, unmutated, value } from './NestSyntax';
 import type { NestModel } from './NestModel';
 import type { Site } from '../BackendTypes';
@@ -44,23 +45,28 @@ const field = (object: ts.Node | undefined, names: string[]) => {
 const text = (node: ts.Node | undefined) =>
   node && (ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node)) ? node.text : undefined;
 
-// Production bundler configs at the project root (webpack, rspack, esbuild, vite-node style): the first object literal
-// with an `entry`/`entryPoints` field. A config whose entry is not made of string literals (`process.env.ENTRYPOINT`)
-// or whose mode is 'development' builds no production entry.
-function bundlerConfigs(root: string): Bundle[] {
+// Production bundler configs at the project root (webpack, rspack, esbuild, vite-node style): the object literal with
+// an `entry`/`entryPoints` field. A config whose entry is not made of string literals (`process.env.ENTRYPOINT`) or
+// whose mode is 'development' builds no production entry. A file holding several such objects (`[devConfig,
+// prodConfig]`) is not decided and is listed in `unmatched`.
+function bundlerConfigs(root: string, unmatched: string[]): Bundle[] {
   const bundles: Bundle[] = [];
   for (const name of listDir(root)) {
     if (!/\.config\.[cm]?[jt]s$/.test(name)) continue;
     const source = readText(join(root, name));
     if (!source || !/\bentry(?:Points)?\b/.test(source)) continue;
     const file = ts.createSourceFile(name, source, ts.ScriptTarget.Latest, true);
-    let config: ts.ObjectLiteralExpression | undefined;
+    const configs: ts.ObjectLiteralExpression[] = [];
     const visit = (node: ts.Node) => {
-      if (config) return;
-      if (ts.isObjectLiteralExpression(node) && field(node, ['entry', 'entryPoints'])) config = node;
+      if (ts.isObjectLiteralExpression(node) && field(node, ['entry', 'entryPoints'])) configs.push(node);
       else ts.forEachChild(node, visit);
     };
     visit(file);
+    if (configs.length > 1) {
+      unmatched.push(name);
+      continue;
+    }
+    const config = configs[0];
     if (!config || text(field(config, ['mode'])) === 'development') continue;
     const entry = field(config, ['entry', 'entryPoints'])!;
     const entries: Bundle['entries'] = [];
@@ -143,8 +149,11 @@ function runTargets(root: string, inputs: string[]) {
 // nest-cli.json and src/main.ts; only files that create a server and listen remain (a library entry that re-exports
 // is never one). Preferred: a bundler entry whose output file a start command runs, then a production bundler entry,
 // then the first remaining start command, nest-cli.json or src/main.ts candidate.
-export function selectEntry(root: string, files: SourceFile[]): { file?: SourceFile; label?: string; inputs: string[] } {
+// `unmatched` lists the production hints (start commands, bundler configs) that name no source file; with any, a
+// start command, nest-cli.json or default candidate may not be the file production runs.
+export function selectEntry(root: string, files: SourceFile[]): { file?: SourceFile; label?: string; inputs: string[]; unsure?: string } {
   const inputs: string[] = [];
+  const unmatched: string[] = [];
   const byName = new Map(files.map(file => [normalizeEntry(relative(root, file.getFilePath())), file]));
   const sourceFor = (target: string) => {
     const name = normalizeEntry(target);
@@ -152,18 +161,24 @@ export function selectEntry(root: string, files: SourceFile[]): { file?: SourceF
   };
   const candidates: { file: SourceFile; rank: number; label: string }[] = [];
   const targets = runTargets(root, inputs);
-  for (const bundle of bundlerConfigs(root)) {
+  for (const bundle of bundlerConfigs(root, unmatched)) {
     for (const entry of bundle.entries) {
       const file = sourceFor(entry.file);
-      if (!file) continue;
+      if (!file) {
+        unmatched.push(`${bundle.config} ${entry.file}`);
+        continue;
+      }
       const output = basename(bundle.filename.replace(/\[name\]/g, entry.name));
       const runner = targets.find(({ target }) => basename(target) === output);
       candidates.push({ file, rank: runner ? 0 : 1, label: `${bundle.config}${runner ? `; run by ${runner.by}` : ''}` });
     }
   }
+  const outputs = new Set(candidates.map(candidate => candidate.label));
   for (const { target, by } of targets) {
     const file = sourceFor(target);
     if (file) candidates.push({ file, rank: 2, label: by });
+    // A start command running a bundler output is matched through its bundle.
+    else if (![...outputs].some(label => label.endsWith(`run by ${by}`))) unmatched.push(`${by} ${target}`);
   }
   try {
     const cli = JSON.parse(readFileSync(join(root, 'nest-cli.json'), 'utf8'));
@@ -179,7 +194,8 @@ export function selectEntry(root: string, files: SourceFile[]): { file?: SourceF
     return /\.listen\s*\(/.test(source) && /\bexpress\s*\(|NestFactory\s*\.\s*create\b|createServer\s*\(/.test(source);
   });
   const best = serving.sort((a, b) => a.rank - b.rank)[0];
-  return best ? { file: best.file, label: `${normalizeEntry(relative(root, best.file.getFilePath()))}${extension(best.file)} (${best.label})`, inputs } :
+  const unsure = best && best.rank >= 2 && unmatched.length ? unmatched[0] : undefined;
+  return best ? { file: best.file, label: `${normalizeEntry(relative(root, best.file.getFilePath()))}${extension(best.file)} (${best.label})`, inputs, unsure } :
     { inputs };
 }
 
@@ -215,13 +231,35 @@ function libraryOf(callee: Node | undefined) {
   return path.startsWith('.') || path.startsWith('/') || local ? undefined : path;
 }
 
-// `express.Router()`, `Router()` or `express()`: a router holding layers of its own that are not indexed.
+// Calls registering on `node`'s const (`r.use(auth)`, `r.get(...)`) in the scope declaring it: a router of its own.
+function registersOn(node: Node | undefined) {
+  const decl = Node.isIdentifier(shallow(node)) ? definition(shallow(node)) : undefined;
+  if (!Node.isVariableDeclaration(decl) || !Node.isIdentifier(decl.getNameNode())) return false;
+  const name = decl.getName();
+  const scope = decl.getFirstAncestor(functionScope) ?? decl.getSourceFile();
+  return scope.getDescendantsOfKind(SyntaxKind.Identifier).some(reference => reference.getText() === name &&
+    ['use', 'route', ...routeMethods].includes(member(reference.getParentIfKind(SyntaxKind.PropertyAccessExpression))?.getName() ?? '') &&
+    member(reference.getParentIfKind(SyntaxKind.PropertyAccessExpression))?.getExpression() === reference && definition(reference) === decl);
+}
+
+// A package import that resolves nowhere while tsconfig `paths` are in effect (`~/generated/router` not yet built).
+function unresolvedLibrary(callee: Node | undefined) {
+  const root = Node.isPropertyAccessExpression(callee) ? callee.getExpression() : callee;
+  const importDecl = root?.getSymbol()?.getDeclarations()[0]?.getFirstAncestorByKind(SyntaxKind.ImportDeclaration);
+  return !!importDecl && unresolvedImport(importDecl);
+}
+
+// `express.Router()`, `Router()` or `express()`, another package's router factory (`PromiseRouter()`), or a const
+// that has handlers registered on it: a router holding layers of its own that are not indexed.
 function subRouter(node: Node | undefined) {
+  if (registersOn(node)) return true;
   const init = value(node);
   if (!Node.isCallExpression(init)) return false;
   const callee = init.getExpression();
   const name = Node.isPropertyAccessExpression(callee) ? callee.getName() : undefined;
-  if (libraryOf(callee) !== 'express') return false;
+  const library = libraryOf(callee);
+  if (library && library !== 'express' && /router/i.test(`${library} ${callee.getText()}`)) return true;
+  if (library !== 'express') return false;
   return name ? name === 'Router' : imported(callee, 'express') === 'Router' || !Node.isPropertyAccessExpression(callee) &&
     !imported(callee, 'express');
 }
@@ -250,7 +288,10 @@ function branchRuns(call: Node, boundary: Node, assumed: Set<string>): boolean |
         assumed.add(assignment ? `${name}=${assignment.value}` : `${name} unset`));
       if (!test) return undefined;
       if (!!test.value !== (child === parent.getThenStatement())) return false;
-    } else if (conditional(child, parent)) return undefined;
+    } else if (conditional(child, parent.getParent() ?? parent)) {
+      // `switch`, `&&`/`||`/`??`, `? :`, `try`, loops and nested functions: not decided.
+      return undefined;
+    }
   }
   return true;
 }
@@ -356,7 +397,8 @@ function returnsHandler(fn: Node | undefined) {
   return results.length > 0 && results.every(result => {
     const resolved = value(result);
     return Node.isArrowFunction(resolved) || Node.isFunctionExpression(resolved) ||
-      Node.isCallExpression(resolved) && !!libraryOf(resolved.getExpression()) && !subRouter(resolved);
+      Node.isCallExpression(resolved) && !!libraryOf(resolved.getExpression()) && !unresolvedLibrary(resolved.getExpression()) &&
+      !subRouter(resolved) && !subRouter(result);
   });
 }
 
@@ -379,7 +421,8 @@ function outerLayer(handler: Node, via: string, cond: boolean, model: NestModel)
   // A project function called here (`server.use(createRouter())`) is known only when it returns handlers.
   const known = Node.isArrowFunction(resolved) || Node.isFunctionExpression(resolved) || !invocation && Node.isFunctionDeclaration(decl) ||
     !!library && !subRouter(resolved) || !!invocation && !library && returnsHandler(callable(callee));
-  if (subRouter(resolved)) model.issue(`outer server sub-router unresolved: ${compact(handler).slice(0, 60)}`, handler);
+  if (subRouter(resolved) || subRouter(handler)) model.issue(`outer server sub-router unresolved: ${compact(handler).slice(0, 60)}`, handler);
+  else if (library && unresolvedLibrary(callee)) model.issue(`outer server middleware import unresolved: ${library}`, handler);
   else if (!known) model.issue(`outer server handler unresolved: ${compact(handler).slice(0, 60)}`, handler);
   const defSite = decl && !library && !decl.getSourceFile().isDeclarationFile() && !Node.isParameterDeclaration(decl) &&
     !Node.isArrowFunction(resolved) && !Node.isFunctionExpression(resolved) ? model.site(decl) : undefined;
@@ -512,6 +555,10 @@ export function attachedServer(root: string, files: SourceFile[], calls: CallExp
   const local = attaches.filter(call => call.getSourceFile() === entry.file);
   if (!entry.file) return unresolved('outer server entry unresolved', attaches[0]);
   if (local.length !== 1) return unresolved(`outer server attach point unresolved (entry ${entry.label})`, local[1] ?? attaches[0]);
+  // Another file attaches the application too, and a production hint names no source file: the entry may be that file.
+  if (entry.unsure && attaches.some(call => call.getSourceFile() !== entry.file)) {
+    model.issue(`outer server entry unresolved: ${entry.unsure} names no source file`, local[0]);
+  }
   const attach = local[0];
   const argument = shallow(attach.getArguments()[0])!;
   const holder = Node.isIdentifier(argument) ? definition(argument) : undefined;

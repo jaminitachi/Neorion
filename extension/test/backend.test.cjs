@@ -6517,3 +6517,87 @@ test('Nest follows chained outer server calls and keeps mutated lists, ambiguous
   assert.match(entry, /^# entry: src\/run\/prod\.ts \(package\.json scripts\.start:prod\)$/m);
   assert.doesNotMatch(entry, /exposedHeaders/);
 });
+
+test('Nest keeps switch, short-circuit and ternary outer server registrations conditional and partial', t => {
+  const { query, edit } = project(t, outerServer);
+  edit('src/run/prod.ts', content => content.replace('server.use(cors());', [
+    'switch (process.env.NODE_ENV) {',
+    "  case 'development': server.use(cors({ origin: 'dev' })); break;",
+    "  case 'production': server.use(cors({ origin: 'prod' })); break;",
+    '}',
+    "process.env.ENABLE_METRICS && server.use(cors({ origin: 'metrics' }));"
+  ].join('\n')));
+  const output = query('GET /api/v1/health');
+  for (const origin of ['dev', 'prod', 'metrics']) {
+    assert.match(output, new RegExp(`middleware cors\\(\\{ origin: '${origin}' \\}\\) .*\\[cond\\]$`, 'm'));
+  }
+  assert.match(output, /^# partial: conditional outer server registration \(src\/run\/prod\.ts:14\)/m);
+  assert.doesNotMatch(output, /^# complete/m);
+});
+
+test('Nest keeps the outer server entry partial when a production hint names no source file', t => {
+  const { query, edit, cwd } = project(t, outerServer);
+  const target = 'GET /api/v1/health';
+  // One bundler config file holding a dev and a production config is not decided.
+  for (const name of ['bundler.dev.config.js', 'bundler.prod.config.js', 'bundler.lib.config.js']) fs.rmSync(path.join(cwd, name));
+  fs.writeFileSync(path.join(cwd, 'webpack.config.js'), [
+    "const devConfig = { entry: './src/main.ts', mode: 'development', output: { filename: 'dev.js' } };",
+    "const prodConfig = { entry: './src/run/prod.ts', mode: 'production', output: { filename: 'main.js' } };",
+    'module.exports = [devConfig, prodConfig];'
+  ].join('\n'));
+  const multi = query(target);
+  assert.match(multi, /^# partial: outer server entry unresolved: webpack\.config\.js names no source file/m);
+  assert.doesNotMatch(multi, /^# complete/m);
+  // A start command whose output directory is not dist/.
+  fs.rmSync(path.join(cwd, 'webpack.config.js'));
+  fs.rmSync(path.join(cwd, 'docker'), { recursive: true });
+  edit('package.json', content => content.replace('"main":"dist/bundle.js",', '').replace('"scripts":{', '"scripts":{"start:prod":"node build/run/prod.js",'));
+  const outDir = query(target);
+  assert.match(outDir, /^# partial: outer server entry unresolved: package\.json scripts\.start:prod build\/run\/prod\.js names no source file/m);
+  assert.doesNotMatch(outDir, /^# complete/m);
+});
+
+test('Nest keeps third-party routers, registered-on consts and unresolved alias middleware on the outer server partial', t => {
+  const { query, edit } = project(t, outerServer);
+  const target = 'GET /api/v1/health';
+  edit('package.json', content => content.replace('"cors":"^2.8.5",', '"cors":"^2.8.5","express-promise-router":"^4.1.1",'));
+  edit('src/run/prod.ts', content => content.replace("import cors from 'cors';", "import cors from 'cors';\nimport PromiseRouter from 'express-promise-router';")
+    .replace('server.use(cors());', [
+      'server.use(cors());',
+      'function legacyAuth(req: any, _res: any, next: any) { next(); }',
+      'function createLegacyRouter() { const r = PromiseRouter(); r.use(legacyAuth); return r; }',
+      "server.use('/api', createLegacyRouter());"
+    ].join('\n')));
+  const factory = query(target);
+  assert.match(factory, /# partial: outer server handler unresolved: createLegacyRouter\(\)/);
+  assert.doesNotMatch(factory, /^# complete/m);
+  edit('src/run/prod.ts', content => content.replace("server.use('/api', createLegacyRouter());", "server.use('/api', PromiseRouter());"));
+  const direct = query(target);
+  assert.match(direct, /# partial: outer server sub-router unresolved: PromiseRouter\(\)/);
+  assert.doesNotMatch(direct, /^# complete/m);
+  // A package value that has handlers registered on it holds layers of its own.
+  edit('package.json', content => content.replace('"cors":"^2.8.5",', '"cors":"^2.8.5","legacy-app-kit":"^1.0.0",'));
+  edit('src/run/prod.ts', content => content.replace("server.use('/api', PromiseRouter());", "const legacy = createLegacyApp();\nlegacy.use(legacyAuth);\nserver.use('/api', legacy);")
+    .replace("import cors from 'cors';", "import cors from 'cors';\nimport createLegacyApp from 'legacy-app-kit';"));
+  const held = query(target);
+  assert.match(held, /# partial: outer server sub-router unresolved: legacy/);
+  assert.doesNotMatch(held, /^# complete/m);
+  // A tsconfig path alias that resolves nowhere (generated code not built yet) is not a package.
+  edit('src/run/prod.ts', content => content.replace("const legacy = createLegacyApp();\nlegacy.use(legacyAuth);\nserver.use('/api', legacy);", 'server.use(auditTrail());')
+    .replace("import cors from 'cors';", "import cors from 'cors';\nimport { auditTrail } from '~/generated/audit';"));
+  const alias = query(target);
+  assert.match(alias, /# partial: outer server middleware import unresolved: ~\/generated\/audit/);
+  assert.doesNotMatch(alias, /^# complete/m);
+});
+
+test('Nest keeps an outer route partial when parameters face literals on both sides', t => {
+  const { query, edit } = project(t, outerServer);
+  edit('src/health/health.controller.ts', content => content.replace("  @Post('events')",
+    "  @Get('users/:id')\n  user() {\n    return {};\n  }\n\n  @Post('events')"));
+  edit('src/run/prod.ts', content => content.replace('server.use(cors());', "server.use(cors());\nserver.get('/api/:version/users/me', cors({ origin: 'me-only' }));"));
+  const output = query('GET /api/v1/users/:id');
+  assert.match(output, /^# partial: outer server route depends on request \(src\/run\/prod\.ts:14\)/m);
+  assert.doesNotMatch(output, /^# complete/m);
+  // Different segment counts never meet.
+  assert.doesNotMatch(query('GET /api/v1/health'), /outer server route depends on request/);
+});

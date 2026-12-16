@@ -62,6 +62,13 @@ function prefixOverlap(mount: string, path: string) {
   return a.every((segment, i) => parameter(segment) || parameter(b[i]) || segment.toLowerCase() === b[i].toLowerCase());
 }
 
+// Whether two route templates of the same length can match one request through parameters facing literals on both
+// sides (`/api/:version/users/me` and `/api/v1/users/:id`).
+function exactOverlap(route: string, path: string) {
+  return joinPath(route).split('/').filter(Boolean).length === joinPath(path).split('/').filter(Boolean).length &&
+    prefixOverlap(route, path);
+}
+
 export function analyzeNest(root: string, project: Project, config?: EntryConfig, runRoot = root): BackendIndex {
   const files = project.getSourceFiles().filter(file => {
     const name = relative(root, file.getFilePath());
@@ -280,7 +287,8 @@ export function analyzeNest(root: string, project: Project, config?: EntryConfig
             line: model.layers[mount.ids[0]]?.line ?? mount.site?.line ?? endpoint.site.line };
           if (!matches || !methodMatches) {
             // A parameterized or catch-all endpoint (or one answering every method) serves some requests the route takes.
-            if (endpoint.path.includes('<?>') || matchPath(mount.path, endpoint.path, false, true) || matchPath(endpoint.path, mount.path, false, true)) {
+            if (endpoint.path.includes('<?>') || matchPath(mount.path, endpoint.path, false, true) || matchPath(endpoint.path, mount.path, false, true) ||
+                exactOverlap(mount.path, endpoint.path)) {
               model.issue('outer server route depends on request', site, ids);
             }
             return [];
