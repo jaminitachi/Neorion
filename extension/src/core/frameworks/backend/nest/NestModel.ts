@@ -2,7 +2,7 @@ import { Node, SyntaxKind, ts, type CallExpression, type ClassDeclaration, type 
 import { unresolvedImport } from './NestTsconfig';
 import type { BackendIssue, BackendLayer, Site } from '../BackendTypes';
 import { bindArguments, common, core, definition, elements, imported, literal, localFunction, opaqueObject, prop, returned,
-  substitute, value, type Arguments } from './NestSyntax';
+  substitute, value, type Arguments, type FunctionNode } from './NestSyntax';
 
 export type Enhancer = 'guard' | 'interceptor' | 'pipe';
 export type Binding = { conditional?: boolean; unordered?: boolean; ids?: number[] };
@@ -219,28 +219,78 @@ export class NestModel {
       const { initializer } = factoryOf(callee);
       if (Node.isCallExpression(initializer) && createDecorator(initializer)) return true;
       if (depth > 8) return false;
-      if (Node.isCallExpression(callee)) return false;
-      const label = Node.isIdentifier(callee) || Node.isPropertyAccessExpression(callee) ? callee.getText() : '?';
-      const factory = localFunction(callee);
+      let head = callee;
+      while (Node.isCallExpression(head)) head = head.getExpression();
+      const label = Node.isIdentifier(head) || Node.isPropertyAccessExpression(head) ? head.getText() : '?';
       if (!call) {
-        // A bare decorator that names a const holding a decorator expression.
+        if (Node.isCallExpression(callee)) return false;
+        // A bare decorator that names a const holding a decorator expression, or a hand-written decorator function.
         const decl = definition(callee);
         const init = Node.isVariableDeclaration(decl) && decl.getVariableStatement()?.getDeclarationKind() === 'const' ?
           value(decl.getInitializer()) : undefined;
-        return Node.isCallExpression(init) && apply(decorator, init.getExpression(), init, [...chain, label], undefined, depth + 1);
+        if (Node.isCallExpression(init)) return apply(decorator, init.getExpression(), init, [...chain, label], undefined, depth + 1);
+        const fn = localFunction(callee);
+        return !!fn && imperative(decorator, fn, new Map(), [...chain, label], depth + 1);
       }
-      const inner = returned(factory);
-      const args = substitute(call.getArguments(), params);
-      const bound = factory && args && bindArguments(factory, args);
-      return !!bound && Node.isCallExpression(inner) &&
-        apply(decorator, inner.getExpression(), inner, [...chain, label], bound, depth + 1);
+      const made = produced(call, params, depth);
+      const inner = made && returned(made.fn);
+      if (made && Node.isCallExpression(inner)) return apply(decorator, inner.getExpression(), inner, [...chain, label], made.bound, depth + 1);
+      return !!made && (Node.isArrowFunction(inner) || Node.isFunctionExpression(inner)) &&
+        imperative(decorator, inner, made.bound, [...chain, label], depth + 1);
     };
+    // The local function a decorator factory call (possibly curried: `F(a)(b)`) returns from, with the
+    // parameters of every factory level bound to the call's arguments.
+    const produced = (call: CallExpression, params: Arguments | undefined, depth: number):
+        { fn: FunctionNode; bound: Arguments } | undefined => {
+      if (depth > 8) return;
+      const callee = call.getExpression();
+      const outer = Node.isCallExpression(callee) ? produced(callee, params, depth + 1) : undefined;
+      const result = outer && returned(outer.fn);
+      const fn = !Node.isCallExpression(callee) ? localFunction(callee) :
+        Node.isArrowFunction(result) || Node.isFunctionExpression(result) ? result : undefined;
+      const args = substitute(call.getArguments(), params);
+      const bound = fn && args && bindArguments(fn, args);
+      return bound && { fn, bound: new Map([...outer?.bound ?? [], ...bound]) };
+    };
+    // A hand-written decorator `(target, key?, descriptor?) => { Dec(args)(target, key, descriptor); ... }`
+    // applies each Nest decorator in statement order, as applyDecorators does. Any other statement, or a
+    // call that does not pass the decorator's own parameters through, may apply something unmodeled.
+    const imperative = (decorator: Decorator, fn: FunctionNode, params: Arguments, chain: string[], depth: number) => {
+      const parameters = fn.getParameters();
+      const own = (arg: Node, index: number) => Node.isIdentifier(arg) && definition(arg) === parameters[index];
+      const fail = (node: Node) => {
+        unresolvedInner ??= node.getText().replace(/\s+/g, ' ').slice(0, 80);
+        return false;
+      };
+      if (fn.isAsync() || !Node.isArrowFunction(fn) && fn.isGenerator() || !parameters.length || parameters.length > 3 ||
+          parameters.some(parameter => parameter.isRestParameter() || !Node.isIdentifier(parameter.getNameNode()))) return false;
+      const body = fn.getBody();
+      if (!body) return false;
+      const statements = Node.isBlock(body) ? body.getStatements() : [body];
+      let resolved = true;
+      for (const statement of statements) {
+        if (Node.isEmptyStatement(statement)) continue;
+        const expression = Node.isExpressionStatement(statement) ? statement.getExpression() : statement;
+        const target = Node.isCallExpression(expression) ? expression.getExpression() : undefined;
+        const args = Node.isCallExpression(expression) ? expression.getArguments() : [];
+        // On a method, Nest's Use* decorators read the descriptor (without it they write class metadata).
+        if (!Node.isCallExpression(target) || args.length !== parameters.length || !args.every(own) ||
+            scope === 'method' && args.length < 3) {
+          resolved = fail(statement);
+          continue;
+        }
+        if (!apply(decorator, target.getExpression(), target, chain, params, depth)) resolved = fail(target);
+      }
+      return resolved;
+    };
+    let unresolvedInner: string | undefined;
     // TypeScript invokes stacked decorators from bottom to top.
     for (const decorator of node.getDecorators().reverse()) {
       const call = decorator.getCallExpression();
       const callee = call?.getExpression() ?? decorator.getExpression();
+      unresolvedInner = undefined;
       if (!apply(decorator, callee, call, [], undefined, 0)) {
-        this.issue(`custom decorator ${decorator.getName()} not resolved`, decorator, ids);
+        this.issue(`custom decorator ${decorator.getName()} not resolved${unresolvedInner ? `: ${unresolvedInner}` : ''}`, decorator, ids);
       }
     }
     return out;
