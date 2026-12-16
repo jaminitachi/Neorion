@@ -217,7 +217,7 @@ export async function serve(root: string, { autoBuild, confirm, discover = autoB
           const result = await queryApp(app.directory, name, args);
           results.push({ app: app.id, ...result });
           // Let the current build finish before starting more apps on the next request.
-          if (result.building) return reply(appQueryText(results) + '\n# partial: remaining apps pending');
+          if (result.building) return reply(appQueryText(results, { pending: true }));
         }
         return reply(appQueryText(results), results.every(result => result.error) || undefined);
       });

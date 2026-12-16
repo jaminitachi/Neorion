@@ -8,6 +8,7 @@ import { formatProjectCandidates, projectAppsLabel, type ProjectSelection } from
 import { BACKEND_INDEX_REVISION, GRAPH_INDEX_REVISION, INDEX_PATH, INDEX_SCHEMA, QUERY_INDEX_REVISION, ROUTER_INDEX_REVISION, VERSION, WRAPPER_INDEX_REVISION, type QueryIndex } from './Index';
 import { backendDependencySnapshot, projectSnapshot, routerDependencySnapshot, workspaceInputsHash, workspaceSourcesHash } from '../core/ProjectSnapshot';
 import type { QueryAnswer } from './Query';
+import { checkApps, footer, isFooterComplete, withoutComplete } from './Checker';
 
 type BuildResult = { error?: string; building?: boolean };
 const builds = new Map<string, Promise<BuildResult>>();
@@ -188,7 +189,7 @@ export function projectRootNotice({ directory, guessCandidates, searchLimited, d
 
 export function projectText(selection: ProjectSelection, requested: string, text: string) {
   const notice = projectRootNotice(selection, requested);
-  const result = notice ? text.replace(/\n# complete:[^\n]*$/, '') : text;
+  const result = notice ? withoutComplete(text) : text;
   return `Project: ${selection.directory.replace(/[\r\n]/g, ' ')}${notice}\n${result}`;
 }
 
@@ -199,26 +200,18 @@ export function appList(selection: ProjectSelection) {
     '# hint: Use --app <name> on the CLI or set app in the MCP query.'].join('\n');
 }
 
-export function appQueryText(results: (QueryAnswer & { app: string; error?: boolean })[]) {
-  let partial = false;
-  const resolved = results.some(result => result.targetResolved);
-  const sections = results.map(({ app, text, error }) => {
+// The checker decides the combined footer (checkApps); this only labels each app's lines.
+export function appQueryText(results: (QueryAnswer & { app: string; error?: boolean })[], options: { pending?: boolean } = {}) {
+  const { coverage, absent } = checkApps({ answers: results, pending: !!options.pending });
+  const sections = results.map(({ app, text }, position) => {
     const label = '[' + JSON.stringify(app) + ']';
     const heading = `App: ${JSON.stringify(app)}\n`;
-    if (resolved && !error && text.endsWith('\n# partial: target unresolved')) {
-      return heading + label + ' # not present in this app';
-    }
-    let coverage = false;
-    const lines = text.trimEnd().split('\n').flatMap(line => {
-      if (line.startsWith('# complete:')) {
-        coverage = true;
-        return [];
-      }
-      if (line.startsWith('# partial:')) return ['# partial: ' + label + line.slice('# partial:'.length)];
-      return line ? [label + ' ' + line] : [];
-    });
-    partial ||= !coverage || !!error;
-    return heading + lines.join('\n');
+    if (absent[position]) return heading + label + ' # not present in this app';
+    const lines = text.trimEnd().split('\n');
+    // An app's own complete footer is replaced by the combined one.
+    if (isFooterComplete(lines.at(-1)!)) lines.pop();
+    return heading + lines.flatMap(line => line.startsWith('# partial:') ? ['# partial: ' + label + line.slice('# partial:'.length)] :
+      line ? [label + ' ' + line] : []).join('\n');
   });
-  return sections.join('\n\n') + (partial ? '\n# partial: see app results' : '\n# complete: all listed apps');
+  return sections.join('\n\n') + '\n' + footer(coverage);
 }
