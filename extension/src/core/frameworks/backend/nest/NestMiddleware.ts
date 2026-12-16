@@ -344,7 +344,11 @@ export function nestMiddleware(modules: NestModuleEntry[], controllers: Map<Clas
       // keep their insertion order from 11.0.5, which is not decided here.
       const kinds = [...matchingModules.values()];
       const globals = kinds.filter(global => global === true).length;
-      if (kinds.length > 1 && (ambiguousDistance || nest7 || deferred ||
+      // A global module's place differs between 11.0.0-11.0.4 (distance MAX_VALUE, sorted last), 11.0.5+ (first) and
+      // earlier majors (its import distance), so it is undecided for a version range or a locked 11.0.0-11.0.4.
+      const globalUndecided = kinds.some(global => global !== false) &&
+        (version.basis === 'manifest-range' || major === 11 && !globalFirst);
+      if (kinds.length > 1 && (ambiguousDistance || nest7 || deferred || globalUndecided ||
           (Number.isFinite(major) ? globalFirst && (kinds.includes(undefined) || globals > 1) : kinds.some(global => global !== false)))) {
         model.issue('middleware order across modules uncertain', endpoint.site, ids);
       }

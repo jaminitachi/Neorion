@@ -5810,11 +5810,11 @@ bootstrap();
   const direct = query('GET /items');
   assert.deepEqual(layers(direct), ['RequestId', 'Audit'], direct);
   assert.match(direct, /^# complete:/m, direct);
-  // Global-first shipped in 11.0.5: 11.0.4 keeps the distance order (AppModule 0, RequestContextModule 1).
+  // Global-first shipped in 11.0.5: 11.0.4 sorts the global module last (distance MAX_VALUE), left partial.
   for (const file of ['package.json', 'package-lock.json']) edit(file, content => content.replace(/11\.1\.29/g, '11.0.4'));
   const early = query('GET /items');
   assert.deepEqual(layers(early), ['Audit', 'RequestId'], early);
-  assert.doesNotMatch(early, /order across modules uncertain/, early);
+  assert.match(early, /^# partial: middleware order across modules uncertain/m, early);
   // A range read by its lower bound: ~11.1 is 11.1.0, after 11.0.5.
   edit('package.json', content => content.replace(/"@nestjs\/core":\s*"[^"]*"/, '"@nestjs/core":"~11.1"'));
   edit('package-lock.json', () => '{"lockfileVersion":3,"packages":{}}');
@@ -6240,6 +6240,113 @@ export class UsersModule {}
   const output = query('GET /users');
   assert.match(output, /^# partial: module imported as more than one module instance/m, output);
   assert.doesNotMatch(output, /^# complete/m, output);
+});
+
+test('Nest leaves a cached register() partial when its cache key reads a destructured or reassigned local', t => {
+  const source = nestHeader + `
+@Injectable() class WebhookAuthGuard implements CanActivate { canActivate() { return true; } }
+abstract class SubModule {
+  private static readonly modules = new Map<string, DynamicModule>();
+  protected static getCached(key: string) { return SubModule.modules.get(key); }
+  protected static cacheModule(key: string, module: DynamicModule): DynamicModule {
+    SubModule.modules.set(key, module);
+    return module;
+  }
+}
+class WebhooksModule extends SubModule {
+  static register(options: { isMainImport: boolean }): DynamicModule {
+    const { isMainImport } = options;
+    const cacheKey = \`WebhooksModule:\${isMainImport}\`;
+    const cached = this.getCached(cacheKey);
+    if (cached) return cached;
+    return this.cacheModule(cacheKey, {
+      module: WebhooksModule,
+      providers: [...(options.isMainImport ? [{ provide: APP_GUARD, useClass: WebhookAuthGuard }] : [])],
+    });
+  }
+}
+@Module({ imports: [WebhooksModule.register({ isMainImport: false })], controllers: [UsersController] })
+class UsersModule {}
+@Module({ imports: [UsersModule, WebhooksModule.register({ isMainImport: true })] })
+class AppModule {}
+` + nestBootstrap();
+  const { edit, query } = singleFileNest(t, source);
+  const destructured = query('GET /users');
+  assert.match(destructured, /^# partial: dynamic module cache key unresolved/m, destructured);
+  assert.doesNotMatch(destructured, /^# complete/m, destructured);
+  edit('main.ts', content => content.replace('const { isMainImport } = options;\n', '')
+    .replace('const cacheKey = `WebhooksModule:${isMainImport}`;', "let cacheKey = 'WebhooksModule';\n    if (options.isMainImport) cacheKey += ':main';"));
+  const reassigned = query('GET /users');
+  assert.match(reassigned, /^# partial: dynamic module cache key unresolved/m, reassigned);
+  assert.doesNotMatch(reassigned, /^# complete/m, reassigned);
+});
+
+test('Nest leaves an inert package module partial when its options list modules or providers', t => {
+  const source = nestHeader.replace("import { APP_GUARD, NestFactory } from '@nestjs/core';",
+    "import { APP_GUARD, NestFactory } from '@nestjs/core';\nimport { BullModule } from '@nestjs/bull';") + `
+@Injectable() class RedisConfigService { readonly redis = { host: '127.0.0.1', port: 6379 }; }
+@Injectable() class AuthGuard implements CanActivate { canActivate() { return true; } }
+@Injectable() class RolesGuard implements CanActivate { canActivate() { return true; } }
+@Module({ providers: [RedisConfigService, { provide: APP_GUARD, useClass: AuthGuard }], exports: [RedisConfigService] })
+class CommonModule implements NestModule {
+  configure(consumer: MiddlewareConsumer) { consumer.apply(AuthMiddleware).forRoutes('*'); }
+}
+@Module({ controllers: [UsersController], providers: [{ provide: APP_GUARD, useClass: RolesGuard }] })
+class UsersModule {}
+@Module({
+  imports: [
+    BullModule.forRootAsync({
+      imports: [CommonModule],
+      inject: [RedisConfigService],
+      useFactory: (cfg: RedisConfigService) => ({ redis: cfg.redis }),
+    }),
+    UsersModule,
+  ],
+})
+class AppModule {}
+` + nestBootstrap();
+  const { edit, query } = singleFileNest(t, source);
+  const listed = query('GET /users');
+  assert.match(listed, /middleware AuthMiddleware/, listed);
+  assert.match(listed, /guard AuthGuard/, listed);
+  assert.match(listed, /^# partial: dynamic module options unresolved/m, listed);
+  assert.doesNotMatch(listed, /^# complete/m, listed);
+  // Plain options add nothing and leave the answer as it was.
+  edit('main.ts', content => content.replace(/BullModule\.forRootAsync\(\{[\s\S]*?\}\),\n/, "BullModule.forRoot({ redis: { host: '127.0.0.1' } }),\n"));
+  const plain = query('GET /users');
+  assert.doesNotMatch(plain, /dynamic module options unresolved|AuthMiddleware/, plain);
+});
+
+test('Nest leaves global middleware order undecided for a version range or a locked 11.0.0-11.0.4', t => {
+  // 11.0.0-11.0.4 give @Global() modules distance MAX_VALUE without sorting them first (they run last), 11.0.5+ run them
+  // first, and earlier majors at their import distance; a range like ^11.0.0 can install any of these.
+  const source = nestHeader.replace('Get, Injectable', 'Get, Global, Injectable') + `
+class RequestContextMiddleware { use(req: any, res: any, next: () => void) { next(); } }
+@Global() @Module({})
+class RequestContextModule implements NestModule {
+  configure(consumer: MiddlewareConsumer) { consumer.apply(RequestContextMiddleware).forRoutes('*'); }
+}
+@Module({ imports: [RequestContextModule] })
+class CoreModule {}
+@Module({ controllers: [UsersController] })
+class UsersModule implements NestModule {
+  configure(consumer: MiddlewareConsumer) { consumer.apply(UsersMiddleware).forRoutes('*'); }
+}
+@Module({ imports: [CoreModule, UsersModule] })
+class AppModule {}
+` + nestBootstrap();
+  const locked = singleFileNest(t, source, '11.1.29').query('GET /users');
+  assert.ok(locked.indexOf('middleware RequestContextMiddleware') < locked.indexOf('middleware UsersMiddleware'), locked);
+  assert.doesNotMatch(locked, /middleware order across modules uncertain/, locked);
+  const early = singleFileNest(t, source, '11.0.0').query('GET /users');
+  assert.match(early, /^# partial: middleware order across modules uncertain/m, early);
+  assert.doesNotMatch(early, /^# complete/m, early);
+  const ranged = singleFileNest(t, source, '11.1.29');
+  ranged.edit('package.json', content => content.replace(/"11\.1\.29"/g, '"^11.0.0"').replace(/\^\^/g, '^'));
+  fs.rmSync(path.join(ranged.cwd, 'package-lock.json'));
+  const range = ranged.query('GET /users');
+  assert.match(range, /^# partial: middleware order across modules uncertain/m, range);
+  assert.doesNotMatch(range, /^# complete/m, range);
 });
 
 test('Nest does not fold an env-conditional spread of a list mutated anywhere', t => {

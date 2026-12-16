@@ -166,7 +166,8 @@ function readDynamicModule(call: Node | undefined) {
   // A method that returns its cached module again builds one module per cache key: per class + method, or, when the
   // key reads the method's parameters (`${name}:${isMainImport}`), per argument list as well.
   const hit = ownReturns(method, body).map(cacheVariable).find(decl => decl);
-  const keyed = hit && readsParameter(method, hit.getInitializer()!);
+  const reads = hit ? readsParameter(method, hit.getInitializer()!) : 'no';
+  const keyed = reads === 'yes';
   // An argument is the same value only as the same literal or the same declaration (`options` in two files are two
   // values); any other argument expression counts as a value of its own.
   const argumentKey = (arg: Node) => {
@@ -178,18 +179,33 @@ function readDynamicModule(call: Node | undefined) {
   };
   const cached = hit ? `${type.getSourceFile().getFilePath()}:${type.getName()}.${method.getName()}` +
     (keyed ? `(${call.getArguments().map(argumentKey).join(', ')})` : '') : undefined;
-  return { type, returns, pending, cached, args: bindArguments(method as unknown as FunctionNode, call.getArguments()) };
+  return { type, returns, pending, cached, uncertainKey: reads === 'unknown',
+    args: bindArguments(method as unknown as FunctionNode, call.getArguments()) };
 }
 
-// Whether an expression reads a parameter of `fn`, directly or through consts the function declares.
-function readsParameter(fn: Node, node: Node, depth = 0): boolean {
-  if (depth > 6) return true;
-  return [node, ...node.getDescendantsOfKind(SyntaxKind.Identifier)].some(identifier => {
+// Whether an expression reads a parameter of `fn`, directly or through consts the function declares. `unknown` when
+// it reads a destructured binding or a `let`/`var` of `fn` (`const { isMainImport } = options`, `key += ...`), which
+// are not followed.
+function readsParameter(fn: Node, node: Node, depth = 0): 'yes' | 'no' | 'unknown' {
+  if (depth > 6) return 'unknown';
+  let result: 'yes' | 'no' | 'unknown' = 'no';
+  for (const identifier of [node, ...node.getDescendantsOfKind(SyntaxKind.Identifier)]) {
     const decl = Node.isIdentifier(identifier) ? definition(identifier) : undefined;
-    if (Node.isParameterDeclaration(decl)) return decl.getParent() === fn;
-    const init = Node.isVariableDeclaration(decl) && decl.getFirstAncestor(parent => functionScope(parent)) === fn ? decl.getInitializer() : undefined;
-    return !!init && readsParameter(fn, init, depth + 1);
-  });
+    if (!decl) continue;
+    const inside = decl.getFirstAncestor(parent => functionScope(parent)) === fn;
+    let answer: 'yes' | 'no' | 'unknown' = 'no';
+    if (Node.isParameterDeclaration(decl)) answer = decl.getParent() === fn ? 'yes' : 'no';
+    else if (Node.isBindingElement(decl)) answer = inside ? 'unknown' : 'no';
+    else if (Node.isVariableDeclaration(decl) && inside) {
+      const list = decl.getParent();
+      const constant = Node.isVariableDeclarationList(list) && (list.getFlags() & ts.NodeFlags.Const) !== 0;
+      const init = decl.getInitializer();
+      answer = !constant ? 'unknown' : init ? readsParameter(fn, init, depth + 1) : 'no';
+    }
+    if (answer === 'yes') return 'yes';
+    if (answer === 'unknown') result = 'unknown';
+  }
+  return result;
 }
 
 // The class `forwardRef(() => Module)` names; Nest unwraps it where it compiles the module (core injector/compiler.js extractMetadata).
@@ -371,6 +387,7 @@ export function nestModules(root: Node | undefined, model: NestModel) {
     }
     if (insert) {
       const dynamic = type ? undefined : ownDynamicModule(resolved);
+      if (dynamic?.uncertainKey) model.issue('dynamic module cache key unresolved', entry);
       if (dynamic) register(dynamic.type, dynamic.cached ?? `${resolved!.getSourceFile().getFilePath()}:${resolved!.getStart()}`, dynamic.returns, dynamic.args);
       else if (type && !type.getSourceFile().isDeclarationFile()) register(type, 'static');
       return;
@@ -387,13 +404,26 @@ export function nestModules(root: Node | undefined, model: NestModel) {
           }
           if (Object.entries(inertDynamicModules).some(([pkg, names]) =>
             names.includes(imported(callee.getExpression(), pkg) ?? '')) &&
-            /^(?:forRoot|forFeature)(?:Async)?$/.test(callee.getName())) return;
+            /^(?:forRoot|forFeature)(?:Async)?$/.test(callee.getName())) {
+            // Options that list modules or providers (`forRootAsync({ imports: [CommonModule] })`) add them to the graph
+            // where the package's module is scanned; that position is not modelled, so the answer is partial and the
+            // listed modules are still visited so their routes are shown.
+            for (const argument of resolved.getArguments()) {
+              const options = value(argument);
+              if (!Node.isObjectLiteralExpression(options) ||
+                  !['imports', 'providers', 'extraProviders'].some(name => options.getProperty(name))) continue;
+              model.issue('dynamic module options unresolved', argument);
+              for (const dependency of array(prop(options, 'imports'), () => {})) follow(dependency);
+            }
+            return;
+          }
         }
       }
       const dynamic = ownDynamicModule(resolved);
       // Each evaluated call returns a fresh object, and Nest 11's default by-reference module key gives each its own
       // instance (injector/opaque-key-factory/by-reference-module-opaque-key-factory, 11.1.29), so two calls with the
       // same text are still two instances; a call reached through one shared binding is one.
+      if (dynamic?.uncertainKey) model.issue('dynamic module cache key unresolved', entry);
       if (dynamic) return register(dynamic.type, dynamic.cached ?? `${resolved!.getSourceFile().getFilePath()}:${resolved!.getStart()}`, dynamic.returns, dynamic.args);
       if (installedInert(resolved, follow)) return;
       model.issue('module import unresolved', entry);
