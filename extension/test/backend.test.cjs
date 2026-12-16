@@ -4690,6 +4690,61 @@ test('Gin walks a call into a package that cannot reach Gin when its receiver ho
   assert.match(output, /^handler internal\/api\/server\.go:\d+ Server\.listOrders$/m, output);
 });
 
+test('Gin walks a call into a package that cannot reach Gin when it is handed a method value whose receiver holds a Gin callback', t => {
+  const main = 'package main\n\nimport (\n\t"example.com/app/internal/api"\n\t"example.com/app/pkg/app"\n)\n\n' +
+    'func main() {\n\trunner := app.New(api.SetupMiddleware)\n\tif err := app.Bootstrap(runner.Init); err != nil {\n\t\treturn\n\t}\n' +
+    '\tapi.RegisterRoutes()\n\t_ = api.Engine.Run(":8080")\n}\n';
+  const runner = 'package app\n\ntype Runner struct{ initFn func() error }\n\n' +
+    'func New(initFn func() error) *Runner { return &Runner{initFn: initFn} }\nfunc (r *Runner) Init() error { return r.initFn() }\n' +
+    'func Bootstrap(fn func() error) error { return fn() }\n';
+  const api = 'package api\n\nimport "github.com/gin-gonic/gin"\n\nvar Engine = gin.Default()\n\n' +
+    'func AuthMiddleware() gin.HandlerFunc { return func(c *gin.Context) { c.Next() } }\n' +
+    'func SetupMiddleware() error { Engine.Use(AuthMiddleware()); return nil }\n' +
+    'func RegisterRoutes() { Engine.GET("/api/orders", listOrders) }\nfunc listOrders(c *gin.Context) {}\n';
+  const output = goProject(t, main, { 'pkg/app/app.go': runner, 'internal/api/server.go': api })('GET /api/orders');
+  assert.match(output, /^3 internal\/api\/server\.go:\d+ engine-middleware api\.AuthMiddleware\(\)/m, output);
+  assert.match(output, /^handler internal\/api\/server\.go:\d+ api\.listOrders$/m, output);
+});
+
+test('Gin walks a call into a package that cannot reach Gin when it stores a Gin callback to run later', t => {
+  const main = 'package main\n\nimport (\n\t"example.com/app/internal/api"\n\t"example.com/app/pkg/app"\n)\n\n' +
+    'func main() {\n\tsrv := api.NewServer()\n\trunner := app.New()\n\trunner.SetInit(srv.SetupAuth)\n' +
+    '\tsrv.Engine.Use(api.RequestIDMiddleware())\n\tif err := runner.Init(); err != nil {\n\t\treturn\n\t}\n' +
+    '\tsrv.RegisterRoutes()\n\t_ = srv.Engine.Run(":8080")\n}\n';
+  const runner = 'package app\n\ntype Runner struct{ initFn func() error }\n\n' +
+    'func New() *Runner { return &Runner{} }\nfunc (r *Runner) SetInit(fn func() error) { r.initFn = fn }\n' +
+    'func (r *Runner) Init() error { return r.initFn() }\n';
+  const api = 'package api\n\nimport "github.com/gin-gonic/gin"\n\n' +
+    'func RequestIDMiddleware() gin.HandlerFunc { return func(c *gin.Context) { c.Next() } }\n' +
+    'func AuthMiddleware() gin.HandlerFunc { return func(c *gin.Context) { c.Next() } }\n' +
+    'type Server struct{ Engine *gin.Engine }\n\nfunc NewServer() *Server { return &Server{Engine: gin.Default()} }\n' +
+    'func (s *Server) SetupAuth() error { s.Engine.Use(AuthMiddleware()); return nil }\n' +
+    'func (s *Server) RegisterRoutes() { s.Engine.GET("/api/orders", s.listOrders) }\nfunc (s *Server) listOrders(c *gin.Context) {}\n';
+  const output = goProject(t, main, { 'pkg/app/app.go': runner, 'internal/api/server.go': api })('GET /api/orders');
+  const rows = output.split('\n').filter(line => /^\d+ /.test(line)).map(line => line.split(' ')[3]);
+  assert.deepEqual(rows, ['gin.Logger', 'gin.Recovery', 'api.RequestIDMiddleware()', 'api.AuthMiddleware()'], output);
+});
+
+test('Gin keeps a field written after an early return taken at a settings default unknown', t => {
+  const main = 'package main\n\nimport "example.com/app/internal/server"\n\nfunc main() { _ = server.New().Router().Run(":8080") }\n';
+  const settings = 'package settings\n\nimport "strconv"\n\nvar defaultValueMap = map[string]string{"rateLimitEnable": "false"}\n\n' +
+    'type Service struct{ store map[string]string }\n\n' +
+    'func (s *Service) getString(key string) string {\n\tif v, ok := s.store[key]; ok {\n\t\treturn v\n\t}\n\treturn defaultValueMap[key]\n}\n' +
+    'func (s *Service) getBool(key string) bool { b, _ := strconv.ParseBool(s.getString(key)); return b }\n' +
+    'func (s *Service) GetRateLimitEnable() bool { return s.getBool("rateLimitEnable") }\n';
+  const server = 'package server\n\nimport (\n\t"example.com/app/internal/settings"\n\t"github.com/gin-gonic/gin"\n)\n\n' +
+    'func RateLimitMiddleware() gin.HandlerFunc { return func(c *gin.Context) { c.Next() } }\n\n' +
+    'type Server struct {\n\tengine      *gin.Engine\n\tsettings    settings.Service\n\tmiddlewares []gin.HandlerFunc\n}\n\n' +
+    'func New() *Server { return &Server{engine: gin.Default()} }\n' +
+    'func (s *Server) configureRateLimit() {\n\tif !s.settings.GetRateLimitEnable() {\n\t\treturn\n\t}\n' +
+    '\ts.middlewares = []gin.HandlerFunc{RateLimitMiddleware()}\n}\n' +
+    'func (s *Server) Router() *gin.Engine {\n\ts.configureRateLimit()\n\ts.engine.Use(s.middlewares...)\n' +
+    '\ts.engine.GET("/api/items", s.listItems)\n\treturn s.engine\n}\nfunc (s *Server) listItems(c *gin.Context) {}\n';
+  const output = goProject(t, main, { 'internal/settings/settings.go': settings, 'internal/server/server.go': server })('GET /api/items');
+  assert.doesNotMatch(output, /RateLimitMiddleware|^# complete/m, output);
+  assert.match(output, /^# partial: handler spread unresolved/m, output);
+});
+
 test('Gin keeps a route of a shared engine factory ambiguous when only one of its engines gets unresolved middleware', t => {
   const main = 'package main\n\nimport (\n\t"example.com/app/internal/httpserver"\n\t"github.com/gin-gonic/gin"\n)\n\n' +
     'func authMiddleware() gin.HandlerFunc { return func(c *gin.Context) { c.Next() } }\n' +

@@ -1331,7 +1331,7 @@ export class GroupFlow {
     // any held there that is declared where Gin is reachable keeps the call walked.
     if (!this.packages.sourcePackages(pkg).length || this.packages.reachesGinImports(pkg) || !this.scalarResults(def) ||
       this.ginHeld([target.receiver, ...target.closure?.values() ?? []], false) ||
-      this.ginHeld(args.map(arg => arg.value), true)) return false;
+      args.some((arg, index) => this.ginHeld([arg.value], false) && !this.calledInPlace(def, arg, index))) return false;
     const scope = this.ginFreeScope(pkg);
     for (const key of scope.mentioned) {
       if (this.packages.globals.get(key)?.node.type === 'const_spec') continue;
@@ -1342,6 +1342,44 @@ export class GroupFlow {
       const value = this.global.get(key);
       if (this.ginHeld([value], false) || value !== undefined && scope.assigned.has(key) ||
         typeof value === 'object' && (value.kind === 'object' || value.kind === 'sequence' || value.kind === 'address')) return false;
+    }
+    return true;
+  }
+
+  // Whether an argument is a function value declared where Gin is reachable that the callee only calls (or compares with
+  // nil) in its own body: following it as possibly called at the call site (escapeArguments) then keeps the program order.
+  // One the callee stores (a hook registered on a runner and run later), forwards, captures in a closure or receives through
+  // a variadic parameter, and one held inside another value (a struct, a slice, a method value's receiver), is not.
+  private calledInPlace(def: Declaration, arg: Argument, index: number) {
+    const value = arg.value;
+    if (arg.spread || typeof value !== 'object' || value.kind !== 'reference' || !value.def || value.call !== undefined ||
+      value.external || !this.packages.reachesGinImports(value.def.file.pkg)) return false;
+    const names: Node[] = [];
+    for (const param of children(field(def.node, 'parameters'))) {
+      if (param.type === 'variadic_parameter_declaration') return false;
+      const declared = fields(param, 'name');
+      if (!declared.length) names.push(param);
+      append(names, declared);
+    }
+    const name = names[index];
+    if (!name) return false;
+    if (name.type !== 'identifier' || name.text === '_') return true;
+    const stack = [field(def.node, 'body')].filter((node): node is Node => !!node);
+    while (stack.length) {
+      const node = stack.pop()!;
+      if (node.type === 'func_literal') {
+        if (node.text.includes(name.text)) return false;
+        continue;
+      }
+      if (node.type === 'identifier' && node.text === name.text) {
+        const parent = node.parent;
+        const called = parent?.type === 'call_expression' && field(parent, 'function')?.equals(node);
+        const other = parent?.type === 'binary_expression' ? children(parent).find(child => !child.equals(node)) : undefined;
+        const compared = other?.type === 'nil' && /^[!=]=$/.test(goOperator(parent!) ?? '');
+        if (!called && !compared) return false;
+        continue;
+      }
+      stack.push(...children(node));
     }
     return true;
   }
@@ -2095,7 +2133,9 @@ export class GroupFlow {
     const side = gate?.notes && settingsOnly(gate.notes) && returning.size === 1 ? [...returning][0] : undefined;
     const after: Gate | undefined = side === undefined ? undefined :
       { runs: side ? !gate!.taken : gate!.taken, issue: gateIssue!, notes: gate!.notes };
-    frame.conditional ||= mayReturn && !after;
+    // Past an early return taken at the defaults, writes stay unknown (a field set there never holds at the defaults): only
+    // registrations carry the gate.
+    frame.conditional ||= mayReturn && (!after || !after.runs);
     const undecided = assumed === 'undecided' ? { ...site(frame, condition!), reason: 'early return undecided at settings defaults' } : undefined;
     if (mayReturn) frame.guards = [...frame.guards, { ...this.guard('return', frame), leaks, served: this.served,
       ...after ? { gate: after } : {}, ...undecided ? { undecided } : {} }];
