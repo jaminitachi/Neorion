@@ -123,6 +123,8 @@ const column = (line: string, token: string) => {
   return match ? match.index + match[0].length - token.length : -1;
 };
 const capital = (method: string) => method[0] + method.slice(1).toLowerCase();
+// FastAPI `APIRouter(route_class=X)` or a route's `route_class_override=X`.
+const routeClass = /^route_class(?:_override)?=[\w.]+$/;
 const ginMethods = /\.(?:GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS|Any|Handle|Match)\(/;
 const catchAll = /(?:^|\/)(?:\*\w*|\{\*\w*\}|:?\w*\(\.\*\)|\{\w+:path\})(?:\/|$)/;
 // The first argument of the registration is literally empty: `@Get()`, `GET("", ...)`, `get("/")`.
@@ -324,7 +326,7 @@ class Chain {
         /\.(?:Handle|Match)\(/.test(text) && quoted.test(text)) :
         framework === 'fastapi' ? method === '*' ? /\.mount\(|\bMount\(/.test(text) : new RegExp(`\\.${lower}\\(`).test(text) ||
           /\b(?:api_route|add_api_route)\(/.test(text) && (quoted.test(text) || method === 'GET' && !/\bmethods\s*=/.test(text)) ||
-          /(?:\.route|\bRoute)\(/.test(text) && (quoted.test(text) || ['GET', 'HEAD'].includes(method) && !/\bmethods\s*=/.test(text)) :
+          /(?:\.route|\.add_route|\bRoute)\(/.test(text) && (quoted.test(text) || ['GET', 'HEAD'].includes(method) && !/\bmethods\s*=/.test(text)) :
           method === '*' ? /@All\(/.test(text) : new RegExp(`@${capital(method)}\\(|\\.${lower}\\(`).test(text) || method === 'GET' && /@Sse\(/.test(text);
       if (!named) return `route method ${method} not named at ${endpoint.site.file}:${endpoint.site.line}`;
       const segments = endpoint.rawPath.split('/').filter(Boolean);
@@ -408,12 +410,15 @@ class Chain {
       if (layer.flags?.some(flag => flag !== 'yield')) return `${label} is ${layer.flags.filter(flag => flag !== 'yield').join(', ')}`;
       const text = this.statement(layer.file, layer.line);
       const name = last(layer.name);
+      // A row from a composite decorator is named and registered in that decorator's declaration.
+      const composite = this.composite(layer, text);
+      const read = composite ?? text;
       const implied = this.framework === 'gin' && /^gin\.(?:Logger|Recovery)$/.test(layer.name) && /\bDefault\(\)/.test(text) ||
         this.framework === 'nestjs' && layer.name === 'cors' && /\benableCors\(|\bcors\s*:/.test(text) ||
-        this.decoratedMiddleware(layer, text) || this.instance(layer, text) !== undefined;
-      if (!implied && !word(name).test(text)) return `${label} not named at ${at}`;
-      if (!this.construct(layer).test(text)) return `${label} not registered as ${layer.kind} at ${at}`;
-      return this.binding(layer, label, text) ?? this.via(layer, label, text) ?? this.definition(layer, label);
+        this.decoratedMiddleware(layer, text) || this.instance(layer, text) !== undefined || this.routeSubclass(layer, text);
+      if (!implied && !word(name).test(read)) return `${label} not named at ${at}`;
+      if (!this.construct(layer).test(text) && !(composite && this.construct(layer).test(composite))) return `${label} not registered as ${layer.kind} at ${at}`;
+      return this.binding(layer, label, text) ?? this.via(layer, label, text, composite) ?? this.definition(layer, label);
     });
   }
 
@@ -429,8 +434,8 @@ class Chain {
         return layer.kind === 'engine-middleware' ? /\.Use\(|\bDefault\(\)|\.Handlers\b/ : layer.kind === 'group-middleware' ? /\.Use\(|\.Group\(|\.Handlers\b/ :
           layer.kind === 'route-middleware' ? ginMethods : /$^/;
       case 'fastapi':
-        return layer.kind === 'middleware' ? /\badd_middleware\(|\bMiddleware\(|^\s*@[\w.]+\.middleware\(\s*["']http["']\s*,?\s*\)/ : layer.kind === 'dependency' ? /\bDepends\(|\bSecurity\(/ :
-          layer.kind === 'route-middleware' && layer.via?.some(entry => entry.startsWith('route_class=')) ? /\broute_class\s*=/ : /$^/;
+        return layer.kind === 'middleware' ? /\badd_middleware\(|\bMiddleware\(|^\s*@[\w.]+\.middleware\(\s*(?:middleware_type\s*=\s*)?["']http["']\s*,?\s*\)/ : layer.kind === 'dependency' ? /\bDepends\(|\bSecurity\(/ :
+          layer.kind === 'route-middleware' && layer.via?.some(entry => routeClass.test(entry)) ? /\broute_class(?:_override)?\s*=/ : /$^/;
       default:
         return /$^/;
     }
@@ -508,15 +513,20 @@ class Chain {
       const excluded = this.excluded(between + '\n' + routesText);
       if (excluded) return `${label} exclude() ${excluded} at ${at}`;
       const value = target[1];
+      // A `const catsGet = { path: 'cats', method: RequestMethod.GET }` named by `forRoutes(catsGet)` is read where it is
+      // declared in the forRoutes file (one declaration only).
+      const constant = /^[A-Za-z_$][\w$]*$/.test(value) && !handler.name.startsWith(value + '.') ? this.constObject(routesFile, value) : undefined;
+      const shown = constant?.replace(/\s+/g, ' ') ?? value;
+      const read = constant ?? routesText;
       // `forRoutes('cats')`, or `forRoutes({ path: 'cats', method: RequestMethod.GET })`.
-      const object = /^\{\s*path\s*:\s*(["'`])(.*?)\1\s*,\s*method\s*:\s*RequestMethod\.(\w+)\s*,?\s*\}$/.exec(value);
-      const literal = object ? object[2] : /^(["'`])(.*)\1$/.exec(value)?.[2];
+      const object = /^\{\s*path\s*:\s*(["'`])(.*?)\1\s*,\s*method\s*:\s*RequestMethod\.(\w+)\s*,?\s*\}$/.exec(shown);
+      const literal = object ? object[2] : constant === undefined ? /^(["'`])(.*)\1$/.exec(value)?.[2] : undefined;
       if (literal !== undefined) {
         const method = object?.[3] ?? 'ALL';
-        if (!routesText.includes(literal) || object && !word(`RequestMethod.${method}`).test(routesText)) {
+        if (!read.includes(literal) || object && !word(`RequestMethod.${method}`).test(read)) {
           return `${label} forRoutes ${value} not found at ${routesFile}:${routesLine}`;
         }
-        if (method !== 'ALL' && method !== endpoint.method) return `${label} forRoutes ${value} does not serve ${endpoint.method}`;
+        if (!this.servesMethod(method)) return `${label} forRoutes ${value} does not serve ${this.requestMethod()}`;
         return this.forRoutesCovers(layer, literal, method === 'ALL') ? undefined : `${label} forRoutes ${value} does not cover ${endpoint.path}`;
       }
       return handler.name.startsWith(value + '.') ? undefined : `${label} forRoutes target ${value} not verified`;
@@ -534,11 +544,67 @@ class Chain {
     const cut = trimmed.search(/[*:({?+]/);
     const fixed = cut < 0 ? trimmed : trimmed.slice(0, cut);
     const route = this.endpoint.path.toLowerCase();
+    // One method's exact route with whole-segment parameters (`users/:id`): every route segment lies under the forRoutes
+    // segment (a parameter takes any one segment; a route parameter is covered only by a parameter).
+    const param = /^:\w+$/;
+    if (!use && cut >= 0 && trimmed.split('/').every(segment => param.test(segment) || !/[*:({?+]/.test(segment))) {
+      const wanted = route.split('/').filter(Boolean);
+      return [...prefix ? [join(prefix, trimmed)] : [], join(trimmed)].some(base => {
+        const segments = base.split('/').filter(Boolean);
+        return segments.length === wanted.length && segments.every((segment, position) =>
+          param.test(segment) || !param.test(wanted[position]) && segment === wanted[position]);
+      });
+    }
     return [...prefix ? [join(prefix, fixed)] : [], join(fixed)].some(base => {
       if (base === '/') return use || cut < 0 && route === '/';
       if (cut >= 0) return use && route.startsWith(fixed === '' || fixed.endsWith('/') ? base + '/' : base);
       return route === base || use && route.startsWith(base + '/');
     });
+  }
+
+  // The method the query asked for (the route's own method when the query names none).
+  private requestMethod() {
+    return /^(\w+)\s+\//.exec(this.input.request)?.[1].toUpperCase() ?? this.endpoint.method;
+  }
+
+  // A Nest middleware bound to `RequestMethod.<method>` runs for this request (Express `app.get` also takes HEAD).
+  private servesMethod(method: string) {
+    const asked = this.requestMethod();
+    return method === 'ALL' || method === asked || asked === 'HEAD' && method === 'GET';
+  }
+
+  // The object literal a file's one `const <name> = {` declaration holds, or undefined.
+  private constObject(file: string, name: string) {
+    const declaration = new RegExp(`^\\s*(?:export\\s+)?const\\s+${escape(name)}\\s*(?::[^=]*)?=\\s*\\{`);
+    const found = this.lines(file).lines.flatMap((text, position) => declaration.test(text) ? [position + 1] : []);
+    return found.length === 1 ? this.object(file, found[0]) : undefined;
+  }
+
+  // The array literal a file's one `const <name> = [` declaration holds (40 lines at most), or undefined.
+  private constArray(file: string, name: string) {
+    const declaration = new RegExp(`^\\s*(?:export\\s+)?const\\s+${escape(name)}\\s*(?::[^=]*)?=\\s*\\[`);
+    const { lines } = this.lines(file);
+    const found = lines.flatMap((text, position) => declaration.test(text) ? [position + 1] : []);
+    if (found.length !== 1) return undefined;
+    let text = lines[found[0] - 1].slice(lines[found[0] - 1].indexOf('[', lines[found[0] - 1].indexOf('=')));
+    let depth = this.depth(file, text, '[]');
+    for (let current = found[0] + 1; depth > 0 && current <= Math.min(lines.length, found[0] + 40); current++) {
+      text += '\n' + lines[current - 1];
+      depth += this.depth(file, lines[current - 1], '[]');
+    }
+    if (depth > 0) return undefined;
+    // Cut after the bracket that closes the array.
+    let level = 0;
+    for (let i = 0; i < text.length; i++) {
+      const char = text[i];
+      if (char === '"' || char === "'" || char === '`') {
+        const close = text.indexOf(char, i + 1);
+        if (close < 0) return undefined;
+        i = close;
+      } else if (char === '[') level++;
+      else if (char === ']' && --level === 0) return text.slice(0, i + 1);
+    }
+    return undefined;
   }
 
   // Nest `exclude(...)` calls in the text: undefined when every excluded literal is a fixed path other than this route.
@@ -557,17 +623,21 @@ class Chain {
       if (text[end] === '(') depth++;
       else if (text[end] === ')' && --depth === 0) break;
     }
-    const args = text.slice(start + '.exclude('.length, end);
+    // `{ path: 'cats/create', method: RequestMethod.POST }` excludes only that method (a GET one also a HEAD request).
+    let dropped = 0;
+    const args = text.slice(start + '.exclude('.length, end).replace(
+      /\{\s*path\s*:\s*(["'`])(.*?)\1\s*,\s*method\s*:\s*RequestMethod\.(\w+)\s*,?\s*\}/g,
+      (whole, _quote, _path, method: string) => this.servesMethod(method) ? whole : (dropped++, ''));
     const literals = [...args.matchAll(/(["'`])(.*?)\1/g)].map(match => match[2]);
     const rest = args.replace(/(["'`])(.*?)\1/g, '').replace(/\bRequestMethod\.\w+|\b(?:path|method)\b/g, '');
-    if (end >= text.length || /[\w$]/.test(rest) || !literals.length) return 'not literal';
+    if (end >= text.length || /[\w$]/.test(rest) || !literals.length && !dropped) return 'not literal';
     const route = this.endpoint.path.replace(/^\//, '');
     const hit = literals.find(literal => /[*:(]/.test(literal) || route === literal.replace(/^\//, '') || route.endsWith('/' + literal.replace(/^\//, '')));
     return hit === undefined ? undefined : `matches ${hit}`;
   }
 
   // W7 (layer): locations named in `via` hold the named token; quoted literals and `@Decorator`s are on the row's line.
-  private via(layer: Layer, label: string, text: string) {
+  private via(layer: Layer, label: string, text: string, composite?: string) {
     for (const entry of layer.via ?? []) {
       let rest = entry;
       // An entry that names a location describes that statement (`forRoutes { path: 'cats', ... } at m.ts:9`): its
@@ -587,7 +657,9 @@ class Chain {
         if (!where.text.includes(literal[2])) return `${label} via literal ${literal[0]} not on ${where.at}`;
       }
       const decorator = /^(?:via )?@(\w+)/.exec(rest.trim());
-      if (decorator && !new RegExp(`@${decorator[1]}\\b`).test(text)) return `${label} via @${decorator[1]} not on ${layer.file}:${layer.line}`;
+      // A decorator a composite applies is called in the composite's declaration.
+      const applied = composite !== undefined && new RegExp(`(?:^|[^\\w$.])${decorator?.[1]}\\(`).test(composite);
+      if (decorator && !applied && !new RegExp(`@${decorator[1]}\\b`).test(text)) return `${label} via @${decorator[1]} not on ${layer.file}:${layer.line}`;
     }
     return undefined;
   }
@@ -671,7 +743,7 @@ class Chain {
       }
       case 'fastapi': {
         if (layer.kind === 'middleware') return layer.scope === 'app' ? [[0, 0]] : undefined;
-        if (layer.kind === 'route-middleware') return layer.via?.some(entry => entry.startsWith('route_class=')) ? [[1, 0]] : [[3, 0]];
+        if (layer.kind === 'route-middleware') return layer.via?.some(entry => routeClass.test(entry)) ? [[1, 0]] : [[3, 0]];
         if (layer.kind !== 'dependency') return undefined;
         if (layer.scope !== 'param') {
           const tier = ['app', 'router', 'route'].indexOf(layer.scope);
@@ -712,7 +784,13 @@ class Chain {
     if (end > lines.length || !/\bclass\s+\w+/.test(lines[end - 1])) return undefined;
     let start = line;
     while (start > Math.max(1, line - 6) && /^\s*(?:@|[})\]]|[\w$]+\s*:)/.test(lines[start - 2])) start--;
-    const decorated = scoped(lines.slice(start - 1, end).join('\n'));
+    const region = lines.slice(start - 1, end).join('\n');
+    // `@Injectable(options)` reads the options where they are declared; an argument that is neither an object literal
+    // nor one const object in this file leaves the scope unproven.
+    const argument = /@Injectable\(\s*([^)]*?)\s*\)/.exec(region)?.[1];
+    const options = !argument ? '' : argument.startsWith('{') ? argument : /^[A-Za-z_$][\w$]*$/.test(argument) ? this.constObject(file, argument) : undefined;
+    if (options === undefined || /\.\.\./.test(options)) return undefined;
+    const decorated = scoped(region.replace(/@Injectable\([^)]*\)/, '') + '\n' + options);
     if (decorated !== false) return decorated;
     const body = this.classBody(lines, end);
     if (body === undefined) return undefined;
@@ -739,7 +817,10 @@ class Chain {
   // `add_middleware` on one receiver -> last added runs first.
   private pair(before: Layer, layer: Layer) {
     if (before.file === layer.file && before.line === layer.line && before.kind === layer.kind && before.name !== layer.name) {
-      const text = this.statement(layer.file, layer.line);
+      const statement = this.statement(layer.file, layer.line);
+      const [one, two] = [this.composite(before, statement), this.composite(layer, statement)];
+      if (one !== two) return 'comes from another decorator than';
+      const text = one ?? statement;
       const [a, b] = [column(text, last(before.name)), column(text, last(layer.name))];
       // Nest applies parameter decorators last parameter first, so argument pipes run right to left across parameters
       // (left to right within one parameter's decorator).
@@ -764,6 +845,14 @@ class Chain {
         if (reversed ? layer.line > before.line : layer.line < before.line) return reversed ? 'is a later parameter than' : 'is written before';
       }
     }
+    // Nest applies the decorators above a method or class bottom-up, and each Use* call appends: rows from two different
+    // decorators of one target run lower decorator first.
+    if (this.framework === 'nestjs' && before.file === layer.file && before.line !== layer.line && before.kind === layer.kind &&
+      before.scope === layer.scope && ['method', 'controller'].includes(layer.scope) &&
+      (this.opener(layer.file, layer.line) === undefined || this.opener(layer.file, layer.line) !== this.opener(before.file, before.line)) &&
+      before.line < layer.line) {
+      return 'is decorated below (applied first, runs before)';
+    }
     if (this.framework === 'gin') {
       // `r.Handlers = append(r.Handlers, X)` appends like Use; an index write or a prepend changes positions instead.
       const positional = (entry: Layer) => {
@@ -780,6 +869,12 @@ class Chain {
         if (y! < x!) return 'is registered before';
       }
     }
+    // A route class that overrides `get_route_handler` and calls `super()` wraps its base's handler: the subclass runs
+    // first.
+    if (this.framework === 'fastapi' && before.kind === 'route-middleware' && layer.kind === 'route-middleware' && layer.def && before.def &&
+      this.ancestors(last(layer.name), [layer.def[0], before.def[0], layer.file]).includes(last(before.name))) {
+      return 'subclasses (runs outside)';
+    }
     if (this.framework === 'fastapi' && before.kind === 'middleware' && layer.kind === 'middleware' && before.file === layer.file) {
       // `@app.middleware("http")` is `app.add_middleware(BaseHTTPMiddleware, ...)` at decoration time.
       const receiver = (line: number) => /^\s*@?([\w.]+)\.(?:add_middleware|middleware)\(/.exec(this.line(layer.file, line))?.[1];
@@ -793,6 +888,47 @@ class Chain {
     return undefined;
   }
 
+  // Nest: the declaration of the composite decorator a row comes from, read whole, or undefined. `via @Auth` names
+  // `@Auth()` built with `applyDecorators(UseGuards(A, B))`; a parameter row `@UUIDParam id` with `via @Param` names
+  // `const UUIDParam = (name) => Param(name, new ParseUUIDPipe())`. The decorator must be applied on the row's statement
+  // and declared once: in the row's file, or else in exactly one indexed file.
+  private composite(layer: Layer, text: string): string | undefined {
+    if (this.framework !== 'nestjs' || !layer.via) return undefined;
+    // `consumer.apply(...stack)` with `const stack = [A, B]` declared once in the file: read with the array in place.
+    if (layer.kind === 'middleware') {
+      for (const spread of text.matchAll(/\.\.\.([A-Za-z_$][\w$]*)/g)) {
+        const array = this.constArray(layer.file, spread[1]);
+        if (array && !/\.\.\.|\?/.test(array) && word(last(layer.name)).test(array)) return text.replace(spread[0], array.slice(1, -1));
+      }
+      return undefined;
+    }
+    const inner = layer.via.map(entry => /^via @([\w$]+)$/.exec(entry)?.[1]).find(Boolean);
+    if (!inner) return undefined;
+    const name = layer.scope === 'param' ? layer.via.map(entry => /^@([\w$]+) [\w$]+$/.exec(entry)?.[1]).find(Boolean) : inner;
+    if (!name || name === inner && layer.scope === 'param' || !new RegExp(`@${escape(name)}\\(`).test(text)) return undefined;
+    const declaration = new RegExp(`^\\s*(?:export\\s+)?(?:(?:async\\s+)?function\\s*${escape(name)}\\s*[(<]|(?:const|let|var)\\s+${escape(name)}\\s*(?::[^=]*)?=)`);
+    const find = (file: string) => this.lines(file).lines.flatMap((line, position) => declaration.test(line) ? [{ file, line: position + 1 }] : []);
+    let found = find(layer.file);
+    if (!found.length) {
+      found = Object.keys(this.input.files).filter(file => file !== layer.file && /\.[cm]?[jt]sx?$/.test(file)).flatMap(file => {
+        if (this.input.expired()) throw new Unproven('timed out');
+        return this.lines(file).lines.some(line => line.includes(name)) ? find(file) : [];
+      });
+    }
+    if (found.length !== 1) return undefined;
+    const [{ file, line }] = found;
+    const { lines } = this.lines(file);
+    const first = lines[line - 1];
+    // A block body (`function Auth() { return applyDecorators(...) }`, `=> {`), or an expression body over its parentheses.
+    const body = /\{\s*$|\)\s*\{|=>\s*\{/.test(first) ? this.classBody(lines, line) :
+      /=>\s*$/.test(first) && line < lines.length ? first + '\n' + this.statement(file, line + 1) : this.statement(file, line);
+    // Only a declarative body: no branch, loop or ternary, and no decorator applied by hand (`UseGuards(A)(target, key)`,
+    // `createParamDecorator(fn)()`), whose target this reading does not check.
+    const code = body?.replace(/(["'`])(?:\\.|(?!\1).)*\1/g, '""').replace(/\/\/.*$/gm, '');
+    if (!code || /\b(?:if|else|switch|case|for|while|do|try|catch)\b|&&|\|\||\?\?|\s\?\s|\)\s*\(/.test(code)) return undefined;
+    return body;
+  }
+
   // FastAPI: the function whose parameter a `param` dependency is (the last step of its `via` trail).
   private owner(layer: Layer) {
     const trail = layer.via?.find(entry => entry.startsWith('via '))?.slice(4);
@@ -803,17 +939,72 @@ class Chain {
   // FastAPI: a dependency used through an instance (`Security(api_key_header)`) whose def line binds that instance to
   // the row's class (`api_key_header = APIKeyHeader(...)`). The instance name, or undefined.
   private instance(layer: Layer, text?: string) {
+    if (this.framework === 'gin') return text === undefined ? undefined : this.localBinding(layer, text, name => new RegExp(`(?:^|[^\\w$.])${escape(name)}(?![\\w$(])`));
     if (this.framework !== 'fastapi' || layer.kind !== 'dependency' || !layer.def) return undefined;
+    const used = (name: string) => new RegExp(`\\b(?:Depends|Security)\\(\\s*${escape(name)}(?![\\w$])`);
     const bound = new RegExp(`^\\s*([A-Za-z_]\\w*)\\s*(?::[^=]*)?=\\s*(?:[\\w.]+\\.)?${escape(last(layer.name))}\\s*\\(`)
       .exec(this.line(layer.def[0], layer.def[1]))?.[1];
-    if (!bound || text !== undefined && !new RegExp(`\\b(?:Depends|Security)\\(\\s*${escape(bound)}(?![\\w$])`).test(text)) return undefined;
-    return bound;
+    if (bound && (text === undefined || used(bound).test(text))) return bound;
+    // `require_admin = RoleChecker()` in the row's file, used as `Depends(require_admin)` on the row's statement.
+    return text === undefined ? undefined : this.localBinding(layer, text, used);
+  }
+
+  // A variable the row's statement uses (`Use(authMiddleware)`, `Depends(require_admin)`) that the row's file assigns
+  // exactly once (any assignment form counts), earlier in the row's own function or scope, from a call of the row's name
+  // (`authMiddleware := AuthInit()`, `require_admin = RoleChecker()`). A parameter of the same name is another variable,
+  // so the assignment must share the row's scope.
+  private localBinding(layer: Layer, text: string, used: (name: string) => RegExp) {
+    const name = escape(last(layer.name));
+    const { lines } = this.lines(layer.file);
+    const scope = (line: number) => this.framework === 'gin' ? this.goFunction(layer.file, line) ?? 0 : this.pythonScope(layer.file, line);
+    const own = scope(layer.line);
+    for (const variable of new Set(text.match(/[A-Za-z_]\w*/g) ?? [])) {
+      if (!used(variable).test(text)) continue;
+      const target = escape(variable);
+      const assignment = new RegExp(`^\\s*(?:var\\s+)?(?:[\\w$]+\\s*,\\s*)*${target}\\b[^=\\n]*?(?::=|=(?!=))\\s*(.*)$`);
+      const assigned = lines.flatMap((line, position) => {
+        const match = assignment.exec(line) ?? (new RegExp(`^\\s*var\\s+${target}\\b`).test(line) ? [line, ''] : undefined);
+        return match ? [{ line: position + 1, value: match[1] }] : [];
+      });
+      if (assigned.length !== 1) continue;
+      const [{ line, value }] = assigned;
+      if (line < layer.line && scope(line) === own && new RegExp(`^(?:[\\w.]+\\.)?${name}\\s*\\(`).test(value)) return variable;
+    }
+    return undefined;
+  }
+
+
+  // FastAPI: the row names the route class that declares `get_route_handler` (its def), and the `route_class=X` on the
+  // row's statement names a class that inherits from it (`class X(Base)`, one declaration per class in the row's or the
+  // def's file).
+  private routeSubclass(layer: Layer, text: string) {
+    if (this.framework !== 'fastapi' || layer.kind !== 'route-middleware' || !layer.def) return false;
+    const named = layer.via?.map(entry => routeClass.test(entry) ? last(entry.slice(entry.indexOf('=') + 1)) : undefined).find(Boolean);
+    if (!named || named === last(layer.name) || !new RegExp(`\\broute_class(?:_override)?\\s*=\\s*(?:[\\w.]+\\.)?${escape(named)}(?![\\w$])`).test(text)) return false;
+    return this.ancestors(named, [layer.file, layer.def[0]]).includes(last(layer.name));
+  }
+
+  // The classes a Python class inherits from, nearest first, following single bases while each class is declared once
+  // in `files`.
+  private ancestors(name: string, files: readonly string[]) {
+    const found: string[] = [];
+    let current = name;
+    for (let step = 0; step < 8; step++) {
+      const declaration = new RegExp(`^\\s*class\\s+${escape(current)}\\s*\\(([^)]*)\\)\\s*:`);
+      const declared = [...new Set(files)].flatMap(file => this.lines(file).lines.flatMap(line => declaration.exec(line)?.[1] ?? []));
+      if (declared.length !== 1) break;
+      const bases = declared[0].split(',').map(base => last(base.trim())).filter(Boolean);
+      found.push(...bases);
+      if (bases.length !== 1) break;
+      current = bases[0];
+    }
+    return found;
   }
 
   // FastAPI `@app.middleware("http")` on the row's line decorates the function the row names (its def).
   private decoratedMiddleware(layer: Layer, text: string) {
     if (this.framework !== 'fastapi' || layer.kind !== 'middleware' || !layer.def || layer.def[0] !== layer.file) return false;
-    if (!/^\s*@[\w.]+\.middleware\(\s*["']http["']\s*,?\s*\)\s*$/.test(text)) return false;
+    if (!/^\s*@[\w.]+\.middleware\(\s*(?:middleware_type\s*=\s*)?["']http["']\s*,?\s*\)\s*(?:#.*)?$/.test(text)) return false;
     const line = layer.def[1];
     return line > layer.line && new RegExp(`^\\s*(?:async\\s+)?def\\s+${escape(last(layer.name))}\\s*\\(`).test(this.line(layer.file, line)) &&
       this.decoratorRun(layer.file, layer.line, line);
@@ -978,7 +1169,10 @@ class Chain {
     const keyword = own.search(/\bclass\s+\w+/);
     if (keyword >= 0 && declared > keyword) return handler.line;
     for (let current = handler.line - 1; current >= 1; current--) {
-      if (/\bclass\s+\w+/.test(this.line(handler.file, current))) return current;
+      const text = this.line(handler.file, current);
+      // A comment that mentions a class (`// replaces class Legacy`) is not a declaration.
+      if (/^\s*(?:\/\/|\/?\*)/.test(text)) continue;
+      if (/\bclass\s+\w+/.test(text.replace(/\/\/.*$/, ''))) return current;
     }
     return undefined;
   }

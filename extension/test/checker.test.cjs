@@ -702,3 +702,165 @@ test('a pattern query is weighed against every indexed route that may take one o
     { builtins: [{ file: 'main.go', line: 3, rawPath: '/files/public/*filepath', methods: ['GET', 'HEAD'], reason: 'Gin Static route may answer this path' }] });
   assert.match(verdict(serve, { request: 'GET /files/*filepath' }), /checker: Gin Static route may answer this path/);
 });
+
+test('nest: forRoutes const objects, parameter routes, the asked method, and method-scoped exclude()', () => {
+  const text = ['class Mw {}', // 1
+    "const catsGet = { path: 'cats', method: RequestMethod.GET };", // 2
+    "consumer.apply(Mw).forRoutes(catsGet);", // 3
+    "consumer.apply(Mw).forRoutes({ path: 'users/:id', method: RequestMethod.GET });", // 4
+    "consumer.apply(Mw).forRoutes({ path: 'cats', method: RequestMethod.HEAD });", // 5
+    "consumer.apply(Mw).exclude({ path: 'cats', method: RequestMethod.POST }).forRoutes('cats');", // 6
+    "consumer.apply(Mw).exclude({ path: 'cats', method: RequestMethod.GET }).forRoutes('cats');", // 7
+    "consumer.apply(Mw).forRoutes(catsPost);", // 8
+    "const catsPost = { path: 'cats', method: RequestMethod.POST };", // 9
+    "@Controller('cats')", 'export class Cats {', '  @Get()', '  list() {}', '}', // 10-14
+    "@Controller('users')", 'export class Users {', "  @Get(':id')", '  one() {}', "  @Get(':id/posts')", '  posts() {}', "  @Get('me')", '  me() {}', '}'].join('\n'); // 15-23
+  const route = (line, routes, path, site, handler) => project('nestjs', { 'main.ts': text },
+    [{ file: 'main.ts', line, kind: 'middleware', name: 'Mw', scope: 'module', via: [`forRoutes ${routes} at main.ts:${line}`], def: ['main.ts', 1] }],
+    { id: 0, method: 'GET', path, rawPath: path, site: { file: 'main.ts', line: site }, handler: { file: 'main.ts', line: site + 1, name: handler }, chain: [0] });
+  const cats = (line, routes) => route(line, routes, '/cats', 12, 'Cats.list');
+  assert.equal(verdict(cats(3, 'catsGet')), COMPLETE, 'const object target');
+  assert.match(verdict(cats(8, 'catsPost')), /checker: layer 1 Mw forRoutes catsPost does not serve GET/);
+  const users = "{ path: 'users/:id', method: RequestMethod.GET }";
+  assert.equal(verdict(route(4, users, '/users/:id', 17, 'Users.one'), { request: 'GET /users/42' }), COMPLETE, 'parameter route');
+  assert.equal(verdict(route(4, users, '/users/me', 21, 'Users.me')), COMPLETE, 'a parameter segment takes a literal one');
+  assert.match(verdict(route(4, users, '/users/:id/posts', 19, 'Users.posts')), /does not cover \/users\/:id\/posts/);
+  const head = "{ path: 'cats', method: RequestMethod.HEAD }";
+  assert.equal(verdict(cats(5, head), { request: 'HEAD /cats' }), COMPLETE, 'HEAD middleware on a HEAD request to a GET route');
+  assert.match(verdict(cats(5, head), { request: 'GET /cats' }), /checker: layer 1 Mw forRoutes .* does not serve GET/);
+  assert.equal(verdict(cats(6, "'cats'")), COMPLETE, 'a POST exclusion leaves GET');
+  assert.match(verdict(cats(6, "'cats'"), { request: 'POST /cats' }), /route method GET does not serve POST|exclude\(\) matches/);
+  assert.match(verdict(cats(7, "'cats'")), /checker: layer 1 Mw exclude\(\) matches cats/);
+  assert.match(verdict(cats(7, "'cats'"), { request: 'HEAD /cats' }), /checker: layer 1 Mw exclude\(\) matches cats/, 'a GET exclusion may cover HEAD');
+});
+
+test('nest: @Injectable(options) is read where the options are declared', () => {
+  const text = ["const reqScope = { scope: Scope.REQUEST };", // 1
+    '@Injectable(reqScope)', 'class ReqGuard {}', // 2-3
+    '@Injectable(unknownOptions)', 'class OtherGuard {}', // 4-5
+    '@Injectable()', 'class PlainGuard {}', // 6-7
+    'const providers = [', '  { provide: APP_GUARD, useClass: ReqGuard },', '  { provide: APP_GUARD, useClass: PlainGuard },', // 8-10
+    '  { provide: APP_GUARD, useClass: OtherGuard },', '];', // 11-12
+    "@Controller('items')", 'export class Items {', '  @Get()', '  list() {}', '}'].join('\n'); // 13-17
+  const layers = [
+    { file: 'main.ts', line: 9, kind: 'guard', name: 'ReqGuard', scope: 'module', via: ['APP_GUARD'], def: ['main.ts', 2] },
+    { file: 'main.ts', line: 10, kind: 'guard', name: 'PlainGuard', scope: 'module', via: ['APP_GUARD'], def: ['main.ts', 6] },
+    { file: 'main.ts', line: 11, kind: 'guard', name: 'OtherGuard', scope: 'module', via: ['APP_GUARD'], def: ['main.ts', 4] }];
+  const route = chain => project('nestjs', { 'main.ts': text }, layers,
+    { id: 0, method: 'GET', path: '/items', rawPath: '/items', site: { file: 'main.ts', line: 15 }, handler: { file: 'main.ts', line: 16, name: 'Items.list' }, chain });
+  assert.equal(verdict(route([1, 0])), COMPLETE, 'the request-scoped guard runs after the static one');
+  assert.match(verdict(route([0, 1])), /checker: layer 2 PlainGuard \(guard, module\) runs before layer 1/, 'written order is not run order');
+  assert.match(verdict(route([2])), /checker: layer 1 OtherGuard: guard at module scope has no checked order/);
+});
+
+test('nest: a comment that mentions a class is not the handler class', () => {
+  const text = ["@Controller('items')", 'export class Items {', '  // replaces the old class LegacyItems', '  @Get()', '  list() {}', '}'].join('\n');
+  const route = name => project('nestjs', { 'main.ts': text }, [],
+    { id: 0, method: 'GET', path: '/items', rawPath: '/items', site: { file: 'main.ts', line: 4 }, handler: { file: 'main.ts', line: 5, name }, chain: [] });
+  assert.equal(verdict(route('Items.list')), COMPLETE);
+  assert.match(verdict(route('LegacyItems.list')), /is not a method of class LegacyItems/);
+});
+
+test('nest: rows from a composite decorator are named, registered and ordered in its declaration', () => {
+  const decorators = ['export function Auth() {', '  return applyDecorators(UseGuards(JwtGuard, RolesGuard));', '}', // 1-3
+    'export const UUIDParam = (name: string) => Param(name, new ParseUUIDPipe());', // 4
+    'export function Plain() {', '  return applyDecorators(SetMetadata("k", JwtGuard));', '}'].join('\n'); // 5-7
+  const text = ["@Controller('orders')", 'export class Orders {', '  @Get()', '  @Auth()', '  list() {}', // 1-5
+    "  @Get(':id')", "  one(@UUIDParam('id') id: string) {}", '  @Get("x")', '  @Plain()', '  x() {}', '}', // 6-11
+    'class JwtGuard {}', 'class RolesGuard {}'].join('\n'); // 12-13
+  const guards = [
+    { file: 'main.ts', line: 4, kind: 'guard', name: 'JwtGuard', scope: 'method', via: ['@UseGuards', 'via @Auth'], def: ['main.ts', 12] },
+    { file: 'main.ts', line: 4, kind: 'guard', name: 'RolesGuard', scope: 'method', via: ['@UseGuards', 'via @Auth'], def: ['main.ts', 13] }];
+  const files = { 'main.ts': text, 'auth.decorator.ts': decorators };
+  const orders = chain => project('nestjs', files, guards,
+    { id: 0, method: 'GET', path: '/orders', rawPath: '/orders', site: { file: 'main.ts', line: 3 }, handler: { file: 'main.ts', line: 5, name: 'Orders.list' }, chain });
+  assert.equal(verdict(orders([0, 1])), COMPLETE);
+  assert.match(verdict(orders([1, 0])), /checker: layer 2 JwtGuard is written before layer 1 RolesGuard/);
+  const plain = project('nestjs', files, [{ ...guards[0], line: 9, via: ['@UseGuards', 'via @Plain'] }],
+    { id: 0, method: 'GET', path: '/orders/x', rawPath: '/orders/x', site: { file: 'main.ts', line: 8 }, handler: { file: 'main.ts', line: 10, name: 'Orders.x' }, chain: [0] });
+  assert.match(verdict(plain), /checker: layer 1 JwtGuard not registered as guard/, 'the composite does not apply UseGuards');
+  const twice = project('nestjs', { ...files, 'other.ts': 'export function Auth() { return applyDecorators(); }' }, guards,
+    { id: 0, method: 'GET', path: '/orders', rawPath: '/orders', site: { file: 'main.ts', line: 3 }, handler: { file: 'main.ts', line: 5, name: 'Orders.list' }, chain: [0, 1] });
+  assert.match(verdict(twice), /checker: layer 1 JwtGuard not named at main.ts:4/, 'two declarations: not proven');
+  const pipe = project('nestjs', files,
+    [{ file: 'main.ts', line: 7, kind: 'pipe', name: 'ParseUUIDPipe', call: '(new)', scope: 'param', via: ['@UUIDParam id', 'via @Param', 'library @nestjs/common'] }],
+    { id: 0, method: 'GET', path: '/orders/:id', rawPath: '/orders/:id', site: { file: 'main.ts', line: 6 }, handler: { file: 'main.ts', line: 7, name: 'Orders.one' }, chain: [0] });
+  assert.equal(verdict(pipe, { request: 'GET /orders/1' }), COMPLETE, 'parameter decorator factory');
+});
+
+test('gin and fastapi: a variable assigned once from the row name stands for it', () => {
+  const go = ['package main', 'func AuthInit() gin.HandlerFunc { return nil }', 'func Users(c *gin.Context) {}', 'func main() {', // 1-4
+    '\tr := gin.New()', '\tauthMiddleware := AuthInit()', '\tv1 := r.Group("/api/v1").Use(authMiddleware)', '\tv1.GET("/users", Users)', // 5-8
+    '\tother := AuthInit()', '\tother = Wrap(other)', '\tv2 := r.Group("/api/v2").Use(other)', '\tv2.GET("/users", Users)', '}', // 9-13
+    'func register(r *gin.Engine, authMiddleware gin.HandlerFunc) {', '\tv3 := r.Group("/api/v3").Use(authMiddleware)', '\tv3.GET("/users", Users)', '}'].join('\n'); // 14-17
+  const gin = (line, site, path) => project('gin', { 'main.go': go },
+    [{ file: 'main.go', line, kind: 'group-middleware', name: 'AuthInit', call: '()', scope: 'group', via: [`r.Group("${path}").Use`], def: ['main.go', 2] }],
+    { id: 0, method: 'GET', path: `${path}/users`, rawPath: `${path}/users`, site: { file: 'main.go', line: site }, handler: { file: 'main.go', line: 3, name: 'Users' }, chain: [0] });
+  assert.equal(verdict(gin(7, 8, '/api/v1')), COMPLETE);
+  assert.match(verdict(gin(11, 12, '/api/v2')), /checker: layer 1 AuthInit not named at main.go:11/, 'reassigned: not proven');
+  assert.match(verdict(gin(15, 16, '/api/v3')), /checker: layer 1 AuthInit not named at main.go:15/, 'a parameter of the same name is another variable');
+  const py = ['class RoleChecker:', '    def __call__(self): return True', 'require_admin = RoleChecker()', 'other = RoleChecker()', 'other = wrap(other)', // 1-5
+    '@app.get("/admin", dependencies=[Depends(require_admin)])', 'def admin(): pass', '@app.get("/other", dependencies=[Depends(other)])', 'def other_route(): pass'].join('\n'); // 6-9
+  const fast = (site, handler) => project('fastapi', { 'main.py': py },
+    [{ file: 'main.py', line: site, kind: 'dependency', name: 'RoleChecker', call: '()', scope: 'route', via: ['via route dependencies'], def: ['main.py', 1] }],
+    { id: 0, method: 'GET', path: site === 6 ? '/admin' : '/other', rawPath: site === 6 ? '/admin' : '/other', site: { file: 'main.py', line: site }, handler: { file: 'main.py', line: site + 1, name: handler }, chain: [0] });
+  assert.equal(verdict(fast(6, 'admin')), COMPLETE);
+  assert.match(verdict(fast(8, 'other_route')), /checker: layer 1 RoleChecker not named at main.py:8/);
+});
+
+test('fastapi: route_class_override, an inherited get_route_handler, add_route and @app.middleware(middleware_type="http")', () => {
+  const text = ['class BaseRoute(APIRoute):', '    def get_route_handler(self):', '        pass', 'class TimedRoute(BaseRoute):', '    pass', // 1-5
+    'class Unrelated(APIRoute):', '    pass', 'router = APIRouter(route_class=TimedRoute)', '@router.get("/ping")', 'def ping(): pass', // 6-10
+    '@router.get("/override", route_class_override=BaseRoute)', 'def override(): pass', 'other = APIRouter(route_class=Unrelated)', // 11-13
+    '@other.get("/x")', 'def x(): pass', 'def raw(): pass', 'router.add_route("/raw", raw, methods=["GET"])', // 14-17
+    '@app.middleware(middleware_type="http")  # timing', 'async def auth(request, call_next): pass'].join('\n'); // 18-19
+  const route = (layers, path, site, handler) => project('fastapi', { 'main.py': text }, layers,
+    { id: 0, method: 'GET', path, rawPath: path, site: { file: 'main.py', line: site }, handler: { file: 'main.py', line: handler[1], name: handler[0] }, chain: layers.map((_, id) => id) });
+  const routeClass = (line, scope, via) => ({ file: 'main.py', line, kind: 'route-middleware', name: 'BaseRoute', scope, via: [via, 'get_route_handler'], def: ['main.py', 2] });
+  assert.equal(verdict(route([routeClass(8, 'router', 'route_class=TimedRoute')], '/ping', 9, ['ping', 10])), COMPLETE, 'inherited get_route_handler');
+  assert.match(verdict(route([routeClass(13, 'router', 'route_class=Unrelated')], '/x', 14, ['x', 15])), /checker: layer 1 BaseRoute not named at main.py:13/);
+  assert.equal(verdict(route([routeClass(11, 'route', 'route_class_override=BaseRoute')], '/override', 11, ['override', 12])), COMPLETE, 'route_class_override');
+  assert.equal(verdict(route([], '/raw', 17, ['raw', 16])), COMPLETE, 'add_route');
+  assert.equal(verdict(route([{ file: 'main.py', line: 18, kind: 'middleware', name: 'auth', scope: 'app', via: ['middleware("http")', 'BaseHTTPMiddleware'], def: ['main.py', 19] }],
+    '/ping', 9, ['ping', 10])), COMPLETE, 'middleware_type= keyword and a trailing comment');
+});
+
+test('nest: apply(...stack) reads the declared array in place, in its order', () => {
+  const text = ['class First {}', 'class Second {}', 'const stack = [First, Second];', "consumer.apply(...stack).forRoutes('cats');", // 1-4
+    "consumer.apply(...other).forRoutes('cats');", 'let other = [First];', 'other = [Second, First];', // 5-7
+    "@Controller('cats')", 'export class Cats {', '  @Get()', '  list() {}', '}'].join('\n'); // 8-12
+  const row = (name, line, def) => ({ file: 'main.ts', line, kind: 'middleware', name, scope: 'module', via: [`forRoutes 'cats' at main.ts:${line}`], def: ['main.ts', def] });
+  const route = (layers, chain) => project('nestjs', { 'main.ts': text }, layers,
+    { id: 0, method: 'GET', path: '/cats', rawPath: '/cats', site: { file: 'main.ts', line: 10 }, handler: { file: 'main.ts', line: 11, name: 'Cats.list' }, chain });
+  const stack = [row('First', 4, 1), row('Second', 4, 2)];
+  assert.equal(verdict(route(stack, [0, 1])), COMPLETE);
+  assert.match(verdict(route(stack, [1, 0])), /checker: layer 2 First is written before layer 1 Second/);
+  assert.match(verdict(route([row('First', 5, 1)], [0])), /checker: layer 1 First not named at main.ts:5/, 'a let may be reassigned');
+});
+
+test('fastapi: a route class that subclasses another runs outside it', () => {
+  const text = ['class Timed(APIRoute):', '    def get_route_handler(self):', '        pass', 'class Audited(Timed):', // 1-4
+    '    def get_route_handler(self):', '        pass', 'router = APIRouter(route_class=Audited)', '@router.get("/x")', 'def x(): pass'].join('\n'); // 5-9
+  const row = (name, def) => ({ file: 'main.py', line: 7, kind: 'route-middleware', name, scope: 'router', via: ['route_class=Audited', 'get_route_handler'], def: ['main.py', def] });
+  const route = chain => project('fastapi', { 'main.py': text }, [row('Audited', 5), row('Timed', 2)],
+    { id: 0, method: 'GET', path: '/x', rawPath: '/x', site: { file: 'main.py', line: 8 }, handler: { file: 'main.py', line: 9, name: 'x' }, chain });
+  assert.equal(verdict(route([0, 1])), COMPLETE);
+  assert.match(verdict(route([1, 0])), /checker: layer 2 Audited subclasses \(runs outside\) layer 1 Timed/);
+});
+
+test('nest: a composite proves rows only from a declarative body, and decorator lines apply bottom-up', () => {
+  const decorators = ['export function Branch(on: boolean) {', '  return on ? applyDecorators(UseGuards(JwtGuard)) : applyDecorators();', '}', // 1-3
+    'export function ByHand() {', '  return (target: any, key?: string, descriptor?: any) => { UseGuards(JwtGuard)(target, key, descriptor); };', '}', // 4-6
+    'export const Cached = () => UseGuards(JwtGuard);'].join('\n'); // 7
+  const text = ["@Controller('orders')", 'export class Orders {', '  @Get()', '  @Branch(true)', '  @ByHand()', '  @Cached()', '  @UseGuards(RolesGuard)', '  list() {}', '}', // 1-9
+    'class JwtGuard {}', 'class RolesGuard {}'].join('\n'); // 10-11
+  const files = { 'main.ts': text, 'decorators.ts': decorators };
+  const row = (name, line, via) => ({ file: 'main.ts', line, kind: 'guard', name, scope: 'method', via: ['@UseGuards', ...via], def: ['main.ts', name === 'JwtGuard' ? 10 : 11] });
+  const route = (layers, chain) => project('nestjs', files, layers,
+    { id: 0, method: 'GET', path: '/orders', rawPath: '/orders', site: { file: 'main.ts', line: 3 }, handler: { file: 'main.ts', line: 8, name: 'Orders.list' }, chain });
+  assert.match(verdict(route([row('JwtGuard', 4, ['via @Branch'])], [0])), /checker: layer 1 JwtGuard not named at main.ts:4/, 'ternary');
+  assert.match(verdict(route([row('JwtGuard', 5, ['via @ByHand'])], [0])), /checker: layer 1 JwtGuard not named at main.ts:5/, 'applied by hand');
+  const lines = [row('RolesGuard', 7, []), row('JwtGuard', 6, ['via @Cached'])];
+  assert.equal(verdict(route(lines, [0, 1])), COMPLETE, 'the lower decorator runs first');
+  assert.match(verdict(route(lines, [1, 0])), /checker: layer 2 RolesGuard is decorated below \(applied first, runs before\) layer 1 JwtGuard/);
+});
