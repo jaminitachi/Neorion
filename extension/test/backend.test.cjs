@@ -507,6 +507,95 @@ test('Nest follows an awaited register() and its loader, and binds the root dyna
   assert.match(unresolved, /guard McpDelegationGuard/);
 });
 
+const moduleLoader = path.join(__dirname, 'fixtures/nest-module-loader');
+
+test('Nest adds the layers of modules a root register() reaches through an awaited loader and awaited register() lists, and stays partial', t => {
+  const { edit, query } = project(t, moduleLoader);
+  const health = query('GET /api/health');
+  const rows = health.match(/^\d+ .*$/gm).map(row => row.replace(/^\d+ /, ''));
+  const index = pattern => rows.findIndex(row => pattern.test(row));
+  // The loader's plain module class registers its configure() middleware right after the root module's.
+  assert.deepEqual(rows.slice(0, 3).map(row => row.split(' ')[2]), ['GateMiddleware', 'TraceMiddleware', 'ReqCtxMiddleware'], health);
+  assert.match(health, /^3 src\/modules\/req-ctx\/module.ts:11 middleware ReqCtxMiddleware \[module ReqCtxModule; forRoutes '\*' at src\/modules\/req-ctx\/module.ts:11; prefix "api" at src\/main.ts:8; via loader src\/modules\/app\/loader.ts:28; def src\/modules\/req-ctx\/module.ts:3\]$/m, health);
+  // A global module without @Module and a module a cached register() imports add APP_INTERCEPTORs after the root's,
+  // before the useGlobalInterceptors ones.
+  const warnings = index(/ interceptor WarningsInterceptor \[module ValidationModule; APP_INTERCEPTOR; /);
+  const nested = index(/ interceptor AuditTrailInterceptor \[module AuditTrailModule; APP_INTERCEPTOR; /);
+  assert.ok(warnings > index(/ interceptor TokenScopeInterceptor \[module; APP_INTERCEPTOR/) &&
+    index(/ interceptor TokenScopeInterceptor /) > index(/ interceptor ScopeInterceptor /), health);
+  assert.ok(nested > warnings && nested < index(/ interceptor ResponseInterceptor\(new\) \[app; useGlobalInterceptors/), health);
+  // An env flag that is false when unset drops its module; an app helper's condition keeps it as [cond].
+  assert.doesNotMatch(health, /MetricsMiddleware/);
+  assert.match(health, /^\d+ src\/modules\/workflows\/module.ts:\d+ guard WorkflowAccessGuard \[module WorkflowsModule; APP_GUARD; .*\] \[cond\]$/m, health);
+  assert.match(health, /^# partial: dynamic module imports depend on runtime \(src\/modules\/app\/module.ts:46\)$/m);
+  // The template-literal import in the loader's try block is skipped and named.
+  assert.match(health, /^# partial: dynamic module imports unresolved \(src\/modules\/app\/loader.ts:45\)$/m);
+  assert.match(health, /^# partial: dynamic module imports depend on runtime \(src\/modules\/app\/loader.ts:40\)$/m);
+  assert.doesNotMatch(health, /dynamic module imports unresolved \(src\/modules\/app\/module.ts:32\)/);
+  assert.match(health, /^# partial: module graph through dynamic imports partially modelled \(src\/modules\/app\/module.ts:58\)$/m);
+  assert.doesNotMatch(health, /# complete/);
+  // Every route gets the same module rows.
+  const status = query('GET /api/migration-status');
+  assert.match(status, /^3 src\/modules\/req-ctx\/module.ts:11 middleware ReqCtxMiddleware \[module ReqCtxModule; /m, status);
+  assert.match(status, / interceptor WarningsInterceptor \[module ValidationModule; APP_INTERCEPTOR; /);
+  assert.doesNotMatch(status, /# complete/);
+
+  // Route discovery is unchanged: a loosely reached module's controllers are not registered.
+  assert.match(query('GET /api/outbound'), /: 0 results /);
+
+  // A loader whose result cannot be followed adds nothing from it and is named at its call.
+  edit('src/modules/app/loader.ts', content => content.replace('    return [...staticModules, ...dynamicModules];', '    return someUnknownCall();') +
+    'declare function someUnknownCall(): DynamicModule[];\n');
+  const unknown = query('GET /api/health');
+  assert.doesNotMatch(unknown, /ReqCtxMiddleware|via loader/);
+  assert.doesNotMatch(unknown, /src\/modules\/app\/loader.ts/);
+  assert.match(unknown, /^# partial: dynamic module imports unresolved \(src\/modules\/app\/module.ts:32\)$/m, unknown);
+  assert.match(unknown, / interceptor WarningsInterceptor \[module ValidationModule; /);
+  assert.doesNotMatch(unknown, /# complete/);
+});
+
+test('Nest keeps a register() answer partial when it follows a pushed import list loosely, with an unrelated partial reason', t => {
+  // Following a pushed list adds rows; the unrelated partial reason and the partially-modelled note stay.
+  const { query } = dynamicRegisterProject(t, {
+    'src/main.ts': [
+      "import { NestFactory } from '@nestjs/core';",
+      "import { AppModule } from './app.module';",
+      'async function bootstrap() {',
+      '  const app = await NestFactory.create(await AppModule.register({ IS_GET_CONTEXT: false }));',
+      '  app.useGlobalPipes(makePipe());',
+      '  await app.listen(3000);',
+      '}',
+      'bootstrap();',
+      'declare function makePipe(): any;', ''].join('\n'),
+    'src/users.module.ts': [
+      "import { CanActivate, Controller, Get, Injectable, Module, Param } from '@nestjs/common';",
+      "import { APP_GUARD } from '@nestjs/core';",
+      '@Injectable() export class RolesGuard implements CanActivate { canActivate() { return true; } }',
+      "@Controller('users') export class UsersController { @Get(':id') findOne(@Param('id') id: string) { return id; } }",
+      '@Module({ controllers: [UsersController] }) export class UsersModule {}',
+      '@Module({ providers: [{ provide: APP_GUARD, useClass: RolesGuard }] }) export class RolesModule {}', ''].join('\n'),
+    'src/app.module.ts': [
+      "import { DynamicModule, Module } from '@nestjs/common';",
+      "import { RolesModule, UsersModule } from './users.module';",
+      '@Module({})',
+      'export class AppModule {',
+      '  static async register(configs: { IS_GET_CONTEXT: boolean }): Promise<DynamicModule> {',
+      '    const extra = [];',
+      '    if (!configs.IS_GET_CONTEXT) {',
+      '      extra.push(RolesModule);',
+      '    }',
+      '    return { module: AppModule, imports: [UsersModule, ...extra] };',
+      '  }',
+      '}', ''].join('\n'),
+  });
+  const users = query('GET /users/:id');
+  assert.match(users, /^1 src\/users.module.ts:6 guard RolesGuard \[module RolesModule; APP_GUARD; def src\/users.module.ts:3\]$/m, users);
+  assert.match(users, /^# partial: module graph through dynamic imports partially modelled \(src\/app.module.ts:10\)$/m);
+  // The unrelated reason master is partial for stays.
+  assert.match(users, /^# partial: pipe factory result unresolved \(src\/main.ts:5\)$/m);
+  assert.doesNotMatch(users, /# complete/);
+});
+
 // Replaces the dynamic-register fixture's sources with `files`.
 function dynamicRegisterProject(t, files) {
   const result = project(t, dynamicRegister);
