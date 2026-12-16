@@ -6881,4 +6881,42 @@ test('Nest leaves the order unordered when a conditionally pushed module imports
   const direct = query('GET /auth/me');
   assert.match(direct, /^handler src\/auth.module.ts:5 AuthController.me$/m, direct);
   assert.doesNotMatch(direct, /\[cond\]|# complete/);
+
+  // A local list spread under an undecided condition only adds its modules when that condition holds.
+  const unorderedGuards = users => {
+    assert.match(users, /^\d+ src\/auth.module.ts:6 guard AuthGuard .*\[unordered\]$/m, users);
+    assert.match(users, /^\d+ src\/tenant.module.ts:4 guard TenantGuard .*\[unordered\]$/m, users);
+    assert.doesNotMatch(users, /# complete/);
+  };
+  edit('src/app.module.ts', content => content.replace('    const extra = [];',
+    '    const enterpriseModules = [SsoModule];\n    const extra = [];').replace(
+    'if (!configs.isWorker) extra.push(SsoModule);', "if (!configs.isWorker && getEdition() === 'enterprise') extra.push(...enterpriseModules);"));
+  const spreadList = query('GET /users');
+  unorderedGuards(spreadList);
+  assert.match(spreadList, /^# partial: order depends on conditional dynamic import \(src\/app.module.ts:8\)$/m, spreadList);
+
+  // A flag an object spread may supply (`{ ...baseConfigs, isWorker: false }`) is undecided, not false.
+  edit('src/main.ts', content => content.replace('async function bootstrap() {', 'const baseConfigs = { enableSso: true };\nasync function bootstrap() {')
+    .replace('AppModule.register({ isWorker: false })', 'AppModule.register({ ...baseConfigs, isWorker: false })'));
+  edit('src/app.module.ts', () => [
+    "import { DynamicModule, Module } from '@nestjs/common';",
+    "import { SsoModule } from './sso.module';",
+    "import { CoreModule } from './core.module';",
+    "import { UsersController } from './users.module';",
+    '@Module({ controllers: [UsersController] })',
+    'export class AppModule {',
+    '  static async register(configs: { isWorker: boolean; enableSso?: boolean }): Promise<DynamicModule> {',
+    '    const modules = [];',
+    '    if (!configs.isWorker && configs.enableSso) modules.push(SsoModule);',
+    '    modules.push(CoreModule);',
+    '    return { module: AppModule, imports: [...modules] };',
+    '  }',
+    '}', ''].join('\n'));
+  unorderedGuards(query('GET /users'));
+
+  // A parameter the body changes before reading it (`options.enableSso ??= true`) does not stand for its default.
+  edit('src/main.ts', content => content.replace('AppModule.register({ ...baseConfigs, isWorker: false })', 'AppModule.register()'));
+  edit('src/app.module.ts', content => content.replace('configs: { isWorker: boolean; enableSso?: boolean }',
+    'configs: { isWorker?: boolean; enableSso?: boolean } = {}').replace('    const modules = [];', '    configs.enableSso ??= true;\n    const modules = [];'));
+  unorderedGuards(query('GET /users'));
 });

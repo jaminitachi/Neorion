@@ -1,5 +1,5 @@
 import { Node, SyntaxKind, type Statement, type VariableDeclaration } from 'ts-morph';
-import { callable, definition, envValue, functionScope, listRead, prop, unmutated, value, type Arguments, type EnvAssumption } from './NestSyntax';
+import { bindable, callable, definition, envValue, functionScope, listRead, opaqueObject, prop, unmutated, value, type Arguments, type EnvAssumption } from './NestSyntax';
 
 // A module a dynamic module's `imports` list reaches through code the strict evaluator (NestImports) does not
 // model: arrays built with push/unshift under conditions, try blocks, and awaited loader helpers that return an
@@ -34,7 +34,8 @@ export function looseModules(spread: Node, args: Arguments | undefined, context:
   const statement = body.getStatements().find(entry => entry.getStart() <= spread.getStart() && spread.getEnd() <= entry.getEnd());
   if (!Node.isReturnStatement(statement)) return;
   const params = new Map<Node, Node>();
-  for (const [parameter, nodes] of args ?? []) if (nodes?.length === 1) params.set(parameter, nodes[0]);
+  // Only a parameter nothing changes stands for its argument (`options.flag ??= true` leaves it unbound).
+  for (const [parameter, nodes] of args ?? []) if (nodes?.length === 1 && bindable(parameter, nodes[0])) params.set(parameter, nodes[0]);
   // Reports only count when the spread is followed.
   const reports: (() => void)[] = [];
   const walker = new Walker({ skip: node => reports.push(() => context.skip(node)),
@@ -65,7 +66,10 @@ class Walker {
       }
       if (!Node.isIdentifier(current)) break;
       const decl = definition(current);
-      if (decl && scope.lists.has(decl)) return [...scope.lists.get(decl)!];
+      // A list spread under an undecided condition only adds its entries when that condition holds.
+      if (decl && scope.lists.has(decl)) {
+        return scope.lists.get(decl)!.map(entry => ({ ...entry, cond: entry.cond || scope.cond, helper: entry.helper || scope.helper }));
+      }
       // A module-level const list is only followed when nothing changes it.
       if (!Node.isVariableDeclaration(decl) || decl.getVariableStatement()?.getDeclarationKind() !== 'const' ||
           !unmutated(current, listRead)) return;
@@ -101,11 +105,14 @@ class Walker {
     const args = call.getArguments();
     for (const [index, parameter] of fn.getParameters().entries()) {
       let argument: Node | undefined = args[index];
-      if (!argument || Node.isSpreadElement(argument) || parameter.isRestParameter()) continue;
+      // Past a spread argument, positions no longer line up with parameters.
+      if (argument && Node.isSpreadElement(argument)) break;
+      if (!argument || parameter.isRestParameter()) continue;
       // An argument naming the caller's own parameter stands for what that parameter is bound to.
       const outer = Node.isIdentifier(strip(argument)) ? definition(strip(argument)) : undefined;
       if (outer && scope.params.has(outer)) argument = scope.params.get(outer);
-      params.set(parameter, argument!);
+      else if (outer && Node.isParameterDeclaration(outer)) continue;
+      if (bindable(parameter, argument)) params.set(parameter, argument!);
     }
     const body = fn.getBody();
     const inner: Scope = { lists: new Map(), opaque: new Set(), params, cond: scope.cond, helper: true };
@@ -263,7 +270,8 @@ class Walker {
       const decl = Node.isIdentifier(object) ? definition(object) : undefined;
       if (decl && scope.params.has(decl)) {
         const bound = value(scope.params.get(decl));
-        if (!Node.isObjectLiteralExpression(bound)) return;
+        // A field a spread (`{ ...defaults, flag: false }`) may supply is undecided, not absent.
+        if (!Node.isObjectLiteralExpression(bound) || opaqueObject(bound)) return;
         const field = prop(bound, expression.getName());
         return field ? envValue(field, this.context.assumed) : { value: undefined };
       }

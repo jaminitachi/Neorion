@@ -45,6 +45,13 @@ export function withArguments<T>(args: Arguments | undefined, run: () => T): T {
   }
 }
 
+// Whether `parameter` may stand for `argument` while a function body is read (the withArguments rules).
+export function bindable(parameter: Node, argument: Node | undefined) {
+  if (!Node.isParameterDeclaration(parameter) || parameter.isRestParameter()) return false;
+  const name = parameter.getNameNode();
+  return Node.isIdentifier(name) && readOnly(name) && readOnlyArgument(argument);
+}
+
 // A const the argument names (`const opts = { ... }; X.register(opts)`), through to its initializer, is only read.
 function readOnlyArgument(node: Node | undefined): boolean {
   const seen = new Set<Node>();
