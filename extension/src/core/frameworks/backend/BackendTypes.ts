@@ -8,6 +8,8 @@ export type BackendLayer = Site & {
   def?: [string, number];
   scope: 'app' | 'module' | 'group' | 'controller' | 'method' | 'router' | 'route' | 'param';
   via?: string[];
+  // The module a module-scoped layer comes from, when it is not the root module.
+  owner?: string;
   flags?: ('cond' | 'yield' | 'possible' | 'unordered')[];
 };
 export type BackendEndpoint = {

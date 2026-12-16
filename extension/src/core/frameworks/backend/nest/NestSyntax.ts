@@ -22,6 +22,15 @@ export function value(node: Node | undefined, seen = new Set<Node>()): Node | un
 
 // Parameters of the function being evaluated, bound to the call's argument expressions (see withArguments).
 const boundArguments = new Map<Node, Node>();
+export const argumentsBound = () => boundArguments.size > 0;
+
+// Answers that hold for one analysis: readRunEnv starts a new one.
+const analysisCaches: { map: WeakMap<Node, any> }[] = [];
+export function analysisCache<V>(): { map: WeakMap<Node, V> } {
+  const cache = { map: new WeakMap<Node, V>() };
+  analysisCaches.push(cache);
+  return cache;
+}
 
 // Evaluates `run` with each parameter in `args` standing for its call-site argument: `value` follows a bound parameter
 // to its argument, and envValue reads properties of an object literal argument (`configs.FLAG`). A rest parameter, one
@@ -63,10 +72,16 @@ function readOnlyArgument(node: Node | undefined): boolean {
 // True when no reference to `name` can change what it holds or an object it reaches: none assigns it or a member of it
 // (`options.flag ??= true`, `delete options.x`), calls a method on it (`modules.push(X)`), or passes it anywhere but
 // to a parameter of a project function that is itself read-only (`Loader.loadModules(configs)`); an alias must be too.
+// Each name is followed once per check, up to 1000 names. Answers last for the analysis (readRunEnv starts a new one),
+// so 70 `X.register(configs)` calls do not repeat the walk: a read-only name makes every name its check followed
+// read-only too (a name already being checked was assumed read-only), and otherwise only the checked name is kept.
+const readOnlyAnswers = analysisCache<boolean>();
 function readOnly(name: Node, seen = new Set<Node>()): boolean {
   if (seen.has(name)) return true;
+  const top = !seen.size;
+  if (readOnlyAnswers.map.has(name)) return readOnlyAnswers.map.get(name)!;
   seen.add(name);
-  if (!Node.isIdentifier(name) || seen.size > 16) return false;
+  if (!Node.isIdentifier(name) || seen.size > 1000) return false;
   const written = (node: Node) => {
     const parent = node.getParent();
     return Node.isBinaryExpression(parent) && parent.getLeft() === node &&
@@ -84,7 +99,7 @@ function readOnly(name: Node, seen = new Set<Node>()): boolean {
     }
     return node;
   };
-  return name.findReferencesAsNodes().every(reference => {
+  const answer = name.findReferencesAsNodes().every(reference => {
     if (reference === name) return true;
     let node = unwrapped(reference);
     let parent = node.getParent();
@@ -98,6 +113,8 @@ function readOnly(name: Node, seen = new Set<Node>()): boolean {
     }
     if (Node.isCallExpression(parent) && parent.getArguments().includes(node)) {
       const fn = callable(parent.getExpression());
+      // A module from a computed `import()` path is reported where it is imported (see staticModules).
+      if (!fn && fromComputedImport(parent.getExpression())) return true;
       const index = parent.getArguments().indexOf(node);
       const parameter = fn?.getParameters()[index];
       return !!parameter && !parameter.isRestParameter() &&
@@ -109,6 +126,23 @@ function readOnly(name: Node, seen = new Set<Node>()): boolean {
     }
     return true;
   });
+  if (top) for (const checked of answer ? seen : [name]) readOnlyAnswers.map.set(checked, answer);
+  return answer;
+}
+
+// `import('./x')`: binding its result (`const { XModule } = await import('./x')`) runs only the module's top level.
+export const dynamicImport = (node: Node | undefined) => Node.isCallExpression(node) && node.getExpression().getKind() === SyntaxKind.ImportKeyword;
+// `import(`${dir}/x`)`: a path that is not a constant string cannot be followed.
+export const computedImport = (node: Node | undefined) => dynamicImport(node) &&
+  literal((node as import('ts-morph').CallExpression).getArguments()[0]) === undefined;
+
+// A module expression (`await AuditModule.register(configs)`) whose class is bound from a computed `await import()`.
+export function fromComputedImport(node: Node): boolean {
+  let root: Node | undefined = node;
+  while (Node.isAwaitExpression(root) || Node.isParenthesizedExpression(root) || Node.isCallExpression(root) ||
+         Node.isPropertyAccessExpression(root)) root = root.getExpression();
+  const decl = Node.isIdentifier(root) ? definition(root) : undefined;
+  return Node.isBindingElement(decl) && computedImport(value(decl.getFirstAncestorByKind(SyntaxKind.VariableDeclaration)?.getInitializer()));
 }
 
 export function definition(node: Node | undefined) {
@@ -157,6 +191,7 @@ export function literal(node: Node | undefined): string | undefined {
 const runEnvs = new WeakMap<Project, RunEnv>();
 export function readRunEnv(project: Project, root: string) {
   runEnvs.set(project, new RunEnv(root));
+  for (const cache of analysisCaches) cache.map = new WeakMap();
 }
 
 export type EnvAssumption = (name: string, node: Node, assignment?: Assignment) => void;
@@ -431,14 +466,36 @@ export function returned(fn: FunctionNode | undefined): Node | undefined {
   return last.getExpression();
 }
 
-// A local function or a static method of a project class (`Loader.loadModules`) a call names.
+// A local function or a static method of a project class (`Loader.loadModules`) a call names. `this` in a static
+// method is its class; a method the class does not declare is looked up on its project base classes.
 export type Callable = FunctionNode | MethodDeclaration;
 export function callable(callee: Node): Callable | undefined {
   if (!Node.isPropertyAccessExpression(callee)) return localFunction(callee);
-  const type = definition(value(callee.getExpression()));
-  if (!Node.isClassDeclaration(type) || type.getSourceFile().isDeclarationFile() || /[\\/]node_modules[\\/]/.test(type.getSourceFile().getFilePath())) return;
-  const method = type.getStaticMethod(callee.getName());
+  const object = value(callee.getExpression());
+  let type = Node.isThisExpression(object) ? staticThis(object) : definition(object);
+  // `const { XModule } = await import('./x')`: the class the binding's type names.
+  if (Node.isBindingElement(type) && dynamicImport(value(type.getFirstAncestorByKind(SyntaxKind.VariableDeclaration)?.getInitializer()))) {
+    type = object?.getType().getSymbol()?.getDeclarations()[0];
+  }
+  if (!Node.isClassDeclaration(type)) return;
+  const method = staticMethod(type, callee.getName());
   return method?.getBody() ? method : undefined;
+}
+
+// The class `this` names inside one of its static methods.
+function staticThis(node: Node) {
+  const method = node.getFirstAncestor(parent => functionScope(parent) && !Node.isArrowFunction(parent));
+  return Node.isMethodDeclaration(method) && method.isStatic() ? method.getParent() : undefined;
+}
+
+// A project class's static method, declared on it or inherited from a project base class.
+export function staticMethod(type: import('ts-morph').ClassDeclaration, name: string): MethodDeclaration | undefined {
+  for (let current: import('ts-morph').ClassDeclaration | undefined = type, depth = 0; current && depth < 8;
+    current = current.getBaseClass(), depth++) {
+    if (current.getSourceFile().isDeclarationFile() || /[\\/]node_modules[\\/]/.test(current.getSourceFile().getFilePath())) return;
+    const method = current.getStaticMethod(name);
+    if (method) return method;
+  }
 }
 
 export type Arguments = Map<Node, Node[] | undefined>;

@@ -170,7 +170,7 @@ export function backendWrappers(index: BackendIndex, target: string, expired: ()
   const rows = shown.map((id, position): QueryRow => {
     const layer = index.layers[id];
     const definition = layer.def ? `def ${layer.def.join(':')}` : '';
-    const evidence = [layer.scope, ...layer.via ?? [], definition].filter(Boolean).join('; ');
+    const evidence = [layer.owner ? `${layer.scope} ${layer.owner}` : layer.scope, ...layer.via ?? [], definition].filter(Boolean).join('; ');
     return { ...row(`${position + 1} ${layer.file}:${layer.line} ${layer.kind} ${layer.name}${layer.call ?? ''} [${evidence}]${layer.flags?.map(flag => ` [${flag}]`).join('') ?? ''}`,
       layer.file, ...layer.def ? [layer.def[0]] : []), ordinal: position + 1 };
   });

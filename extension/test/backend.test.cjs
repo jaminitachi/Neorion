@@ -507,6 +507,54 @@ test('Nest follows an awaited register() and its loader, and binds the root dyna
   assert.match(unresolved, /guard McpDelegationGuard/);
 });
 
+const awaitedLoader = path.join(__dirname, 'fixtures/nest-awaited-loader');
+
+test('Nest reads the module graph an awaited register() builds through a loader helper and awaited register() calls', t => {
+  const { edit, query } = project(t, awaitedLoader);
+  const health = query('GET /api/health');
+  const rows = output => [...output.matchAll(/^\d+ \S+ (\w+) (\w+)/gm)].map(([, kind, name]) => `${kind} ${name}`);
+  assert.deepEqual(rows(health), [
+    'middleware GateMiddleware', 'middleware TraceMiddleware',
+    // A plain module class the loader lists, with its own configure(), registers after the root's (import distance 1).
+    'middleware ReqCtxMiddleware',
+    'guard DelegationGuard', 'guard EditionGuard', 'guard FeatureAbilityGuard',
+    // APP_INTERCEPTOR providers of the root first, then of the modules it imports, before useGlobalInterceptors.
+    'interceptor ScopeInterceptor', 'interceptor TokenScopeInterceptor', 'interceptor WarningsInterceptor',
+    'interceptor AuditTrailInterceptor', 'interceptor ResponseInterceptor', 'interceptor SsoInterceptor'], health);
+  assert.match(health, /^3 src\/modules\/req-ctx\/module.ts:9 middleware ReqCtxMiddleware \[module ReqCtxModule; forRoutes '\*' at src\/modules\/req-ctx\/module.ts:9; prefix "api" at src\/main.ts:9; via loader src\/modules\/app\/loader.ts:40; def src\/modules\/req-ctx\/middleware.ts:3\]$/m, health);
+  // A `global: true` module without @Module metadata, extending a base class that adds none.
+  assert.match(health, /^9 src\/modules\/validation\/module.ts:12 interceptor WarningsInterceptor \[module ValidationModule; APP_INTERCEPTOR; def src\/common\/interceptors.ts:13\]$/m, health);
+  // `return this.cacheModule(cacheKey, { ... imports: [await AuditTrailModule.register(configs)] })` after `if (cached) return cached;`.
+  assert.match(health, /^10 src\/modules\/audit-trail\/module.ts:14 interceptor AuditTrailInterceptor \[module AuditTrailModule; APP_INTERCEPTOR; /m, health);
+  // Pushed under `getEdition() !== EDITIONS.Cloud`, which cannot be decided: kept, marked conditional.
+  assert.match(health, /^5 src\/modules\/workflows\/module.ts:11 guard EditionGuard \[module WorkflowsModule; APP_GUARD; def src\/common\/guards.ts:13\] \[cond\]$/m, health);
+  // Pushed only when ENABLE_METRICS is 'true'.
+  assert.doesNotMatch(health, /MetricsMiddleware/);
+  // Only the computed `await import(`${...}/audit/module`)` stays unresolved, at that line.
+  assert.deepEqual(health.match(/^# partial: dynamic module.*$/gm), ['# partial: dynamic module imports unresolved (src/modules/app/loader.ts:60)'], health);
+  // The modules pushed under the undecided `getEdition()` guards may not exist at run time.
+  assert.deepEqual(health.match(/^# partial: module import conditional on runtime.*$/gm), [
+    '# partial: module import conditional on runtime (src/modules/app/module.ts:48)',
+    '# partial: module import conditional on runtime (src/modules/app/module.ts:53)'], health);
+  // FilesModule's cache key reads `isMainImport`: `register(configs, true)` (root) and `register(configs)` (ItemsModule)
+  // are two module instances.
+  assert.deepEqual(health.match(/^# partial: module imported as more than one module instance.*$/gm), [
+    '# partial: module imported as more than one module instance (src/modules/items/module.ts:15)'], health);
+  assert.doesNotMatch(health, /middleware order across modules uncertain|^# complete/m, health);
+  const status = query('GET /api/migration-status');
+  assert.match(status, /^3 \S+ middleware ReqCtxMiddleware \[module ReqCtxModule;/m, status);
+  assert.match(status, /^8 \S+ interceptor WarningsInterceptor \[module ValidationModule;/m, status);
+
+  // A loader whose result cannot be followed is partial at its call, never complete; the rest of the graph still reads.
+  edit('src/modules/app/loader.ts', content => content.replace('    return [...staticModules, ...dynamicModules];', '    return someUnknownCall();')
+    .replace('const mainDbOptions', 'declare function someUnknownCall(): DynamicModule[];\nconst mainDbOptions'));
+  const unknown = query('GET /api/health');
+  assert.deepEqual(unknown.match(/^# partial: dynamic module.*$/gm), ['# partial: dynamic module imports unresolved (src/modules/app/module.ts:31)'], unknown);
+  assert.doesNotMatch(unknown, /^# complete/m, unknown);
+  assert.doesNotMatch(unknown, /ReqCtxMiddleware/, unknown);
+  assert.match(unknown, /interceptor WarningsInterceptor \[module ValidationModule;/, unknown);
+});
+
 // Replaces the dynamic-register fixture's sources with `files`.
 function dynamicRegisterProject(t, files) {
   const result = project(t, dynamicRegister);
@@ -576,12 +624,13 @@ test('Nest orders global enhancers by module insertion: a dynamic module\'s impo
   const scanned = query('GET /users/:id');
   assert.deepEqual(guards(scanned), ['guard JwtAuthGuard', 'guard RolesGuard'], scanned);
   assert.match(scanned, /^# complete:/m);
-  // A dynamic module among dynamic imports inserts its own imports interleaved with its siblings: undecided.
+  // A dynamic module among settled dynamic imports inserts its own imports after its siblings: every insert takes the
+  // same steps through Promise.all, so Nest adds the modules level by level (injector/container.js addDynamicModules).
   edit('src/app.module.ts', content => content.replace('@Module({ imports: [CoreModule, UsersModule] })', '@Module({})')
     .replace('imports: []', 'imports: [CoreModule.forRoot(), UsersModule]'));
   const nested = query('GET /users/:id');
-  assert.match(nested, /^# partial: dynamic module import order unresolved \(src\/app.module.ts:\d+\)$/m, nested);
-  assert.doesNotMatch(nested, /# complete:/);
+  assert.deepEqual(guards(nested), ['guard RolesGuard', 'guard JwtAuthGuard'], nested);
+  assert.match(nested, /^# complete:/m, nested);
 });
 
 test('Nest leaves a dynamic module\'s forwardRef or un-awaited pending imports unordered and inserts settled ones in place', t => {
@@ -1265,7 +1314,7 @@ test('Nest workspace packages shipping TypeScript source are not inert', t => {
     const output = query(target);
     // Analyzed as project source, forRoot()'s APP_GUARD provider is a global guard (or the import stays partial).
     if (!/^# partial: module (?:import|metadata) unresolved \(main\.ts:\d+\)$/m.test(output)) {
-      assert.match(output, /^\d+ workspace\/auth\/src\/auth\.module\.ts:\d+ guard AuthGuard \[module; APP_GUARD; /m, label);
+      assert.match(output, /^\d+ workspace\/auth\/src\/auth\.module\.ts:\d+ guard AuthGuard \[module AuthModule; APP_GUARD; /m, label);
     }
   }
 });
@@ -1290,7 +1339,7 @@ test('Nest local modules behind a tsconfig baseUrl alias are not judged as the s
     original.replace(/imports: \[InertModule, [^\n]*\] \}\)\nclass Inert/,
       'imports: [InertModule, InertModule.register({}), Feature, TypedModule, AppConfigModule.forRoot()] })\nclass Inert'));
   const output = query(target);
-  assert.match(output, /^1 config\/app-config\.module\.ts:7 guard ConfigGuard \[module; APP_GUARD; def config\/app-config\.module\.ts:3\]$/m);
+  assert.match(output, /^1 config\/app-config\.module\.ts:7 guard ConfigGuard \[module AppConfigModule; APP_GUARD; def config\/app-config\.module\.ts:3\]$/m);
 });
 
 test('Nest package verdicts are cached per scanned file and independent of order', t => {
@@ -5761,7 +5810,7 @@ bootstrap();
   const direct = query('GET /items');
   assert.deepEqual(layers(direct), ['RequestId', 'Audit'], direct);
   assert.match(direct, /^# complete:/m, direct);
-  // Global-first shipped in 11.0.5: 11.0.4 keeps the distance order, left partial.
+  // Global-first shipped in 11.0.5: 11.0.4 sorts the global module last (distance MAX_VALUE), left partial.
   for (const file of ['package.json', 'package-lock.json']) edit(file, content => content.replace(/11\.1\.29/g, '11.0.4'));
   const early = query('GET /items');
   assert.deepEqual(layers(early), ['Audit', 'RequestId'], early);
@@ -5772,16 +5821,532 @@ bootstrap();
   const ranged = query('GET /items');
   assert.deepEqual(layers(ranged), ['RequestId', 'Audit'], ranged);
   for (const file of ['package.json', 'package-lock.json']) edit(file, () => fs.readFileSync(path.join(__dirname, 'fixtures/nest-catchall', file), 'utf8').replace(/7\.6\.18/g, '11.0.4'));
-  // Before Nest 11 every module orders by import distance: AppModule first, still left partial.
+  // Before Nest 11 every module orders by import distance: AppModule first.
   for (const file of ['package.json', 'package-lock.json']) edit(file, content => content.replace(/11\.0\.4/g, '10.4.22'));
   const nest10 = query('GET /items');
   assert.deepEqual(layers(nest10), ['Audit', 'RequestId'], nest10);
-  assert.match(nest10, /^# partial: middleware order across modules uncertain/m, nest10);
+  assert.doesNotMatch(nest10, /order across modules uncertain/, nest10);
   // An unknown version claims no order across modules.
   for (const file of ['package.json', 'package-lock.json']) edit(file, content => content.replace(/"version":"10\.4\.22"/g, '"version":"x"').replace(/\^10\.4\.22/g, '*'));
   const unknown = query('GET /items');
   assert.match(unknown, /^# partial: middleware order across modules uncertain/m, unknown);
   assert.doesNotMatch(unknown, /^# complete/m, unknown);
+});
+
+// A single-file app on the nest-catchall fixture, pinned to a Nest version.
+function singleFileNest(t, source, version = '11.1.29') {
+  const result = project(t, path.join(__dirname, 'fixtures/nest-catchall'));
+  for (const file of ['package.json', 'package-lock.json']) result.edit(file, content => content.replace(/7\.6\.18/g, version));
+  result.edit('main.ts', () => source);
+  return result;
+}
+const nestHeader = `import { CanActivate, Controller, DynamicModule, Get, Injectable, MiddlewareConsumer, Module, NestModule, Type } from '@nestjs/common';
+import { APP_GUARD, NestFactory } from '@nestjs/core';
+class AuthMiddleware { use(req: any, res: any, next: () => void) { next(); } }
+class UsersMiddleware { use(req: any, res: any, next: () => void) { next(); } }
+@Controller('users')
+class UsersController {
+  @Get()
+  list() { return []; }
+}
+`;
+const nestBootstrap = (root = 'AppModule') => `
+async function bootstrap() {
+  const app = await NestFactory.create(${root});
+  await app.listen(3000);
+}
+bootstrap();
+`;
+
+test('Nest leaves middleware order across modules undecided where a module is reached along two import paths', t => {
+  // Measured: with AppModule importing [UsersModule, AuthModule] and AuthModule importing UsersModule, Nest 11.1.29
+  // (TopologyTree distances) runs UsersMiddleware first and 10.4.22 (depth-first largest distance) AuthMiddleware first.
+  const source = imports => nestHeader + `
+@Module({ controllers: [UsersController] })
+class UsersModule implements NestModule {
+  configure(consumer: MiddlewareConsumer) { consumer.apply(UsersMiddleware).forRoutes('*'); }
+}
+@Module({ imports: [${imports}] })
+class AuthModule implements NestModule {
+  configure(consumer: MiddlewareConsumer) { consumer.apply(AuthMiddleware).forRoutes('*'); }
+}
+@Module({ imports: [UsersModule, AuthModule] })
+class AppModule {}
+` + nestBootstrap();
+  const layers = output => [...output.matchAll(/^\d+ \S+ middleware (\w+) /gm)].map(match => match[1]);
+  const { edit, query } = singleFileNest(t, source('UsersModule'));
+  const diamond = query('GET /users');
+  assert.deepEqual(layers(diamond).sort(), ['AuthMiddleware', 'UsersMiddleware'], diamond);
+  assert.match(diamond, /^# partial: middleware order across modules uncertain/m, diamond);
+  assert.doesNotMatch(diamond, /^# complete/m, diamond);
+  // The same graph the other way round (AuthModule shared, imported by the root and by UsersModule).
+  edit('main.ts', () => nestHeader + `
+@Module({})
+class AuthModule implements NestModule {
+  configure(consumer: MiddlewareConsumer) { consumer.apply(AuthMiddleware).forRoutes('*'); }
+}
+@Module({ imports: [AuthModule], controllers: [UsersController] })
+class UsersModule implements NestModule {
+  configure(consumer: MiddlewareConsumer) { consumer.apply(UsersMiddleware).forRoutes('*'); }
+}
+@Module({ imports: [AuthModule, UsersModule] })
+class AppModule {}
+` + nestBootstrap());
+  const shared = query('GET /users');
+  assert.deepEqual(layers(shared).sort(), ['AuthMiddleware', 'UsersMiddleware'], shared);
+  assert.match(shared, /^# partial: middleware order across modules uncertain/m, shared);
+  assert.doesNotMatch(shared, /^# complete/m, shared);
+  // Every module imported once: the distances agree across versions, ties in scan order.
+  edit('main.ts', () => source(''));
+  const tree = query('GET /users');
+  assert.deepEqual(layers(tree), ['UsersMiddleware', 'AuthMiddleware'], tree);
+  assert.doesNotMatch(tree, /order across modules uncertain/, tree);
+  assert.match(tree, /^# complete/m, tree);
+});
+
+test('Nest reports a module import an undecided if/else or ternary adds as partial, not complete', t => {
+  const source = nestHeader + `
+@Injectable() class CloudAuthGuard implements CanActivate { canActivate() { return true; } }
+@Injectable() class LocalAuthGuard implements CanActivate { canActivate() { return true; } }
+@Module({ providers: [{ provide: APP_GUARD, useClass: CloudAuthGuard }] })
+class CloudAuthModule {}
+@Module({ providers: [{ provide: APP_GUARD, useClass: LocalAuthGuard }] })
+class LocalAuthModule {}
+@Module({ controllers: [UsersController] })
+class UsersModule {}
+declare function getEdition(): string;
+class ModuleLoader {
+  static async loadModules(): Promise<Type<any>[]> {
+    const modules: Type<any>[] = [];
+    if (getEdition() === 'cloud') modules.push(CloudAuthModule);
+    else modules.push(LocalAuthModule);
+    return modules;
+  }
+}
+@Module({})
+class AppModule {
+  static async register(): Promise<DynamicModule> {
+    const modules = await ModuleLoader.loadModules();
+    return { module: AppModule, imports: [...modules, UsersModule] };
+  }
+}
+` + nestBootstrap('await AppModule.register()');
+  const { edit, query } = singleFileNest(t, source);
+  const branches = query('GET /users');
+  assert.match(branches, /guard CloudAuthGuard .*\[cond\]$/m, branches);
+  assert.match(branches, /guard LocalAuthGuard .*\[cond\]$/m, branches);
+  assert.match(branches, /^# partial: module import conditional on runtime \(main\.ts:\d+\)$/m, branches);
+  assert.doesNotMatch(branches, /^# complete/m, branches);
+  edit('main.ts', content => content.replace("return { module: AppModule, imports: [...modules, UsersModule] };",
+    "return { module: AppModule, imports: [getEdition() === 'cloud' ? CloudAuthModule : LocalAuthModule, UsersModule] };"));
+  const ternary = query('GET /users');
+  assert.match(ternary, /guard CloudAuthGuard .*\[cond\]$/m, ternary);
+  assert.match(ternary, /^# partial: module import conditional on runtime \(main\.ts:\d+\)$/m, ternary);
+  assert.doesNotMatch(ternary, /^# complete/m, ternary);
+});
+
+test('Nest keeps a cached register() whose cache key reads its arguments as one module per argument list', t => {
+  const source = nestHeader + `
+@Injectable() class WebhookAuthGuard implements CanActivate { canActivate() { return true; } }
+abstract class SubModule {
+  private static readonly modules = new Map<string, DynamicModule>();
+  protected static getCached(key: string) { return SubModule.modules.get(key); }
+  protected static cacheModule(key: string, module: DynamicModule): DynamicModule {
+    SubModule.modules.set(key, module);
+    return module;
+  }
+}
+class WebhooksModule extends SubModule {
+  static register(isMainImport = false): DynamicModule {
+    const cacheKey = \`WebhooksModule:\${isMainImport}\`;
+    const cached = this.getCached(cacheKey);
+    if (cached) return cached;
+    return this.cacheModule(cacheKey, {
+      module: WebhooksModule,
+      providers: [...(isMainImport ? [{ provide: APP_GUARD, useClass: WebhookAuthGuard }] : [])],
+    });
+  }
+}
+@Module({ imports: [WebhooksModule.register()], controllers: [UsersController] })
+class UsersModule {}
+@Module({ imports: [UsersModule, WebhooksModule.register(true)] })
+class AppModule {}
+` + nestBootstrap();
+  const { edit, query } = singleFileNest(t, source);
+  const keyed = query('GET /users');
+  assert.match(keyed, /^# partial: module imported as more than one module instance/m, keyed);
+  assert.doesNotMatch(keyed, /^# complete/m, keyed);
+  // A key that reads no argument caches one module for every call.
+  edit('main.ts', content => content.replace('`WebhooksModule:${isMainImport}`', "'WebhooksModule'").replace('WebhooksModule.register(true)', 'WebhooksModule.register()'));
+  const single = query('GET /users');
+  assert.doesNotMatch(single, /more than one module instance/, single);
+  // `if (override) return override;` returns the caller's argument, not a cached module.
+  edit('main.ts', () => nestHeader + `
+@Injectable() class DefaultAuthGuard implements CanActivate { canActivate() { return true; } }
+@Injectable() class CustomAuthGuard implements CanActivate { canActivate() { return true; } }
+@Module({ providers: [{ provide: APP_GUARD, useClass: DefaultAuthGuard }] })
+class DefaultAuthModule {}
+@Module({ providers: [{ provide: APP_GUARD, useClass: CustomAuthGuard }] })
+class CustomAuthModule {}
+function authModules(override?: Type<any>[]): Type<any>[] {
+  if (override) return override;
+  return [DefaultAuthModule];
+}
+@Module({ imports: [...authModules([CustomAuthModule])], controllers: [UsersController] })
+class AppModule {}
+` + nestBootstrap());
+  const override = query('GET /users');
+  assert.ok(!/guard DefaultAuthGuard/.test(override) || !/^# complete/m.test(override), override);
+  assert.ok(/guard CustomAuthGuard/.test(override) || !/^# complete/m.test(override), override);
+});
+
+test('Nest leaves the insert order undecided for an un-awaited async register() behind a local helper or ternary', t => {
+  // Measured on 11.1.29: UsersModule settles first (UsersGuard, then AuthGuard).
+  const source = nestHeader + `
+@Injectable() class AuthGuard implements CanActivate { canActivate() { return true; } }
+@Injectable() class UsersGuard implements CanActivate { canActivate() { return true; } }
+class AuthModule {
+  static async register(): Promise<DynamicModule> {
+    await Promise.resolve();
+    return { module: AuthModule, providers: [{ provide: APP_GUARD, useClass: AuthGuard }] };
+  }
+}
+@Module({ controllers: [UsersController], providers: [{ provide: APP_GUARD, useClass: UsersGuard }] })
+class UsersModule {}
+const getAuthModule = () => AuthModule.register();
+class AppModule {
+  static forRoot(): DynamicModule {
+    return { module: AppModule, imports: [getAuthModule(), UsersModule] };
+  }
+}
+` + nestBootstrap('AppModule.forRoot()');
+  const { edit, query } = singleFileNest(t, source);
+  const helper = query('GET /users');
+  assert.match(helper, /^# partial: dynamic module import order unresolved/m, helper);
+  assert.doesNotMatch(helper, /^# complete/m, helper);
+  edit('main.ts', content => content.replace('imports: [getAuthModule(), UsersModule]', "imports: [process.env.X ? UsersModule : AuthModule.register(), UsersModule]"));
+  const ternary = query('GET /users');
+  assert.doesNotMatch(ternary, /^# complete/m, ternary);
+});
+
+test('Nest keeps two global modules in insertion order on 11.0.5+ and leaves their middleware order undecided', t => {
+  // Measured on 11.1.29: every global module sits at distance MAX_VALUE and two of them keep insertion (scan) order,
+  // RequestContextMiddleware -> LoggerMiddleware. 10.4.22 gives globals no special distance: Logger -> RequestContext.
+  const source = nestHeader + `
+class RequestContextMiddleware { use(req: any, res: any, next: () => void) { next(); } }
+class LoggerMiddleware { use(req: any, res: any, next: () => void) { next(); } }
+@Global() @Module({})
+class RequestContextModule implements NestModule {
+  configure(consumer: MiddlewareConsumer) { consumer.apply(RequestContextMiddleware).forRoutes('*'); }
+}
+@Module({ imports: [RequestContextModule] })
+class CoreModule {}
+@Global() @Module({})
+class LoggerModule implements NestModule {
+  configure(consumer: MiddlewareConsumer) { consumer.apply(LoggerMiddleware).forRoutes('*'); }
+}
+@Module({ imports: [CoreModule, LoggerModule], controllers: [UsersController] })
+class AppModule {}
+` + nestBootstrap();
+  const { query } = singleFileNest(t, source.replace('Get, Injectable', 'Get, Global, Injectable'));
+  const output = query('GET /users');
+  assert.ok(output.indexOf('middleware RequestContextMiddleware') < output.indexOf('middleware LoggerMiddleware'), output);
+  assert.match(output, /^# partial: middleware order across modules uncertain/m, output);
+  assert.doesNotMatch(output, /^# complete/m, output);
+  const nest10 = singleFileNest(t, source.replace('Get, Injectable', 'Get, Global, Injectable'), '10.4.22').query('GET /users');
+  assert.ok(nest10.indexOf('middleware LoggerMiddleware') < nest10.indexOf('middleware RequestContextMiddleware'), nest10);
+  assert.doesNotMatch(nest10, /middleware order across modules uncertain/, nest10);
+});
+
+test('Nest reads a literal global: true in a returned dynamic module like @Global() for the middleware order', t => {
+  // On 11.1.29 a dynamic module returned with `global: true` sits at distance MAX_VALUE and its middleware runs first.
+  const source = nestHeader + `
+class RequestContextMiddleware { use(req: any, res: any, next: () => void) { next(); } }
+@Module({})
+class RequestContextModule implements NestModule {
+  static forRoot(): DynamicModule { return { module: RequestContextModule, global: true }; }
+  configure(consumer: MiddlewareConsumer) { consumer.apply(RequestContextMiddleware).forRoutes('*'); }
+}
+@Module({ imports: [RequestContextModule.forRoot()] })
+class CoreModule {}
+@Module({ controllers: [UsersController] })
+class UsersModule implements NestModule {
+  configure(consumer: MiddlewareConsumer) { consumer.apply(UsersMiddleware).forRoutes('*'); }
+}
+@Module({ imports: [CoreModule, UsersModule] })
+class AppModule {}
+` + nestBootstrap();
+  const { edit, query } = singleFileNest(t, source);
+  const output = query('GET /users');
+  assert.ok(output.indexOf('middleware RequestContextMiddleware') < output.indexOf('middleware UsersMiddleware'), output);
+  assert.doesNotMatch(output, /middleware order across modules uncertain/, output);
+  // A computed flag stays undecided.
+  edit('main.ts', content => content.replace('global: true', "global: process.env.GLOBAL_CTX === 'yes'"));
+  const computed = query('GET /users');
+  assert.match(computed, /^# partial: middleware order across modules uncertain/m, computed);
+});
+
+test('Nest leaves the middleware order undecided when an async configure() settles after its siblings', t => {
+  // Nest awaits every configure() together and inserts each module's middleware when it settles: on 10.4.22 and 11.1.29
+  // an awaiting AuthModule.configure runs after UsersModule's at the same distance (UsersMiddleware -> AuthMiddleware).
+  const source = nestHeader + `
+@Module({})
+class AuthModule implements NestModule {
+  async configure(consumer: MiddlewareConsumer) {
+    await Promise.resolve();
+    consumer.apply(AuthMiddleware).forRoutes('*');
+  }
+}
+@Module({ controllers: [UsersController] })
+class UsersModule implements NestModule {
+  configure(consumer: MiddlewareConsumer) { consumer.apply(UsersMiddleware).forRoutes('*'); }
+}
+@Module({ imports: [AuthModule, UsersModule] })
+class AppModule {}
+` + nestBootstrap();
+  const { edit, query } = singleFileNest(t, source);
+  const deferred = query('GET /users');
+  assert.match(deferred, /^# partial: middleware order across modules uncertain/m, deferred);
+  assert.doesNotMatch(deferred, /^# complete/m, deferred);
+  edit('main.ts', content => content.replace('async configure', 'configure').replace('await Promise.resolve();', ''));
+  const settled = query('GET /users');
+  assert.ok(settled.indexOf('middleware AuthMiddleware') < settled.indexOf('middleware UsersMiddleware'), settled);
+  assert.doesNotMatch(settled, /middleware order across modules uncertain/, settled);
+});
+
+test('Nest follows an early-returned local only as a cache hit when the method stores under the same key', t => {
+  const source = nestHeader + `
+@Injectable() class SsoGuard implements CanActivate { canActivate() { return true; } }
+@Injectable() class JwtGuard implements CanActivate { canActivate() { return true; } }
+@Module({})
+class AuthModule {
+  private static buildSsoModule(): DynamicModule {
+    return { module: AuthModule, providers: [{ provide: APP_GUARD, useClass: SsoGuard }] };
+  }
+  static forRoot(options: { sso: boolean }): DynamicModule {
+    const ssoModule = options.sso ? this.buildSsoModule() : undefined;
+    if (ssoModule) return ssoModule;
+    return { module: AuthModule, providers: [{ provide: APP_GUARD, useClass: JwtGuard }] };
+  }
+}
+@Module({ imports: [AuthModule.forRoot({ sso: true })], controllers: [UsersController] })
+class AppModule {}
+` + nestBootstrap();
+  const { edit, query } = singleFileNest(t, source);
+  const sso = query('GET /users');
+  assert.ok(!/guard JwtGuard/.test(sso) || !/^# complete/m.test(sso), sso);
+  assert.doesNotMatch(sso, /^# complete/m, sso);
+  // A loader that returns a local it read from its argument.
+  edit('main.ts', () => nestHeader + `
+@Injectable() class DefaultAuthGuard implements CanActivate { canActivate() { return true; } }
+@Module({ providers: [{ provide: APP_GUARD, useClass: DefaultAuthGuard }] })
+class DefaultAuthModule {}
+class ModuleLoader {
+  static async loadModules(cfg: { customModules?: Type<any>[] }): Promise<Type<any>[]> {
+    const override = cfg.customModules;
+    if (override) return override;
+    return [DefaultAuthModule];
+  }
+}
+class AppModule {
+  static async register(cfg: { customModules?: Type<any>[] }): Promise<DynamicModule> {
+    const modules = await ModuleLoader.loadModules(cfg);
+    return { module: AppModule, imports: [...modules], controllers: [UsersController] };
+  }
+}
+` + nestBootstrap('await AppModule.register(JSON.parse(process.env.AUTH_CONFIG!))'));
+  const override = query('GET /users');
+  assert.doesNotMatch(override, /^# complete/m, override);
+  // With the argument known, the guard is decided.
+  edit('main.ts', content => content.replace('JSON.parse(process.env.AUTH_CONFIG!)', '{}'));
+  const known = query('GET /users');
+  assert.match(known, /guard DefaultAuthGuard/, known);
+});
+
+test('Nest keeps modules a catch block adds as the fallback of a try block conditional', t => {
+  const source = nestHeader + `
+@Injectable() class EnterpriseAuthGuard implements CanActivate { canActivate() { return true; } }
+@Injectable() class CommunityAuthGuard implements CanActivate { canActivate() { return true; } }
+@Module({ providers: [{ provide: APP_GUARD, useClass: EnterpriseAuthGuard }] })
+class EnterpriseAuthModule {}
+@Module({ providers: [{ provide: APP_GUARD, useClass: CommunityAuthGuard }] })
+class CommunityAuthModule {}
+function verifyEnterpriseLicense(): string { throw new Error('no license'); }
+class ModuleLoader {
+  static async loadModules(): Promise<Type<any>[]> {
+    const modules: Type<any>[] = [];
+    try {
+      const license = verifyEnterpriseLicense();
+      modules.push(EnterpriseAuthModule);
+    } catch {
+      modules.push(CommunityAuthModule);
+    }
+    return modules;
+  }
+}
+class AppModule {
+  static async register(): Promise<DynamicModule> {
+    const modules = await ModuleLoader.loadModules();
+    return { module: AppModule, imports: [...modules], controllers: [UsersController] };
+  }
+}
+` + nestBootstrap('await AppModule.register()');
+  const { query } = singleFileNest(t, source);
+  const output = query('GET /users');
+  assert.match(output, /guard CommunityAuthGuard .*\[cond\]$/m, output);
+  assert.match(output, /guard EnterpriseAuthGuard .*\[cond\]$/m, output);
+  assert.doesNotMatch(output, /^# complete/m, output);
+});
+
+test('Nest keys a cached register() by the declarations its arguments name, not their text', t => {
+  const source = nestHeader + `
+import { UsersModule } from './users';
+@Injectable() class WebhookAuthGuard implements CanActivate { canActivate() { return true; } }
+export abstract class SubModule {
+  private static readonly modules = new Map<string, DynamicModule>();
+  protected static getCached(key: string) { return SubModule.modules.get(key); }
+  protected static cacheModule(key: string, module: DynamicModule): DynamicModule {
+    SubModule.modules.set(key, module);
+    return module;
+  }
+}
+export class WebhooksModule extends SubModule {
+  static register(options: { isMainImport: boolean }): DynamicModule {
+    const cacheKey = \`WebhooksModule:\${options.isMainImport}\`;
+    const cached = this.getCached(cacheKey);
+    if (cached) return cached;
+    return this.cacheModule(cacheKey, {
+      module: WebhooksModule,
+      providers: [...(options.isMainImport ? [{ provide: APP_GUARD, useClass: WebhookAuthGuard }] : [])],
+    });
+  }
+}
+const options = { isMainImport: true };
+@Module({ imports: [UsersModule, WebhooksModule.register(options)] })
+class AppModule {}
+` + nestBootstrap();
+  const { cwd, query } = singleFileNest(t, source.replace(/^@Controller\('users'\)\nclass UsersController \{[^}]*\}\n/m, ''));
+  fs.writeFileSync(path.join(cwd, 'users.ts'), `import { Controller, Get, Module } from '@nestjs/common';
+import { WebhooksModule } from './main';
+@Controller('users')
+export class UsersController {
+  @Get()
+  list() { return []; }
+}
+const options = { isMainImport: false };
+@Module({ imports: [WebhooksModule.register(options)], controllers: [UsersController] })
+export class UsersModule {}
+`);
+  const output = query('GET /users');
+  assert.match(output, /^# partial: module imported as more than one module instance/m, output);
+  assert.doesNotMatch(output, /^# complete/m, output);
+});
+
+test('Nest leaves a cached register() partial when its cache key reads a destructured or reassigned local', t => {
+  const source = nestHeader + `
+@Injectable() class WebhookAuthGuard implements CanActivate { canActivate() { return true; } }
+abstract class SubModule {
+  private static readonly modules = new Map<string, DynamicModule>();
+  protected static getCached(key: string) { return SubModule.modules.get(key); }
+  protected static cacheModule(key: string, module: DynamicModule): DynamicModule {
+    SubModule.modules.set(key, module);
+    return module;
+  }
+}
+class WebhooksModule extends SubModule {
+  static register(options: { isMainImport: boolean }): DynamicModule {
+    const { isMainImport } = options;
+    const cacheKey = \`WebhooksModule:\${isMainImport}\`;
+    const cached = this.getCached(cacheKey);
+    if (cached) return cached;
+    return this.cacheModule(cacheKey, {
+      module: WebhooksModule,
+      providers: [...(options.isMainImport ? [{ provide: APP_GUARD, useClass: WebhookAuthGuard }] : [])],
+    });
+  }
+}
+@Module({ imports: [WebhooksModule.register({ isMainImport: false })], controllers: [UsersController] })
+class UsersModule {}
+@Module({ imports: [UsersModule, WebhooksModule.register({ isMainImport: true })] })
+class AppModule {}
+` + nestBootstrap();
+  const { edit, query } = singleFileNest(t, source);
+  const destructured = query('GET /users');
+  assert.match(destructured, /^# partial: dynamic module cache key unresolved/m, destructured);
+  assert.doesNotMatch(destructured, /^# complete/m, destructured);
+  edit('main.ts', content => content.replace('const { isMainImport } = options;\n', '')
+    .replace('const cacheKey = `WebhooksModule:${isMainImport}`;', "let cacheKey = 'WebhooksModule';\n    if (options.isMainImport) cacheKey += ':main';"));
+  const reassigned = query('GET /users');
+  assert.match(reassigned, /^# partial: dynamic module cache key unresolved/m, reassigned);
+  assert.doesNotMatch(reassigned, /^# complete/m, reassigned);
+});
+
+test('Nest leaves an inert package module partial when its options list modules or providers', t => {
+  const source = nestHeader.replace("import { APP_GUARD, NestFactory } from '@nestjs/core';",
+    "import { APP_GUARD, NestFactory } from '@nestjs/core';\nimport { BullModule } from '@nestjs/bull';") + `
+@Injectable() class RedisConfigService { readonly redis = { host: '127.0.0.1', port: 6379 }; }
+@Injectable() class AuthGuard implements CanActivate { canActivate() { return true; } }
+@Injectable() class RolesGuard implements CanActivate { canActivate() { return true; } }
+@Module({ providers: [RedisConfigService, { provide: APP_GUARD, useClass: AuthGuard }], exports: [RedisConfigService] })
+class CommonModule implements NestModule {
+  configure(consumer: MiddlewareConsumer) { consumer.apply(AuthMiddleware).forRoutes('*'); }
+}
+@Module({ controllers: [UsersController], providers: [{ provide: APP_GUARD, useClass: RolesGuard }] })
+class UsersModule {}
+@Module({
+  imports: [
+    BullModule.forRootAsync({
+      imports: [CommonModule],
+      inject: [RedisConfigService],
+      useFactory: (cfg: RedisConfigService) => ({ redis: cfg.redis }),
+    }),
+    UsersModule,
+  ],
+})
+class AppModule {}
+` + nestBootstrap();
+  const { edit, query } = singleFileNest(t, source);
+  const listed = query('GET /users');
+  assert.match(listed, /middleware AuthMiddleware/, listed);
+  assert.match(listed, /guard AuthGuard/, listed);
+  assert.match(listed, /^# partial: dynamic module options unresolved/m, listed);
+  assert.doesNotMatch(listed, /^# complete/m, listed);
+  // Plain options add nothing and leave the answer as it was.
+  edit('main.ts', content => content.replace(/BullModule\.forRootAsync\(\{[\s\S]*?\}\),\n/, "BullModule.forRoot({ redis: { host: '127.0.0.1' } }),\n"));
+  const plain = query('GET /users');
+  assert.doesNotMatch(plain, /dynamic module options unresolved|AuthMiddleware/, plain);
+});
+
+test('Nest leaves global middleware order undecided for a version range or a locked 11.0.0-11.0.4', t => {
+  // 11.0.0-11.0.4 give @Global() modules distance MAX_VALUE without sorting them first (they run last), 11.0.5+ run them
+  // first, and earlier majors at their import distance; a range like ^11.0.0 can install any of these.
+  const source = nestHeader.replace('Get, Injectable', 'Get, Global, Injectable') + `
+class RequestContextMiddleware { use(req: any, res: any, next: () => void) { next(); } }
+@Global() @Module({})
+class RequestContextModule implements NestModule {
+  configure(consumer: MiddlewareConsumer) { consumer.apply(RequestContextMiddleware).forRoutes('*'); }
+}
+@Module({ imports: [RequestContextModule] })
+class CoreModule {}
+@Module({ controllers: [UsersController] })
+class UsersModule implements NestModule {
+  configure(consumer: MiddlewareConsumer) { consumer.apply(UsersMiddleware).forRoutes('*'); }
+}
+@Module({ imports: [CoreModule, UsersModule] })
+class AppModule {}
+` + nestBootstrap();
+  const locked = singleFileNest(t, source, '11.1.29').query('GET /users');
+  assert.ok(locked.indexOf('middleware RequestContextMiddleware') < locked.indexOf('middleware UsersMiddleware'), locked);
+  assert.doesNotMatch(locked, /middleware order across modules uncertain/, locked);
+  const early = singleFileNest(t, source, '11.0.0').query('GET /users');
+  assert.match(early, /^# partial: middleware order across modules uncertain/m, early);
+  assert.doesNotMatch(early, /^# complete/m, early);
+  const ranged = singleFileNest(t, source, '11.1.29');
+  ranged.edit('package.json', content => content.replace(/"11\.1\.29"/g, '"^11.0.0"').replace(/\^\^/g, '^'));
+  fs.rmSync(path.join(ranged.cwd, 'package-lock.json'));
+  const range = ranged.query('GET /users');
+  assert.match(range, /^# partial: middleware order across modules uncertain/m, range);
+  assert.doesNotMatch(range, /^# complete/m, range);
 });
 
 test('Nest does not fold an env-conditional spread of a list mutated anywhere', t => {
