@@ -6473,3 +6473,47 @@ test('Nest maps a dist/src start script to its source entry', t => {
   assert.match(output, /^1 src\/run\/prod\.ts:12 middleware stripPrefixMiddleware\(\)/m);
   assert.doesNotMatch(output, /exposedHeaders/);
 });
+
+test('Nest follows chained outer server calls and keeps mutated lists, ambiguous mounts and parameter-facing prefixes partial', t => {
+  const { query, edit, cwd } = project(t, outerServer);
+  const target = 'GET /api/v1/health';
+  // Express application methods return the application: every chained use is a layer, in chain order.
+  edit('src/run/prod.ts', content => content.replace('server.use(cors());',
+    "server.disable('x-powered-by').use(cors()).use(cors({ origin: 'chained' }));"));
+  const chained = query(target);
+  assert.deepEqual(outerRows(chained).slice(0, 3).map(row => row.replace(/ \[.*$/, '')), [
+    '1 src/run/prod.ts:12 middleware stripPrefixMiddleware()',
+    '2 src/run/prod.ts:13 middleware cors()',
+    "3 src/run/prod.ts:13 middleware cors({ origin: 'chained' })"
+  ]);
+  assert.doesNotMatch(chained, /reference unresolved/);
+  edit('src/run/prod.ts', content => content.replace("server.disable('x-powered-by').use(cors()).use(cors({ origin: 'chained' }));", 'server.use(cors());'));
+  // A const handler list that is pushed to may hold handlers out of sight.
+  edit('src/run/prod.ts', content => content.replace('server.use(cors());',
+    "const extra: any[] = [cors({ origin: 'a' })];\nif (process.env.MORE) extra.push(cors({ origin: 'b' }));\nserver.use(extra);"));
+  const pushed = query(target);
+  assert.match(pushed, /# partial: outer server handler list unresolved: extra \(src\/run\/prod\.ts:15\)/);
+  assert.doesNotMatch(pushed, /^# complete/m);
+  edit('src/run/prod.ts', content => content.replace("const extra: any[] = [cors({ origin: 'a' })];\nif (process.env.MORE) extra.push(cors({ origin: 'b' }));\nserver.use(extra);", 'server.use(cors());'));
+  // An untyped call result first may be a mount path or a handler.
+  edit('src/run/prod.ts', content => content.replace("import cors from 'cors';", "import cors from 'cors';\nimport config from 'config';")
+    .replace('server.use(cors());', "server.use(config.get('internal.mountPath'), cors({ origin: 'internal' }));"));
+  const ambiguous = query(target);
+  assert.match(ambiguous, /# partial: outer server\.use path or handler unresolved: config\.get\('internal\.mountPath'\)/);
+  assert.match(ambiguous, /middleware cors\(\{ origin: 'internal' \}\) .*\[cond\]$/m);
+  assert.doesNotMatch(ambiguous, /^# complete/m);
+  edit('src/run/prod.ts', content => content.replace("server.use(config.get('internal.mountPath'), cors({ origin: 'internal' }));", 'server.use(cors());'));
+  // A literal prefix mount facing a route parameter applies to some requests of the endpoint only.
+  edit('src/health/health.controller.ts', content => content.replace("  @Post('events')",
+    "  @Post('hooks/:provider/events')\n  hook() {\n    return {};\n  }\n\n  @Post('events')"));
+  edit('src/run/prod.ts', content => content.replace('server.use(cors());', "server.use(cors());\nserver.use('/api/v1/hooks/stripe', express.raw({ type: 'application/json' }));"));
+  const hook = query('POST /api/v1/hooks/stripe/events');
+  assert.match(hook, /# partial: app\.use mount depends on request path \(src\/run\/prod\.ts:15\)/);
+  assert.doesNotMatch(hook, /^# complete/m);
+  // `node -r dotenv/config dist/...`: the preloaded module is not the started script.
+  fs.rmSync(path.join(cwd, 'bundler.prod.config.js'));
+  edit('package.json', content => content.replace('"scripts":{', '"scripts":{"start:prod":"node -r dotenv/config dist/src/run/prod",'));
+  const entry = query(target);
+  assert.match(entry, /^# entry: src\/run\/prod\.ts \(package\.json scripts\.start:prod\)$/m);
+  assert.doesNotMatch(entry, /exposedHeaders/);
+});

@@ -52,6 +52,16 @@ function parameterTarget(decorator: Decorator) {
 
 const complexPath = (path: string) => /[()+?*{}\[\]]/.test(path);
 
+// Whether a prefix mount and a route template can match the same request only through a parameter facing a literal
+// (`/webhooks/stripe` before `/webhooks/:provider/events`): the mount then applies to some requests of the endpoint.
+function prefixOverlap(mount: string, path: string) {
+  const parameter = (segment: string) => /^(?::\w+|\{\w+\}|\[\w+\])$/.test(segment);
+  const a = joinPath(mount).slice(1).split('/').filter(Boolean);
+  const b = joinPath(path).slice(1).split('/').filter(Boolean);
+  if (a.length > b.length) return false;
+  return a.every((segment, i) => parameter(segment) || parameter(b[i]) || segment.toLowerCase() === b[i].toLowerCase());
+}
+
 export function analyzeNest(root: string, project: Project, config?: EntryConfig, runRoot = root): BackendIndex {
   const files = project.getSourceFiles().filter(file => {
     const name = relative(root, file.getFilePath());
@@ -284,7 +294,7 @@ export function analyzeNest(root: string, project: Project, config?: EntryConfig
           return mount.ids;
         }
         if (!mount.path || !endpoint.path.includes('<?>') && matchPath(mount.path, endpoint.path, true, true)) return mount.ids;
-        if (endpoint.path.includes('<?>') || matchPath(endpoint.path, mount.path, true, true)) {
+        if (endpoint.path.includes('<?>') || matchPath(endpoint.path, mount.path, true, true) || prefixOverlap(mount.path, endpoint.path)) {
           const layer = model.layers[mount.ids[0]];
           if (layer) model.issue('app.use mount depends on request path', layer, ids);
         }

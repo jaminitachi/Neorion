@@ -2,7 +2,7 @@ import { readdirSync, readFileSync, statSync } from 'node:fs';
 import { basename, join, relative } from 'node:path';
 import { Node, SyntaxKind, ts, type CallExpression, type SourceFile, type VariableDeclaration } from 'ts-morph';
 import { joinPath } from '../PathMatch';
-import { callable, conditional, type Callable, definition, envValue, functionScope, imported, literal, member, value } from './NestSyntax';
+import { callable, conditional, type Callable, definition, envValue, functionScope, imported, listRead, literal, member, unmutated, value } from './NestSyntax';
 import type { NestModel } from './NestModel';
 import type { Site } from '../BackendTypes';
 
@@ -87,12 +87,23 @@ function bundlerConfigs(root: string): Bundle[] {
   return bundles;
 }
 
-// The file a start command runs: the first token after node/ts-node/tsx that names a script.
+// Runtime options that take the next token as their value (`node -r dotenv/config`, `ts-node -P tsconfig.json`).
+const valueOptions = new Set(['-r', '--require', '--import', '--loader', '--experimental-loader', '-e', '--eval', '-p', '--print',
+  '--env-file', '--inspect-port', '--title', '--conditions', '-C', '-P', '--project', '--tsconfig', '-O', '--compiler-options']);
+
+// The file a start command runs: the first operand after node/ts-node/tsx (options and their values skipped), when it
+// names a script (an extension or a directory part; Node resolves `node dist/main` to dist/main.js).
 function runToken(line: string) {
   const command = /(?:^|[\s;&|(])(?:node|ts-node|tsx)\s+([^;&|\n]*)/.exec(line.replace(/[[\]",']/g, ' '));
-  const tokens = command?.[1].trim().split(/\s+/) ?? [];
-  return tokens.find(token => /^[\w@~./-]+\.[cm]?[jt]s$/.test(token)) ??
-    tokens.find(token => !token.startsWith('-') && token.includes('/') && !/\/register$/.test(token));
+  const tokens = command?.[1].trim().split(/\s+/).filter(Boolean) ?? [];
+  for (let i = 0; i < tokens.length; i++) {
+    const token = tokens[i];
+    if (token.startsWith('-') || token === 'watch') {
+      if (valueOptions.has(token)) i++;
+      continue;
+    }
+    return /^[\w@~./-]+\.[cm]?[jt]s$/.test(token) || token.includes('/') ? token : undefined;
+  }
 }
 
 // Start commands: package.json `main` and start scripts, and `node <file>` in root or deploy-directory shell scripts and
@@ -215,15 +226,18 @@ function subRouter(node: Node | undefined) {
     !imported(callee, 'express');
 }
 
-// Whether the first argument of a multi-argument `use` may be a mount path: string typed, or untyped and not a handler.
-function pathLike(node: Node) {
+// Whether the first argument of a multi-argument `use` is a mount path: true when string typed, or untyped and not a
+// call or handler; undefined for an untyped call result (a mount path or a handler factory); false for a handler.
+function pathLike(node: Node): boolean | undefined {
   const resolved = value(node);
   if (Node.isArrowFunction(resolved) || Node.isFunctionExpression(resolved) || Node.isFunctionDeclaration(definition(node))) return false;
   const stringy = (type: import('ts-morph').Type): boolean => type.isString() || type.isStringLiteral() || type.isTemplateLiteral() ||
     type.getSymbol()?.getName() === 'RegExp' || type.isUnion() && type.getUnionTypes().every(stringy) ||
     type.isArray() && stringy(type.getArrayElementTypeOrThrow());
   const type = node.getType();
-  return stringy(type) || (type.isAny() || type.isUnknown()) && !Node.isCallExpression(resolved) && !Node.isNewExpression(resolved);
+  if (stringy(type)) return true;
+  if (!type.isAny() && !type.isUnknown()) return false;
+  return Node.isCallExpression(resolved) || Node.isNewExpression(resolved) ? undefined : true;
 }
 
 // Whether `call` runs when its enclosing `if` chain is evaluated at the run environment defaults (see envValue):
@@ -295,16 +309,30 @@ function mounts(registrations: Registration[], model: NestModel): OuterMount[] {
       // A route answers only its own path; an unknown one may answer any request.
       model.issue(`outer server route path unresolved: ${args[0]?.getText().slice(0, 60) ?? method}`, call);
       continue;
-    } else if (args.length > 1 && pathLike(args[0])) {
+    } else if (args.length > 1 && pathLike(args[0]) === true) {
       model.issue(`outer server.use path unresolved: ${args[0].getText().slice(0, 60)}`, args[0]);
       handlers = args.slice(1);
+      cond = true;
+    } else if (args.length > 1 && pathLike(args[0]) === undefined) {
+      // An untyped call result may be a mount path (`config.get('mount')`) or a handler: every argument stays conditional.
+      model.issue(`outer server.use path or handler unresolved: ${args[0].getText().slice(0, 60)}`, args[0]);
       cond = true;
     }
     // A conditional route is reported only for the requests it matches (see analyzeNest).
     if (cond && !route) model.issue('conditional outer server registration', call);
+    // A const handler list is its literal only while it is just read (`server.use(list)`, `[...list]`); `list.push(x)` or
+    // any other use may add handlers out of sight.
+    const listUse = (reference: Node) => listRead(reference) || Node.isCallExpression(reference.getParent()) &&
+      (reference.getParent() as CallExpression).getArguments().includes(reference) &&
+      ['use', ...routeMethods].includes(member((reference.getParent() as CallExpression).getExpression())?.getName() ?? '');
     const flat = (nodes: Node[]): Node[] => nodes.flatMap(node => {
       const resolved = value(node);
-      return Node.isArrayLiteralExpression(resolved) ? flat(resolved.getElements()) : [node];
+      if (!Node.isArrayLiteralExpression(resolved)) return [node];
+      if (resolved !== shallow(node) && !unmutated(node, listUse)) {
+        model.issue(`outer server handler list unresolved: ${node.getText().slice(0, 60)}`, node);
+        cond = true;
+      }
+      return flat(resolved.getElements());
     });
     const evidence = route || path !== undefined && joinPath(path) !== '/' || literalPath === undefined && path !== undefined ?
       `${via} ${JSON.stringify(path)}` : via;
@@ -421,12 +449,28 @@ function serverCalls(scope: Node, server: Node, name: string, skip: Set<Node>, a
     const access = member(reference.getParentIfKind(SyntaxKind.PropertyAccessExpression));
     const call = access?.getExpression() === reference ? access.getParentIfKind(SyntaxKind.CallExpression) : undefined;
     if (call && call.getExpression() === access) {
-      const method = access!.getName();
-      if (skip.has(call) || inertMethods.has(method)) continue;
-      if (method === 'use' || routeMethods.has(method)) {
-        found.push({ call, method });
-        continue;
+      // Express application methods return the application (except listen and the one-argument `get` setting read), so
+      // a chain `server.disable(...).use(a).use(b)` registers each chained call on the same server.
+      let current = call;
+      let method = access!.getName();
+      let handled = true;
+      while (handled) {
+        if (skip.has(current) || inertMethods.has(method)) {
+          // settings and listen add no layer
+        } else if (method === 'use' || routeMethods.has(method)) found.push({ call: current, method });
+        else {
+          handled = current !== call;
+          if (handled) model.issue('outer server reference unresolved', current);
+          break;
+        }
+        if (method === 'listen' || method === 'get' && current.getArguments().length === 1) break;
+        const next = member(current.getParentIfKind(SyntaxKind.PropertyAccessExpression));
+        const nextCall = next?.getParentIfKind(SyntaxKind.CallExpression);
+        if (!next || !nextCall || nextCall.getExpression() !== next) break;
+        current = nextCall;
+        method = next.getName();
       }
+      if (handled) continue;
     }
     const parent = reference.getParent();
     if (Node.isCallExpression(parent) && parent.getArguments().includes(reference) &&
