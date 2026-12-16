@@ -232,7 +232,12 @@ const nestSource = [
   'class ProviderGuard {}', // 19
   'class StartupGuard {}', // 20
   'class Mw {}', // 21
-  "const scoped = [{ provide: APP_GUARD, useClass: ProviderGuard, scope: Scope.REQUEST }];" // 22
+  "const scoped = [{ provide: APP_GUARD, useClass: ProviderGuard, scope: Scope.REQUEST }];", // 22
+  'const injected = [{ provide: APP_GUARD, useClass: TenantGuard }];', // 23
+  '@Injectable()', // 24
+  'class TenantGuard {', // 25
+  '  constructor(private readonly context: RequestContext) {}', // 26
+  '}' // 27
 ].join('\n');
 const nestLayers = () => [
   { file: 'main.ts', line: 16, kind: 'guard', name: 'ProviderGuard', scope: 'module', via: ['APP_GUARD'], def: ['main.ts', 19] },
@@ -242,14 +247,16 @@ const nestLayers = () => [
   { file: 'main.ts', line: 6, kind: 'pipe', name: 'BPipe', scope: 'param', via: ['@Body b'], def: ['main.ts', 15] },
   { file: 'main.ts', line: 6, kind: 'pipe', name: 'APipe', scope: 'param', via: ['@Query a'], def: ['main.ts', 14] },
   { file: 'main.ts', line: 18, kind: 'middleware', name: 'Mw', scope: 'module', via: ['forRoutes Records at main.ts:18'], def: ['main.ts', 21] },
-  { file: 'main.ts', line: 22, kind: 'guard', name: 'ProviderGuard', scope: 'module', via: ['APP_GUARD'], def: ['main.ts', 19] }
+  { file: 'main.ts', line: 22, kind: 'guard', name: 'ProviderGuard', scope: 'module', via: ['APP_GUARD'], def: ['main.ts', 19] },
+  { file: 'main.ts', line: 23, kind: 'guard', name: 'TenantGuard', scope: 'module', via: ['APP_GUARD'], def: ['main.ts', 25] }
 ];
 const nest = (change = () => {}) => {
   const layers = nestLayers();
   const endpoint = { id: 0, method: 'GET', path: '/records/read', rawPath: '/records/read', site: { file: 'main.ts', line: 4 },
     handler: { file: 'main.ts', line: 6, name: 'Records.read' }, chain: [0, 1, 2, 3, 4, 5] };
-  change({ layers, endpoint });
-  return project('nestjs', { 'main.ts': nestSource }, layers, endpoint);
+  const setup = project('nestjs', { 'main.ts': nestSource }, layers, endpoint);
+  change({ layers, endpoint, index: setup.index });
+  return setup;
 };
 
 test('nest: enhancer tiers, decorator binding and argument pipe order', () => {
@@ -272,6 +279,30 @@ test('nest: enhancer tiers, decorator binding and argument pipe order', () => {
   assert.match(verdict(nest(({ endpoint }) => { endpoint.handler.line = 10; endpoint.handler.name = 'Records.x'; })),
     /checker: handler Records.x at main.ts:10 is not the one decorated at main.ts:4/);
   assert.match(verdict(nest(({ endpoint }) => { endpoint.method = '*'; })), /checker: route method \* not named at main.ts:4/);
+});
+
+test('nest: an APP_GUARD that injects a dependency may be request-scoped, so its order against useGlobalGuards is unproven', () => {
+  // Nest makes a provider request-scoped when a dependency it injects is (Scope.REQUEST service, @Inject(REQUEST)), and
+  // request-scoped APP_GUARDs run after useGlobalGuards: neither order is certified.
+  for (const chain of [[8, 1, 2, 3, 4, 5], [1, 8, 2, 3, 4, 5]]) {
+    assert.match(verdict(nest(({ endpoint }) => { endpoint.chain = chain; })),
+      /checker: layer 2 \w+ \(guard, \w+\) may run before layer 1 \(provider scope not proven\)/, String(chain));
+  }
+  // Against controller, method and parameter enhancers either scope gives the same order.
+  assert.equal(verdict(nest(({ endpoint }) => { endpoint.chain = [8, 2, 3, 4, 5]; })), COMPLETE);
+});
+
+test('nest: a wildcard or regex route registered first takes the request', () => {
+  const fallback = (id, path) => ({ id, method: 'GET', path, rawPath: path, site: { file: 'main.ts', line: 9 },
+    handler: { file: 'main.ts', line: 10, name: 'Other.x' }, chain: [] });
+  for (const path of ['/records/(.*)', '/records/{*path}', '/records/:id(\\d+)', '/(.*)']) {
+    assert.match(verdict(nest(({ endpoint, index }) => { endpoint.id = 1; index.endpoints.push(fallback(0, path)); })),
+      /checker: request is taken first by GET /, path);
+    assert.match(verdict(nest(({ endpoint, index }) => { endpoint.id = 1; index.endpoints.push(fallback(0, path)); }),
+      { request: 'GET /records/:name' }), /checker: request is taken first by GET |route does not match/, path);
+    assert.equal(verdict(nest(({ index }) => { index.endpoints.push(fallback(1, path)); })), COMPLETE, `${path} registered later`);
+  }
+  assert.equal(verdict(nest(({ endpoint, index }) => { endpoint.id = 1; index.endpoints.push(fallback(0, '/other/(.*)')); })), COMPLETE);
 });
 
 const fastSource = [
@@ -310,7 +341,8 @@ const fast = (change = () => {}) => {
 
 test('fastapi: middleware LIFO, route_class, sub-dependencies before their parent, trailing-slash redirect', () => {
   assert.equal(verdict(fast()), COMPLETE);
-  assert.equal(verdict(fast(), { request: 'GET /items/' }), COMPLETE);
+  // The request gets a 307 to /items (or a 404 with redirect_slashes=False), not this chain.
+  assert.equal(verdict(fast(), { request: 'GET /items/' }), '# partial: checker: route does not match the request');
   assert.match(verdict(fast(({ endpoint }) => { endpoint.chain = [1, 0, 2, 3, 4, 5]; })),
     /checker: layer 2 Second was added after \(runs inside\) layer 1 First/);
   assert.match(verdict(fast(({ endpoint }) => { endpoint.chain = [0, 1, 3, 4, 5, 2]; })),
@@ -327,6 +359,59 @@ test('fastapi: middleware LIFO, route_class, sub-dependencies before their paren
     index.endpoints.push({ id: 2, method: 'GET', path: '/:rest', rawPath: '/{rest:path}', site: { file: 'main.py', line: 5 },
       handler: { file: 'main.py', line: 6, name: 'items' }, chain: [] });
   })), COMPLETE, 'a catch-all registered later does not take the request');
+});
+
+test('fastapi: a mount or {x:path} route registered first takes a pattern query under its prefix', () => {
+  const source = ['@app.get("/files/{rest:path}")', 'def files(rest): pass', '@app.get("/files/{file_id}/meta")', 'def meta(file_id): pass',
+    'app.mount("/files", static)'].join('\n');
+  const setup = others => {
+    const endpoint = { id: 5, method: 'GET', path: '/files/:file_id/meta', rawPath: '/files/{file_id}/meta', site: { file: 'main.py', line: 3 },
+      handler: { file: 'main.py', line: 4, name: 'meta' }, chain: [] };
+    const built = project('fastapi', { 'main.py': source }, [], endpoint);
+    built.index.endpoints.push(...others);
+    return built;
+  };
+  const catchAll = id => ({ id, method: 'GET', path: '/files/:rest', rawPath: '/files/{rest:path}', site: { file: 'main.py', line: 1 },
+    handler: { file: 'main.py', line: 2, name: 'files' }, chain: [] });
+  const mount = id => ({ id, method: '*', path: '/files/:path', rawPath: '/files/{path:path}', site: { file: 'main.py', line: 5 },
+    handler: { file: 'main.py', line: 5, name: 'mount static' }, chain: [] });
+  for (const request of ['GET /files/:file_id/meta', 'GET /files/{file_id}/meta', 'GET /files/7/meta']) {
+    assert.equal(verdict(setup([]), { request }), COMPLETE, request);
+    assert.match(verdict(setup([catchAll(0)]), { request }), /checker: request is taken first by GET \/files\/:rest/, request);
+    assert.match(verdict(setup([mount(0)]), { request }), /checker: request is taken first by \* \/files\/:path/, request);
+    assert.equal(verdict(setup([catchAll(6), mount(7)]), { request }), COMPLETE, `${request}: registered later`);
+  }
+});
+
+test('gin: a static-file route that may answer the request keeps the answer partial', () => {
+  const statics = rawPath => gin(({ extra }) => {
+    extra.builtins = [{ file: 'main.go', line: 5, rawPath, methods: ['GET', 'HEAD'], reason: 'Gin StaticFile route may answer this path' }];
+  });
+  assert.match(verdict(statics('/api/items/7'), { request: 'GET /api/items/7' }),
+    /checker: Gin StaticFile route may answer this path \(main.go:5\)/);
+  assert.match(verdict(statics('/api/*filepath'), { request: 'GET /api/items/7' }), /checker: Gin StaticFile route may answer/);
+  assert.match(verdict(statics('/api/*filepath')), /checker: Gin StaticFile route may answer/);
+  assert.equal(verdict(statics('/assets/*filepath'), { request: 'GET /api/items/7' }), COMPLETE);
+  assert.equal(verdict(statics('/api/items/7'), { request: 'POST /api/items/7' }), '# partial: checker: route method GET does not serve POST');
+});
+
+test('gin: StaticFile and Static calls are recorded for the checker (end to end)', t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'neorion-checker-gin-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const cwd = path.join(root, 'app');
+  fs.mkdirSync(cwd);
+  fs.writeFileSync(path.join(cwd, 'go.mod'), 'module example.com/app\n\ngo 1.22\n\nrequire github.com/gin-gonic/gin v1.10.0\n');
+  fs.writeFileSync(path.join(cwd, 'main.go'), 'package main\n\nimport "github.com/gin-gonic/gin"\n\nfunc Show(c *gin.Context) {}\n\n' +
+    'func main() {\n\tr := gin.New()\n\tr.StaticFile("/favicon.ico", "./favicon.ico")\n\tr.Static("/assets", "./public")\n' +
+    '\tr.GET("/:slug", Show)\n\tr.GET("/assets2/:slug", Show)\n\tr.Run()\n}\n');
+  const cli = path.join(__dirname, '../../neorion/dist/neorion.cjs');
+  const env = { ...process.env, XDG_CACHE_HOME: path.join(root, 'cache') };
+  const query = target => spawnSync(process.execPath, [cli, 'query', 'wrappers', target], { cwd, env, encoding: 'utf8' }).stdout;
+  const footerOf = output => output.trimEnd().split('\n').at(-1);
+  assert.equal(footerOf(query('GET /favicon.ico')), '# partial: checker: Gin StaticFile route may answer this path (main.go:9)');
+  assert.match(query('GET /favicon.ico'), /^handler main\.go:5 Show$/m, 'the handler line is unchanged');
+  assert.equal(footerOf(query('GET /about')), COMPLETE);
+  assert.equal(footerOf(query('GET /assets2/x')), COMPLETE);
 });
 
 test('app aggregation: one checker decision over every app footer', () => {

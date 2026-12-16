@@ -128,6 +128,29 @@ const catchAll = /(?:^|\/)(?:\*\w*|\{\*\w*\}|:?\w*\(\.\*\)|\{\w+:path\})(?:\/|$)
 // The first argument of the registration is literally empty: `@Get()`, `GET("", ...)`, `get("/")`.
 const emptyRegistration = /(?:@\w+\(\s*\)|[(,]\s*(["'`])\/?\1)/;
 
+// A request path (or a pattern query's path) lies under the literal segments of `raw` that come before its first
+// wildcard, parameter, group or unresolved piece; with none, it is the same path. Compared case-insensitively (Express
+// default), so the test errs towards "may match".
+const unmodelledSegment = /[*?+(){}:]|<\?>/;
+function covers(raw: string, target: string) {
+  const segments = raw.toLowerCase().split('/').filter(Boolean);
+  const wanted = target.toLowerCase().split('/').filter(Boolean);
+  const cut = segments.findIndex(segment => unmodelledSegment.test(segment));
+  if (cut < 0) return segments.length === wanted.length && segments.every((segment, position) => segment === wanted[position]);
+  return wanted.length >= cut && segments.slice(0, cut).every((segment, position) => segment === wanted[position]);
+}
+
+// The path of a route whose matching `request()` cannot decide exactly, or undefined when the matcher models it:
+// Nest/Express regex groups, optional or repeated parts and `{*splat}`; Starlette converters other than the built-in
+// ones (and, in a pattern query, `{x:path}`, which the pattern matcher reads as one segment).
+function opaque(framework: BackendIndex['framework'], route: BackendEndpoint, pattern: boolean) {
+  if (framework === 'nestjs') return /[()*?+{}]/.test(route.path) ? route.path : undefined;
+  if (framework !== 'fastapi') return undefined;
+  const converters = [...route.rawPath.matchAll(/\{\w+:(\w+)\}/g)].map(match => match[1]);
+  const modelled = pattern ? ['int', 'float', 'str', 'uuid'] : ['int', 'float', 'str', 'uuid', 'path'];
+  return converters.some(converter => !modelled.includes(converter)) ? route.rawPath : undefined;
+}
+
 type Layer = BackendLayer;
 type Order = [phase: number, tier: number];
 
@@ -221,19 +244,25 @@ class Chain {
       matchPath(path, other.path)) : framework === 'fastapi' ? target.startsWith(literalPrefix(other.rawPath)) && matchStarlettePath(other.rawPath, target) :
       gin ? matchGinPath(other.path, ginTarget) : matchPath(other.path, target, false, framework === 'nestjs');
     if (!eligible(endpoint)) return `route method ${endpoint.method} does not serve ${method}`;
-    const alternate = framework === 'fastapi' && !pattern && path.length > 1 && (path.endsWith('/') ? path.slice(0, -1) : path + '/');
-    let target = path;
-    if (!matches(endpoint, path)) {
-      const live = index.endpoints.filter(other => !other.shadow?.absent);
-      if (!alternate || !matches(endpoint, alternate) || live.some(other => matches(other, path))) return 'route does not match the request';
-      target = alternate;
+    // A request that reaches the route only through a trailing-slash redirect gets the redirect, not this chain (and the
+    // redirect itself can be switched off with `redirect_slashes=False`).
+    if (!matches(endpoint, path)) return 'route does not match the request';
+    const target = path;
+    if (framework === 'fastapi' && !pattern && index.endpoints.some(other => starletteUuidDependent(other.rawPath, path))) {
+      return 'uuid matching depends on the Starlette version';
     }
-    if (framework === 'fastapi' && !pattern && index.endpoints.some(other => [path, alternate].some(candidate =>
-      candidate && starletteUuidDependent(other.rawPath, candidate)))) return 'uuid matching depends on the Starlette version';
+    // Routes the framework or a static-file call adds (not indexed endpoints) may answer the request instead.
+    const builtin = index.builtins?.find(entry => (!method || entry.methods.includes(method)) && (pattern || gin ?
+      covers(entry.rawPath, gin ? ginTarget : path) || gin && matchGinPath(entry.rawPath, ginTarget) : matchStarlettePath(entry.rawPath, path)));
+    if (builtin) return `${builtin.reason} (${builtin.file}:${builtin.line})`;
     const appOf = (other: BackendEndpoint) => other.app ? `${other.app.file}:${other.app.line}` : '';
     for (const other of index.endpoints) {
       if (this.input.expired()) return 'timed out';
-      if (other === endpoint || other.shadow?.absent || !eligible(other) || !matches(other, target)) continue;
+      if (other === endpoint || other.shadow?.absent || !eligible(other)) continue;
+      // A path the matchers here do not model (regex groups, Express 5 `{*x}`, a Starlette `{x:path}` in a pattern query)
+      // may take any request under its literal prefix.
+      const unmodelled = opaque(framework, other, pattern);
+      if (!matches(other, target) && !(unmodelled !== undefined && covers(unmodelled, gin ? ginTarget : target))) continue;
       const where = `${other.method} ${other.path} (${other.site.file}:${other.site.line})`;
       if (appOf(other) !== appOf(endpoint)) return `request also matches ${where} in another app`;
       if (other.command?.name !== endpoint.command?.name) {
@@ -507,12 +536,16 @@ class Chain {
   private order() {
     return this.guard(() => {
       const layers = this.input.subject.shown.map(id => this.index.layers[id]);
-      let previous: Order | undefined;
+      let previous: Order[] | undefined;
+      const after = (a: Order, b: Order) => b[0] > a[0] || b[0] === a[0] && b[1] >= a[1];
       for (const [position, layer] of layers.entries()) {
         const order = this.rank(layer);
         if (!order) return `layer ${position + 1} ${layer.name}: ${layer.kind} at ${layer.scope} scope has no checked order`;
-        if (previous && (order[0] < previous[0] || order[0] === previous[0] && order[1] < previous[1])) {
-          return `layer ${position + 1} ${layer.name} (${layer.kind}, ${layer.scope}) runs before layer ${position}`;
+        // Every tier either row may run at must keep this order.
+        if (previous && !previous.every(a => order.every(b => after(a, b)))) {
+          return previous.some(a => order.some(b => after(a, b))) ?
+            `layer ${position + 1} ${layer.name} (${layer.kind}, ${layer.scope}) may run before layer ${position} (provider scope not proven)` :
+            `layer ${position + 1} ${layer.name} (${layer.kind}, ${layer.scope}) runs before layer ${position}`;
         }
         previous = order;
         const before = layers[position - 1];
@@ -523,7 +556,9 @@ class Chain {
     });
   }
 
-  private rank(layer: Layer): Order | undefined {
+  // The tiers a row may run at: one, or both static and request-scoped for a Nest `APP_*` provider whose scope is not
+  // decided.
+  private rank(layer: Layer): Order[] | undefined {
     switch (this.framework) {
       case 'nestjs': {
         // Middleware: bootstrap `app.use` before the module middleware `app.init()` registers. Guards, interceptors and
@@ -532,48 +567,50 @@ class Chain {
         const phase = ['middleware', 'guard', 'interceptor', 'pipe'].indexOf(layer.kind);
         if (phase === 0) {
           const tier = ['app', 'module'].indexOf(layer.scope);
-          return tier < 0 ? undefined : [0, tier];
+          return tier < 0 ? undefined : [[0, tier]];
         }
         if (phase < 0) return undefined;
         if (layer.scope === 'module') {
           const scoped = this.requestScoped(layer);
-          return scoped === undefined ? undefined : [phase, scoped ? 2 : 0];
+          return scoped === undefined ? undefined : scoped === 'maybe' ? [[phase, 0], [phase, 2]] : [[phase, scoped ? 2 : 0]];
         }
         const tier = ['', 'app', '', 'controller', 'method', 'param'].indexOf(layer.scope);
-        return tier < 1 ? undefined : [phase, tier];
+        return tier < 1 ? undefined : [[phase, tier]];
       }
       case 'gin': {
         const tier = ['engine-middleware', 'group-middleware', 'route-middleware'].indexOf(layer.kind);
-        return tier < 0 || ['app', 'group', 'route'][tier] !== layer.scope ? undefined : [0, tier];
+        return tier < 0 || ['app', 'group', 'route'][tier] !== layer.scope ? undefined : [[0, tier]];
       }
       case 'fastapi': {
-        if (layer.kind === 'middleware') return layer.scope === 'app' ? [0, 0] : undefined;
-        if (layer.kind === 'route-middleware') return layer.via?.some(entry => entry.startsWith('route_class=')) ? [1, 0] : [3, 0];
+        if (layer.kind === 'middleware') return layer.scope === 'app' ? [[0, 0]] : undefined;
+        if (layer.kind === 'route-middleware') return layer.via?.some(entry => entry.startsWith('route_class=')) ? [[1, 0]] : [[3, 0]];
         if (layer.kind !== 'dependency') return undefined;
         if (layer.scope !== 'param') {
           const tier = ['app', 'router', 'route'].indexOf(layer.scope);
-          return tier < 0 ? undefined : [2, tier];
+          return tier < 0 ? undefined : [[2, tier]];
         }
         const trail = layer.via?.find(entry => entry.startsWith('via '))?.slice(4) ?? '';
         const root = /^(app|router|route) dependencies\b/.exec(trail)?.[1];
-        return [2, root ? ['app', 'router', 'route'].indexOf(root) : 3];
+        return [[2, root ? ['app', 'router', 'route'].indexOf(root) : 3]];
       }
       default:
         return undefined;
     }
   }
 
-  // A Nest `APP_*` provider is request-scoped when its provider object or its class decorator says so. Undefined
-  // (unproven) when the provider object is not on one line, the class declaration is not found, or a `scope` is set
-  // to something else.
-  private requestScoped(layer: Layer) {
+  // A Nest `APP_*` provider is request-scoped when its provider object or its class decorator says so, and may be when
+  // it can receive an injected dependency (Nest makes a provider request-scoped when anything it injects is: a
+  // constructor parameter, an `@Inject` property, an inherited constructor, a factory's `inject`). Undefined (unproven)
+  // when the provider object is not on one line, the class declaration or body is not found, or a `scope` is set to
+  // something else.
+  private requestScoped(layer: Layer): boolean | 'maybe' | undefined {
     const text = this.line(layer.file, layer.line);
     const braces = (text.match(/\{/g) ?? []).length - (text.match(/\}/g) ?? []).length;
     if (braces !== 0 || !/\bprovide\s*:/.test(text)) return undefined;
     const scoped = (region: string) => /\bScope\.(?:REQUEST|TRANSIENT)\b/.test(region) ? true : /\bscope\b/.test(region) ? undefined : false;
     const provider = scoped(text);
     if (provider !== false) return provider;
-    if (!layer.def) return undefined;
+    if (!/\buse(?:Class|Existing)\s*:/.test(text) || /\binject\s*:/.test(text) || !layer.def) return undefined;
     // The def is the class line or one of its decorators: read from the first decorator above it to the class line.
     const [file, line] = layer.def;
     const { lines } = this.lines(file);
@@ -582,7 +619,27 @@ class Chain {
     if (end > lines.length || !/\bclass\s+\w+/.test(lines[end - 1])) return undefined;
     let start = line;
     while (start > Math.max(1, line - 6) && /^\s*(?:@|[})\]]|[\w$]+\s*:)/.test(lines[start - 2])) start--;
-    return scoped(lines.slice(start - 1, end).join('\n'));
+    const decorated = scoped(lines.slice(start - 1, end).join('\n'));
+    if (decorated !== false) return decorated;
+    const body = this.classBody(lines, end);
+    if (body === undefined) return undefined;
+    const injects = /\bextends\b/.test(body.slice(0, body.indexOf('{'))) || /@Inject\w*\(/.test(body) || /\bconstructor\s*\(\s*[^)\s]/.test(body);
+    return injects ? 'maybe' : false;
+  }
+
+  // The text of a class from its declaration line to its closing brace (strings and comments ignored), or undefined.
+  private classBody(lines: readonly string[], from: number) {
+    let depth = 0;
+    let opened = false;
+    for (let current = from; current <= Math.min(lines.length, from + 2000); current++) {
+      const code = lines[current - 1].replace(/(["'`])(?:\\.|(?!\1).)*\1/g, '""').replace(/\/\/.*$/, '');
+      for (const char of code) {
+        if (char === '{') { depth++; opened = true; }
+        else if (char === '}') depth--;
+      }
+      if (opened && depth <= 0) return lines.slice(from - 1, current).join('\n');
+    }
+    return undefined;
   }
 
   // Two consecutive rows: same line -> source column order; Gin rows of one tier in one file -> line order; FastAPI
