@@ -864,3 +864,18 @@ test('nest: a composite proves rows only from a declarative body, and decorator 
   assert.equal(verdict(route(lines, [0, 1])), COMPLETE, 'the lower decorator runs first');
   assert.match(verdict(route(lines, [1, 0])), /checker: layer 2 RolesGuard is decorated below \(applied first, runs before\) layer 1 JwtGuard/);
 });
+
+test('nest: an APP_GUARD that injects only Reflector stays static', () => {
+  const text = ['@Injectable()', 'class RolesGuard {', '  constructor(private reflector: Reflector) {}', '}', // 1-4
+    '@Injectable()', 'class TenantGuard {', '  constructor(private reflector: Reflector, private tenants: TenantService) {}', '}', // 5-8
+    'const providers = [', '  { provide: APP_GUARD, useClass: RolesGuard },', '  { provide: APP_GUARD, useClass: TenantGuard },', '];', // 9-12
+    "@Controller('items')", 'export class Items {', '  @Get()', '  list() {}', '}'].join('\n'); // 13-17
+  const layers = [
+    { file: 'main.ts', line: 10, kind: 'guard', name: 'RolesGuard', scope: 'module', via: ['APP_GUARD'], def: ['main.ts', 1] },
+    { file: 'main.ts', line: 11, kind: 'guard', name: 'TenantGuard', scope: 'module', via: ['APP_GUARD'], def: ['main.ts', 5] }];
+  const route = chain => project('nestjs', { 'main.ts': text }, layers,
+    { id: 0, method: 'GET', path: '/items', rawPath: '/items', site: { file: 'main.ts', line: 15 }, handler: { file: 'main.ts', line: 16, name: 'Items.list' }, chain });
+  assert.equal(verdict(route([0])), COMPLETE);
+  assert.equal(verdict(route([0, 1])), COMPLETE, 'TenantGuard runs after RolesGuard at either scope');
+  assert.match(verdict(route([1, 0])), /checker: layer 2 RolesGuard \(guard, module\) may run before layer 1 \(provider scope not proven\)/);
+});

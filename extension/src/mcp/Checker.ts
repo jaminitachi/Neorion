@@ -794,7 +794,12 @@ class Chain {
     if (decorated !== false) return decorated;
     const body = this.classBody(lines, end);
     if (body === undefined) return undefined;
-    const injects = /\bextends\b/.test(body.slice(0, body.indexOf('{'))) || /@Inject(?!able\b)\w*\(/.test(body) || /\bconstructor\s*\(\s*[^)\s]/.test(body);
+    // Nest's own `Reflector` is a static singleton: a constructor that injects only it receives nothing request-scoped.
+    const parameters = /\bconstructor\s*\(([^)]*)\)/.exec(body)?.[1].trim();
+    const onlyReflector = !!parameters && parameters.split(',').filter(part => part.trim()).every(part =>
+      /^\s*(?:(?:private|protected|public|readonly)\s+)*[\w$]+\s*:\s*Reflector\s*$/.test(part));
+    const injects = /\bextends\b/.test(body.slice(0, body.indexOf('{'))) || /@Inject(?!able\b)\w*\(/.test(body) ||
+      /\bconstructor\s*\(\s*[^)\s]/.test(body) && !onlyReflector;
     return injects ? 'maybe' : false;
   }
 
