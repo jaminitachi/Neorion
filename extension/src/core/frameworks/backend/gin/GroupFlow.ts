@@ -1327,12 +1327,19 @@ export class GroupFlow {
   // (anything but error, bool, a number or a type declared outside the analyzed source).
   private ginFree(def: Declaration, target: Reference, args: Argument[]) {
     const pkg = def.file.pkg;
+    if (!this.packages.sourcePackages(pkg).length || this.packages.reachesGinImports(pkg)) return false;
     // Function values on the receiver or in the closure (`app.New(srv.Setup).Init()`) are not escaped like arguments, so
-    // any held there that is declared where Gin is reachable keeps the call walked.
-    if (!this.packages.sourcePackages(pkg).length || this.packages.reachesGinImports(pkg) || !this.scalarResults(def) ||
-      this.ginHeld([target.receiver, ...target.closure?.values() ?? []], false) ||
-      args.some((arg, index) => this.ginHeld([arg.value], false) && !this.calledInPlace(def, arg, index))) return false;
+    // any held there that is declared where Gin is reachable keeps the call walked. Such a package may keep what it was
+    // handed (a hook appended to a package-level slice, a module registered from an init function) where the analysis
+    // loses it: every later call into it, or into a package that imports it, is walked as well (`lifecycle.Init()`).
+    if (this.ginHeld([target.receiver, ...target.closure?.values() ?? []], false) ||
+      args.some((arg, index) => this.ginHeld([arg.value], false) && !this.calledInPlace(def, arg, index))) {
+      this.ginHanded.add(pkg);
+      return false;
+    }
+    if (!this.scalarResults(def)) return false;
     const scope = this.ginFreeScope(pkg);
+    for (const handed of this.ginHanded) if (scope.packages.has(handed)) return false;
     for (const key of scope.mentioned) {
       if (this.packages.globals.get(key)?.node.type === 'const_spec') continue;
       if (!this.global.has(key)) {
@@ -1430,13 +1437,15 @@ export class GroupFlow {
   // The package-level variables the code of a package that cannot reach Gin, and of the packages it imports, mentions, and
   // those it may write (assigned, incremented or addressed, directly or through a field or index). Shadowing is ignored,
   // which only adds names. One pass over each such package.
-  private readonly freeScopes = new Map<string, { mentioned: Set<string>; assigned: Set<string> }>();
+  private readonly freeScopes = new Map<string, { mentioned: Set<string>; assigned: Set<string>; packages: Set<string> }>();
+  // Packages that cannot reach Gin but were handed a Gin-reaching value they may keep (see ginFree).
+  private readonly ginHanded = new Set<string>();
   private readonly freeFacts = new Map<string, { mentioned: Set<string>; assigned: Set<string> }>();
   private ginFreeScope(pkg: string) {
     const known = this.freeScopes.get(pkg);
     if (known) return known;
-    const scope = { mentioned: new Set<string>(), assigned: new Set<string>() };
     const seen = new Set<string>();
+    const scope = { mentioned: new Set<string>(), assigned: new Set<string>(), packages: seen };
     const queue = [pkg];
     while (queue.length) {
       const current = queue.pop()!;
@@ -2133,9 +2142,9 @@ export class GroupFlow {
     const side = gate?.notes && settingsOnly(gate.notes) && returning.size === 1 ? [...returning][0] : undefined;
     const after: Gate | undefined = side === undefined ? undefined :
       { runs: side ? !gate!.taken : gate!.taken, issue: gateIssue!, notes: gate!.notes };
-    // Past an early return taken at the defaults, writes stay unknown (a field set there never holds at the defaults): only
-    // registrations carry the gate.
-    frame.conditional ||= mayReturn && (!after || !after.runs);
+    // Past any early return, writes stay unknown, even one decided at the defaults: a field set there and read after the
+    // helper returns would lose the settings assumption (see Guard). Only registrations carry the gate.
+    frame.conditional ||= mayReturn;
     const undecided = assumed === 'undecided' ? { ...site(frame, condition!), reason: 'early return undecided at settings defaults' } : undefined;
     if (mayReturn) frame.guards = [...frame.guards, { ...this.guard('return', frame), leaks, served: this.served,
       ...after ? { gate: after } : {}, ...undecided ? { undecided } : {} }];
@@ -2512,10 +2521,13 @@ export class GroupFlow {
       const path = current.path;
       // An engine created again at the same site (a restart, the same server started on another path of the program) is the
       // same engine: a route it registers again exactly as before (same site, path, handler, layers and unresolved pieces) is
-      // registered once. One built with something unresolved the other lacks (`New(extra...)`) stays a separate answer.
+      // registered once. One built with something unresolved the other lacks (`New(extra...)`), with different conditions or
+      // assumptions (a gated layer on one engine only), or with a handler built from other arguments stays a separate answer.
       const unresolved = current.issues.map(issue => `${issue.file}:${issue.line}:${issue.reason}`).sort();
-      const again = current.server &&
-        JSON.stringify([current.server, candidate, path, binding, name, chain, absent?.issue, unresolved]);
+      const conditioned = conditions.map(issue => `${issue.file}:${issue.line}:${issue.reason}`).sort();
+      const call = typeof value === 'object' && value.kind === 'reference' ? value.call : undefined;
+      const again = current.server && JSON.stringify([current.server, candidate, path, binding, name, call, chain, absent?.issue,
+        unresolved, conditioned, open, [...new Set(assumed)].sort()]);
       const first = again ? this.rebuilt.get(again) : undefined;
       if (first && first !== group.routes) {
         for (const issue of current.issues) this.reported.add(issue);
