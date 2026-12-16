@@ -6644,7 +6644,8 @@ test('Nest keeps third-party routers, registered-on consts and unresolved alias 
   assert.doesNotMatch(alias, /^# complete/m);
 });
 
-test('FastAPI keeps a lazy registry partial when a test module registers on the app, matches() tests more than prefixes, or the loader checks a flag', t => {
+// A minimal app with a two-entry lazy feature registry (models under /v1/models/, gateway under /v1/).
+function lazyRegistryProject(t) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'neorion-lazy-registry-'));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const cwd = path.join(root, 'app');
@@ -6681,6 +6682,11 @@ test('FastAPI keeps a lazy registry partial when a test module registers on the 
   const env = { ...process.env, XDG_CACHE_HOME: path.join(root, 'cache') };
   const query = target => execFileSync(process.execPath, [cli, 'query', 'wrappers', target], { cwd, env, encoding: 'utf8' });
   const edit = (file, change) => fs.writeFileSync(path.join(cwd, file), change(fs.readFileSync(path.join(cwd, file), 'utf8')));
+  return { cwd, query, edit };
+}
+
+test('FastAPI keeps a lazy registry partial when a test module registers on the app, matches() tests more than prefixes, or the loader checks a flag', t => {
+  const { cwd, query, edit } = lazyRegistryProject(t);
   // Without other registering modules the eager and the lazy chains are complete.
   assert.match(query('GET /health'), /^# complete/m);
   const gateway = query('GET /v1/things');
@@ -6738,6 +6744,42 @@ test('FastAPI keeps a lazy registry partial when a test module registers on the 
   const skipped = query('GET /v1/things');
   assert.match(skipped, /^# partial: lazy feature registry LazyFeature loads under an unmodeled condition \(not feat\.enabled\)/m, skipped);
   assert.doesNotMatch(skipped, /^# complete|get_v1_resource/m, skipped);
+});
+
+test('FastAPI keeps a lazy registry partial when entry load order depends on earlier requests, __init__ filters the entries, or add_middleware passes unpacked arguments', t => {
+  const { query, edit } = lazyRegistryProject(t);
+  const none = /^# complete/m;
+  // Entries register in the order of the first request each matches. With models under /v1/models and gateway under
+  // /v1/, any earlier /v1/<x> request loads gateway first, and its /v1/{resource} then answers GET /v1/models.
+  edit('app/_lazy_features.py', content => content.replace('path_prefixes=("/v1/models/",)', 'path_prefixes=("/v1/models",)'));
+  const overlap = query('GET /v1/models');
+  assert.match(overlap, /^# partial: lazy registration order depends on request history \(app\/features\/gateway\.py:\d+\)$/m, overlap);
+  assert.doesNotMatch(overlap, none, overlap);
+  // A route of an entry this request does not match exists after an earlier request loaded it.
+  edit('app/_lazy_features.py', content => content.replace('path_prefixes=("/v1/models",)', 'path_prefixes=("/v1/models/",)'));
+  const dormant = query('GET /v1/models');
+  assert.match(dormant, /^# partial: lazy registration order depends on request history \(app\/features\/models\.py:\d+\)$/m, dormant);
+  assert.doesNotMatch(dormant, none, dormant);
+  // No other entry's route matches: complete as before.
+  assert.match(query('GET /v1/things'), none);
+  // A startup filter of the entries in __init__ may drop the entry.
+  const assign = 'self.app, self._fastapi_app, self._features = app, fastapi_app, features';
+  const filter = assign.replace(/features$/, 'tuple(f for f in features if f.name != "gateway")');
+  edit('app/_lazy_features.py', content => content.replace(assign, filter));
+  const filtered = query('GET /v1/things');
+  assert.match(filtered, /^# partial: lazy feature registry LazyFeature loads under an unmodeled condition \(f\.name != "gateway"\)/m, filtered);
+  assert.doesNotMatch(filtered, /^# complete|get_v1_resource/m, filtered);
+  edit('app/_lazy_features.py', content => content.replace(filter, assign));
+  assert.match(query('GET /v1/things'), none);
+  // Unpacked or positional middleware arguments may replace the registry.
+  const add = 'app.add_middleware(LazyFeatureMiddleware, fastapi_app=app)';
+  for (const variant of ['app.add_middleware(LazyFeatureMiddleware, fastapi_app=app, **{"features": ()})', 'app.add_middleware(LazyFeatureMiddleware, app, ())']) {
+    edit('app/main.py', content => content.replace(add, variant));
+    const output = query('GET /v1/things');
+    assert.match(output, /^# partial: lazy feature registry of LazyFeatureMiddleware unresolved \(positional or unpacked middleware arguments\) \(app\/main\.py:\d+\)$/m, output);
+    assert.doesNotMatch(output, /^# complete|get_v1_resource/m, output);
+    edit('app/main.py', content => content.replace(variant, add));
+  }
 });
 
 test('Nest keeps an outer route partial when parameters face literals on both sides', t => {

@@ -675,6 +675,11 @@ class Registration {
     // The registry: an argument of add_middleware, else a default of the class's __init__ parameters.
     const init = statements(middleware.node).map(definition).find(node => node.type === 'function_definition' && nameOf(node) === '__init__');
     const passed = argumentsOf(binding.node).filter(arg => arg.id !== cls.id && nameOf(arg) !== 'middleware_class');
+    // A positional or unpacked (`*args`, `**opts`) argument may bind the registry parameter: which one is not known.
+    if (passed.some(arg => arg.type !== 'keyword_argument')) {
+      this.issue(router.issues, `lazy feature registry of ${label} unresolved (positional or unpacked middleware arguments)`, binding);
+      return;
+    }
     const candidates = [
       ...passed.map(arg => arg.type === 'keyword_argument' ? field(arg, 'value') : arg.type.endsWith('_splat') ? undefined : arg)
         .flatMap(node => node ? [ref(binding.scope, node)] : []),
@@ -841,7 +846,7 @@ class Registration {
   }
 
   // The first condition on the loader's path that is not one the registry model accounts for, starting from the
-  // middleware's methods (except __init__) and following calls to (or functions handed to) its other methods and the
+  // middleware's methods (__init__ included) and following calls to (or functions handed to) its other methods and the
   // module's functions. Accounted for: the entry's path test (`<entry>.matches(path)`), the ASGI scope type
   // (`scope["type"] == "http"`) and an "already loaded" guard (`<x> in self.loaded` with the loader adding to it),
   // combined with and/or/not. Anything else (a feature flag, a setting, a license check) may skip an entry's
@@ -850,7 +855,8 @@ class Registration {
     const functions = new Map<string, PyNode>(), methods = new Map<string, PyNode>();
     for (const node of statements(middleware.scope.module.tree.rootNode).map(definition)) if (node.type === 'function_definition') functions.set(nameOf(node), node);
     for (const node of statements(middleware.node).map(definition)) if (node.type === 'function_definition') methods.set(nameOf(node), node);
-    const pending = [...methods].filter(([name]) => name !== '__init__').map(([, node]) => node);
+    // __init__ included: a startup filter of the entries (`tuple(f for f in features if f.enabled)`) skips some.
+    const pending = [...methods.values()];
     const seen = new Set<number>();
     for (let index = 0; index < pending.length; index++) {
       const fn = pending[index];
