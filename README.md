@@ -29,7 +29,7 @@ Project: taxonomy
 # complete: indexed JSX paths
 ```
 
-`# complete` covers the indexed static matches in the stated scope. For NestJS, FastAPI and Gin handler chains it also means a separate checker re-read every printed route, layer and handler line in the indexed source and found nothing assumed, unresolved or out of order; otherwise the answer says `# partial: checker: <reason>`. `# partial: <reason>` explains gaps or uncertainty.
+`# complete` covers the indexed static matches in the stated scope. For NestJS, FastAPI and Gin handler chains it also means a separate checker re-read every printed route, layer and handler line in the indexed source, found nothing assumed or unresolved, found no other indexed route or static-file route that may take the request first, and found the rows in the order its framework rules check (it cannot see a layer the index left out); otherwise the answer says `# partial: checker: <reason>`. `# partial: <reason>` explains gaps or uncertainty.
 
 ## What you can ask
 
