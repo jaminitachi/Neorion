@@ -1327,8 +1327,11 @@ export class GroupFlow {
   // (anything but error, bool, a number or a type declared outside the analyzed source).
   private ginFree(def: Declaration, target: Reference, args: Argument[]) {
     const pkg = def.file.pkg;
+    // Function values on the receiver or in the closure (`app.New(srv.Setup).Init()`) are not escaped like arguments, so
+    // any held there that is declared where Gin is reachable keeps the call walked.
     if (!this.packages.sourcePackages(pkg).length || this.packages.reachesGinImports(pkg) || !this.scalarResults(def) ||
-      this.ginHeld([target.receiver, ...args.map(arg => arg.value)], true)) return false;
+      this.ginHeld([target.receiver, ...target.closure?.values() ?? []], false) ||
+      this.ginHeld(args.map(arg => arg.value), true)) return false;
     const scope = this.ginFreeScope(pkg);
     for (const key of scope.mentioned) {
       if (this.packages.globals.get(key)?.node.type === 'const_spec') continue;
@@ -2468,8 +2471,11 @@ export class GroupFlow {
       const id = this.index.endpoints.length;
       const path = current.path;
       // An engine created again at the same site (a restart, the same server started on another path of the program) is the
-      // same engine: a route it registers again exactly as before (same site, path, handler and layers) is registered once.
-      const again = current.server && JSON.stringify([current.server, candidate, path, binding, name, chain, absent?.issue]);
+      // same engine: a route it registers again exactly as before (same site, path, handler, layers and unresolved pieces) is
+      // registered once. One built with something unresolved the other lacks (`New(extra...)`) stays a separate answer.
+      const unresolved = current.issues.map(issue => `${issue.file}:${issue.line}:${issue.reason}`).sort();
+      const again = current.server &&
+        JSON.stringify([current.server, candidate, path, binding, name, chain, absent?.issue, unresolved]);
       const first = again ? this.rebuilt.get(again) : undefined;
       if (first && first !== group.routes) {
         for (const issue of current.issues) this.reported.add(issue);

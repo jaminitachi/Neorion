@@ -4675,6 +4675,35 @@ test('Gin walks a call into a package that cannot reach Gin when it is handed a 
   assert.doesNotMatch(output, /\[cond\]|unresolved/, output);
 });
 
+test('Gin walks a call into a package that cannot reach Gin when its receiver holds a method value that registers middleware', t => {
+  const main = 'package main\n\nimport (\n\t"example.com/app/internal/api"\n\t"example.com/app/pkg/app"\n)\n\n' +
+    'func main() {\n\tsrv := api.NewServer()\n\trunner := app.New(srv.SetupMiddleware)\n\tif err := runner.Init(); err != nil {\n\t\treturn\n\t}\n' +
+    '\tsrv.RegisterRoutes()\n\t_ = srv.Engine.Run(":8080")\n}\n';
+  const runner = 'package app\n\ntype Runner struct{ initFn func() error }\n\n' +
+    'func New(initFn func() error) *Runner { return &Runner{initFn: initFn} }\nfunc (r *Runner) Init() error { return r.initFn() }\n';
+  const api = 'package api\n\nimport "github.com/gin-gonic/gin"\n\nfunc AuthMiddleware() gin.HandlerFunc { return func(c *gin.Context) { c.Next() } }\n\n' +
+    'type Server struct{ Engine *gin.Engine }\n\nfunc NewServer() *Server { return &Server{Engine: gin.Default()} }\n' +
+    'func (s *Server) SetupMiddleware() error { s.Engine.Use(AuthMiddleware()); return nil }\n' +
+    'func (s *Server) RegisterRoutes() { s.Engine.GET("/api/orders", s.listOrders) }\nfunc (s *Server) listOrders(c *gin.Context) {}\n';
+  const output = goProject(t, main, { 'pkg/app/app.go': runner, 'internal/api/server.go': api })('GET /api/orders');
+  assert.match(output, /^3 internal\/api\/server\.go:\d+ engine-middleware api\.AuthMiddleware\(\)/m, output);
+  assert.match(output, /^handler internal\/api\/server\.go:\d+ Server\.listOrders$/m, output);
+});
+
+test('Gin keeps a route of a shared engine factory ambiguous when only one of its engines gets unresolved middleware', t => {
+  const main = 'package main\n\nimport (\n\t"example.com/app/internal/httpserver"\n\t"github.com/gin-gonic/gin"\n)\n\n' +
+    'func authMiddleware() gin.HandlerFunc { return func(c *gin.Context) { c.Next() } }\n' +
+    'func apiMiddlewares() []gin.HandlerFunc {\n\tvar mws []gin.HandlerFunc\n\tmws = append(mws, authMiddleware())\n\treturn mws\n}\n' +
+    'func main() {\n\tadmin := httpserver.New()\n\tgo func() { _ = admin.Run(":9090") }()\n' +
+    '\tapi := httpserver.New(apiMiddlewares()...)\n\t_ = api.Run(":8080")\n}\n';
+  const server = 'package httpserver\n\nimport "github.com/gin-gonic/gin"\n\n' +
+    'func New(middlewares ...gin.HandlerFunc) *gin.Engine {\n\tr := gin.Default()\n\tr.Use(middlewares...)\n' +
+    '\tr.GET("/healthz", healthz)\n\treturn r\n}\nfunc healthz(c *gin.Context) {}\n';
+  const output = goProject(t, main, { 'internal/httpserver/server.go': server })('GET /healthz');
+  assert.match(output, /^# partial: ambiguous target$/m, output);
+  assert.doesNotMatch(output, /^# complete/m, output);
+});
+
 test('Gin keeps a route gated on an unset environment variable partial when its path is unresolved or env comes from a file', t => {
   // At the default (ENABLE_METRICS unset) the metrics route is absent; its prefix is unresolved, so it may shadow any route.
   const plain = wasmProject(t, 'gin-env-prefix');
