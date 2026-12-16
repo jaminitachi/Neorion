@@ -63,6 +63,9 @@ function anchoredOrForward(packages: GoPackages, backend: BackendIndex) {
   backend.layers = result.layers;
   backend.endpoints = result.endpoints;
   backend.issues = result.issues;
+  // Static-file routes either pass saw (see GroupFlow): any of them may answer a request.
+  const builtins = new Map([...anchored?.builtins ?? [], ...forward?.builtins ?? []].map(entry => [`${entry.file}:${entry.line}:${entry.rawPath}`, entry]));
+  if (builtins.size) backend.builtins = [...builtins.values()];
   // The engine of each route is kept only when routes of several engines are indexed.
   if (new Set(result.endpoints.map(endpoint => endpoint.app && `${endpoint.app.file}:${endpoint.app.line}`)).size < 2) {
     for (const endpoint of result.endpoints) delete endpoint.app;

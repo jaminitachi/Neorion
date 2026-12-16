@@ -2029,7 +2029,17 @@ export class GroupFlow {
       this.addLayers(group, this.expanded(args, frame, group), node, frame, group.engine ? 'app' : 'group', callee);
       return group;
     }
-    if (inert.has(method)) return method.startsWith('Static') ? group : undefined;
+    if (inert.has(method)) {
+      if (!method.startsWith('Static')) return undefined;
+      // Static file routes are not indexed endpoints, but they answer requests (`StaticFile("/favicon.ico")` takes the
+      // request before a `/:slug` route). Recorded so a request they may serve is never certified as another route's.
+      const relative = args[0]?.value;
+      const known = typeof relative === 'string' ? relative.split('/').map(segment => segment.includes('<?>') ? '<?>' : segment).join('/') : '<?>';
+      const path = joinGin(group.path, known);
+      const served = method === 'Static' || method === 'StaticFS' ? joinGin(path, '*filepath') : path;
+      (this.index.builtins ??= []).push({ ...site(frame, node), rawPath: served, methods: ['GET', 'HEAD'], reason: `Gin ${method} route may answer this path` });
+      return group;
+    }
     if (method !== 'Group' && method !== 'Any' && method !== 'Handle' && method !== 'Match' && !shortcuts.has(method)) {
       this.issue(frame, node, `unrecognized Gin call ${callee}`, group);
       return;
