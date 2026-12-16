@@ -6415,3 +6415,61 @@ test('Nest never picks a library-only entry and falls back to src/main.ts withou
   assert.doesNotMatch(output, /src\/index\.ts|stripPrefixMiddleware/);
   assert.match(output, /^2 src\/Core\.ts:20 middleware express\.static/m);
 });
+
+test('Nest keeps an outer router factory partial and orders uses around an awaited held attach', t => {
+  const { query, edit, cwd } = project(t, outerServer);
+  const target = 'GET /api/v1/health';
+  // A project function returning a router: its own layers are not indexed, so the answer stays partial.
+  fs.writeFileSync(path.join(cwd, 'src/legacy-router.ts'),
+    "import { Router } from 'express';\nimport cors from 'cors';\n\nexport function createLegacyRouter() {\n  const router = Router();\n  router.use(cors());\n  return router;\n}\n");
+  edit('src/run/prod.ts', content => content.replace("import Core from '~/Core';", "import Core from '~/Core';\nimport { createLegacyRouter } from '~/legacy-router';")
+    .replace('server.use(cors());', 'server.use(cors());\nserver.use(createLegacyRouter());'));
+  const router = query(target);
+  assert.match(router, /# partial: outer server handler unresolved: createLegacyRouter\(\)/);
+  assert.doesNotMatch(router, /^# complete/m);
+  edit('src/run/prod.ts', content => content.replace('\nserver.use(createLegacyRouter());', ''));
+  // `const handler = await init(server)`: the factory's uses run at that call, before later uses in the same function.
+  edit('src/run/prod.ts', content => content.replace('server.use(await Core.init({}, httpServer, server));',
+    "const nestHandler = await Core.init({}, httpServer, server);\n    server.use(cors({ origin: 'mid' }));\n    server.use(nestHandler);"));
+  const held = query(target);
+  assert.deepEqual(outerRows(held).map(row => row.replace(/ \[.*$/, '')).slice(4), [
+    "5 src/Core.ts:20 middleware express.static(path.join(__dirname, 'public'), staticOptions)",
+    "6 src/run/prod.ts:39 middleware cors({ origin: 'mid' })"
+  ]);
+  assert.doesNotMatch(held, /order unresolved/);
+});
+
+test('Nest reports outer Express routes only for the requests and methods they answer', t => {
+  const { query, edit } = project(t, outerServer);
+  edit('src/health/health.controller.ts', content => content.replace("  @Post('events')",
+    "  @Get('items/:id')\n  item() {\n    return {};\n  }\n\n  @Post('events')"));
+  // A literal route under a parameterized endpoint answers some of its requests.
+  edit('src/run/prod.ts', content => content.replace('server.use(cors());', "server.use(cors());\nserver.all('/api/v1/items/me', cors({ origin: 'me' }));"));
+  const item = query('GET /api/v1/items/7');
+  assert.match(item, /# partial: outer server route depends on request \(src\/run\/prod\.ts:14\)/);
+  assert.doesNotMatch(item, /^# complete/m);
+  // An env-gated literal route carries its assumption for the requests it matches only.
+  edit('src/run/prod.ts', content => content.replace("server.all('/api/v1/items/me', cors({ origin: 'me' }));",
+    "if (!process.env.DISABLE_HEALTH_CORS) {\n  server.get('/api/v1/health', cors({ origin: 'health' }));\n}\nserver.head('/api/v1/health', cors({ origin: 'head' }));"));
+  const health = query('GET /api/v1/health');
+  assert.match(health, /^\d+ src\/run\/prod\.ts:15 middleware cors\(\{ origin: 'health' \}\)/m);
+  assert.match(health, /^# assumes DISABLE_HEALTH_CORS unset -> server\.get registered \(src\/run\/prod\.ts:15; env may override\)$/m);
+  assert.match(health, /# partial: env default assumed \(src\/run\/prod\.ts:15\)/);
+  assert.doesNotMatch(health, /origin: 'head'/);
+  const events = query('POST /api/v1/events');
+  assert.doesNotMatch(events, /DISABLE_HEALTH_CORS|origin: 'health'/);
+  // A HEAD request takes the `head` route and the `get` route.
+  const head = query('HEAD /api/v1/health');
+  assert.match(head, /middleware cors\(\{ origin: 'health' \}\)/);
+  assert.match(head, /middleware cors\(\{ origin: 'head' \}\)/);
+});
+
+test('Nest maps a dist/src start script to its source entry', t => {
+  const { query, edit, cwd } = project(t, outerServer);
+  fs.rmSync(path.join(cwd, 'bundler.prod.config.js'));
+  edit('package.json', content => content.replace('"scripts":{', '"scripts":{"start:prod":"node dist/src/run/prod.js",'));
+  const output = query('GET /api/v1/health');
+  assert.match(output, /^# entry: src\/run\/prod\.ts \(package\.json scripts\.start:prod\)$/m);
+  assert.match(output, /^1 src\/run\/prod\.ts:12 middleware stripPrefixMiddleware\(\)/m);
+  assert.doesNotMatch(output, /exposedHeaders/);
+});

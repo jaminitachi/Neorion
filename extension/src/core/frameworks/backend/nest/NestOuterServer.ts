@@ -4,9 +4,12 @@ import { Node, SyntaxKind, ts, type CallExpression, type SourceFile, type Variab
 import { joinPath } from '../PathMatch';
 import { callable, conditional, type Callable, definition, envValue, functionScope, imported, literal, member, value } from './NestSyntax';
 import type { NestModel } from './NestModel';
+import type { Site } from '../BackendTypes';
 
 // A layer group on the outer Express server: a `use` mount (prefix match) or a route (`exact`, one method or '*').
-export type OuterMount = { path?: string; ids: number[]; method?: string; exact?: boolean };
+// `assumes`: the env-default note deciding whether a literal-path route is registered, reported for the requests it
+// matches (`site` names a route left out at the defaults, which has no layer).
+export type OuterMount = { path?: string; ids: number[]; method?: string; exact?: boolean; assumes?: string; site?: Site };
 
 const normalizeEntry = (file: string) => file.replace(/\\/g, '/').replace(/^\.\//, '').replace(/\.[cm]?[jt]sx?$/, '');
 
@@ -134,7 +137,7 @@ export function selectEntry(root: string, files: SourceFile[]): { file?: SourceF
   const byName = new Map(files.map(file => [normalizeEntry(relative(root, file.getFilePath())), file]));
   const sourceFor = (target: string) => {
     const name = normalizeEntry(target);
-    return byName.get(name) ?? (name.startsWith('dist/') ? byName.get(`src/${name.slice(5)}`) : undefined);
+    return byName.get(name) ?? (name.startsWith('dist/') ? byName.get(`src/${name.slice(5)}`) ?? byName.get(name.slice(5)) : undefined);
   };
   const candidates: { file: SourceFile; rank: number; label: string }[] = [];
   const targets = runTargets(root, inputs);
@@ -262,9 +265,19 @@ function mounts(registrations: Registration[], model: NestModel): OuterMount[] {
       envValue(args[0], (name, _node, assignment) => pathAssumed.add(assignment ? `${name}=${assignment.value}` : `${name} unset`)) : undefined;
     const path = literalPath ?? (typeof folded?.value === 'string' && pathAssumed.size ? folded.value : undefined);
     const label = `${receiver}.${method}`;
+    const routeMethod = method === 'all' ? '*' : method.toUpperCase();
+    // A literal-path route matters only to the requests it matches: its assumption is reported for those (see analyzeNest).
+    const routeNote = (consequence: string) => {
+      const site = model.site(call);
+      return branchAssumed.size ? `# assumes ${[...branchAssumed].join(', ')} -> ${label} ${consequence} (${site.file}:${site.line}; env may override)` :
+        undefined;
+    };
     if (runs === false) {
       // A registration that would matter (a mount, or a route whose path is not a literal) left out at the defaults.
       if (!route || literalPath === undefined) assume(branchAssumed, `${label} not registered`, call);
+      else if (branchAssumed.size) {
+        result.push({ path: literalPath, ids: [], method: routeMethod, exact: true, assumes: routeNote('not registered'), site: model.site(call) });
+      }
       continue;
     }
     let cond = runs === undefined;
@@ -296,7 +309,10 @@ function mounts(registrations: Registration[], model: NestModel): OuterMount[] {
     const evidence = route || path !== undefined && joinPath(path) !== '/' || literalPath === undefined && path !== undefined ?
       `${via} ${JSON.stringify(path)}` : via;
     const ids = flat(handlers).map(handler => outerLayer(handler, evidence, cond, model));
-    if (route) result.push({ path, ids, method: method === 'all' ? '*' : method.toUpperCase(), exact: true });
+    if (route) {
+      result.push({ path, ids, method: routeMethod, exact: true, assumes: runs && literalPath !== undefined ? routeNote('registered') : undefined,
+        site: model.site(call) });
+    }
     else result.push({ path: path === undefined || joinPath(path) === '/' ? undefined : path, ids });
   }
   return result;
@@ -332,7 +348,8 @@ function outerLayer(handler: Node, via: string, cond: boolean, model: NestModel)
     name = compact(callee);
     call = invocation && `(${invocation.getArguments().map(compact).join(', ')})`;
   }
-  const known = Node.isArrowFunction(resolved) || Node.isFunctionExpression(resolved) || Node.isFunctionDeclaration(decl) ||
+  // A project function called here (`server.use(createRouter())`) is known only when it returns handlers.
+  const known = Node.isArrowFunction(resolved) || Node.isFunctionExpression(resolved) || !invocation && Node.isFunctionDeclaration(decl) ||
     !!library && !subRouter(resolved) || !!invocation && !library && returnsHandler(callable(callee));
   if (subRouter(resolved)) model.issue(`outer server sub-router unresolved: ${compact(handler).slice(0, 60)}`, handler);
   else if (!known) model.issue(`outer server handler unresolved: ${compact(handler).slice(0, 60)}`, handler);
@@ -495,6 +512,22 @@ export function attachedServer(root: string, files: SourceFile[], calls: CallExp
   }
   registrations.sort((a, b) => a.call.getStart() - b.call.getStart());
   registrations.push(...later);
+  // With the awaited result held in a const (`const handler = await init(server); ...; server.use(handler)`), the
+  // factory's own calls run where it is invoked: registrations between that call and the attach come after them.
+  const after: Registration[] = [];
+  if (Node.isVariableDeclaration(holder)) {
+    const invocationScope = invocation.getFirstAncestor(functionScope);
+    const between = (item: Registration) => item.call.getStart() >= invocation.getEnd() && item.call.getEnd() <= attach.getStart();
+    if (invocationScope !== scope || invocation.getStart() > attach.getStart()) {
+      const moved = registrations.find(between);
+      if (moved) model.issue('outer server registration order unresolved', moved.call);
+    } else {
+      for (const item of registrations.filter(item => item.call.getFirstAncestor(functionScope) === scope && between(item))) {
+        registrations.splice(registrations.indexOf(item), 1);
+        after.push(item);
+      }
+    }
+  }
   // The factory's parameter bound to the server argument.
   const position = invocation.getArguments().findIndex(arg => definition(shallow(arg)) === server);
   const parameter = position >= 0 ? fn.getParameters()[position] : undefined;
@@ -509,6 +542,7 @@ export function attachedServer(root: string, files: SourceFile[], calls: CallExp
       registrations.push({ call, method, via: `${paramName}.${method} inside ${owner}`, boundary: fn.getBody()! });
     }
   } else if (position >= 0) model.issue('outer server parameter unresolved', invocation.getArguments()[position]);
+  registrations.push(...after);
   if (entry.label) model.notes.add(`# entry: ${entry.label}`);
   return { mounts: mounts(registrations, model), attached: true, skip };
 }
