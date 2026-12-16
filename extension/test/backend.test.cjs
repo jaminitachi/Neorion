@@ -196,6 +196,60 @@ test('Nest expands composite decorators, factory parameter decorators, provider 
   assert.match(query('GET /prod/ping'), /0 results/);
 });
 
+const imperativeDecorators = path.join(__dirname, 'fixtures/nest-imperative-decorators');
+const permLayer = /^\d+ src\/controllers\/\w+\.controller\.ts:\d+ interceptor PermInterceptor \[method; @UseInterceptors; via @Perm; def src\/access\/access\.ts:4\]\nhandler /m;
+
+test('Nest expands a hand-written decorator factory that applies Nest decorators imperatively', t => {
+  const { cwd, query, edit } = project(t, imperativeDecorators);
+  const records = query('GET /api/v2/tables/:tableId/records');
+  assert.match(records, permLayer, records);
+  assert.match(records, /interceptor QueryLimitInterceptor \[controller;.*\n\d+ .* interceptor PermInterceptor \[method;/);
+  assert.match(records, /^# complete:/m);
+  assert.doesNotMatch(records, /not resolved/);
+  for (const route of ['GET /api/v1/items/', 'GET /api/v2/items/']) {
+    const items = query(route);
+    assert.match(items, /guard RateGuard \[controller;.*\n.* guard SessionGuard \[controller;.*\n.* interceptor PermInterceptor \[method;/, items);
+    assert.match(items, permLayer);
+    assert.doesNotMatch(items, /not resolved/);
+  }
+  // The same factory as function declarations, adding a guard before the interceptor.
+  edit('src/access/access.ts', content => content
+    .replace("import { Injectable, SetMetadata, UseInterceptors } from '@nestjs/common';",
+      "import { Injectable, SetMetadata, UseGuards, UseInterceptors } from '@nestjs/common';\nimport { PermGuard } from './perm.guard';")
+    .replace(/export const Perm =[\s\S]*$/, `export function Perm(permissionName: string, { scope = 'base' }: { scope?: string } = {}) {
+  return function (target: any, key?: string, descriptor?: PropertyDescriptor) {
+    SetMetadata('permission', permissionName)(target, key, descriptor);
+    SetMetadata('scope', scope)(target, key, descriptor);
+    UseGuards(PermGuard)(target, key, descriptor);
+    UseInterceptors(PermInterceptor)(target, key, descriptor);
+  };
+}
+`));
+  fs.writeFileSync(path.join(cwd, 'src/access/perm.guard.ts'), 'export class PermGuard {}\n');
+  const guarded = query('GET /api/v2/tables/:tableId/records');
+  // Nest order: guards (controller, then method) before interceptors (controller, then method).
+  assert.match(guarded, /guard SessionGuard \[controller;.*\n\d+ .* guard PermGuard \[method; @UseGuards; via @Perm; def src\/access\/perm\.guard\.ts:1\]\n\d+ .* interceptor QueryLimitInterceptor \[controller;.*\n\d+ .* interceptor PermInterceptor \[method;/, guarded);
+  assert.match(guarded, /^# complete:/m);
+});
+
+test('Nest keeps a hand-written decorator with a conditional or unknown inner call partial', t => {
+  for (const [replacement, inner] of [
+    ['if (scope) UseInterceptors(PermInterceptor)(target, key, descriptor);', /if \(scope\) UseInterceptors/],
+    ['UseInterceptors(PermInterceptor)(target, key, descriptor);\n    track(target, key);', /track\(target, key\)/],
+    ['UseInterceptors(PermInterceptor)(target);', /UseInterceptors\(PermInterceptor\)\(target\);/],
+    ['UseInterceptors(PermInterceptor)(target, key, descriptor);\n    SetMetadata(\'x\', 1)(permissionName, key, descriptor);', /SetMetadata\('x', 1\)\(permissionName/],
+  ]) {
+    const { edit, query } = project(t, imperativeDecorators);
+    edit('src/access/access.ts', content => content
+      .replace('UseInterceptors(PermInterceptor)(target, key, descriptor);', replacement)
+      .replace('export const Perm =', 'const track = (target: any, key?: string) => {};\n\nexport const Perm ='));
+    const output = query('GET /api/v2/tables/:tableId/records');
+    assert.match(output, /^# partial: custom decorator Perm not resolved: .*\(src\/controllers\/records\.controller\.ts:10\)$/m, output);
+    assert.match(output.match(/^# partial: custom decorator Perm .*$/m)[0], inner);
+    assert.doesNotMatch(output, /^# complete:/m);
+  }
+});
+
 test('Nest keeps a local decorator factory that returns a route decorator partial', t => {
   const { edit, query } = project(t, unseen);
   // The outer @Get from the factory overwrites the route path, which is not modelled.
