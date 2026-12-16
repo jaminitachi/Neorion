@@ -38,6 +38,7 @@ export class ConfigGuards {
   private readonly overrides = new Map<string, boolean>();
   private readonly readers = new Map<string, boolean>();
   private runtimeTexts?: string[];
+  private ini?: Set<string>;
   constructor(private readonly modules: PyModules, private readonly runEnv: RunEnv, private readonly settings: SettingsLookup,
     private readonly root = '', private readonly runtime: (file: string) => boolean = () => true) {}
 
@@ -84,7 +85,8 @@ export class ConfigGuards {
 
   // `reader.get*(section, key, fallback=...)` at the shipped template default (`<section>: options: <key>: default:`),
   // else the fallback. Undetermined when the app's own source or run configuration (.env, start script) overrides the
-  // option, or the templates disagree; overrides in docs, examples, tests, CI, Dockerfiles or compose files do not count.
+  // option, a runtime .cfg/.ini sets it, the template declares no value (`~`), or the templates disagree; overrides in
+  // docs, examples, tests, CI or files outside the module's directory chain do not count.
   private read(call: Ref, method: string, out: GuardAssumption[], sub: (n: PyNode) => EvalVal | undefined): EvalVal | undefined {
     const node = call.node, arg = (i: number, name: string) => { const n = positional(node, i) ?? keyword(node, name); return n && sub(n); };
     if (argumentsOf(node).some(a => a.type.endsWith('splat') || a.type === 'keyword_argument' && !/^(?:section|key|option|fallback)$/.test(nameOf(a)))) return;
@@ -93,6 +95,8 @@ export class ConfigGuards {
     const fbNode = keyword(node, 'fallback'), found = [...new Map((this.template(call.scope.module.file).get(`${section}\0${key.toLowerCase()}`) ?? []).map(d => [d.value, d])).values()];
     if (found.length > 1) return;
     // configparser returns the fallback as given; a declared value goes through the getter's conversion.
+    // A declared `default: ~` leaves the value to code outside the template: undetermined.
+    if (found.length && found[0].value === null) return;
     const raw = found[0]?.value, t = raw?.trim().toLowerCase() ?? '';
     const val: EvalVal | undefined = !found.length ? (fbNode ? sub(fbNode) : undefined) : method === 'get' ? raw!
       : method === 'getlist' ? (t ? raw!.split(',').map(v => v.trim()).filter(Boolean) : [])
@@ -109,10 +113,39 @@ export class ConfigGuards {
     if (cached !== undefined) return cached;
     const env = new RegExp(`(?:^|_)${section}__${key}$`, 'i'), sets = new RegExp(`(['"])[\\w]*${section}__${key}\\1|\\.set\\(\\s*(?:section\\s*=\\s*)?(['"])${section}\\2\\s*,\\s*(?:(?:key|option)\\s*=\\s*)?(['"])${key}\\3`, 'i');
     this.runtimeTexts ??= [...this.modules.modules.values()].filter(m => this.runtime(m.module.file)).map(m => m.module.tree.rootNode.text);
-    const hit = this.runEnv.names(call.scope.module.file).some(([name, source]) => env.test(name) && !/(?:^|\/)(?:Dockerfile[^/]*|[^/]*\.dockerfile)$/i.test(source))
-      || this.runtimeTexts.some(text => sets.test(text));
+    // The run configuration of the reading module (its directory's .env, Dockerfile or start script and their ancestors')
+    // and any runtime .cfg/.ini file in the project that sets the option (a parser may read it) override the default.
+    const hit = this.runEnv.names(call.scope.module.file).some(([name, source]) => env.test(name) && (!source || this.runtime(source)))
+      || this.runtimeTexts.some(text => sets.test(text)) || this.iniOptions().has(id);
     this.overrides.set(id, hit);
     return hit;
+  }
+
+  // `section\0key` (lowercase) of every option set in a runtime .cfg/.ini/.conf file under the project root.
+  private iniOptions() {
+    if (this.ini) return this.ini;
+    const found = this.ini = new Set<string>();
+    let count = 0;
+    const walk = (d: string, depth: number) => {
+      let entries; try { entries = readdirSync(join(this.root, d), { withFileTypes: true }); } catch { return; }
+      for (const e of entries) {
+        const rel = d ? `${d}/${e.name}` : e.name;
+        if (e.name.startsWith('.') || /^(?:node_modules|__pycache__|venv|build|dist)$/.test(e.name) || !this.runtime(rel + (e.isDirectory() ? '/' : ''))) continue;
+        if (e.isDirectory() && depth < 8) walk(rel, depth + 1);
+        else if (e.isFile() && /\.(?:cfg|ini|conf)$/i.test(e.name) && count++ < 256) {
+          let text: string;
+          try { if (statSync(join(this.root, rel)).size > 1 << 20) continue; text = readFileSync(join(this.root, rel), 'utf8'); } catch { continue; }
+          let section = '';
+          for (const line of text.split(/\r?\n/)) {
+            const head = /^\s*\[([^\]]+)\]/.exec(line), opt = /^([A-Za-z_][\w.-]*)\s*[=:]/.exec(line);
+            if (head) section = head[1].trim();
+            else if (opt && section) found.add(`${section}\0${opt[1]}`.toLowerCase());
+          }
+        }
+      }
+    };
+    walk('', 0);
+    return found;
   }
 
   // YAML templates in the package that defines the reading module (its top-level package directory), parsed for

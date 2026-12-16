@@ -1505,6 +1505,56 @@ test('FastAPI decides config-read middleware guards and manager method loops at 
   }
 });
 
+// What the configured manager's method list holds (including nothing, or only routers) is known only at the defaults
+// that selected the class; a `default: ~` option, a root Dockerfile ENV or a shipped .cfg leaves its guard undecided.
+test('FastAPI keeps config-selected manager loops partial when they register nothing or only routers', t => {
+  const proj = wasmProject(t, 'fastapi-review/helpers-global');
+  for (const f of fs.readdirSync(proj.cwd)) if (f !== 'pyproject.toml') fs.rmSync(path.join(proj.cwd, f), { recursive: true, force: true });
+  const write = (rel, body) => { fs.mkdirSync(path.dirname(path.join(proj.cwd, rel)), { recursive: true }); fs.writeFileSync(path.join(proj.cwd, rel), body); };
+  for (const [rel, body] of Object.entries({
+    "src/pkg/__init__.py": "",
+    "src/pkg/configuration.py": "from configparser import ConfigParser\nfrom importlib import import_module\n\nclass BaseConfigParser(ConfigParser):\n    def getboolean(self, section: str, key: str, **kwargs) -> bool:\n        val = self.get(section, key, **kwargs)\n        return val if isinstance(val, bool) else str(val).lower().strip() in (\"t\", \"true\", \"1\", \"yes\", \"on\")\n\n    def getimport(self, section: str, key: str, **kwargs):\n        path = self.get(section=section, key=key, **kwargs)\n        mod, _, attr = path.rpartition(\".\")\n        return getattr(import_module(mod), attr) if path else None\n\ndef initialize_config() -> BaseConfigParser:\n    return BaseConfigParser()\n\nconf: BaseConfigParser = initialize_config()\n",
+    "src/pkg/auth.py": "from fastapi import APIRouter\nfrom pkg.configuration import conf\n\nlogin_router = APIRouter()\n\n@login_router.post(\"/auth/token\")\ndef token():\n    return {}\n\nclass AuthMiddleware:\n    def __init__(self, app):\n        self.app = app\n\nclass BaseAuthManager:\n    def get_fastapi_middlewares(self):\n        return []\n\n    def get_routers(self):\n        return []\n\nclass DefaultAuthManager(BaseAuthManager):\n    def get_fastapi_middlewares(self):\n        if not conf.getboolean(\"core\", \"enable_auth_middleware\", fallback=True):\n            return []\n        return [(AuthMiddleware, {})]\n\n    def get_routers(self):\n        return [login_router]\n",
+    "src/pkg/app.py": "from fastapi import FastAPI\nfrom starlette.middleware.gzip import GZipMiddleware\nfrom pkg.auth import BaseAuthManager\nfrom pkg.configuration import conf\n\nclass _ManagerState:\n    instance: BaseAuthManager | None = None\n\ndef init_auth_manager() -> BaseAuthManager:\n    cls = conf.getimport(section=\"core\", key=\"auth_manager\")\n    if _ManagerState.instance is None:\n        _ManagerState.instance = cls()\n    return _ManagerState.instance\n\ndef get_auth_manager() -> BaseAuthManager:\n    assert _ManagerState.instance is not None\n    return _ManagerState.instance\n\ndef create_app() -> FastAPI:\n    app = FastAPI()\n    init_auth_manager()\n    auth_manager = get_auth_manager()\n    for middleware_cls, middleware_kwargs in (*auth_manager.get_fastapi_middlewares(),):\n        app.add_middleware(middleware_cls, **middleware_kwargs)\n    app.add_middleware(GZipMiddleware, minimum_size=1024)\n\n    @app.get(\"/api/v2/version\")\n    def get_version():\n        return {\"version\": \"1.0.0\"}\n\n    return app\n\napp = create_app()\n",
+    "src/pkg/config_templates/config.yml": "---\ncore:\n  description: ~\n  options:\n    auth_manager:\n      type: string\n      default: \"pkg.auth.DefaultAuthManager\"\n    enable_auth_middleware:\n      type: boolean\n      default: ~\n"
+  })) write(rel, body);
+  const target = 'GET /api/v2/version';
+  const check = (label, more) => {
+    const out = proj.query(target);
+    assert.doesNotMatch(out, /# complete/, `${label}\n${out}`);
+    assert.match(out, /^1 src\/pkg\/app\.py:\d+ middleware GZipMiddleware/m, `${label}\n${out}`);
+    if (more) more(out);
+    return out;
+  };
+  const undecided = out => assert.match(out, /^# partial: FastAPI loop registration unresolved: guard .* undecided/m, out);
+  // `default: ~` declares no value: the guard (fallback=True at runtime) is not decided as False.
+  check('null default', undecided);
+  // A False default: the list is empty, and the manager class choice still holds only at its default.
+  const yml = 'src/pkg/config_templates/config.yml';
+  proj.edit(yml, text => text.replace('default: ~', 'default: "False"'));
+  check('empty list', out => {
+    assert.match(out, /^# assumes core\.auth_manager unset -> default "pkg\.auth\.DefaultAuthManager" /m, out);
+    assert.match(out, /^# partial: settings default assumed \(src\/pkg\/config_templates\/config\.yml:7\)$/m, out);
+  });
+  // A root Dockerfile that launches the app sets the option: undecided.
+  write('Dockerfile', 'FROM python:3.12\nENV PKG__CORE__ENABLE_AUTH_MIDDLEWARE=True\nCMD ["uvicorn", "pkg.app:app"]\n');
+  check('Dockerfile env', undecided);
+  fs.rmSync(path.join(proj.cwd, 'Dockerfile'));
+  // No template entry, `fallback=False`, and a shipped .cfg the parser may read sets it: undecided.
+  proj.edit(yml, text => text.replace(/    enable_auth_middleware:\n.*\n.*\n/, ''));
+  proj.edit('src/pkg/auth.py', text => text.replace('fallback=True', 'fallback=False'));
+  write('src/pkg/default.cfg', '[core]\nenable_auth_middleware = true\n');
+  check('shipped cfg', undecided);
+  fs.rmSync(path.join(proj.cwd, 'src/pkg/default.cfg'));
+  // A loop over the manager's routers: routes outside them also depend on which class was selected.
+  proj.edit('src/pkg/app.py', text => text.replace(/for middleware_cls, middleware_kwargs in \(\*auth_manager\.get_fastapi_middlewares\(\),\):\n(\s+)app\.add_middleware\(middleware_cls, \*\*middleware_kwargs\)/,
+    'for r in (*auth_manager.get_routers(),):\n$1app.include_router(r)'));
+  check('router loop', out => {
+    assert.doesNotMatch(out, /loop registration unresolved/, out);
+    assert.match(out, /^# partial: settings default assumed \(src\/pkg\/config_templates\/config\.yml:7\)$/m, out);
+  });
+});
+
 function monorepoProject(t) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'neorion-fastapi-monorepo-'));
   const repo = path.join(root, 'repo');

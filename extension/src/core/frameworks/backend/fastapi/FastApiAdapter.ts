@@ -355,6 +355,8 @@ class Registration {
   private readonly routeDecorators = new Set<string>();
   // Registration traversal stopped at a depth or size limit: every app keeps a partial at the call site.
   private readonly cutoffs: BackendIssue[] = [];
+  // Notes of the defaults that selected a configured class whose method list a loop unrolled (see unroll).
+  private readonly selectedNotes: string[] = [];
   // Per-iteration scopes of unrolled `for` loops (see unroll): names they do not bind resolve in the enclosing scope.
   private readonly loops = new Set<Scope>();
   // Why the last loop unroll() tried could not expand an iterable element, named by the loop's partial.
@@ -1771,6 +1773,13 @@ class Registration {
         this.scan(iteration, body, conditional, main);
       });
     } finally { this.assumptions = outer; }
+    // Which class was selected (and so which registrations exist at all, including none) holds only at those defaults:
+    // every served chain records them, whatever the loop registered or on which router.
+    for (const item of selected) {
+      const reason = item.kind === 'env' ? 'env default assumed' : 'settings default assumed';
+      if (!this.cutoffs.some(o => o.file === item.at.file && o.line === item.at.line && o.reason === reason)) this.cutoffs.push({ ...item.at, reason });
+      if (!this.selectedNotes.includes(item.note)) this.selectedNotes.push(item.note);
+    }
     // After the loop the targets and body names hold the last iteration's values: later reads stay unresolved.
     if (!this.bindings.has(scope)) this.bindings.set(scope, new Map());
     for (const name of [...names, ...pending]) {
@@ -2074,6 +2083,7 @@ class Registration {
     const first = selected[0];
     if (first && selected.every(app => app === first)) {
       first.issues.push(...this.wrappers.get(first) ?? [], ...this.cutoffs);
+      for (const note of this.selectedNotes) if (!first.notes.includes(note)) first.notes.push(note);
       this.launchResolved = commands.length > 0;
       return this.served([first]);
     }
@@ -2085,6 +2095,7 @@ class Registration {
     }
     for (const app of apps) {
       app.issues.push(...this.wrappers.get(app) ?? [], ...this.cutoffs);
+      for (const note of this.selectedNotes) if (!app.notes.includes(note)) app.notes.push(note);
       for (const launch of this.launches) this.issue(app.issues, 'uvicorn target unresolved or conflicting', launch);
       for (const launch of commands) app.issues.push({ ...launch.site, reason: 'uvicorn target unresolved or conflicting' });
     }
