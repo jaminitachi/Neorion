@@ -254,7 +254,8 @@ class Chain {
     if (!path.startsWith('/')) return 'request is not a path';
     if (endpoint.path.includes('<?>')) return 'route path unresolved';
     if (endpoint.shadow) return 'route behind an unresolved mount';
-    const pattern = /(?:^|\/):\w+|[{}\[\]]/.test(path);
+    // A pattern query names a route by its parameters (`:id`, `{id}`, `[id]`) or a Gin catch-all (`*filepath`).
+    const pattern = /(?:^|\/)(?::\w+|\*)|[{}\[\]]/.test(path);
     const gin = framework === 'gin';
     const ginTarget = path.replace(/([\[{])(\w+)[\]}]/g, ':$2');
     const eligible = (other: BackendEndpoint) => !method || other.method === method || other.method === '*' ||
@@ -287,7 +288,10 @@ class Chain {
       // A path the matchers here do not model (regex groups, Express 5 `{*x}`, a Starlette `{x:path}` in a pattern query)
       // may take any request under its literal prefix.
       const unmodelled = opaque(framework, other, pattern);
-      if (!matches(other, target) && !(unmodelled !== undefined && covers(unmodelled, gin ? ginTarget : target))) continue;
+      // A pattern query stands for every request it matches, so any route that can take one of them competes: segment by
+      // segment equal (case-insensitively) or a parameter on either side.
+      const competes = pattern ? overlaps(framework === 'fastapi' ? other.rawPath : other.path, gin ? ginTarget : target) : matches(other, target);
+      if (!competes && !(unmodelled !== undefined && covers(unmodelled, gin ? ginTarget : target))) continue;
       const where = `${other.method} ${other.path} (${other.site.file}:${other.site.line})`;
       if (appOf(other) !== appOf(endpoint)) return `request also matches ${where} in another app`;
       if (other.command?.name !== endpoint.command?.name) {

@@ -661,3 +661,44 @@ test('gin: Use calls in helper functions are ordered by where the helpers are ca
   assert.match(verdict(route([1, 0])), /checker: layer 2 Second is registered before layer 1 First/);
   assert.match(verdict(route([0, 1, 2])), /checker: layer 3 Late at main.go:16 is registered after the route \(main.go:6\)/);
 });
+
+test('a pattern query is weighed against every indexed route that may take one of its requests', () => {
+  const route = (framework, file, text, endpoint, others, extra = {}) => {
+    const built = project(framework, { [file]: text.join('\n') }, [], endpoint, extra);
+    built.index.endpoints.push(...others);
+    return built;
+  };
+  // Nest: `@Controller('Users') @Get('profile')` registered first takes `GET /users/profile` (Express is case-insensitive),
+  // and `:tenant/settings` takes `/api/admin/settings` from `admin/:page`.
+  const nestText = ["@Controller('Users')", 'class Legacy {', "  @Get('profile')", '  legacy() {}', '}',
+    "@Controller('api')", 'class Api {', "  @Get(':tenant/settings')", '  tenant() {}', "  @Get('admin/:page')", '  admin() {}', '}'];
+  const nestRoute = (id, path, line, name) => ({ id, method: 'GET', path, rawPath: path, site: { file: 'main.ts', line }, handler: { file: 'main.ts', line: line + 1, name }, chain: [] });
+  const crossing = others => route('nestjs', 'main.ts', nestText, nestRoute(5, '/api/admin/:page', 10, 'Api.admin'), others);
+  assert.match(verdict(crossing([nestRoute(1, '/api/:tenant/settings', 8, 'Api.tenant')]), { request: 'GET /api/admin/:page' }),
+    /checker: request is taken first by GET \/api\/:tenant\/settings/);
+  assert.equal(verdict(crossing([nestRoute(6, '/api/:tenant/settings', 8, 'Api.tenant')]), { request: 'GET /api/admin/:page' }), COMPLETE);
+  assert.equal(verdict(crossing([nestRoute(1, '/api/:tenant/settings', 8, 'Api.tenant')]), { request: 'GET /api/admin/7' }), COMPLETE);
+  const cased = route('nestjs', 'main.ts', [...nestText, "@Controller('users')", 'class Users {', "  @Get(':id')", '  one() {}', '}'],
+    nestRoute(5, '/users/:id', 15, 'Users.one'), [nestRoute(1, '/Users/profile', 3, 'Legacy.legacy')]);
+  assert.match(verdict(cased, { request: 'GET /users/:id' }), /checker: request is taken first by GET \/Users\/profile/);
+  assert.equal(verdict(cased, { request: 'GET /users/7' }), COMPLETE);
+  // FastAPI: `/{tenant}/settings` first takes `/admin/settings`; a mount first takes every path under its prefix.
+  const fastText = ['app.mount("/static", files)', '@app.get("/{tenant}/settings")', 'def tenant(tenant): pass', '@app.get("/admin/{page}")',
+    'def admin(page): pass', '@app.get("/{section}/{group}/{item}")', 'def item(section, group, item): pass'];
+  const fastRoute = (id, path, rawPath, line, name) => ({ id, method: 'GET', path, rawPath, site: { file: 'main.py', line }, handler: { file: 'main.py', line: line + 1, name }, chain: [] });
+  assert.match(verdict(route('fastapi', 'main.py', fastText, fastRoute(5, '/admin/:page', '/admin/{page}', 4, 'admin'),
+    [fastRoute(1, '/:tenant/settings', '/{tenant}/settings', 2, 'tenant')]), { request: 'GET /admin/{page}' }), /checker: request is taken first by GET \/:tenant\/settings/);
+  const mount = { id: 0, method: '*', path: '/static/:path', rawPath: '/static/{path:path}', site: { file: 'main.py', line: 1 }, handler: { file: 'main.py', line: 1, name: 'mount files' }, chain: [] };
+  assert.match(verdict(route('fastapi', 'main.py', fastText, fastRoute(5, '/:section/:group/:item', '/{section}/{group}/{item}', 6, 'item'), [mount]),
+    { request: 'GET /{section}/{group}/{item}' }), /checker: request is taken first by \* \/static\/:path/);
+  // Gin: a literal sibling wins over the parameter; a `*filepath` query is a pattern query too.
+  const ginText = ['package main', 'func main() {', '\tr := gin.New()', '\tr.GET("/users/me", Me)', '\tr.GET("/users/:id", Show)', '\tr.GET("/files/*filepath", Serve)', '}',
+    'func Me(c *gin.Context) {}', 'func Show(c *gin.Context) {}', 'func Serve(c *gin.Context) {}'];
+  const ginRoute = (id, path, line, handlerLine, name) => ({ id, method: 'GET', path, rawPath: path, site: { file: 'main.go', line }, handler: { file: 'main.go', line: handlerLine, name }, chain: [] });
+  const show = route('gin', 'main.go', ginText, ginRoute(1, '/users/:id', 5, 9, 'Show'), [ginRoute(0, '/users/me', 4, 8, 'Me')]);
+  assert.match(verdict(show, { request: 'GET /users/:id' }), /checker: request is taken first by GET \/users\/me/);
+  assert.equal(verdict(show, { request: 'GET /users/7' }), COMPLETE);
+  const serve = route('gin', 'main.go', ginText, ginRoute(2, '/files/*filepath', 6, 10, 'Serve'), [],
+    { builtins: [{ file: 'main.go', line: 3, rawPath: '/files/public/*filepath', methods: ['GET', 'HEAD'], reason: 'Gin Static route may answer this path' }] });
+  assert.match(verdict(serve, { request: 'GET /files/*filepath' }), /checker: Gin Static route may answer this path/);
+});
