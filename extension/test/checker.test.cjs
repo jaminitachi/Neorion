@@ -840,6 +840,11 @@ test('nest: apply(...stack) reads the declared array in place, in its order', ()
   const stack = [row('First', 4, 1), row('Second', 4, 2)];
   assert.equal(verdict(route(stack, [0, 1])), COMPLETE);
   assert.match(verdict(route(stack, [1, 0])), /checker: layer 2 First is written before layer 1 Second/);
+  const mixed = text.replace("consumer.apply(...stack).forRoutes('cats');", "consumer.apply(Third, ...stack).forRoutes('cats');") + '\nclass Third {}';
+  const third = (chain) => project('nestjs', { 'main.ts': mixed }, [row('Third', 4, 13), ...stack],
+    { id: 0, method: 'GET', path: '/cats', rawPath: '/cats', site: { file: 'main.ts', line: 10 }, handler: { file: 'main.ts', line: 11, name: 'Cats.list' }, chain });
+  assert.equal(verdict(third([0, 1, 2])), COMPLETE, 'a named row before the spread');
+  assert.match(verdict(third([1, 0, 2])), /checker: layer 2 Third is written before layer 1 First/);
   assert.match(verdict(route([row('First', 5, 1)], [0])), /checker: layer 1 First not named at main.ts:5/, 'a let may be reassigned');
 });
 

@@ -904,11 +904,12 @@ class Chain {
     if (this.framework !== 'nestjs' || !layer.via) return undefined;
     // `consumer.apply(...stack)` with `const stack = [A, B]` declared once in the file: read with the array in place.
     if (layer.kind === 'middleware') {
+      let expanded = text;
       for (const spread of text.matchAll(/\.\.\.([A-Za-z_$][\w$]*)/g)) {
         const array = this.constArray(layer.file, spread[1]);
-        if (array && !/\.\.\.|\?/.test(array) && word(last(layer.name)).test(array)) return text.replace(spread[0], array.slice(1, -1));
+        if (array && !/\.\.\.|\?/.test(array)) expanded = expanded.replace(spread[0], array.slice(1, -1));
       }
-      return undefined;
+      return expanded === text ? undefined : expanded;
     }
     const inner = layer.via.map(entry => /^via @([\w$]+)$/.exec(entry)?.[1]).find(Boolean);
     if (!inner) return undefined;
