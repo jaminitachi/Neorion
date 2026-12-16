@@ -241,7 +241,27 @@ const nestSource = [
   'const factory = [{ provide: APP_GUARD, useFactory: () => new ProviderGuard() }];', // 28
   'const factoryDeps = [{ provide: APP_GUARD, useFactory: (context) => new ProviderGuard(context), inject: [RequestContext] }];', // 29
   '@Injectable() class PlainGuard { canActivate() { return true; } }', // 30
-  'const plain = [{ provide: APP_GUARD, useClass: PlainGuard }];' // 31
+  'const plain = [{ provide: APP_GUARD, useClass: PlainGuard }];', // 31
+  'const alias = [{ provide: APP_GUARD, useExisting: PlainGuard }];', // 32
+  'const multi = [', // 33
+  '  {', // 34
+  '    provide: APP_GUARD,', // 35
+  '    useClass: PlainGuard,', // 36
+  '  },', // 37
+  '];', // 38
+  'const pipes = [', // 39
+  '  {', // 40
+  '    provide: APP_PIPE,', // 41
+  '    useValue: new ValidationPipe({', // 42
+  '      whitelist: true,', // 43
+  '    }),', // 44
+  '  },', // 45
+  '];', // 46
+  'class ValidationPipe {}', // 47
+  'const two = [', // 48
+  '  { provide: APP_GUARD, useClass: PlainGuard },', // 49
+  '  { provide: APP_GUARD, useFactory: () => new ProviderGuard() },', // 50
+  '];' // 51
 ].join('\n');
 const nestLayers = () => [
   { file: 'main.ts', line: 16, kind: 'guard', name: 'ProviderGuard', scope: 'module', via: ['APP_GUARD'], def: ['main.ts', 19] },
@@ -255,7 +275,12 @@ const nestLayers = () => [
   { file: 'main.ts', line: 23, kind: 'guard', name: 'TenantGuard', scope: 'module', via: ['APP_GUARD'], def: ['main.ts', 25] },
   { file: 'main.ts', line: 28, kind: 'guard', name: 'ProviderGuard', scope: 'module', via: ['APP_GUARD'], def: ['main.ts', 19] },
   { file: 'main.ts', line: 29, kind: 'guard', name: 'ProviderGuard', scope: 'module', via: ['APP_GUARD'], def: ['main.ts', 19] },
-  { file: 'main.ts', line: 31, kind: 'guard', name: 'PlainGuard', scope: 'module', via: ['APP_GUARD'], def: ['main.ts', 30] }
+  { file: 'main.ts', line: 31, kind: 'guard', name: 'PlainGuard', scope: 'module', via: ['APP_GUARD'], def: ['main.ts', 30] },
+  { file: 'main.ts', line: 32, kind: 'guard', name: 'PlainGuard', scope: 'module', via: ['APP_GUARD'], def: ['main.ts', 30] }, // 12
+  { file: 'main.ts', line: 34, kind: 'guard', name: 'PlainGuard', scope: 'module', via: ['APP_GUARD'], def: ['main.ts', 30] }, // 13
+  { file: 'main.ts', line: 40, kind: 'pipe', name: 'ValidationPipe', scope: 'module', via: ['APP_PIPE'], def: ['main.ts', 47] }, // 14
+  { file: 'main.ts', line: 49, kind: 'guard', name: 'PlainGuard', scope: 'module', via: ['APP_GUARD'], def: ['main.ts', 30] }, // 15
+  { file: 'main.ts', line: 50, kind: 'guard', name: 'ProviderGuard', scope: 'module', via: ['APP_GUARD'], def: ['main.ts', 19] } // 16
 ];
 const nest = (change = () => {}) => {
   const layers = nestLayers();
@@ -498,6 +523,105 @@ test('app aggregation: one checker decision over every app footer', () => {
   assert.equal(withoutComplete('x\n# partial: s'), 'x\n# partial: s');
 });
 
+test('nest: provider objects split over lines, useExisting aliases and provider array order', () => {
+  // `{ provide: APP_GUARD, useClass: X }` written as the Nest docs do, one key per line; a multi-line useValue pipe.
+  assert.equal(verdict(nest(({ endpoint }) => { endpoint.chain = [13, 1, 2, 3, 4, 5]; })), COMPLETE, 'multi-line APP_GUARD');
+  assert.equal(verdict(nest(({ endpoint }) => { endpoint.chain = [1, 2, 3, 14, 4, 5]; })), COMPLETE, 'multi-line APP_PIPE useValue');
+  // useExisting takes the aliased provider's scope, which may be Scope.REQUEST: unproven.
+  assert.match(verdict(nest(({ endpoint }) => { endpoint.chain = [12, 1, 2, 3, 4, 5]; })),
+    /checker: layer 1 PlainGuard: guard at module scope has no checked order/);
+  // Two static providers of one array run in written order.
+  assert.equal(verdict(nest(({ endpoint }) => { endpoint.chain = [15, 16, 1, 2, 3, 4, 5]; })), COMPLETE);
+  assert.match(verdict(nest(({ endpoint }) => { endpoint.chain = [16, 15, 1, 2, 3, 4, 5]; })),
+    /checker: layer 2 PlainGuard is written before layer 1 ProviderGuard/);
+});
+
+test('nest: argument pipes on parameters written on their own lines run last parameter first', () => {
+  const text = ["@Controller('items')", 'export class Items {', '  @Post()', '  create(', '    @Body(PipeA) body: unknown,',
+    '    @Query(PipeB) query: unknown,', '  ) {}', '}', 'class PipeA {}', 'class PipeB {}'].join('\n');
+  const layers = [
+    { file: 'main.ts', line: 5, kind: 'pipe', name: 'PipeA', scope: 'param', via: ['@Body body'], def: ['main.ts', 9] },
+    { file: 'main.ts', line: 6, kind: 'pipe', name: 'PipeB', scope: 'param', via: ['@Query query'], def: ['main.ts', 10] }];
+  const route = chain => project('nestjs', { 'main.ts': text }, layers, { id: 0, method: 'POST', path: '/items', rawPath: '/items',
+    site: { file: 'main.ts', line: 3 }, handler: { file: 'main.ts', line: 4, name: 'Items.create' }, chain });
+  assert.equal(verdict(route([1, 0])), COMPLETE);
+  assert.match(verdict(route([0, 1])), /checker: layer 2 PipeB is a later parameter than layer 1 PipeA/);
+});
+
+test('nest: forRoutes paths are segment prefixes under the global prefix, objects carry a method, and every exclude() counts', () => {
+  const text = ['consumer', '  .apply(Mw)', "  .exclude('/cats/profile')", "  .forRoutes('cats');", // 1-4
+    "consumer.apply(Mw).forRoutes({ path: 'cats/stats', method: RequestMethod.GET });", // 5
+    "consumer.apply(Mw).forRoutes('cats');", "app.setGlobalPrefix('api');", 'class Mw {}', // 6-8
+    "@Controller('cats')", 'export class Cats {', "  @Get('profile')", '  profile() {}', "  @Get('stats')", '  stats() {}', '}', // 9-15
+    "consumer.apply(Mw).forRoutes({ path: 'cats/stats', method: RequestMethod.POST });", // 16
+    "@Controller('admin')", 'export class Admin {', "  @Get('cats-stats')", '  catsStats() {}', '}', // 17-21
+    'consumer', '  .apply(Mw)', "  .forRoutes({ path: 'cats/stats', method: RequestMethod.GET });"].join('\n'); // 22-24
+  const route = (line, via, path, site, handler) => project('nestjs', { 'main.ts': text },
+    [{ file: 'main.ts', line, kind: 'middleware', name: 'Mw', scope: 'module', via, def: ['main.ts', 8] }],
+    { id: 0, method: 'GET', path, rawPath: path, site: { file: 'main.ts', line: site }, handler: { file: 'main.ts', line: site + 1, name: handler },
+      chain: [0] });
+  assert.match(verdict(route(2, ["forRoutes 'cats' at main.ts:4"], '/cats/profile', 11, 'Cats.profile')),
+    /checker: layer 1 Mw exclude\(\) matches \/cats\/profile/, 'exclude() on its own line');
+  assert.equal(verdict(route(2, ["forRoutes 'cats' at main.ts:4"], '/cats/stats', 13, 'Cats.stats')), COMPLETE);
+  assert.equal(verdict(route(5, ["forRoutes { path: 'cats/stats', method: RequestMethod.GET } at main.ts:5"], '/cats/stats', 13, 'Cats.stats')),
+    COMPLETE, 'object target');
+  assert.equal(verdict(route(23, ["forRoutes { path: 'cats/stats', method: RequestMethod.GET } at main.ts:24"], '/cats/stats', 13, 'Cats.stats')),
+    COMPLETE, 'object target on its own line');
+  assert.match(verdict(route(16, ["forRoutes { path: 'cats/stats', method: RequestMethod.POST } at main.ts:16"], '/cats/stats', 13, 'Cats.stats')),
+    /does not serve GET/);
+  assert.match(verdict(route(6, ["forRoutes 'cats' at main.ts:6"], '/admin/cats-stats', 19, 'Admin.catsStats')),
+    /checker: layer 1 Mw forRoutes 'cats' does not cover \/admin\/cats-stats/);
+  assert.equal(verdict(route(6, ["forRoutes 'cats' at main.ts:6", 'prefix "api" at main.ts:7'], '/api/cats/stats', 13, 'Cats.stats')), COMPLETE);
+  assert.match(verdict(route(6, ["forRoutes 'cats' at main.ts:6"], '/api/cats/stats', 13, 'Cats.stats')), /does not cover/, 'no prefix recorded');
+});
+
+test('nest: an app.use mount is matched case-insensitively', () => {
+  const text = ["app.use('/API', trace);", "@Controller('api/cats')", 'export class Cats {', '  @Get()', '  list() {}', '}', 'function trace() {}'].join('\n');
+  const setup = project('nestjs', { 'main.ts': text },
+    [{ file: 'main.ts', line: 1, kind: 'middleware', name: 'trace', scope: 'app', via: ["'/API'"], def: ['main.ts', 7] }],
+    { id: 0, method: 'GET', path: '/api/cats', rawPath: '/api/cats', site: { file: 'main.ts', line: 4 }, handler: { file: 'main.ts', line: 5, name: 'Cats.list' }, chain: [0] });
+  assert.equal(verdict(setup), COMPLETE);
+});
+
+test('fastapi: security-scheme instances, sub-dependency order, split mounts, helpers, black-style decorators, lowercase methods', () => {
+  const security = ['from fastapi.security import APIKeyHeader', 'api_key_header = APIKeyHeader(name="X-API-Key")', '@app.get("/reports")',
+    'async def reports(api_key: str = Security(api_key_header)): pass', 'other_header = OtherHeader(name="x")'].join('\n');
+  const instance = (name, def) => project('fastapi', { 'main.py': security },
+    [{ file: 'main.py', line: 4, kind: 'dependency', name, call: '(name="X-API-Key")', scope: 'param', via: ['via reports.api_key'], def: ['main.py', def] }],
+    { id: 0, method: 'GET', path: '/reports', rawPath: '/reports', site: { file: 'main.py', line: 3 }, handler: { file: 'main.py', line: 4, name: 'reports' }, chain: [0] });
+  assert.equal(verdict(instance('APIKeyHeader', 2)), COMPLETE);
+  assert.match(verdict(instance('OtherHeader', 5)), /checker: layer 1 OtherHeader not named at main.py:4/);
+
+  const nested = ['@app.get("/me")', 'def me(user=Depends(get_current_user)): pass', 'def get_current_user(db=Depends(get_db)): pass',
+    'def get_db(): pass'].join('\n');
+  const sub = chain => project('fastapi', { 'main.py': nested }, [
+    { file: 'main.py', line: 3, kind: 'dependency', name: 'get_db', scope: 'param', via: ['via me.user > get_current_user.db'], def: ['main.py', 4] },
+    { file: 'main.py', line: 2, kind: 'dependency', name: 'get_current_user', scope: 'param', via: ['via me.user'], def: ['main.py', 3] }],
+  { id: 0, method: 'GET', path: '/me', rawPath: '/me', site: { file: 'main.py', line: 1 }, handler: { file: 'main.py', line: 2, name: 'me' }, chain });
+  assert.equal(verdict(sub([0, 1])), COMPLETE);
+  assert.match(verdict(sub([1, 0])), /checker: layer 2 get_db is a parameter of layer 1 get_current_user, which runs first/);
+
+  const mount = project('fastapi', { 'main.py': ['app = FastAPI()', 'app.mount(', '    "/static",', '    StaticFiles(directory="s"),', ')'].join('\n') }, [],
+    { id: 0, method: '*', path: '/static/:path', rawPath: '/static/{path:path}', site: { file: 'main.py', line: 2 },
+      handler: { file: 'main.py', line: 2, name: 'mount StaticFiles' }, chain: [] });
+  assert.equal(verdict(mount, { request: 'GET /static/a.css' }), COMPLETE);
+
+  const helpers = ['def setup_first(app):', '    app.add_middleware(First)', 'def setup_second(app):', '    app.add_middleware(Second)',
+    'app = FastAPI()', 'setup_second(app)', 'setup_first(app)', '@app.get("/x")', 'def x(): pass', 'class First: pass', 'class Second: pass'].join('\n');
+  assert.equal(verdict(project('fastapi', { 'main.py': helpers }, [
+    { file: 'main.py', line: 2, kind: 'middleware', name: 'First', scope: 'app', via: ['add_middleware'], def: ['main.py', 10] },
+    { file: 'main.py', line: 4, kind: 'middleware', name: 'Second', scope: 'app', via: ['add_middleware'], def: ['main.py', 11] }],
+  { id: 0, method: 'GET', path: '/x', rawPath: '/x', site: { file: 'main.py', line: 8 }, handler: { file: 'main.py', line: 9, name: 'x' }, chain: [0, 1] })),
+  COMPLETE, 'add_middleware in helpers: line order is not call order');
+
+  const black = ['app = FastAPI()', '@app.middleware(', '    "http",', ')', 'async def timing(request, call_next): pass',
+    '@app.api_route("/x", methods=["get"])', 'def x(): pass'].join('\n');
+  assert.equal(verdict(project('fastapi', { 'main.py': black },
+    [{ file: 'main.py', line: 2, kind: 'middleware', name: 'timing', scope: 'app', via: ['middleware("http")'], def: ['main.py', 5] }],
+    { id: 0, method: 'GET', path: '/x', rawPath: '/x', site: { file: 'main.py', line: 6 }, handler: { file: 'main.py', line: 7, name: 'x' }, chain: [0] })),
+  COMPLETE);
+});
+
 test('a pattern query is weighed against built-in and static routes it stands for', () => {
   const docs = project('fastapi', { 'main.py': ['app = FastAPI()', '@app.get("/{slug}")', 'def page(slug): pass'].join('\n') }, [],
     { id: 0, method: 'GET', path: '/:slug', rawPath: '/{slug}', site: { file: 'main.py', line: 2 }, handler: { file: 'main.py', line: 3, name: 'page' }, chain: [] },
@@ -520,4 +644,20 @@ test('gin: Static("/docs") serves /docs/*filepath, not an exact /docs route', ()
     { builtins: [{ file: 'main.go', line: 4, rawPath: '/docs/*filepath', methods: ['GET', 'HEAD'], reason: 'Gin Static route may answer this path' }] });
   assert.equal(verdict(route('/docs', 5), { request: 'GET /docs' }), COMPLETE);
   assert.match(verdict(route('/:slug', 6), { request: 'GET /docs' }), /checker: Gin Static route may answer this path/);
+});
+
+test('gin: Use calls in helper functions are ordered by where the helpers are called', () => {
+  const text = ['package main', 'func main() {', '\tr := gin.New()', '\tsetupSecond(r)', '\tsetupFirst(r)', '\tr.GET("/x", Show)', '\tsetupLate(r)', '}', // 1-8
+    'func setupFirst(r *gin.Engine) {', '\tr.Use(First)', '}', 'func setupSecond(r *gin.Engine) {', '\tr.Use(Second)', '}', // 9-14
+    'func setupLate(r *gin.Engine) {', '\tr.Use(Late)', '}', // 15-17
+    'func First(c *gin.Context) {}', 'func Second(c *gin.Context) {}', 'func Show(c *gin.Context) {}', 'func Late(c *gin.Context) {}'].join('\n'); // 18-21
+  const layers = [
+    { file: 'main.go', line: 13, kind: 'engine-middleware', name: 'Second', scope: 'app', via: ['r.Use'], def: ['main.go', 19] },
+    { file: 'main.go', line: 10, kind: 'engine-middleware', name: 'First', scope: 'app', via: ['r.Use'], def: ['main.go', 18] },
+    { file: 'main.go', line: 16, kind: 'engine-middleware', name: 'Late', scope: 'app', via: ['r.Use'], def: ['main.go', 21] }];
+  const route = chain => project('gin', { 'main.go': text }, layers, { id: 0, method: 'GET', path: '/x', rawPath: '/x',
+    site: { file: 'main.go', line: 6 }, handler: { file: 'main.go', line: 20, name: 'Show' }, chain });
+  assert.equal(verdict(route([0, 1])), COMPLETE);
+  assert.match(verdict(route([1, 0])), /checker: layer 2 Second is registered before layer 1 First/);
+  assert.match(verdict(route([0, 1, 2])), /checker: layer 3 Late at main.go:16 is registered after the route \(main.go:6\)/);
 });
