@@ -496,7 +496,8 @@ class Chain {
       return classLine && layer.file === handler.file && before(classLine) ? undefined : `${label} at ${at} does not decorate the class of ${handler.name}`;
     }
     if (layer.kind === 'middleware' && layer.scope === 'app') {
-      const mount = layer.via?.map(entry => /^(["'`])(\/.*)\1$/.exec(entry)?.[2]).find(Boolean);
+      // `"/api"` (app.use), or `server.use "/api"` on a supplied outer server.
+      const mount = layer.via?.map(entry => /^(?:[\w$.]+\s+)?(["'`])(\/.*)\1$/.exec(entry)?.[2]).find(Boolean);
       // Express matches mount paths case-insensitively by default.
       const base = mount?.replace(/\/$/, '').toLowerCase();
       return base === undefined || (endpoint.path.toLowerCase() + '/').startsWith(base + '/') ? undefined :
@@ -705,8 +706,10 @@ class Chain {
         previous = order;
         // FastAPI solves a dependency's own parameters first: no row may be a parameter of a row shown before it.
         const owner = this.framework === 'fastapi' && layer.kind === 'dependency' && layer.scope === 'param' ? this.owner(layer) : undefined;
-        const parent = owner === undefined ? -1 : layers.findIndex((entry, at) => at < position && entry.kind === 'dependency' &&
-          last(entry.name) === last(owner));
+        // A callable instance's parameters belong to its class (`RoleChecker.__call__.db` -> RoleChecker).
+        const ownerName = owner === undefined ? undefined : /(?:^|\.)([\w$]+)\.__call__$/.exec(owner)?.[1] ?? last(owner);
+        const parent = ownerName === undefined ? -1 : layers.findIndex((entry, at) => at < position && entry.kind === 'dependency' &&
+          last(entry.name) === ownerName);
         if (parent >= 0) return `layer ${position + 1} ${layer.name} is a parameter of layer ${parent + 1} ${layers[parent].name}, which runs first`;
         const before = layers[position - 1];
         const problem = before && this.pair(before, layer);

@@ -581,6 +581,11 @@ test('nest: an app.use mount is matched case-insensitively', () => {
     [{ file: 'main.ts', line: 1, kind: 'middleware', name: 'trace', scope: 'app', via: ["'/API'"], def: ['main.ts', 7] }],
     { id: 0, method: 'GET', path: '/api/cats', rawPath: '/api/cats', site: { file: 'main.ts', line: 4 }, handler: { file: 'main.ts', line: 5, name: 'Cats.list' }, chain: [0] });
   assert.equal(verdict(setup), COMPLETE);
+  const outer = mount => project('nestjs', { 'main.ts': text.replace("app.use('/API', trace);", `server.use('${mount}', trace);`) },
+    [{ file: 'main.ts', line: 1, kind: 'middleware', name: 'trace', scope: 'app', via: ['outer server', `server.use "${mount}"`], def: ['main.ts', 7] }],
+    { id: 0, method: 'GET', path: '/api/cats', rawPath: '/api/cats', site: { file: 'main.ts', line: 4 }, handler: { file: 'main.ts', line: 5, name: 'Cats.list' }, chain: [0] });
+  assert.equal(verdict(outer('/api')), COMPLETE, 'outer server mount');
+  assert.match(verdict(outer('/admin')), /checker: layer 1 trace is mounted at \/admin, not over \/api\/cats/);
 });
 
 test('fastapi: security-scheme instances, sub-dependency order, split mounts, helpers, black-style decorators, lowercase methods', () => {
@@ -878,4 +883,16 @@ test('nest: an APP_GUARD that injects only Reflector stays static', () => {
   assert.equal(verdict(route([0])), COMPLETE);
   assert.equal(verdict(route([0, 1])), COMPLETE, 'TenantGuard runs after RolesGuard at either scope');
   assert.match(verdict(route([1, 0])), /checker: layer 2 RolesGuard \(guard, module\) may run before layer 1 \(provider scope not proven\)/);
+});
+
+test('fastapi: a callable instance dependency solves its own parameters first', () => {
+  const text = ['class RoleChecker:', '    def __call__(self, db=Depends(get_db)):', '        return True', 'require_admin = RoleChecker()', // 1-4
+    '@app.get("/admin")', 'def admin(ok=Depends(require_admin)): pass', 'def get_db(): pass'].join('\n'); // 5-7
+  const layers = [
+    { file: 'main.py', line: 6, kind: 'dependency', name: 'RoleChecker', call: '()', scope: 'param', via: ['via admin.ok'], def: ['main.py', 4] },
+    { file: 'main.py', line: 2, kind: 'dependency', name: 'get_db', scope: 'param', via: ['via admin.ok > RoleChecker.__call__.db'], def: ['main.py', 7] }];
+  const route = chain => project('fastapi', { 'main.py': text }, layers,
+    { id: 0, method: 'GET', path: '/admin', rawPath: '/admin', site: { file: 'main.py', line: 5 }, handler: { file: 'main.py', line: 6, name: 'admin' }, chain });
+  assert.equal(verdict(route([1, 0])), COMPLETE);
+  assert.match(verdict(route([0, 1])), /checker: layer 2 get_db is a parameter of layer 1 RoleChecker, which runs first/);
 });
