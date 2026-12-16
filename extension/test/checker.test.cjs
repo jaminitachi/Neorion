@@ -414,6 +414,59 @@ test('gin: StaticFile and Static calls are recorded for the checker (end to end)
   assert.equal(footerOf(query('GET /assets2/x')), COMPLETE);
 });
 
+test('formatter-split calls are read whole, and their order is still checked', () => {
+  // Nest: @UseGuards( A, B ) over several lines.
+  const nestText = ["@Controller('items')", 'export class Items {', '  @Get()', '  @UseGuards(', '    GuardA,', '    GuardB,', '  )',
+    '  list() {}', '}', 'class GuardA {}', 'class GuardB {}'].join('\n');
+  const nestLayers = [
+    { file: 'main.ts', line: 4, kind: 'guard', name: 'GuardA', scope: 'method', via: ['@UseGuards'], def: ['main.ts', 10] },
+    { file: 'main.ts', line: 4, kind: 'guard', name: 'GuardB', scope: 'method', via: ['@UseGuards'], def: ['main.ts', 11] }];
+  const nestRoute = chain => project('nestjs', { 'main.ts': nestText }, nestLayers, { id: 0, method: 'GET', path: '/items', rawPath: '/items',
+    site: { file: 'main.ts', line: 3 }, handler: { file: 'main.ts', line: 8, name: 'Items.list' }, chain });
+  assert.equal(verdict(nestRoute([0, 1])), COMPLETE);
+  assert.match(verdict(nestRoute([1, 0])), /checker: layer 2 GuardA is written before layer 1 GuardB/);
+
+  // Gin: r.GET( "/users", Auth, Show ) over several lines; a path on another call is not read.
+  const ginText = ['package main', 'func main() {', '\tr := gin.New()', '\tr.GET(', '\t\t"/users",', '\t\tAuth,', '\t\tShow,', '\t)',
+    '\tr.GET("/other", Show)', '}', 'func Auth(c *gin.Context) {}', 'func Show(c *gin.Context) {}'].join('\n');
+  const ginRoute = (line, path) => project('gin', { 'main.go': ginText },
+    [{ file: 'main.go', line, kind: 'route-middleware', name: 'Auth', scope: 'route', via: ['r.GET'], def: ['main.go', 11] }],
+    { id: 0, method: 'GET', path, rawPath: path, site: { file: 'main.go', line }, handler: { file: 'main.go', line: 12, name: 'Show' }, chain: [0] });
+  assert.equal(verdict(ginRoute(4, '/users')), COMPLETE);
+  assert.match(verdict(ginRoute(4, '/other')), /checker: route path \/other not registered at main.go:4/);
+  assert.match(verdict(ginRoute(9, '/other')), /checker: layer 1 Auth not named at main.go:9/);
+});
+
+test('gin: a Use is ordered against the helper call that registers the route in its own function', () => {
+  const source = ['package main', 'func registerRoutes(r *gin.Engine) {', '\tr.GET("/users", Show)', '}', 'func main() {', '\tr := gin.New()',
+    '\tr.Use(Auth)', '\tregisterRoutes(r)', '\tr.Use(Late)', '}', 'func Auth(c *gin.Context) {}', 'func Show(c *gin.Context) {}',
+    'func Late(c *gin.Context) {}'].join('\n');
+  const layers = [
+    { file: 'main.go', line: 7, kind: 'engine-middleware', name: 'Auth', scope: 'app', via: ['r.Use'], def: ['main.go', 11] },
+    { file: 'main.go', line: 9, kind: 'engine-middleware', name: 'Late', scope: 'app', via: ['r.Use'], def: ['main.go', 13] }];
+  const route = (chain, notes = ['# registered via: registerRoutes(r) at main.go:8']) => project('gin', { 'main.go': source }, layers,
+    { id: 0, method: 'GET', path: '/users', rawPath: '/users', site: { file: 'main.go', line: 3 }, handler: { file: 'main.go', line: 12, name: 'Show' },
+      chain, notes });
+  assert.equal(verdict(route([0])), COMPLETE);
+  assert.match(verdict(route([0, 1])), /checker: layer 2 Late at main.go:9 is registered after the route \(main.go:8\)/);
+  assert.match(verdict(route([0], [])), /checker: layer 1 Auth at main.go:7 is registered after the route \(main.go:3\)/, 'no trail: unproven');
+});
+
+test('fastapi: @app.middleware("http") is add_middleware at decoration time (last added runs first)', () => {
+  const source = ['app = FastAPI()', '@app.middleware("http")', 'async def timing(request, call_next):', '    return await call_next(request)',
+    'app.add_middleware(Gzip)', '@app.get("/items")', 'def items(): pass', 'class Gzip: pass', '@other.middleware("http")',
+    'async def stray(request, call_next): pass'].join('\n');
+  const layers = [
+    { file: 'main.py', line: 5, kind: 'middleware', name: 'Gzip', scope: 'app', via: ['add_middleware'], def: ['main.py', 8] },
+    { file: 'main.py', line: 2, kind: 'middleware', name: 'timing', scope: 'app', via: ['middleware("http")', 'BaseHTTPMiddleware'], def: ['main.py', 3] },
+    { file: 'main.py', line: 2, kind: 'middleware', name: 'stray', scope: 'app', via: ['middleware("http")'], def: ['main.py', 10] }];
+  const route = chain => project('fastapi', { 'main.py': source }, layers, { id: 0, method: 'GET', path: '/items', rawPath: '/items',
+    site: { file: 'main.py', line: 6 }, handler: { file: 'main.py', line: 7, name: 'items' }, chain });
+  assert.equal(verdict(route([0, 1])), COMPLETE);
+  assert.match(verdict(route([1, 0])), /checker: layer 2 Gzip was added after \(runs inside\) layer 1 timing/);
+  assert.match(verdict(route([2])), /checker: layer 1 stray not named at main.py:2/, 'the decorator must decorate the named def');
+});
+
 test('app aggregation: one checker decision over every app footer', () => {
   const done = text => ({ text: `${text}\n# complete: indexed`, targetResolved: true });
   const decide = (answers, pending = false) => footer(checkApps({ answers, pending }).coverage);

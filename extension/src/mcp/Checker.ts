@@ -286,7 +286,7 @@ class Chain {
   private site() {
     return this.guard(() => {
       const { endpoint, framework } = this;
-      const text = this.line(endpoint.site.file, endpoint.site.line);
+      const text = this.statement(endpoint.site.file, endpoint.site.line);
       const method = endpoint.method;
       const lower = method.toLowerCase();
       const quoted = new RegExp(`["'\`]${method}["'\`]|\\bMethod${capital(method)}\\b`);
@@ -333,7 +333,7 @@ class Chain {
         if (!sameLine && (handler.file !== site.file || handler.line <= site.line || !this.decoratorRun(site.file, site.line, handler.line))) {
           return `handler ${handler.name} at ${at} is not the one decorated at ${site.file}:${site.line}`;
         }
-      } else if (!word(name).test(siteText)) return `handler ${handler.name} not passed at ${site.file}:${site.line}`;
+      } else if (!word(name).test(this.statement(site.file, site.line))) return `handler ${handler.name} not passed at ${site.file}:${site.line}`;
       if (framework === 'nestjs' && handler.name.includes('.')) {
         const owner = handler.name.slice(0, handler.name.indexOf('.'));
         const classLine = this.classAbove(handler);
@@ -375,10 +375,11 @@ class Chain {
       const label = `layer ${position} ${layer.name}`;
       if (!identifierPath.test(layer.name)) return `layer ${position} has no source name (${layer.name})`;
       if (layer.flags?.some(flag => flag !== 'yield')) return `${label} is ${layer.flags.filter(flag => flag !== 'yield').join(', ')}`;
-      const text = this.line(layer.file, layer.line);
+      const text = this.statement(layer.file, layer.line);
       const name = last(layer.name);
       const implied = this.framework === 'gin' && /^gin\.(?:Logger|Recovery)$/.test(layer.name) && /\bDefault\(\)/.test(text) ||
-        this.framework === 'nestjs' && layer.name === 'cors' && /\benableCors\(|\bcors\s*:/.test(text);
+        this.framework === 'nestjs' && layer.name === 'cors' && /\benableCors\(|\bcors\s*:/.test(text) ||
+        this.decoratedMiddleware(layer, text);
       if (!implied && !word(name).test(text)) return `${label} not named at ${at}`;
       if (!this.construct(layer).test(text)) return `${label} not registered as ${layer.kind} at ${at}`;
       return this.binding(layer, label, text) ?? this.via(layer, label, text) ?? this.definition(layer, label);
@@ -397,7 +398,7 @@ class Chain {
         return layer.kind === 'engine-middleware' ? /\.Use\(|\bDefault\(\)|\.Handlers\b/ : layer.kind === 'group-middleware' ? /\.Use\(|\.Group\(|\.Handlers\b/ :
           layer.kind === 'route-middleware' ? ginMethods : /$^/;
       case 'fastapi':
-        return layer.kind === 'middleware' ? /\badd_middleware\(|\bMiddleware\(/ : layer.kind === 'dependency' ? /\bDepends\(|\bSecurity\(/ :
+        return layer.kind === 'middleware' ? /\badd_middleware\(|\bMiddleware\(|^\s*@[\w.]+\.middleware\(\s*["']http["']\s*\)/ : layer.kind === 'dependency' ? /\bDepends\(|\bSecurity\(/ :
           layer.kind === 'route-middleware' && layer.via?.some(entry => entry.startsWith('route_class=')) ? /\broute_class\s*=/ : /$^/;
       default:
         return /$^/;
@@ -413,7 +414,11 @@ class Chain {
       if (layer.scope === 'route') {
         return layer.file === site.file && this.within(site.file, site.line, layer.line) ? undefined : `${label} at ${at} is outside the route call`;
       }
-      return layer.file === site.file && layer.line > site.line ? `${label} at ${at} is registered after the route (${site.file}:${site.line})` : undefined;
+      // The route takes effect where its registration runs in the layer's own function: the route call, or a call on
+      // its `# registered via` trail (a helper defined above `main` and called after `r.Use`).
+      const anchor = this.registrations().find(entry => entry.file === layer.file && this.goFunction(entry.file, entry.line) !== undefined &&
+        this.goFunction(entry.file, entry.line) === this.goFunction(layer.file, layer.line)) ?? site;
+      return layer.file === anchor.file && layer.line > anchor.line ? `${label} at ${at} is registered after the route (${anchor.file}:${anchor.line})` : undefined;
     }
     if (framework === 'fastapi') {
       if (layer.scope === 'route' && layer.kind === 'dependency') {
@@ -646,7 +651,7 @@ class Chain {
   // `add_middleware` on one receiver -> last added runs first.
   private pair(before: Layer, layer: Layer) {
     if (before.file === layer.file && before.line === layer.line && before.kind === layer.kind && before.name !== layer.name) {
-      const text = this.line(layer.file, layer.line);
+      const text = this.statement(layer.file, layer.line);
       const [a, b] = [column(text, last(before.name)), column(text, last(layer.name))];
       // Nest applies parameter decorators last parameter first, so argument pipes run right to left across parameters
       // (left to right within one parameter's decorator).
@@ -666,16 +671,59 @@ class Chain {
       if (before.file === layer.file && before.kind === layer.kind && layer.line < before.line) return 'is registered before';
     }
     if (this.framework === 'fastapi' && before.kind === 'middleware' && layer.kind === 'middleware' && before.file === layer.file) {
-      const receiver = (line: number) => /^\s*([\w.]+)\.add_middleware\(/.exec(this.line(layer.file, line))?.[1];
+      // `@app.middleware("http")` is `app.add_middleware(BaseHTTPMiddleware, ...)` at decoration time.
+      const receiver = (line: number) => /^\s*@?([\w.]+)\.(?:add_middleware|middleware)\(/.exec(this.line(layer.file, line))?.[1];
       const [a, b] = [receiver(before.line), receiver(layer.line)];
       if (a && a === b && layer.line > before.line) return 'was added after (runs inside)';
     }
     return undefined;
   }
 
+  // FastAPI `@app.middleware("http")` on the row's line decorates the function the row names (its def).
+  private decoratedMiddleware(layer: Layer, text: string) {
+    if (this.framework !== 'fastapi' || layer.kind !== 'middleware' || !layer.def || layer.def[0] !== layer.file) return false;
+    if (!/^\s*@[\w.]+\.middleware\(\s*["']http["']\s*\)\s*$/.test(text)) return false;
+    const line = layer.def[1];
+    return line > layer.line && new RegExp(`^\\s*(?:async\\s+)?def\\s+${escape(last(layer.name))}\\s*\\(`).test(this.line(layer.file, line)) &&
+      this.decoratorRun(layer.file, layer.line, line);
+  }
+
+  // Where the endpoint's registration runs: its route call, then each call on its `# registered via` trail.
+  private registrations(): Site[] {
+    const hops = (this.endpoint.notes ?? []).filter(note => note.startsWith('# registered via: '))
+      .flatMap(note => note.slice('# registered via: '.length).split(' > '))
+      .map(hop => /^.* at (\S+):(\d+)$/.exec(hop)).filter(located => !!located)
+      .map(located => ({ file: located[1], line: Number(located[2]) }));
+    return [this.endpoint.site, ...hops];
+  }
+
+  // The line of the top-level Go `func` declaration that encloses `line`, or undefined above the first one.
+  private goFunction(file: string, line: number) {
+    for (let current = line; current >= 1; current--) {
+      const text = this.line(file, current);
+      if (/^func\b/.test(text)) return current;
+      if (current < line && /^\}/.test(text)) return undefined;
+    }
+    return undefined;
+  }
+
+  // The source of the call or decorator that starts on `line`, through the line that closes its parentheses and
+  // square brackets (formatters split long calls across lines). Lines are joined with '\n', so columns still order
+  // tokens. One line when the brackets do not close within 40 lines.
+  private statement(file: string, line: number) {
+    const { lines } = this.lines(file);
+    let text = this.line(file, line);
+    let depth = this.depth(file, text, true);
+    for (let current = line + 1; depth > 0 && current <= Math.min(lines.length, line + 40); current++) {
+      text += '\n' + lines[current - 1];
+      depth += this.depth(file, lines[current - 1], true);
+    }
+    return depth === 0 ? text : this.line(file, line);
+  }
+
   // ---- source shape helpers (string- and comment-aware bracket depth) ----
 
-  private depth(file: string, text: string) {
+  private depth(file: string, text: string, squares = false) {
     const python = file.endsWith('.py');
     let delta = 0;
     for (let i = 0; i < text.length; i++) {
@@ -685,8 +733,8 @@ class Chain {
         if (close < 0) break;
         i = close;
       } else if (python ? char === '#' : char === '/' && (text[i + 1] === '/' || text[i + 1] === '*')) break;
-      else if (char === '(') delta++;
-      else if (char === ')') delta--;
+      else if (char === '(' || squares && char === '[') delta++;
+      else if (char === ')' || squares && char === ']') delta--;
     }
     return delta;
   }
