@@ -705,6 +705,11 @@ class Registration {
       this.issue(router.issues, `lazy feature registry ${nameOf(entry.node)} entries unresolved`, registry);
       return;
     }
+    const gate = this.lazyGate(middleware, matching.methods);
+    if (gate) {
+      this.issue(router.issues, `lazy feature registry ${nameOf(entry.node)} loads under an unmodeled condition (${gate.text.replace(/\s+/g, ' ')})`, ref(middleware.scope, gate));
+      return;
+    }
     // A registration in a branch that is not taken by default (`if disabled: <register all at startup>; return`) still
     // registers every entry when that branch passes the same registry on.
     let fn: PyNode | null = binding.node;
@@ -835,12 +840,67 @@ class Registration {
     return named.map(param => ({ name: param.name, fallback: param.fallback && ref(cls.scope, param.fallback) }));
   }
 
+  // The first condition on the loader's path that is not one the registry model accounts for, starting from the
+  // middleware's methods (except __init__) and following calls to (or functions handed to) its other methods and the
+  // module's functions. Accounted for: the entry's path test (`<entry>.matches(path)`), the ASGI scope type
+  // (`scope["type"] == "http"`) and an "already loaded" guard (`<x> in self.loaded` with the loader adding to it),
+  // combined with and/or/not. Anything else (a feature flag, a setting, a license check) may skip an entry's
+  // registration, so the routes it would register are not certain to exist.
+  private lazyGate(middleware: Ref, matchers: Set<string>): PyNode | undefined {
+    const functions = new Map<string, PyNode>(), methods = new Map<string, PyNode>();
+    for (const node of statements(middleware.scope.module.tree.rootNode).map(definition)) if (node.type === 'function_definition') functions.set(nameOf(node), node);
+    for (const node of statements(middleware.node).map(definition)) if (node.type === 'function_definition') methods.set(nameOf(node), node);
+    const pending = [...methods].filter(([name]) => name !== '__init__').map(([, node]) => node);
+    const seen = new Set<number>();
+    for (let index = 0; index < pending.length; index++) {
+      const fn = pending[index];
+      if (seen.has(fn.id)) continue;
+      seen.add(fn.id);
+      for (const node of descendants(fn)) {
+        if (node.type === 'identifier' && functions.has(node.text) && node.parent?.type !== 'function_definition') pending.push(functions.get(node.text)!);
+        if (node.type === 'attribute' && field(node, 'object')?.text === 'self' && methods.has(field(node, 'attribute')!.text)) pending.push(methods.get(field(node, 'attribute')!.text)!);
+      }
+    }
+    const reached = pending.filter((fn, index) => pending.findIndex(other => other.id === fn.id) === index);
+    const mutated = (target: string) => {
+      const escaped = target.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const pattern = new RegExp(`${escaped}\\s*(?:\\.\\s*(?:add|append|update|setdefault)\\s*\\(|\\[[^\\]]*\\]\\s*=(?!=))`);
+      return reached.some(fn => pattern.test(fn.text));
+    };
+    const accounted = (node: PyNode | undefined): boolean => {
+      node = unwrap(node);
+      if (!node) return false;
+      if (node.type === 'boolean_operator') return accounted(field(node, 'left')) && accounted(field(node, 'right'));
+      if (node.type === 'not_operator') return accounted(field(node, 'argument'));
+      if (node.type === 'call') return matchers.has(field(callee(node), 'attribute')?.text ?? '');
+      if (node.type !== 'comparison_operator') return false;
+      const operands = children(node);
+      if (operands.length !== 2) return false;
+      const scopeType = (operand: PyNode) => /^\w+\s*(?:\[\s*(['"])type\1\s*\]|\.get\(\s*(['"])type\2\s*\))$/.test(operand.text);
+      if (operands.some(scopeType)) return true;
+      const operator = node.text.slice(operands[0].endIndex - node.startIndex, operands[1].startIndex - node.startIndex).trim().replace(/\s+/g, ' ');
+      const store = unwrap(operands[1]);
+      return ['in', 'not in'].includes(operator) && !!store && (store.type === 'identifier' ||
+        store.type === 'attribute' && field(store, 'object')?.text === 'self') && mutated(store.text);
+    };
+    for (const fn of reached) {
+      for (const node of descendants(fn)) {
+        const condition = ['if_statement', 'elif_clause', 'while_statement'].includes(node.type) ? field(node, 'condition') ?? node :
+          node.type === 'conditional_expression' ? children(node)[1] ?? node :
+          node.type === 'if_clause' ? children(node)[0] ?? node :
+          node.type === 'boolean_operator' && node.parent?.type === 'expression_statement' ? node : undefined;
+        if (condition && !accounted(condition)) return condition;
+      }
+    }
+    return undefined;
+  }
+
   // The fields an entry class matches request paths with. A method testing paths must be exactly `return <test> or
   // <test> ...` with each test `<path>.startswith(self.<field>)` (prefixes), `.endswith(...)` (suffixes), or the same
   // over each element (`any(path.startswith(p) for p in self.<field>)`). Any other shape (an exact-path `in` test, a
   // negated or `and`-ed test, an exclusion list, statements before the return) leaves the matching undefined.
   private lazyMatching(cls: Ref) {
-    const prefixes = new Set<string>(), suffixes = new Set<string>();
+    const prefixes = new Set<string>(), suffixes = new Set<string>(), methods = new Set<string>();
     const tests = (node: PyNode): boolean => node.type === 'call' && ['startswith', 'endswith'].includes(field(callee(node), 'attribute')?.text ?? '');
     for (const method of statements(cls.node).map(definition)) {
       if (method.type !== 'function_definition' || ![...method.descendantsOfType('call')].some(node => !!node && tests(node))) continue;
@@ -848,6 +908,7 @@ class Registration {
       const path = params[1];
       const body = statements(method).filter(node => !(node.type === 'expression_statement' && children(node)[0]?.type === 'string'));
       if (!path || body.length !== 1 || body[0].type !== 'return_statement') return;
+      methods.add(nameOf(method));
       const terms: PyNode[] = [];
       const split = (node: PyNode | undefined): boolean => {
         node = unwrap(node);
@@ -875,7 +936,7 @@ class Registration {
         (field(callee(test), 'attribute')!.text === 'startswith' ? prefixes : suffixes).add(field(source, 'attribute')!.text);
       }
     }
-    return prefixes.size ? { prefixes, suffixes } : undefined;
+    return prefixes.size ? { prefixes, suffixes, methods } : undefined;
   }
 
   // The value of each field of an entry built by `call`: its argument, else the field default (`field(default=...)` or

@@ -6644,7 +6644,7 @@ test('Nest keeps third-party routers, registered-on consts and unresolved alias 
   assert.doesNotMatch(alias, /^# complete/m);
 });
 
-test('FastAPI keeps a lazy registry partial when a test module registers on the app or matches() tests more than prefixes', t => {
+test('FastAPI keeps a lazy registry partial when a test module registers on the app, matches() tests more than prefixes, or the loader checks a flag', t => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'neorion-lazy-registry-'));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const cwd = path.join(root, 'app');
@@ -6712,6 +6712,32 @@ test('FastAPI keeps a lazy registry partial when a test module registers on the 
     assert.doesNotMatch(output, /^# complete|get_v1_resource|registered lazily/m, output);
     edit('app/_lazy_features.py', content => content.replace(variant, plain));
   }
+  // The loader may skip an entry under a condition of its own (a per-feature flag, a setting): the routes it would
+  // register are not certain to exist. A once-only "already loaded" guard and the scope type are fine.
+  const test = 'if feat.matches(scope["path"]):';
+  const loaded = 'if feat.name not in self._loaded and feat.matches(scope["path"]):\n                    self._loaded.add(feat.name)';
+  edit('app/_lazy_features.py', content => content.replace(test, loaded));
+  const once = query('GET /v1/things');
+  assert.match(once, /^# registered lazily via app\/_lazy_features\.py:\d+ LazyFeature "gateway" /m, once);
+  assert.match(once, /^# complete/m, once);
+  edit('app/_lazy_features.py', content => content.replace(loaded, test));
+  for (const variant of [
+    'if feat.enabled and feat.matches(scope["path"]):',
+    'if os.getenv("ENABLE_LAZY") == "true" and feat.matches(scope["path"]):'
+  ]) {
+    edit('app/_lazy_features.py', content => content.replace(test, variant));
+    const output = query('GET /v1/things');
+    assert.match(output, /^# partial: lazy feature registry LazyFeature loads under an unmodeled condition \(.+\) \(app\/_lazy_features\.py:\d+\)$/m, output);
+    assert.doesNotMatch(output, /^# complete|get_v1_resource|registered lazily/m, output);
+    edit('app/_lazy_features.py', content => content.replace(variant, test));
+  }
+  // An early skip in a helper the middleware calls counts too.
+  const helper = '                    feat.register_fn(self._fastapi_app, importlib.import_module(feat.module_path))';
+  edit('app/_lazy_features.py', content => content.replace(helper, '                    _load(self._fastapi_app, feat)') +
+    '\n\ndef _load(app, feat):\n    if not feat.enabled:\n        return\n    feat.register_fn(app, importlib.import_module(feat.module_path))\n');
+  const skipped = query('GET /v1/things');
+  assert.match(skipped, /^# partial: lazy feature registry LazyFeature loads under an unmodeled condition \(not feat\.enabled\)/m, skipped);
+  assert.doesNotMatch(skipped, /^# complete|get_v1_resource/m, skipped);
 });
 
 test('Nest keeps an outer route partial when parameters face literals on both sides', t => {
