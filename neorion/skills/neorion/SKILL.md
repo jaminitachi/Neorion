@@ -18,7 +18,7 @@ Call `neorion_query` with `kind` and the arguments for that query.
 - In a monorepo, select an app with the MCP `app` argument or CLI `--app <name>`. Combined answers use `App:` sections and `[app]` row prefixes. If Neorion only lists apps, rerun the query with a listed app name.
 
 The last line describes the scope of the result.
-- `# complete`: the result covers the indexed static matches in the stated scope.
+- `# complete`: the result covers the indexed static matches in the stated scope. For backend handler chains, a checker also re-read every printed line in the source (`# partial: checker: ...` says which one it could not prove).
 - `# partial: <reason>`: the result may miss items. Fix the reason if you can (qualify an ambiguous target, raise `--limit`), then check the source for what the index cannot see, such as dynamic imports or computed URLs.
 
 Without the MCP tool, run the matching CLI query in the shell. Use `neorion query <kind> <target>` for single-target queries, `neorion query path <from> <to>` to trace a path, or `neorion query changes` to inspect the Git diff.
