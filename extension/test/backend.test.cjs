@@ -3813,7 +3813,10 @@ function goProject(t, main, files = {}) {
   fs.writeFileSync(path.join(cwd, 'go.mod'), 'module example.com/app\n\ngo 1.22\n\nrequire (\n\tgithub.com/gin-gonic/gin v1.10.0\n' +
     '\tgithub.com/spf13/cobra v1.8.1\n)\n');
   fs.writeFileSync(path.join(cwd, 'main.go'), main);
-  for (const [file, source] of Object.entries(files)) fs.writeFileSync(path.join(cwd, file), source);
+  for (const [file, source] of Object.entries(files)) {
+    fs.mkdirSync(path.dirname(path.join(cwd, file)), { recursive: true });
+    fs.writeFileSync(path.join(cwd, file), source);
+  }
   const env = { ...process.env, XDG_CACHE_HOME: path.join(root, 'cache') };
   return (target, ...options) => execFileSync(process.execPath, [cli, 'query', 'wrappers', target, ...options], { cwd, env, encoding: 'utf8' });
 }
@@ -4580,6 +4583,233 @@ func normalize(key, stored string) string {
   }
 });
 
+// Backfills in a package that never imports Gin: each runs in a transaction callback and calls the next few, so a walk
+// that follows them all runs out of depth and budget long before the code after them.
+function denseStore(count, fanout) {
+  const lines = ['package store\n\nimport (\n\t"example.org/twoengines/internal/database"\n\t"gorm.io/gorm"\n)\n',
+    'type history struct {\n\tID    int\n\tValue string\n}\n', 'type tracker struct{ step, done int }\n',
+    'func newTracker(step int) *tracker { return &tracker{step: step} }\n',
+    'func (t *tracker) Start()    { t.done = 0 }\nfunc (t *tracker) Stop()     { database.Generation++ }\nfunc (t *tracker) Add(n int) { t.done += n }\n'];
+  for (let i = 0; i < count; i++) {
+    const next = Array.from({ length: fanout }, (_, k) => i + 1 + k).filter(j => j < count);
+    lines.push(`func backfill${i}(db *gorm.DB) error {\n\treturn db.Transaction(func(tx *gorm.DB) error {\n\t\ttrack := newTracker(${i})\n` +
+      '\t\ttrack.Start()\n\t\tdefer track.Stop()\n\t\tvar rows []history\n' +
+      `\t\tif err := tx.Where("id > ?", ${i}).Find(&rows).Error; err != nil {\n\t\t\treturn err\n\t\t}\n` +
+      '\t\tfor _, h := range rows {\n\t\t\ttx.Model(&h).Update("value", h.Value)\n\t\t\ttrack.Add(1)\n\t\t}\n' +
+      next.map(j => `\t\tif err := backfill${j}(tx); err != nil {\n\t\t\treturn err\n\t\t}\n`).join('') + '\t\treturn nil\n\t})\n}\n');
+  }
+  for (let m = 0; m < 4; m++) {
+    lines.push(`func migration${m}(db *gorm.DB) error {\n` + Array.from({ length: 4 }, (_, k) =>
+      `\tif err := backfill${(m * 4 + k) % count}(db); err != nil {\n\t\treturn err\n\t}\n`).join('') + '\treturn nil\n}\n');
+  }
+  return lines.join('\n');
+}
+
+test('Gin reaches a second engine the entry starts after the first, past a Gin-free store, through functional options', t => {
+  const { query, edit, cwd } = wasmProject(t, 'gin-second-engine');
+  const original = file => fs.readFileSync(path.join(__dirname, 'fixtures/gin-second-engine', file), 'utf8');
+  const restore = file => fs.writeFileSync(path.join(cwd, file), original(file));
+  fs.writeFileSync(path.join(cwd, 'internal/store/maintenance.go'), denseStore(150, 4));
+  const rows = output => output.split('\n').filter(line => /^\d+ /.test(line)).map(line => line.split(' ').slice(1, 4).join(' '));
+  // The store package never imports Gin: its calls are not walked, so nothing in it is cut by depth or budget, and the
+  // feed engine the entry starts after the panel engine is reached. Its group path comes in through a functional option
+  // over a default config literal, read from a settings default; the early return on the feed switch is not taken there.
+  const feed = query('GET /feed/abc');
+  golden('gin-second-engine-feed', feed);
+  assert.deepEqual(rows(feed), [
+    'internal/feed/server.go:42 engine-middleware gin.Logger', 'internal/feed/server.go:42 engine-middleware gin.Recovery',
+    'internal/feed/server.go:43 engine-middleware middleware.DatabaseWork(service.BeginDatabaseWork)',
+    'internal/feed/server.go:78 engine-middleware func', 'internal/feed/server.go:92 engine-middleware locale.LocalizerMiddleware()',
+    'internal/feed/server.go:115 engine-middleware func',
+    'internal/feed/controller.go:89 group-middleware feed.feedRateLimitGuard(a.rateLimiter,',
+    'internal/feed/controller.go:90 group-middleware feed.setNoCacheHeaders'], feed);
+  assert.match(feed, /^# route: internal\/feed\/controller\.go:91 GET \/feed\/:id$/m, feed);
+  assert.match(feed, /^6 .* \[cond\]$/m, feed);
+  assert.match(feed, /^handler internal\/feed\/controller\.go:\d+ FeedController\.links$/m, feed);
+  assert.match(feed, /^# registered via: runServer\(\) at main\.go:\d+ > feedServer\.Start\(\) at main\.go:\d+ > s\.initRouter\(\) at internal\/feed\/server\.go:\d+ > NewFeedController\(\.\.\.\) at internal\/feed\/server\.go:\d+ > a\.initRouter\(g\) at internal\/feed\/controller\.go:\d+$/m, feed);
+  for (const note of ['feedEnable="true"', 'feedPath="/feed/"', 'feedDomain=""']) {
+    assert.match(feed, new RegExp(`^# assumes default ${note} \\(internal/panel/service/setting\\.go:\\d+; config may override\\)$`, 'm'), feed);
+  }
+  assert.doesNotMatch(feed, /internal\/store|depth exceeded|budget|DomainValidator|newRateLimiter|^# ambiguous|^# complete/m, feed);
+  // The JSON route exists only with its option on; at the default it is off.
+  const json = query('GET /json/abc');
+  assert.doesNotMatch(json, /jsons/, json);
+  assert.match(json, /^# partial: GET \/json\/:id not registered at default feedJsonEnable="false": settings default assumed \(internal\/feed\/controller\.go:\d+\)$/m, json);
+  // The first engine is unchanged, and found once although the entry starts it on two paths.
+  golden('gin-second-engine-login', query('POST /login'));
+
+  // At a default that takes the early return, nothing after it registers, and the answer names it.
+  edit('internal/panel/service/setting.go', source => source.replace(/"feedEnable": +"true"/, '"feedEnable": "false"'));
+  const off = query('GET /feed/abc');
+  assert.match(off, /^# wrappers GET \/feed\/abc : 0 results/m, off);
+  assert.match(off, /^# partial: GET \/feed\/:id not registered at default feedEnable="false": settings default assumed \(internal\/feed\/server\.go:\d+\)$/m, off);
+  restore('internal/panel/service/setting.go');
+  // An early return the defaults cannot decide keeps the routes after it conditional.
+  edit('internal/feed/server.go', source => source.replace('\tif !enable {', '\tif !enable || len(os.Args) > 3 {'));
+  const open = query('GET /feed/abc');
+  assert.match(open, /^handler internal\/feed\/controller\.go:\d+ FeedController\.links \[cond\]$/m, open);
+  assert.match(open, /^# partial: early return undecided at settings defaults \(internal\/feed\/server\.go:\d+\)$/m, open);
+  assert.doesNotMatch(open, /^# complete/m, open);
+  restore('internal/feed/server.go');
+  // An option value the analysis cannot resolve keeps the path segment unknown and names the option.
+  edit('internal/feed/server.go', source => source.replace('WithFeedPath(LinksPath)', 'WithFeedPath(strings.ToLower(LinksPath))'));
+  const unknown = query('GET /feed/abc');
+  assert.match(unknown, /^# route: internal\/feed\/controller\.go:91 GET \/<\?>\/:id$/m, unknown);
+  assert.match(unknown, /^# partial: prefix unresolved: a\.feedPath set by option feed\.WithFeedPath \(internal\/feed\/controller\.go:\d+\); matched as an optional prefix/m, unknown);
+  assert.doesNotMatch(unknown, /^# complete/m, unknown);
+  restore('internal/feed/server.go');
+  // An option that is not passed keeps the default literal's value.
+  edit('internal/feed/server.go', source => source.replace('\t\tWithFeedPath(LinksPath),\n', ''));
+  const fallback = query('GET /feed/abc');
+  assert.match(fallback, /^# route: internal\/feed\/controller\.go:91 GET \/feed\/:id$/m, fallback);
+  restore('internal/feed/server.go');
+});
+
+test('Gin walks a call into a package that cannot reach Gin when it is handed a router', t => {
+  const main = 'package main\n\nimport (\n\t"example.com/app/plugins"\n\t"github.com/gin-gonic/gin"\n)\n\nfunc h(c *gin.Context) {}\n\n' +
+    'func main() {\n\tr := gin.New()\n\tplugins.Apply(r, func(target any) { target.(*gin.Engine).GET("/plugin", h) })\n\t_ = r.Run()\n}\n';
+  const plugins = 'package plugins\n\nfunc Apply(target any, register func(any)) {\n\tregister(target)\n}\n';
+  const output = goProject(t, main, { 'plugins/plugins.go': plugins })('GET /plugin');
+  assert.match(output, /^# route: main\.go:12 GET \/plugin$/m, output);
+  assert.match(output, /^handler main\.go:8 h$/m, output);
+  assert.doesNotMatch(output, /\[cond\]|unresolved/, output);
+});
+
+test('Gin walks a call into a package that cannot reach Gin when its receiver holds a method value that registers middleware', t => {
+  const main = 'package main\n\nimport (\n\t"example.com/app/internal/api"\n\t"example.com/app/pkg/app"\n)\n\n' +
+    'func main() {\n\tsrv := api.NewServer()\n\trunner := app.New(srv.SetupMiddleware)\n\tif err := runner.Init(); err != nil {\n\t\treturn\n\t}\n' +
+    '\tsrv.RegisterRoutes()\n\t_ = srv.Engine.Run(":8080")\n}\n';
+  const runner = 'package app\n\ntype Runner struct{ initFn func() error }\n\n' +
+    'func New(initFn func() error) *Runner { return &Runner{initFn: initFn} }\nfunc (r *Runner) Init() error { return r.initFn() }\n';
+  const api = 'package api\n\nimport "github.com/gin-gonic/gin"\n\nfunc AuthMiddleware() gin.HandlerFunc { return func(c *gin.Context) { c.Next() } }\n\n' +
+    'type Server struct{ Engine *gin.Engine }\n\nfunc NewServer() *Server { return &Server{Engine: gin.Default()} }\n' +
+    'func (s *Server) SetupMiddleware() error { s.Engine.Use(AuthMiddleware()); return nil }\n' +
+    'func (s *Server) RegisterRoutes() { s.Engine.GET("/api/orders", s.listOrders) }\nfunc (s *Server) listOrders(c *gin.Context) {}\n';
+  const output = goProject(t, main, { 'pkg/app/app.go': runner, 'internal/api/server.go': api })('GET /api/orders');
+  assert.match(output, /^3 internal\/api\/server\.go:\d+ engine-middleware api\.AuthMiddleware\(\)/m, output);
+  assert.match(output, /^handler internal\/api\/server\.go:\d+ Server\.listOrders$/m, output);
+});
+
+test('Gin walks a call into a package that cannot reach Gin when it is handed a method value whose receiver holds a Gin callback', t => {
+  const main = 'package main\n\nimport (\n\t"example.com/app/internal/api"\n\t"example.com/app/pkg/app"\n)\n\n' +
+    'func main() {\n\trunner := app.New(api.SetupMiddleware)\n\tif err := app.Bootstrap(runner.Init); err != nil {\n\t\treturn\n\t}\n' +
+    '\tapi.RegisterRoutes()\n\t_ = api.Engine.Run(":8080")\n}\n';
+  const runner = 'package app\n\ntype Runner struct{ initFn func() error }\n\n' +
+    'func New(initFn func() error) *Runner { return &Runner{initFn: initFn} }\nfunc (r *Runner) Init() error { return r.initFn() }\n' +
+    'func Bootstrap(fn func() error) error { return fn() }\n';
+  const api = 'package api\n\nimport "github.com/gin-gonic/gin"\n\nvar Engine = gin.Default()\n\n' +
+    'func AuthMiddleware() gin.HandlerFunc { return func(c *gin.Context) { c.Next() } }\n' +
+    'func SetupMiddleware() error { Engine.Use(AuthMiddleware()); return nil }\n' +
+    'func RegisterRoutes() { Engine.GET("/api/orders", listOrders) }\nfunc listOrders(c *gin.Context) {}\n';
+  const output = goProject(t, main, { 'pkg/app/app.go': runner, 'internal/api/server.go': api })('GET /api/orders');
+  assert.match(output, /^3 internal\/api\/server\.go:\d+ engine-middleware api\.AuthMiddleware\(\)/m, output);
+  assert.match(output, /^handler internal\/api\/server\.go:\d+ api\.listOrders$/m, output);
+});
+
+test('Gin walks a call into a package that cannot reach Gin when it stores a Gin callback to run later', t => {
+  const main = 'package main\n\nimport (\n\t"example.com/app/internal/api"\n\t"example.com/app/pkg/app"\n)\n\n' +
+    'func main() {\n\tsrv := api.NewServer()\n\trunner := app.New()\n\trunner.SetInit(srv.SetupAuth)\n' +
+    '\tsrv.Engine.Use(api.RequestIDMiddleware())\n\tif err := runner.Init(); err != nil {\n\t\treturn\n\t}\n' +
+    '\tsrv.RegisterRoutes()\n\t_ = srv.Engine.Run(":8080")\n}\n';
+  const runner = 'package app\n\ntype Runner struct{ initFn func() error }\n\n' +
+    'func New() *Runner { return &Runner{} }\nfunc (r *Runner) SetInit(fn func() error) { r.initFn = fn }\n' +
+    'func (r *Runner) Init() error { return r.initFn() }\n';
+  const api = 'package api\n\nimport "github.com/gin-gonic/gin"\n\n' +
+    'func RequestIDMiddleware() gin.HandlerFunc { return func(c *gin.Context) { c.Next() } }\n' +
+    'func AuthMiddleware() gin.HandlerFunc { return func(c *gin.Context) { c.Next() } }\n' +
+    'type Server struct{ Engine *gin.Engine }\n\nfunc NewServer() *Server { return &Server{Engine: gin.Default()} }\n' +
+    'func (s *Server) SetupAuth() error { s.Engine.Use(AuthMiddleware()); return nil }\n' +
+    'func (s *Server) RegisterRoutes() { s.Engine.GET("/api/orders", s.listOrders) }\nfunc (s *Server) listOrders(c *gin.Context) {}\n';
+  const output = goProject(t, main, { 'pkg/app/app.go': runner, 'internal/api/server.go': api })('GET /api/orders');
+  const rows = output.split('\n').filter(line => /^\d+ /.test(line)).map(line => line.split(' ')[3]);
+  assert.deepEqual(rows, ['gin.Logger', 'gin.Recovery', 'api.RequestIDMiddleware()', 'api.AuthMiddleware()'], output);
+});
+
+test('Gin keeps a field written after an early return taken at a settings default unknown', t => {
+  const main = 'package main\n\nimport "example.com/app/internal/server"\n\nfunc main() { _ = server.New().Router().Run(":8080") }\n';
+  const settings = 'package settings\n\nimport "strconv"\n\nvar defaultValueMap = map[string]string{"rateLimitEnable": "false"}\n\n' +
+    'type Service struct{ store map[string]string }\n\n' +
+    'func (s *Service) getString(key string) string {\n\tif v, ok := s.store[key]; ok {\n\t\treturn v\n\t}\n\treturn defaultValueMap[key]\n}\n' +
+    'func (s *Service) getBool(key string) bool { b, _ := strconv.ParseBool(s.getString(key)); return b }\n' +
+    'func (s *Service) GetRateLimitEnable() bool { return s.getBool("rateLimitEnable") }\n';
+  const server = 'package server\n\nimport (\n\t"example.com/app/internal/settings"\n\t"github.com/gin-gonic/gin"\n)\n\n' +
+    'func RateLimitMiddleware() gin.HandlerFunc { return func(c *gin.Context) { c.Next() } }\n\n' +
+    'type Server struct {\n\tengine      *gin.Engine\n\tsettings    settings.Service\n\tmiddlewares []gin.HandlerFunc\n}\n\n' +
+    'func New() *Server { return &Server{engine: gin.Default()} }\n' +
+    'func (s *Server) configureRateLimit() {\n\tif !s.settings.GetRateLimitEnable() {\n\t\treturn\n\t}\n' +
+    '\ts.middlewares = []gin.HandlerFunc{RateLimitMiddleware()}\n}\n' +
+    'func (s *Server) Router() *gin.Engine {\n\ts.configureRateLimit()\n\ts.engine.Use(s.middlewares...)\n' +
+    '\ts.engine.GET("/api/items", s.listItems)\n\treturn s.engine\n}\nfunc (s *Server) listItems(c *gin.Context) {}\n';
+  const output = goProject(t, main, { 'internal/settings/settings.go': settings, 'internal/server/server.go': server })('GET /api/items');
+  assert.doesNotMatch(output, /RateLimitMiddleware|^# complete/m, output);
+  assert.match(output, /^# partial: handler spread unresolved/m, output);
+});
+
+test('Gin keeps a route of a shared engine factory ambiguous when only one of its engines gets unresolved middleware', t => {
+  const main = 'package main\n\nimport (\n\t"example.com/app/internal/httpserver"\n\t"github.com/gin-gonic/gin"\n)\n\n' +
+    'func authMiddleware() gin.HandlerFunc { return func(c *gin.Context) { c.Next() } }\n' +
+    'func apiMiddlewares() []gin.HandlerFunc {\n\tvar mws []gin.HandlerFunc\n\tmws = append(mws, authMiddleware())\n\treturn mws\n}\n' +
+    'func main() {\n\tadmin := httpserver.New()\n\tgo func() { _ = admin.Run(":9090") }()\n' +
+    '\tapi := httpserver.New(apiMiddlewares()...)\n\t_ = api.Run(":8080")\n}\n';
+  const server = 'package httpserver\n\nimport "github.com/gin-gonic/gin"\n\n' +
+    'func New(middlewares ...gin.HandlerFunc) *gin.Engine {\n\tr := gin.Default()\n\tr.Use(middlewares...)\n' +
+    '\tr.GET("/healthz", healthz)\n\treturn r\n}\nfunc healthz(c *gin.Context) {}\n';
+  const output = goProject(t, main, { 'internal/httpserver/server.go': server })('GET /healthz');
+  assert.match(output, /^# partial: ambiguous target$/m, output);
+  assert.doesNotMatch(output, /^# complete/m, output);
+});
+
+test('Gin walks a package that cannot reach Gin again after it was handed a Gin callback it keeps in a package-level slice', t => {
+  const main = 'package main\n\nimport (\n\t"example.com/app/internal/api"\n\t"example.com/app/pkg/lifecycle"\n)\n\n' +
+    'func main() {\n\tsrv := api.NewServer()\n\tsrv.Engine.Use(api.RequestIDMiddleware())\n\tlifecycle.OnStart(srv.SetupAuth)\n' +
+    '\tif err := lifecycle.Init(); err != nil {\n\t\treturn\n\t}\n\tsrv.RegisterRoutes()\n\t_ = srv.Engine.Run(":8080")\n}\n';
+  const lifecycle = 'package lifecycle\n\nvar hooks []func() error\n\nfunc OnStart(fn func() error) { hooks = append(hooks, fn) }\n' +
+    'func Init() error {\n\tfor _, fn := range hooks {\n\t\tif err := fn(); err != nil {\n\t\t\treturn err\n\t\t}\n\t}\n\treturn nil\n}\n';
+  const api = 'package api\n\nimport "github.com/gin-gonic/gin"\n\n' +
+    'func RequestIDMiddleware() gin.HandlerFunc { return func(c *gin.Context) { c.Next() } }\n' +
+    'func AuthMiddleware() gin.HandlerFunc { return func(c *gin.Context) { c.Next() } }\n' +
+    'type Server struct{ Engine *gin.Engine }\n\nfunc NewServer() *Server { return &Server{Engine: gin.Default()} }\n' +
+    'func (s *Server) SetupAuth() error { s.Engine.Use(AuthMiddleware()); return nil }\n' +
+    'func (s *Server) RegisterRoutes() { s.Engine.GET("/api/orders", s.listOrders) }\nfunc (s *Server) listOrders(c *gin.Context) {}\n';
+  const output = goProject(t, main, { 'pkg/lifecycle/lifecycle.go': lifecycle, 'internal/api/server.go': api })('GET /api/orders');
+  assert.match(output, /^# partial: router function slice hooks unresolved/m, output);
+  assert.doesNotMatch(output, /^# complete/m, output);
+});
+
+test('Gin keeps a field written after an early return not taken at a settings default unknown', t => {
+  const main = 'package main\n\nimport "example.com/app/internal/server"\n\nfunc main() { _ = server.New().Router().Run(":8080") }\n';
+  const settings = 'package settings\n\nimport "strconv"\n\nvar defaultValueMap = map[string]string{"rateLimitEnable": "true"}\n\n' +
+    'type Service struct{ store map[string]string }\n\n' +
+    'func (s *Service) getString(key string) string {\n\tif v, ok := s.store[key]; ok {\n\t\treturn v\n\t}\n\treturn defaultValueMap[key]\n}\n' +
+    'func (s *Service) getBool(key string) bool { b, _ := strconv.ParseBool(s.getString(key)); return b }\n' +
+    'func (s *Service) GetRateLimitEnable() bool { return s.getBool("rateLimitEnable") }\n';
+  const server = 'package server\n\nimport (\n\t"example.com/app/internal/settings"\n\t"github.com/gin-gonic/gin"\n)\n\n' +
+    'func RateLimitMiddleware() gin.HandlerFunc { return func(c *gin.Context) { c.Next() } }\n\n' +
+    'type Server struct {\n\tengine      *gin.Engine\n\tsettings    settings.Service\n\tmiddlewares []gin.HandlerFunc\n}\n\n' +
+    'func New() *Server { return &Server{engine: gin.Default()} }\n' +
+    'func (s *Server) configureRateLimit() {\n\tif !s.settings.GetRateLimitEnable() {\n\t\treturn\n\t}\n' +
+    '\ts.middlewares = []gin.HandlerFunc{RateLimitMiddleware()}\n}\n' +
+    'func (s *Server) Router() *gin.Engine {\n\ts.configureRateLimit()\n\ts.engine.Use(s.middlewares...)\n' +
+    '\ts.engine.GET("/api/items", s.listItems)\n\treturn s.engine\n}\nfunc (s *Server) listItems(c *gin.Context) {}\n';
+  const output = goProject(t, main, { 'internal/settings/settings.go': settings, 'internal/server/server.go': server })('GET /api/items');
+  assert.doesNotMatch(output, /^# complete/m, output);
+  assert.match(output, /^# partial: handler spread unresolved/m, output);
+});
+
+test('Gin keeps a route of a shared engine factory apart when only one of its engines gets a gated middleware', t => {
+  const main = 'package main\n\nimport (\n\t"os"\n\n\t"example.com/app/internal/httpserver"\n\t"github.com/gin-gonic/gin"\n)\n\n' +
+    'func authMiddleware() gin.HandlerFunc { return func(c *gin.Context) { c.Next() } }\n' +
+    'func main() {\n\tadmin := httpserver.New()\n\thttpserver.RegisterOps(admin)\n\tgo func() { _ = admin.Run(":9090") }()\n' +
+    '\tapi := httpserver.New()\n\tif os.Getenv("ENABLE_AUTH") != "" {\n\t\tapi.Use(authMiddleware())\n\t}\n' +
+    '\thttpserver.RegisterOps(api)\n\t_ = api.Run(":8080")\n}\n';
+  const server = 'package httpserver\n\nimport "github.com/gin-gonic/gin"\n\n' +
+    'func New() *gin.Engine { return gin.Default() }\nfunc RegisterOps(r *gin.Engine) { r.GET("/metrics", metrics) }\n' +
+    'func metrics(c *gin.Context) {}\n';
+  const output = goProject(t, main, { 'internal/httpserver/server.go': server })('GET /metrics');
+  assert.doesNotMatch(output, /^# complete/m, output);
+  assert.match(output, /^# partial/m, output);
+});
+
 test('Gin keeps a route gated on an unset environment variable partial when its path is unresolved or env comes from a file', t => {
   // At the default (ENABLE_METRICS unset) the metrics route is absent; its prefix is unresolved, so it may shadow any route.
   const plain = wasmProject(t, 'gin-env-prefix');
@@ -5238,8 +5468,8 @@ test('Gin finds the engine of the one cobra subcommand that serves it, without u
   for (const output of [items, remove, query('GET /healthz')]) {
     // The anchored search finds only the web command; the forward search (the reference) cannot rule out the others
     // and ties its command selection partial to the route. The anchored answer is not more confident: same layers,
-    // partial.
-    assert.match(output, /^# partial: cobra command selection unresolved: 4 commands may register routes/m, output);
+    // partial. The migrate command only calls into packages that cannot reach Gin, so it is ruled out.
+    assert.match(output, /^# partial: cobra command selection unresolved: 3 commands may register routes/m, output);
     assert.doesNotMatch(output, /^# complete/m, output);
     assert.match(output, /cobra "web" RunE > srv\.Start\(\) at cmd\/web\.go:14 > s\.router\(\) at internal\/httpapi\/server\.go:28/, output);
   }

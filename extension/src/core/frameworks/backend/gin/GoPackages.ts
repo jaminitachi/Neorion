@@ -1,6 +1,7 @@
 import { readFileSync, readdirSync, statSync } from 'node:fs';
 import { basename, join, posix } from 'node:path';
 import type { Node, Parser, Tree } from 'web-tree-sitter';
+import { ginModule } from '../../BackendProbe';
 import { children, field, fields, goString } from '../treesitter/GoSyntax';
 
 export type GoFile = { path: string; pkg: string; packageName: string; imports: Map<string, string>; tree: Tree };
@@ -179,6 +180,29 @@ export class GoPackages {
 
   sourcePackages(pkg: string) {
     return this.byPackage.get(pkg) ?? [];
+  }
+
+  // Whether a package of the analyzed source may reach Gin through its imports: one of its files imports Gin, or a CLI
+  // library whose command tree runs hooks other packages add (cobra, urfave/cli), directly or through other packages of the
+  // analyzed source. Read from import declarations only. Code in a package that cannot reach Gin names no router type and
+  // statically calls no code that does: it registers routes only through function values or interface values it is handed.
+  private readonly ginImports = new Map<string, boolean>();
+  reachesGinImports(pkg: string): boolean {
+    const known = this.ginImports.get(pkg);
+    if (known !== undefined) return known;
+    // Go forbids import cycles; one in malformed source counts as reaching.
+    this.ginImports.set(pkg, true);
+    let reaches = false;
+    for (const file of this.sourcePackages(pkg)) {
+      for (const path of file.imports.values()) {
+        reaches = path === ginModule || path.startsWith(ginModule + '/') || path === 'github.com/spf13/cobra' ||
+          /^github\.com\/urfave\/cli(?:\/v[23])?$/.test(path) || path !== pkg && this.sourcePackages(path).length > 0 && this.reachesGinImports(path);
+        if (reaches) break;
+      }
+      if (reaches) break;
+    }
+    this.ginImports.set(pkg, reaches);
+    return reaches;
   }
 
   close() {

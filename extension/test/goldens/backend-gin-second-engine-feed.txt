@@ -1,0 +1,22 @@
+# wrappers GET /feed/:id : 8 layers, 5 files (index <timestamp>, fresh)
+# route: internal/feed/controller.go:91 GET /feed/:id
+# framework: gin v1.12.0 (lockfile)
+# not shown: Gin router internals, static files, and 404/405 handlers
+# registered via: runServer() at main.go:84 > feedServer.Start() at main.go:64 > s.initRouter() at internal/feed/server.go:152 > NewFeedController(...) at internal/feed/server.go:128 > a.initRouter(g) at internal/feed/controller.go:84
+# assumes default feedEnable="true" (internal/panel/service/setting.go:12; config may override)
+# assumes default feedPath="/feed/" (internal/panel/service/setting.go:13; config may override)
+# assumes default feedDomain="" (internal/panel/service/setting.go:16; config may override)
+# partial: settings default assumed (internal/feed/server.go:149)
+# partial: settings default assumed (internal/feed/server.go:49)
+# partial: settings default assumed (internal/feed/server.go:113)
+# partial: conditional registration (internal/feed/server.go:115)
+1 internal/feed/server.go:42 engine-middleware gin.Logger [app; gin.Default()]
+2 internal/feed/server.go:42 engine-middleware gin.Recovery [app; gin.Default()]
+3 internal/feed/server.go:43 engine-middleware middleware.DatabaseWork(service.BeginDatabaseWork) [app; engine.Use; def internal/middleware/middleware.go:10]
+4 internal/feed/server.go:78 engine-middleware func literal at internal/feed/server.go:78 [app; engine.Use; def internal/feed/server.go:78]
+5 internal/feed/server.go:92 engine-middleware locale.LocalizerMiddleware() [app; engine.Use; def internal/locale/locale.go:5]
+6 internal/feed/server.go:115 engine-middleware func literal at internal/feed/server.go:115 [app; engine.Use; def internal/feed/server.go:115] [cond]
+7 internal/feed/controller.go:89 group-middleware feed.feedRateLimitGuard(a.rateLimiter, a.trustedProxyCIDRs) [group; g.Use; copied into /feed/ at internal/feed/controller.go:90; def internal/feed/service.go:39]
+8 internal/feed/controller.go:90 group-middleware feed.setNoCacheHeaders [group; g.Group; def internal/feed/controller.go:100]
+handler internal/feed/controller.go:105 FeedController.links
+# partial: settings default assumed (internal/feed/server.go:53)
