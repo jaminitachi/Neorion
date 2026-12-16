@@ -4,6 +4,7 @@ import type { BackendIndex } from '../BackendTypes';
 import { loadParser } from '../treesitter/Load';
 import { GoPackages } from './GoPackages';
 import { merge } from './GinMerge';
+import { GinReach } from './GinReach';
 import { GroupFlow } from './GroupFlow';
 import { classify } from '../VerifiedVersions';
 
@@ -47,10 +48,13 @@ export async function analyzeGin(root: string) {
 // A stack overflow of either search (a very large module) leaves the other's answer, with a partial naming it.
 function anchoredOrForward(packages: GoPackages, backend: BackendIndex) {
   const before = backend.issues.slice();
+  // One engine-anchored call graph for both searches: the forward search asks it about code in packages that cannot reach
+  // Gin through their imports (see GroupFlow.reachesByName).
+  const reach = new GinReach(packages);
   const attempt = (legacy: boolean): BackendIndex | undefined => {
     const index: BackendIndex = { ...backend, layers: [], endpoints: [], issues: before.slice() };
     try {
-      new GroupFlow(packages, index, legacy).run();
+      new GroupFlow(packages, index, legacy, reach).run();
       return index;
     } catch (error) {
       if (!(error instanceof RangeError)) throw error;

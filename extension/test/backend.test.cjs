@@ -3813,7 +3813,10 @@ function goProject(t, main, files = {}) {
   fs.writeFileSync(path.join(cwd, 'go.mod'), 'module example.com/app\n\ngo 1.22\n\nrequire (\n\tgithub.com/gin-gonic/gin v1.10.0\n' +
     '\tgithub.com/spf13/cobra v1.8.1\n)\n');
   fs.writeFileSync(path.join(cwd, 'main.go'), main);
-  for (const [file, source] of Object.entries(files)) fs.writeFileSync(path.join(cwd, file), source);
+  for (const [file, source] of Object.entries(files)) {
+    fs.mkdirSync(path.dirname(path.join(cwd, file)), { recursive: true });
+    fs.writeFileSync(path.join(cwd, file), source);
+  }
   const env = { ...process.env, XDG_CACHE_HOME: path.join(root, 'cache') };
   return (target, ...options) => execFileSync(process.execPath, [cli, 'query', 'wrappers', target, ...options], { cwd, env, encoding: 'utf8' });
 }
@@ -4580,6 +4583,98 @@ func normalize(key, stored string) string {
   }
 });
 
+// Backfills in a package that never imports Gin: each runs in a transaction callback and calls the next few, so a walk
+// that follows them all runs out of depth and budget long before the code after them.
+function denseStore(count, fanout) {
+  const lines = ['package store\n\nimport (\n\t"example.org/twoengines/internal/database"\n\t"gorm.io/gorm"\n)\n',
+    'type history struct {\n\tID    int\n\tValue string\n}\n', 'type tracker struct{ step, done int }\n',
+    'func newTracker(step int) *tracker { return &tracker{step: step} }\n',
+    'func (t *tracker) Start()    { t.done = 0 }\nfunc (t *tracker) Stop()     { database.Generation++ }\nfunc (t *tracker) Add(n int) { t.done += n }\n'];
+  for (let i = 0; i < count; i++) {
+    const next = Array.from({ length: fanout }, (_, k) => i + 1 + k).filter(j => j < count);
+    lines.push(`func backfill${i}(db *gorm.DB) error {\n\treturn db.Transaction(func(tx *gorm.DB) error {\n\t\ttrack := newTracker(${i})\n` +
+      '\t\ttrack.Start()\n\t\tdefer track.Stop()\n\t\tvar rows []history\n' +
+      `\t\tif err := tx.Where("id > ?", ${i}).Find(&rows).Error; err != nil {\n\t\t\treturn err\n\t\t}\n` +
+      '\t\tfor _, h := range rows {\n\t\t\ttx.Model(&h).Update("value", h.Value)\n\t\t\ttrack.Add(1)\n\t\t}\n' +
+      next.map(j => `\t\tif err := backfill${j}(tx); err != nil {\n\t\t\treturn err\n\t\t}\n`).join('') + '\t\treturn nil\n\t})\n}\n');
+  }
+  for (let m = 0; m < 4; m++) {
+    lines.push(`func migration${m}(db *gorm.DB) error {\n` + Array.from({ length: 4 }, (_, k) =>
+      `\tif err := backfill${(m * 4 + k) % count}(db); err != nil {\n\t\treturn err\n\t}\n`).join('') + '\treturn nil\n}\n');
+  }
+  return lines.join('\n');
+}
+
+test('Gin reaches a second engine the entry starts after the first, past a Gin-free store, through functional options', t => {
+  const { query, edit, cwd } = wasmProject(t, 'gin-second-engine');
+  const original = file => fs.readFileSync(path.join(__dirname, 'fixtures/gin-second-engine', file), 'utf8');
+  const restore = file => fs.writeFileSync(path.join(cwd, file), original(file));
+  fs.writeFileSync(path.join(cwd, 'internal/store/maintenance.go'), denseStore(150, 4));
+  const rows = output => output.split('\n').filter(line => /^\d+ /.test(line)).map(line => line.split(' ').slice(1, 4).join(' '));
+  // The store package never imports Gin: its calls are not walked, so nothing in it is cut by depth or budget, and the
+  // feed engine the entry starts after the panel engine is reached. Its group path comes in through a functional option
+  // over a default config literal, read from a settings default; the early return on the feed switch is not taken there.
+  const feed = query('GET /feed/abc');
+  golden('gin-second-engine-feed', feed);
+  assert.deepEqual(rows(feed), [
+    'internal/feed/server.go:42 engine-middleware gin.Logger', 'internal/feed/server.go:42 engine-middleware gin.Recovery',
+    'internal/feed/server.go:43 engine-middleware middleware.DatabaseWork(service.BeginDatabaseWork)',
+    'internal/feed/server.go:78 engine-middleware func', 'internal/feed/server.go:92 engine-middleware locale.LocalizerMiddleware()',
+    'internal/feed/server.go:115 engine-middleware func',
+    'internal/feed/controller.go:89 group-middleware feed.feedRateLimitGuard(a.rateLimiter,',
+    'internal/feed/controller.go:90 group-middleware feed.setNoCacheHeaders'], feed);
+  assert.match(feed, /^# route: internal\/feed\/controller\.go:91 GET \/feed\/:id$/m, feed);
+  assert.match(feed, /^6 .* \[cond\]$/m, feed);
+  assert.match(feed, /^handler internal\/feed\/controller\.go:\d+ FeedController\.links$/m, feed);
+  assert.match(feed, /^# registered via: runServer\(\) at main\.go:\d+ > feedServer\.Start\(\) at main\.go:\d+ > s\.initRouter\(\) at internal\/feed\/server\.go:\d+ > NewFeedController\(\.\.\.\) at internal\/feed\/server\.go:\d+ > a\.initRouter\(g\) at internal\/feed\/controller\.go:\d+$/m, feed);
+  for (const note of ['feedEnable="true"', 'feedPath="/feed/"', 'feedDomain=""']) {
+    assert.match(feed, new RegExp(`^# assumes default ${note} \\(internal/panel/service/setting\\.go:\\d+; config may override\\)$`, 'm'), feed);
+  }
+  assert.doesNotMatch(feed, /internal\/store|depth exceeded|budget|DomainValidator|newRateLimiter|^# ambiguous|^# complete/m, feed);
+  // The JSON route exists only with its option on; at the default it is off.
+  const json = query('GET /json/abc');
+  assert.doesNotMatch(json, /jsons/, json);
+  assert.match(json, /^# partial: GET \/json\/:id not registered at default feedJsonEnable="false": settings default assumed \(internal\/feed\/controller\.go:\d+\)$/m, json);
+  // The first engine is unchanged, and found once although the entry starts it on two paths.
+  golden('gin-second-engine-login', query('POST /login'));
+
+  // At a default that takes the early return, nothing after it registers, and the answer names it.
+  edit('internal/panel/service/setting.go', source => source.replace(/"feedEnable": +"true"/, '"feedEnable": "false"'));
+  const off = query('GET /feed/abc');
+  assert.match(off, /^# wrappers GET \/feed\/abc : 0 results/m, off);
+  assert.match(off, /^# partial: GET \/feed\/:id not registered at default feedEnable="false": settings default assumed \(internal\/feed\/server\.go:\d+\)$/m, off);
+  restore('internal/panel/service/setting.go');
+  // An early return the defaults cannot decide keeps the routes after it conditional.
+  edit('internal/feed/server.go', source => source.replace('\tif !enable {', '\tif !enable || len(os.Args) > 3 {'));
+  const open = query('GET /feed/abc');
+  assert.match(open, /^handler internal\/feed\/controller\.go:\d+ FeedController\.links \[cond\]$/m, open);
+  assert.match(open, /^# partial: early return undecided at settings defaults \(internal\/feed\/server\.go:\d+\)$/m, open);
+  assert.doesNotMatch(open, /^# complete/m, open);
+  restore('internal/feed/server.go');
+  // An option value the analysis cannot resolve keeps the path segment unknown and names the option.
+  edit('internal/feed/server.go', source => source.replace('WithFeedPath(LinksPath)', 'WithFeedPath(strings.ToLower(LinksPath))'));
+  const unknown = query('GET /feed/abc');
+  assert.match(unknown, /^# route: internal\/feed\/controller\.go:91 GET \/<\?>\/:id$/m, unknown);
+  assert.match(unknown, /^# partial: prefix unresolved: a\.feedPath set by option feed\.WithFeedPath \(internal\/feed\/controller\.go:\d+\); matched as an optional prefix/m, unknown);
+  assert.doesNotMatch(unknown, /^# complete/m, unknown);
+  restore('internal/feed/server.go');
+  // An option that is not passed keeps the default literal's value.
+  edit('internal/feed/server.go', source => source.replace('\t\tWithFeedPath(LinksPath),\n', ''));
+  const fallback = query('GET /feed/abc');
+  assert.match(fallback, /^# route: internal\/feed\/controller\.go:91 GET \/feed\/:id$/m, fallback);
+  restore('internal/feed/server.go');
+});
+
+test('Gin walks a call into a package that cannot reach Gin when it is handed a router', t => {
+  const main = 'package main\n\nimport (\n\t"example.com/app/plugins"\n\t"github.com/gin-gonic/gin"\n)\n\nfunc h(c *gin.Context) {}\n\n' +
+    'func main() {\n\tr := gin.New()\n\tplugins.Apply(r, func(target any) { target.(*gin.Engine).GET("/plugin", h) })\n\t_ = r.Run()\n}\n';
+  const plugins = 'package plugins\n\nfunc Apply(target any, register func(any)) {\n\tregister(target)\n}\n';
+  const output = goProject(t, main, { 'plugins/plugins.go': plugins })('GET /plugin');
+  assert.match(output, /^# route: main\.go:12 GET \/plugin$/m, output);
+  assert.match(output, /^handler main\.go:8 h$/m, output);
+  assert.doesNotMatch(output, /\[cond\]|unresolved/, output);
+});
+
 test('Gin keeps a route gated on an unset environment variable partial when its path is unresolved or env comes from a file', t => {
   // At the default (ENABLE_METRICS unset) the metrics route is absent; its prefix is unresolved, so it may shadow any route.
   const plain = wasmProject(t, 'gin-env-prefix');
@@ -5238,8 +5333,8 @@ test('Gin finds the engine of the one cobra subcommand that serves it, without u
   for (const output of [items, remove, query('GET /healthz')]) {
     // The anchored search finds only the web command; the forward search (the reference) cannot rule out the others
     // and ties its command selection partial to the route. The anchored answer is not more confident: same layers,
-    // partial.
-    assert.match(output, /^# partial: cobra command selection unresolved: 4 commands may register routes/m, output);
+    // partial. The migrate command only calls into packages that cannot reach Gin, so it is ruled out.
+    assert.match(output, /^# partial: cobra command selection unresolved: 3 commands may register routes/m, output);
     assert.doesNotMatch(output, /^# complete/m, output);
     assert.match(output, /cobra "web" RunE > srv\.Start\(\) at cmd\/web\.go:14 > s\.router\(\) at internal\/httpapi\/server\.go:28/, output);
   }

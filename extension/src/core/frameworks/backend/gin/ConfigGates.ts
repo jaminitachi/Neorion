@@ -92,6 +92,15 @@ export class ConfigGates {
     return this.cache.get(key);
   }
 
+  // The value of an expression at the settings defaults (see SettingsDefaults.scalar).
+  assumed(expression: Node, file: GoFile) {
+    try {
+      return this.defaults.scalar(expression, file);
+    } catch {
+      return undefined;
+    }
+  }
+
   private resolve(condition: Node, file: GoFile): ConfigGate | undefined {
     let negated = false;
     let node = unwrap(condition);
