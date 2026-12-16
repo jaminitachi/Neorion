@@ -237,7 +237,11 @@ const nestSource = [
   '@Injectable()', // 24
   'class TenantGuard {', // 25
   '  constructor(private readonly context: RequestContext) {}', // 26
-  '}' // 27
+  '}', // 27
+  'const factory = [{ provide: APP_GUARD, useFactory: () => new ProviderGuard() }];', // 28
+  'const factoryDeps = [{ provide: APP_GUARD, useFactory: (context) => new ProviderGuard(context), inject: [RequestContext] }];', // 29
+  '@Injectable() class PlainGuard { canActivate() { return true; } }', // 30
+  'const plain = [{ provide: APP_GUARD, useClass: PlainGuard }];' // 31
 ].join('\n');
 const nestLayers = () => [
   { file: 'main.ts', line: 16, kind: 'guard', name: 'ProviderGuard', scope: 'module', via: ['APP_GUARD'], def: ['main.ts', 19] },
@@ -248,7 +252,10 @@ const nestLayers = () => [
   { file: 'main.ts', line: 6, kind: 'pipe', name: 'APipe', scope: 'param', via: ['@Query a'], def: ['main.ts', 14] },
   { file: 'main.ts', line: 18, kind: 'middleware', name: 'Mw', scope: 'module', via: ['forRoutes Records at main.ts:18'], def: ['main.ts', 21] },
   { file: 'main.ts', line: 22, kind: 'guard', name: 'ProviderGuard', scope: 'module', via: ['APP_GUARD'], def: ['main.ts', 19] },
-  { file: 'main.ts', line: 23, kind: 'guard', name: 'TenantGuard', scope: 'module', via: ['APP_GUARD'], def: ['main.ts', 25] }
+  { file: 'main.ts', line: 23, kind: 'guard', name: 'TenantGuard', scope: 'module', via: ['APP_GUARD'], def: ['main.ts', 25] },
+  { file: 'main.ts', line: 28, kind: 'guard', name: 'ProviderGuard', scope: 'module', via: ['APP_GUARD'], def: ['main.ts', 19] },
+  { file: 'main.ts', line: 29, kind: 'guard', name: 'ProviderGuard', scope: 'module', via: ['APP_GUARD'], def: ['main.ts', 19] },
+  { file: 'main.ts', line: 31, kind: 'guard', name: 'PlainGuard', scope: 'module', via: ['APP_GUARD'], def: ['main.ts', 30] }
 ];
 const nest = (change = () => {}) => {
   const layers = nestLayers();
@@ -288,6 +295,12 @@ test('nest: an APP_GUARD that injects a dependency may be request-scoped, so its
     assert.match(verdict(nest(({ endpoint }) => { endpoint.chain = chain; })),
       /checker: layer 2 \w+ \(guard, \w+\) may run before layer 1 \(provider scope not proven\)/, String(chain));
   }
+  // No injected dependency: a factory without inject, an @Injectable() class without a constructor. Static.
+  assert.equal(verdict(nest(({ endpoint }) => { endpoint.chain = [9, 1, 2, 3, 4, 5]; })), COMPLETE, 'factory without inject');
+  assert.equal(verdict(nest(({ endpoint }) => { endpoint.chain = [11, 1, 2, 3, 4, 5]; })), COMPLETE, '@Injectable() without a constructor');
+  assert.match(verdict(nest(({ endpoint }) => { endpoint.chain = [10, 1, 2, 3, 4, 5]; })), /may run before layer 1/, 'factory with inject');
+  // Two APP_GUARDs that may each be request-scoped: one could move after the other.
+  assert.match(verdict(nest(({ endpoint }) => { endpoint.chain = [8, 10, 2, 3, 4, 5]; })), /may run before layer 1/);
   // Against controller, method and parameter enhancers either scope gives the same order.
   assert.equal(verdict(nest(({ endpoint }) => { endpoint.chain = [8, 2, 3, 4, 5]; })), COMPLETE);
 });

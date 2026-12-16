@@ -615,7 +615,10 @@ class Chain {
     const scoped = (region: string) => /\bScope\.(?:REQUEST|TRANSIENT)\b/.test(region) ? true : /\bscope\b/.test(region) ? undefined : false;
     const provider = scoped(text);
     if (provider !== false) return provider;
-    if (!/\buse(?:Class|Existing)\s*:/.test(text) || /\binject\s*:/.test(text) || !layer.def) return undefined;
+    if (/\binject\s*:/.test(text)) return 'maybe';
+    // A factory without `inject` or a value receives no dependency: it stays static.
+    if (/\buse(?:Factory|Value)\s*:/.test(text)) return false;
+    if (!/\buse(?:Class|Existing)\s*:/.test(text) || !layer.def) return undefined;
     // The def is the class line or one of its decorators: read from the first decorator above it to the class line.
     const [file, line] = layer.def;
     const { lines } = this.lines(file);
@@ -628,7 +631,7 @@ class Chain {
     if (decorated !== false) return decorated;
     const body = this.classBody(lines, end);
     if (body === undefined) return undefined;
-    const injects = /\bextends\b/.test(body.slice(0, body.indexOf('{'))) || /@Inject\w*\(/.test(body) || /\bconstructor\s*\(\s*[^)\s]/.test(body);
+    const injects = /\bextends\b/.test(body.slice(0, body.indexOf('{'))) || /@Inject(?!able\b)\w*\(/.test(body) || /\bconstructor\s*\(\s*[^)\s]/.test(body);
     return injects ? 'maybe' : false;
   }
 
