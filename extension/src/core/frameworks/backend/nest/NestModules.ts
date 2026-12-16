@@ -167,8 +167,17 @@ function readDynamicModule(call: Node | undefined) {
   // key reads the method's parameters (`${name}:${isMainImport}`), per argument list as well.
   const hit = ownReturns(method, body).map(cacheVariable).find(decl => decl);
   const keyed = hit && readsParameter(method, hit.getInitializer()!);
+  // An argument is the same value only as the same literal or the same declaration (`options` in two files are two
+  // values); any other argument expression counts as a value of its own.
+  const argumentKey = (arg: Node) => {
+    const text = literal(arg);
+    if (text !== undefined || ['true', 'false', 'null', 'undefined'].includes(arg.getText())) return arg.getText();
+    const decl = Node.isIdentifier(arg) ? definition(arg) : undefined;
+    const site = decl ?? arg;
+    return `${site.getSourceFile().getFilePath()}@${site.getStart()}`;
+  };
   const cached = hit ? `${type.getSourceFile().getFilePath()}:${type.getName()}.${method.getName()}` +
-    (keyed ? `(${call.getArguments().map(arg => arg.getText()).join(', ')})` : '') : undefined;
+    (keyed ? `(${call.getArguments().map(argumentKey).join(', ')})` : '') : undefined;
   return { type, returns, pending, cached, args: bindArguments(method as unknown as FunctionNode, call.getArguments()) };
 }
 
@@ -480,8 +489,10 @@ export function nestModules(root: Node | undefined, model: NestModel) {
         }
       }
     });
+    // `global: true` / `false` written on every return decides it like @Global(); any other value leaves it undecided.
+    const globalFlags = (returns ?? []).map(result => result.fields.has('global') ? value(field(result, 'global'))?.getText() ?? '' : 'false');
     const global = type.getDecorators().some(decorator => common(decorator.getCallExpression()?.getExpression()) === 'Global') ||
-      (returns?.some(result => result.fields.has('global')) ? undefined : false);
+      (globalFlags.every(flag => flag === 'true') && globalFlags.length ? true : globalFlags.every(flag => flag === 'false') ? false : undefined);
     const enhancers: number[] = [];
     modules.push({ type, controllers, global, enhancers, ...runtime.size ? { runtime } : {}, ...cond ? { cond } : {},
       ...owner ? { owner } : {}, ...loader.length ? { via: loader } : {} });

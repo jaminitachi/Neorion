@@ -27,7 +27,7 @@ export function routeInfo(node: Node): Route | undefined {
 }
 
 type Registration = {
-  module: ClassDeclaration; global?: boolean; unordered?: boolean; apply: CallExpression; applySite: Node; routes: { route: Route; node: Node }[]; excludes: Route[];
+  module: ClassDeclaration; global?: boolean; unordered?: boolean; deferred?: boolean; apply: CallExpression; applySite: Node; routes: { route: Route; node: Node }[]; excludes: Route[];
   uncertainExclude: boolean; cond: boolean; imported?: NestModuleEntry;
 };
 // A module as nestModules reaches it: imported under an undecided guard (`cond`), its name when it is not the root
@@ -201,7 +201,7 @@ export function nestMiddleware(modules: NestModuleEntry[], controllers: Map<Clas
         model.issue('middleware exclude unresolved', node);
       };
       const excludes = elements(exclude?.getArguments() ?? [], unknownExclude).flatMap(node => read(node, true, unknownExclude));
-      registrations.push({ module: type, global, unordered, apply: previous, applySite: access.getNameNode(), routes, excludes, uncertainExclude, cond, imported });
+      registrations.push({ module: type, global, unordered, deferred: configure.isAsync(), apply: previous, applySite: access.getNameNode(), routes, excludes, uncertainExclude, cond, imported });
     }
     for (const call of calls) {
       if (recognized.has(call)) continue;
@@ -220,8 +220,11 @@ export function nestMiddleware(modules: NestModuleEntry[], controllers: Map<Clas
   // A range is read by its lower bound, with missing parts as 0 (`~11.1` is 11.1.0).
   const [, vMinor = '0', vPatch = '0'] = /^\D*\d+(?:\.(\d+))?(?:\.(\d+))?/.exec(version.value ?? '') ?? [];
   const globalFirst = Number.isFinite(major) && (major > 11 || major === 11 && (Number(vMinor) > 0 || Number(vPatch) >= 5));
-  registrations.sort((a, b) => (globalFirst ? Number(b.global === true) - Number(a.global === true) : 0) ||
-    (a.imported?.distance ?? 0) - (b.imported?.distance ?? 0));
+  // Global modules all share distance MAX_VALUE there, so two of them keep their insertion order.
+  registrations.sort((a, b) => {
+    if (globalFirst && (a.global === true || b.global === true)) return Number(b.global === true) - Number(a.global === true);
+    return (a.imported?.distance ?? 0) - (b.imported?.distance ?? 0);
+  });
   return {
     // `request` is the HTTP method of the request. A HEAD request reaches a GET
     // handler, but middleware registered for GET runs on it only in Nest 7
@@ -231,6 +234,7 @@ export function nestMiddleware(modules: NestModuleEntry[], controllers: Map<Clas
       const result: number[] = [];
       const matchingModules = new Map<ClassDeclaration, boolean | undefined>();
       let ambiguousDistance = false;
+      let deferred = false;
       const prefix = app.prefix;
       const methodMatches = (route: Route) => endpoint.method === '*' || route.method === '*' || route.method === request ||
         request === 'HEAD' && route.method === 'GET' && (nest7 || profile === 'nest11');
@@ -318,6 +322,7 @@ export function nestMiddleware(modules: NestModuleEntry[], controllers: Map<Clas
           const prefixSite = app.prefixSite && model.site(app.prefixSite);
           matchingModules.set(registration.module, registration.global);
           if (registration.imported?.ambiguous) ambiguousDistance = true;
+          if (registration.deferred) deferred = true;
           const mounts = Array.from({ length: runs }, () => model.bind(registration.apply.getArguments(), 'middleware', 'module',
             registration.applySite, [`forRoutes ${node.getText()} at ${site.file}:${site.line}`,
               ...prefixSite ? [`prefix ${JSON.stringify(prefix)} at ${prefixSite.file}:${prefixSite.line}`] : [],
@@ -334,10 +339,13 @@ export function nestMiddleware(modules: NestModuleEntry[], controllers: Map<Clas
       // Modules order by import distance; whether a global module goes first is undecided when the version is unknown, or,
       // from 11.0.5, when a dynamic module may set `global`. The distance itself is undecided for a module reached along
       // more than one import path (versions differ there, see nestModules), and in Nest 7, which leaves nested imports
-      // at distance 0.
+      // at distance 0. Modules at the same distance keep the order their configure() settled in (middleware-module.js
+      // resolveMiddleware awaits every configure() together), which an async configure() can change. Two global modules
+      // keep their insertion order from 11.0.5, which is not decided here.
       const kinds = [...matchingModules.values()];
-      if (kinds.length > 1 && (ambiguousDistance || nest7 ||
-          (Number.isFinite(major) ? globalFirst && kinds.includes(undefined) : kinds.some(global => global !== false)))) {
+      const globals = kinds.filter(global => global === true).length;
+      if (kinds.length > 1 && (ambiguousDistance || nest7 || deferred ||
+          (Number.isFinite(major) ? globalFirst && (kinds.includes(undefined) || globals > 1) : kinds.some(global => global !== false)))) {
         model.issue('middleware order across modules uncertain', endpoint.site, ids);
       }
       return result;

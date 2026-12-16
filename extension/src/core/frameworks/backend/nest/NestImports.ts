@@ -17,7 +17,8 @@ const failed = Symbol('unresolved');
 // bound to the call's arguments) that build an array from const/let arrays, `push` calls, an `if`
 // or a `switch` on a literal, a bound argument or `process.env.X || 'default'` (evaluated for the
 // default and reported through `defaults`, so callers mark the answer partial). Entries an `if` that
-// cannot be decided adds are kept as `cond`; a `try` block runs as if nothing throws. An
+// cannot be decided adds are kept as `cond`; a `try` block runs as if nothing throws, unless its `catch` block adds
+// modules too (then both are `cond`). An
 // `await import()` of a computed path is reported through `unknown`, and the modules it binds are
 // left out. Anything else is reported through `unknown` and may contribute entries from multiple branches.
 export function staticModules(node: Node | undefined, unknown: (node: Node) => void, defaults: EnvDefault[]): ImportEntry[] {
@@ -68,7 +69,10 @@ export function cacheHit(statement: Node) {
   return !!cacheVariable(statement);
 }
 
-// The variable `if (cached) return cached;` returns, declared with an initializer in the same function.
+// The variable `if (cached) return cached;` returns, declared in the same function as a lookup by key
+// (`const cached = this.getCached(key)`, `cache.get(key)`) whose key the function also stores under
+// (`return this.cacheModule(key, { ... })`, `cache.set(key, module)`). Any other local returned early
+// (`const sso = options.sso ? this.build() : undefined; if (sso) return sso;`) is a module of its own.
 export function cacheVariable(statement: Node) {
   const returned = Node.isReturnStatement(statement) ? statement.getExpression() : undefined;
   let branch: Node | undefined = statement.getParent();
@@ -76,9 +80,23 @@ export function cacheVariable(statement: Node) {
   if (!Node.isIfStatement(branch) || branch.getElseStatement() || !Node.isIdentifier(returned)) return;
   const test = branch.getExpression();
   const decl = Node.isIdentifier(test) ? definition(test) : undefined;
+  const scope = statement.getFirstAncestor(node => functionScope(node));
   if (!Node.isVariableDeclaration(decl) || decl !== definition(returned) || !decl.getInitializer() ||
-      decl.getFirstAncestor(node => functionScope(node)) !== statement.getFirstAncestor(node => functionScope(node))) return;
-  return decl;
+      decl.getFirstAncestor(node => functionScope(node)) !== scope || !scope) return;
+  let lookup: Node | undefined = decl.getInitializer();
+  while (Node.isAwaitExpression(lookup) || Node.isParenthesizedExpression(lookup) || Node.isAsExpression(lookup) ||
+         Node.isNonNullExpression(lookup)) lookup = lookup.getExpression();
+  const key = Node.isCallExpression(lookup) ? lookup.getArguments()[0] : undefined;
+  if (!key || !(Node.isIdentifier(key) || literal(key) !== undefined)) return;
+  const sameKey = (node: Node | undefined) => !!node && node.getText() === key.getText() &&
+    (!Node.isIdentifier(key) || Node.isIdentifier(node) && definition(node) === definition(key));
+  const stores = scope.getDescendantsOfKind(SyntaxKind.CallExpression).some(call => {
+    if (call === lookup || call.getFirstAncestor(node => functionScope(node)) !== scope || !sameKey(call.getArguments()[0])) return false;
+    const callee = call.getExpression();
+    const parent = Node.isAwaitExpression(call.getParent()) ? call.getParent()!.getParent() : call.getParent();
+    return Node.isPropertyAccessExpression(callee) && callee.getName() === 'set' || Node.isReturnStatement(parent);
+  });
+  return stores ? decl : undefined;
 }
 
 type Env = Map<Node, ImportEntry[]>;
@@ -274,6 +292,17 @@ function step(statement: Statement, env: Env, defaults: ListNote[], depth: numbe
     return branch ? step(branch, env, defaults, depth, cond) : { kind: 'next' };
   }
   if (Node.isTryStatement(statement)) {
+    // A catch block that adds modules or returns is the fallback when the try block throws: the entries of
+    // either block may be the ones that run, so both are conditional. A catch block that only logs adds none.
+    const fallback = statement.getCatchClause()?.getBlock();
+    if (fallback && (!inert(fallback, env) || fallback.getDescendantsOfKind(SyntaxKind.ReturnStatement)
+      .some(exit => exit.getFirstAncestor(node => functionScope(node)) === statement.getFirstAncestor(node => functionScope(node))))) {
+      for (const block of [statement.getTryBlock(), fallback]) {
+        if (execute(block.getStatements(), env, defaults, depth, true).kind !== 'next') return { kind: 'fail' };
+      }
+      const final = statement.getFinallyBlock();
+      return final ? execute(final.getStatements(), env, defaults, depth, cond) : { kind: 'next' };
+    }
     const outcome = execute(statement.getTryBlock().getStatements(), env, defaults, depth, cond);
     const final = statement.getFinallyBlock();
     if (outcome.kind !== 'next' || !final) return outcome;
