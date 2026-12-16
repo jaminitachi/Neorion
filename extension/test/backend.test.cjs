@@ -110,7 +110,7 @@ test('Nest preserves plain fluent registrations and applies object CORS options 
   golden('nest-fluent', query('GET /api/records/member/read'));
 });
 
-test('Nest reports middleware on a supplied HTTP instance as unresolved', t => {
+test('Nest links earlier middleware of a supplied Express server and reports other HTTP instances as unresolved', t => {
   const { edit, query } = project(t);
   edit('main.ts', content => content
     .replace('import {', "import express from 'express';\nimport { ExpressAdapter } from '@nestjs/platform-express';\nimport {")
@@ -118,6 +118,11 @@ test('Nest reports middleware on a supplied HTTP instance as unresolved', t => {
       'const server = express();\n  server.use(startup);\n  const app = await NestFactory.create(Root, new ExpressAdapter(server), appOptions);'));
   const target = 'GET /api/records/member/read';
   golden('nest-external-server', query(target));
+  // A use between create and init interleaves with the Nest application's own registrations.
+  edit('main.ts', content => content.replace('const app = await NestFactory.create(Root, new ExpressAdapter(server), appOptions);',
+    'const app = await NestFactory.create(Root, new ExpressAdapter(server), appOptions);\n  server.use(mounted);'));
+  assert.match(query(target), /# partial: outer server registration order unresolved: use \(main.ts:\d+\)/);
+  edit('main.ts', content => content.replace('\n  server.use(mounted);', ''));
   edit('main.ts', content => content.replace('new ExpressAdapter(server)', 'new ExpressAdapter()'));
   assert.match(query(target), /# complete:/);
   edit('main.ts', content => content.replace('const server = express();', 'const server = new ExpressAdapter();')
@@ -6338,4 +6343,261 @@ test('FastAPI stays partial for apps bound in a decided branch and for guards in
     'def create_app(api_prefix: str = "") -> FastAPI:\n    app = FastAPI()\n    api_prefix = api_prefix or "/api/v1"\n' +
     '    if api_prefix == "/api/v1":\n        app.include_router(router, prefix=api_prefix)\n    return app\n\napp = create_app()\n' }, 'GET /api/v1/items');
   assert.doesNotMatch(prefix, /^# complete/m, prefix);
+});
+
+const outerServer = path.join(__dirname, 'fixtures/nest-outer-server');
+const outerRows = output => output.match(/^\d+ .*\[app; outer server;.*$/gm) ?? [];
+
+test('Nest links the outer Express server of the production bundler entry ahead of the Nest layers', t => {
+  const { query } = project(t, outerServer);
+  const health = query('GET /api/v1/health');
+  golden('nest-outer-server', health);
+  const rows = health.match(/^\d+ .*$/gm);
+  assert.deepEqual(rows.slice(0, 5).map(row => row.replace(/ \[.*$/, '')), [
+    '1 src/run/prod.ts:12 middleware stripPrefixMiddleware()',
+    '2 src/run/prod.ts:13 middleware cors()',
+    '3 src/run/prod.ts:27 middleware staticCompression()',
+    '4 src/run/prod.ts:28 middleware (req, res, next) => {...}',
+    "5 src/Core.ts:20 middleware express.static(path.join(__dirname, 'public'), staticOptions)"
+  ]);
+  assert.match(rows[5], /^6 src\/Core\.ts:13 middleware \(req: any/);
+  assert.match(rows[6], /^7 src\/Core\.ts:17 middleware cookieParser\(\)/);
+  assert.match(health, /^# entry: src\/run\/prod\.ts \(bundler\.prod\.config\.js; run by docker\/start\.sh\)$/m);
+  assert.match(health, /^# assumes DASHBOARD_URL unset -> server\.use path "\/" \(src\/run\/prod\.ts:26; env may override\)$/m);
+  // The dev entry's cors with options, the outer routes and the settings calls are not layers of this request.
+  assert.doesNotMatch(health, /^\d+ .*server\.get/m);
+  assert.doesNotMatch(health, /exposedHeaders|x-powered-by|application reference unresolved|application passed to unresolved call|bootstrap execution unresolved|getHttpAdapter/);
+  const events = query('POST /api/v1/events');
+  assert.deepEqual(outerRows(events), outerRows(health));
+  assert.match(events, /^handler src\/health\/health\.controller\.ts:\d+ HealthController\.track$/m);
+});
+
+test('Nest keeps outer Express registrations after the attach out and unresolved outer pieces partial', t => {
+  const { query, edit } = project(t, outerServer);
+  const target = 'GET /api/v1/health';
+  // A use after the attach runs after the Nest instance and never wraps its routes.
+  edit('src/run/prod.ts', content => content.replace('server.use(await Core.init({}, httpServer, server));',
+    "server.use(await Core.init({}, httpServer, server));\n    server.use(cors({ origin: 'late' }));"));
+  const late = query(target);
+  assert.equal(outerRows(late).length, 5);
+  assert.doesNotMatch(late, /origin: 'late'/);
+  // A mount path that is neither a literal nor an env read: the rows stay conditional and the answer partial.
+  edit('src/run/prod.ts', content => content.replace("process.env.DASHBOARD_URL ?? '/',", 'getBasePath(),'));
+  const dynamic = query(target);
+  assert.match(dynamic, /^3 src\/run\/prod\.ts:27 middleware staticCompression\(\) .*\[cond\]$/m);
+  assert.match(dynamic, /^# partial: outer server\.use path unresolved: getBasePath\(\) \(src\/run\/prod\.ts:26\)$/m);
+  assert.doesNotMatch(dynamic, /^# complete/m);
+  // A sub-router and a handler value it cannot see into.
+  edit('src/run/prod.ts', content => content.replace('server.use(cors());', 'server.use(cors());\nserver.use(express.Router());\nserver.use(handlers[0]);')
+    .replace('const server = express();', 'const server = express();\nconst handlers: any[] = [];'));
+  const opaque = query(target);
+  assert.match(opaque, /# partial: outer server sub-router unresolved: express\.Router\(\)/);
+  assert.match(opaque, /outer server handler unresolved: handlers\[0\]/);
+  // An attach through a value it cannot resolve, and an un-awaited attach, never complete.
+  edit('src/run/prod.ts', content => content.replace('server.use(await Core.init({}, httpServer, server));',
+    'const init = (globalThis as any).init ?? Core.init;\n    server.use(await init({}, httpServer, server));'));
+  const unknown = query(target);
+  assert.doesNotMatch(unknown, /outer server;|^# complete/m);
+  assert.match(unknown, /# partial: bootstrap execution unresolved \(src\/Core\.ts:\d+\)/);
+  edit('src/run/prod.ts', content => content.replace('const init = (globalThis as any).init ?? Core.init;\n    server.use(await init(',
+    'server.use(Core.init('));
+  const unawaited = query(target);
+  assert.doesNotMatch(unawaited, /outer server;|^# complete/m);
+  assert.match(unawaited, /# partial: outer server attach point unresolved: application promise not awaited \(src\/run\/prod\.ts:\d+\)/);
+});
+
+test('Nest never picks a library-only entry and falls back to src/main.ts without a production bundler entry', t => {
+  const { query, cwd } = project(t, outerServer);
+  fs.rmSync(path.join(cwd, 'bundler.prod.config.js'));
+  const output = query('GET /api/v1/health');
+  assert.match(output, /^# entry: src\/main\.ts \(default\)$/m);
+  assert.match(output, /^1 src\/main\.ts:7 middleware cors\(\{ exposedHeaders: 'x-request-id' \}\) \[app; outer server; server\.use; library cors\]$/m);
+  assert.doesNotMatch(output, /src\/index\.ts|stripPrefixMiddleware/);
+  assert.match(output, /^2 src\/Core\.ts:20 middleware express\.static/m);
+});
+
+test('Nest keeps an outer router factory partial and orders uses around an awaited held attach', t => {
+  const { query, edit, cwd } = project(t, outerServer);
+  const target = 'GET /api/v1/health';
+  // A project function returning a router: its own layers are not indexed, so the answer stays partial.
+  fs.writeFileSync(path.join(cwd, 'src/legacy-router.ts'),
+    "import { Router } from 'express';\nimport cors from 'cors';\n\nexport function createLegacyRouter() {\n  const router = Router();\n  router.use(cors());\n  return router;\n}\n");
+  edit('src/run/prod.ts', content => content.replace("import Core from '~/Core';", "import Core from '~/Core';\nimport { createLegacyRouter } from '~/legacy-router';")
+    .replace('server.use(cors());', 'server.use(cors());\nserver.use(createLegacyRouter());'));
+  const router = query(target);
+  assert.match(router, /# partial: outer server handler unresolved: createLegacyRouter\(\)/);
+  assert.doesNotMatch(router, /^# complete/m);
+  edit('src/run/prod.ts', content => content.replace('\nserver.use(createLegacyRouter());', ''));
+  // `const handler = await init(server)`: the factory's uses run at that call, before later uses in the same function.
+  edit('src/run/prod.ts', content => content.replace('server.use(await Core.init({}, httpServer, server));',
+    "const nestHandler = await Core.init({}, httpServer, server);\n    server.use(cors({ origin: 'mid' }));\n    server.use(nestHandler);"));
+  const held = query(target);
+  assert.deepEqual(outerRows(held).map(row => row.replace(/ \[.*$/, '')).slice(4), [
+    "5 src/Core.ts:20 middleware express.static(path.join(__dirname, 'public'), staticOptions)",
+    "6 src/run/prod.ts:39 middleware cors({ origin: 'mid' })"
+  ]);
+  assert.doesNotMatch(held, /order unresolved/);
+});
+
+test('Nest reports outer Express routes only for the requests and methods they answer', t => {
+  const { query, edit } = project(t, outerServer);
+  edit('src/health/health.controller.ts', content => content.replace("  @Post('events')",
+    "  @Get('items/:id')\n  item() {\n    return {};\n  }\n\n  @Post('events')"));
+  // A literal route under a parameterized endpoint answers some of its requests.
+  edit('src/run/prod.ts', content => content.replace('server.use(cors());', "server.use(cors());\nserver.all('/api/v1/items/me', cors({ origin: 'me' }));"));
+  const item = query('GET /api/v1/items/7');
+  assert.match(item, /# partial: outer server route depends on request \(src\/run\/prod\.ts:14\)/);
+  assert.doesNotMatch(item, /^# complete/m);
+  // An env-gated literal route carries its assumption for the requests it matches only.
+  edit('src/run/prod.ts', content => content.replace("server.all('/api/v1/items/me', cors({ origin: 'me' }));",
+    "if (!process.env.DISABLE_HEALTH_CORS) {\n  server.get('/api/v1/health', cors({ origin: 'health' }));\n}\nserver.head('/api/v1/health', cors({ origin: 'head' }));"));
+  const health = query('GET /api/v1/health');
+  assert.match(health, /^\d+ src\/run\/prod\.ts:15 middleware cors\(\{ origin: 'health' \}\)/m);
+  assert.match(health, /^# assumes DISABLE_HEALTH_CORS unset -> server\.get registered \(src\/run\/prod\.ts:15; env may override\)$/m);
+  assert.match(health, /# partial: env default assumed \(src\/run\/prod\.ts:15\)/);
+  assert.doesNotMatch(health, /origin: 'head'/);
+  const events = query('POST /api/v1/events');
+  assert.doesNotMatch(events, /DISABLE_HEALTH_CORS|origin: 'health'/);
+  // A HEAD request takes the `head` route and the `get` route.
+  const head = query('HEAD /api/v1/health');
+  assert.match(head, /middleware cors\(\{ origin: 'health' \}\)/);
+  assert.match(head, /middleware cors\(\{ origin: 'head' \}\)/);
+});
+
+test('Nest maps a dist/src start script to its source entry', t => {
+  const { query, edit, cwd } = project(t, outerServer);
+  fs.rmSync(path.join(cwd, 'bundler.prod.config.js'));
+  edit('package.json', content => content.replace('"scripts":{', '"scripts":{"start:prod":"node dist/src/run/prod.js",'));
+  const output = query('GET /api/v1/health');
+  assert.match(output, /^# entry: src\/run\/prod\.ts \(package\.json scripts\.start:prod\)$/m);
+  assert.match(output, /^1 src\/run\/prod\.ts:12 middleware stripPrefixMiddleware\(\)/m);
+  assert.doesNotMatch(output, /exposedHeaders/);
+});
+
+test('Nest follows chained outer server calls and keeps mutated lists, ambiguous mounts and parameter-facing prefixes partial', t => {
+  const { query, edit, cwd } = project(t, outerServer);
+  const target = 'GET /api/v1/health';
+  // Express application methods return the application: every chained use is a layer, in chain order.
+  edit('src/run/prod.ts', content => content.replace('server.use(cors());',
+    "server.disable('x-powered-by').use(cors()).use(cors({ origin: 'chained' }));"));
+  const chained = query(target);
+  assert.deepEqual(outerRows(chained).slice(0, 3).map(row => row.replace(/ \[.*$/, '')), [
+    '1 src/run/prod.ts:12 middleware stripPrefixMiddleware()',
+    '2 src/run/prod.ts:13 middleware cors()',
+    "3 src/run/prod.ts:13 middleware cors({ origin: 'chained' })"
+  ]);
+  assert.doesNotMatch(chained, /reference unresolved/);
+  edit('src/run/prod.ts', content => content.replace("server.disable('x-powered-by').use(cors()).use(cors({ origin: 'chained' }));", 'server.use(cors());'));
+  // A const handler list that is pushed to may hold handlers out of sight.
+  edit('src/run/prod.ts', content => content.replace('server.use(cors());',
+    "const extra: any[] = [cors({ origin: 'a' })];\nif (process.env.MORE) extra.push(cors({ origin: 'b' }));\nserver.use(extra);"));
+  const pushed = query(target);
+  assert.match(pushed, /# partial: outer server handler list unresolved: extra \(src\/run\/prod\.ts:15\)/);
+  assert.doesNotMatch(pushed, /^# complete/m);
+  edit('src/run/prod.ts', content => content.replace("const extra: any[] = [cors({ origin: 'a' })];\nif (process.env.MORE) extra.push(cors({ origin: 'b' }));\nserver.use(extra);", 'server.use(cors());'));
+  // An untyped call result first may be a mount path or a handler.
+  edit('src/run/prod.ts', content => content.replace("import cors from 'cors';", "import cors from 'cors';\nimport config from 'config';")
+    .replace('server.use(cors());', "server.use(config.get('internal.mountPath'), cors({ origin: 'internal' }));"));
+  const ambiguous = query(target);
+  assert.match(ambiguous, /# partial: outer server\.use path or handler unresolved: config\.get\('internal\.mountPath'\)/);
+  assert.match(ambiguous, /middleware cors\(\{ origin: 'internal' \}\) .*\[cond\]$/m);
+  assert.doesNotMatch(ambiguous, /^# complete/m);
+  edit('src/run/prod.ts', content => content.replace("server.use(config.get('internal.mountPath'), cors({ origin: 'internal' }));", 'server.use(cors());'));
+  // A literal prefix mount facing a route parameter applies to some requests of the endpoint only.
+  edit('src/health/health.controller.ts', content => content.replace("  @Post('events')",
+    "  @Post('hooks/:provider/events')\n  hook() {\n    return {};\n  }\n\n  @Post('events')"));
+  edit('src/run/prod.ts', content => content.replace('server.use(cors());', "server.use(cors());\nserver.use('/api/v1/hooks/stripe', express.raw({ type: 'application/json' }));"));
+  const hook = query('POST /api/v1/hooks/stripe/events');
+  assert.match(hook, /# partial: app\.use mount depends on request path \(src\/run\/prod\.ts:15\)/);
+  assert.doesNotMatch(hook, /^# complete/m);
+  // `node -r dotenv/config dist/...`: the preloaded module is not the started script.
+  fs.rmSync(path.join(cwd, 'bundler.prod.config.js'));
+  edit('package.json', content => content.replace('"scripts":{', '"scripts":{"start:prod":"node -r dotenv/config dist/src/run/prod",'));
+  const entry = query(target);
+  assert.match(entry, /^# entry: src\/run\/prod\.ts \(package\.json scripts\.start:prod\)$/m);
+  assert.doesNotMatch(entry, /exposedHeaders/);
+});
+
+test('Nest keeps switch, short-circuit and ternary outer server registrations conditional and partial', t => {
+  const { query, edit } = project(t, outerServer);
+  edit('src/run/prod.ts', content => content.replace('server.use(cors());', [
+    'switch (process.env.NODE_ENV) {',
+    "  case 'development': server.use(cors({ origin: 'dev' })); break;",
+    "  case 'production': server.use(cors({ origin: 'prod' })); break;",
+    '}',
+    "process.env.ENABLE_METRICS && server.use(cors({ origin: 'metrics' }));"
+  ].join('\n')));
+  const output = query('GET /api/v1/health');
+  for (const origin of ['dev', 'prod', 'metrics']) {
+    assert.match(output, new RegExp(`middleware cors\\(\\{ origin: '${origin}' \\}\\) .*\\[cond\\]$`, 'm'));
+  }
+  assert.match(output, /^# partial: conditional outer server registration \(src\/run\/prod\.ts:14\)/m);
+  assert.doesNotMatch(output, /^# complete/m);
+});
+
+test('Nest keeps the outer server entry partial when a production hint names no source file', t => {
+  const { query, edit, cwd } = project(t, outerServer);
+  const target = 'GET /api/v1/health';
+  // One bundler config file holding a dev and a production config is not decided.
+  for (const name of ['bundler.dev.config.js', 'bundler.prod.config.js', 'bundler.lib.config.js']) fs.rmSync(path.join(cwd, name));
+  fs.writeFileSync(path.join(cwd, 'webpack.config.js'), [
+    "const devConfig = { entry: './src/main.ts', mode: 'development', output: { filename: 'dev.js' } };",
+    "const prodConfig = { entry: './src/run/prod.ts', mode: 'production', output: { filename: 'main.js' } };",
+    'module.exports = [devConfig, prodConfig];'
+  ].join('\n'));
+  const multi = query(target);
+  assert.match(multi, /^# partial: outer server entry unresolved: webpack\.config\.js names no source file/m);
+  assert.doesNotMatch(multi, /^# complete/m);
+  // A start command whose output directory is not dist/.
+  fs.rmSync(path.join(cwd, 'webpack.config.js'));
+  fs.rmSync(path.join(cwd, 'docker'), { recursive: true });
+  edit('package.json', content => content.replace('"main":"dist/bundle.js",', '').replace('"scripts":{', '"scripts":{"start:prod":"node build/run/prod.js",'));
+  const outDir = query(target);
+  assert.match(outDir, /^# partial: outer server entry unresolved: package\.json scripts\.start:prod build\/run\/prod\.js names no source file/m);
+  assert.doesNotMatch(outDir, /^# complete/m);
+});
+
+test('Nest keeps third-party routers, registered-on consts and unresolved alias middleware on the outer server partial', t => {
+  const { query, edit } = project(t, outerServer);
+  const target = 'GET /api/v1/health';
+  edit('package.json', content => content.replace('"cors":"^2.8.5",', '"cors":"^2.8.5","express-promise-router":"^4.1.1",'));
+  edit('src/run/prod.ts', content => content.replace("import cors from 'cors';", "import cors from 'cors';\nimport PromiseRouter from 'express-promise-router';")
+    .replace('server.use(cors());', [
+      'server.use(cors());',
+      'function legacyAuth(req: any, _res: any, next: any) { next(); }',
+      'function createLegacyRouter() { const r = PromiseRouter(); r.use(legacyAuth); return r; }',
+      "server.use('/api', createLegacyRouter());"
+    ].join('\n')));
+  const factory = query(target);
+  assert.match(factory, /# partial: outer server handler unresolved: createLegacyRouter\(\)/);
+  assert.doesNotMatch(factory, /^# complete/m);
+  edit('src/run/prod.ts', content => content.replace("server.use('/api', createLegacyRouter());", "server.use('/api', PromiseRouter());"));
+  const direct = query(target);
+  assert.match(direct, /# partial: outer server sub-router unresolved: PromiseRouter\(\)/);
+  assert.doesNotMatch(direct, /^# complete/m);
+  // A package value that has handlers registered on it holds layers of its own.
+  edit('package.json', content => content.replace('"cors":"^2.8.5",', '"cors":"^2.8.5","legacy-app-kit":"^1.0.0",'));
+  edit('src/run/prod.ts', content => content.replace("server.use('/api', PromiseRouter());", "const legacy = createLegacyApp();\nlegacy.use(legacyAuth);\nserver.use('/api', legacy);")
+    .replace("import cors from 'cors';", "import cors from 'cors';\nimport createLegacyApp from 'legacy-app-kit';"));
+  const held = query(target);
+  assert.match(held, /# partial: outer server sub-router unresolved: legacy/);
+  assert.doesNotMatch(held, /^# complete/m);
+  // A tsconfig path alias that resolves nowhere (generated code not built yet) is not a package.
+  edit('src/run/prod.ts', content => content.replace("const legacy = createLegacyApp();\nlegacy.use(legacyAuth);\nserver.use('/api', legacy);", 'server.use(auditTrail());')
+    .replace("import cors from 'cors';", "import cors from 'cors';\nimport { auditTrail } from '~/generated/audit';"));
+  const alias = query(target);
+  assert.match(alias, /# partial: outer server middleware import unresolved: ~\/generated\/audit/);
+  assert.doesNotMatch(alias, /^# complete/m);
+});
+
+test('Nest keeps an outer route partial when parameters face literals on both sides', t => {
+  const { query, edit } = project(t, outerServer);
+  edit('src/health/health.controller.ts', content => content.replace("  @Post('events')",
+    "  @Get('users/:id')\n  user() {\n    return {};\n  }\n\n  @Post('events')"));
+  edit('src/run/prod.ts', content => content.replace('server.use(cors());', "server.use(cors());\nserver.get('/api/:version/users/me', cors({ origin: 'me-only' }));"));
+  const output = query('GET /api/v1/users/:id');
+  assert.match(output, /^# partial: outer server route depends on request \(src\/run\/prod\.ts:14\)/m);
+  assert.doesNotMatch(output, /^# complete/m);
+  // Different segment counts never meet.
+  assert.doesNotMatch(query('GET /api/v1/health'), /outer server route depends on request/);
 });

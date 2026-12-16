@@ -1,0 +1,19 @@
+# wrappers GET /api/v1/health : 9 layers, 8 files (index <timestamp>, fresh)
+# route: src/health/health.controller.ts:5 GET /api/v1/health
+# framework: nestjs 10.4.22 (lockfile)
+# not shown: Nest default body parsers
+# entry: src/run/prod.ts (bundler.prod.config.js; run by docker/start.sh)
+# assumes DASHBOARD_URL unset -> server.use path "/" (src/run/prod.ts:26; env may override)
+# assumes DASHBOARD_URL unset -> server.get not registered (src/Core.ts:27; env may override)
+# partial: env default assumed (src/Core.ts:27)
+1 src/run/prod.ts:12 middleware stripPrefixMiddleware() [app; outer server; server.use; def src/helpers/basePath.ts:5]
+2 src/run/prod.ts:13 middleware cors() [app; outer server; server.use; library cors]
+3 src/run/prod.ts:27 middleware staticCompression() [app; outer server; server.use "/"; def src/helpers/staticAssets.ts:5]
+4 src/run/prod.ts:28 middleware (req, res, next) => {...} [app; outer server; server.use "/"]
+5 src/Core.ts:20 middleware express.static(path.join(__dirname, 'public'), staticOptions) [app; outer server; server.use inside Core.init; library express]
+6 src/Core.ts:13 middleware (req: any, _res: any, next: any) => {       req.clientIp = req.ip;       next();     } [app; app.use; def src/Core.ts:13]
+7 src/Core.ts:17 middleware cookieParser() [app; app.use; library cookie-parser]
+8 src/app.module.ts:13 middleware RequestIdMiddleware [module; forRoutes '*' at src/app.module.ts:13; def src/health/request-id.middleware.ts:3]
+9 src/app.module.ts:9 guard ThrottleGuard [module; APP_GUARD; def src/health/throttle.guard.ts:3]
+handler src/health/health.controller.ts:6 HealthController.health
+# partial: env default assumed (src/run/prod.ts:26)

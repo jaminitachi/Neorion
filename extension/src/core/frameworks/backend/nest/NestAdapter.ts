@@ -52,6 +52,23 @@ function parameterTarget(decorator: Decorator) {
 
 const complexPath = (path: string) => /[()+?*{}\[\]]/.test(path);
 
+// Whether a prefix mount and a route template can match the same request only through a parameter facing a literal
+// (`/webhooks/stripe` before `/webhooks/:provider/events`): the mount then applies to some requests of the endpoint.
+function prefixOverlap(mount: string, path: string) {
+  const parameter = (segment: string) => /^(?::\w+|\{\w+\}|\[\w+\])$/.test(segment);
+  const a = joinPath(mount).slice(1).split('/').filter(Boolean);
+  const b = joinPath(path).slice(1).split('/').filter(Boolean);
+  if (a.length > b.length) return false;
+  return a.every((segment, i) => parameter(segment) || parameter(b[i]) || segment.toLowerCase() === b[i].toLowerCase());
+}
+
+// Whether two route templates of the same length can match one request through parameters facing literals on both
+// sides (`/api/:version/users/me` and `/api/v1/users/:id`).
+function exactOverlap(route: string, path: string) {
+  return joinPath(route).split('/').filter(Boolean).length === joinPath(path).split('/').filter(Boolean).length &&
+    prefixOverlap(route, path);
+}
+
 export function analyzeNest(root: string, project: Project, config?: EntryConfig, runRoot = root): BackendIndex {
   const files = project.getSourceFiles().filter(file => {
     const name = relative(root, file.getFilePath());
@@ -256,17 +273,43 @@ export function analyzeNest(root: string, project: Project, config?: EntryConfig
       endpoint.notes = ['# pipes: route-level pipes are listed once and run for each pipeable argument. Argument pipelines can interleave.'];
       if (method.unorderedSite) model.issue('pipe order across parameter decorators not verified', method.unorderedSite, [endpoint.id]);
     }
-    const mounted = [
+    // The outer server's layers for a request with `requestMethod` (a HEAD request also matches Express `get` routes).
+    const mountedFor = (requestMethod: string, ids: number[]) => [
       ...app.hooks.early,
       ...app.mounted.flatMap(mount => {
+        // A route on the outer Express server answers only its own method and path (case-insensitive, non-strict).
+        if (mount.exact) {
+          if (!mount.path) return [];
+          const methodMatches = mount.method === '*' || mount.method === requestMethod || requestMethod === 'HEAD' && mount.method === 'GET';
+          if (!methodMatches && requestMethod !== '*') return [];
+          const matches = !endpoint.path.includes('<?>') && matchPath(mount.path, endpoint.path, false, true);
+          const site = { file: model.layers[mount.ids[0]]?.file ?? mount.site?.file ?? endpoint.site.file,
+            line: model.layers[mount.ids[0]]?.line ?? mount.site?.line ?? endpoint.site.line };
+          if (!matches || !methodMatches) {
+            // A parameterized or catch-all endpoint (or one answering every method) serves some requests the route takes.
+            if (endpoint.path.includes('<?>') || matchPath(mount.path, endpoint.path, false, true) || matchPath(endpoint.path, mount.path, false, true) ||
+                exactOverlap(mount.path, endpoint.path)) {
+              model.issue('outer server route depends on request', site, ids);
+            }
+            return [];
+          }
+          if (mount.assumes) {
+            endpoint.notes = [...endpoint.notes ?? [], ...endpoint.notes?.includes(mount.assumes) ? [] : [mount.assumes]];
+            model.issue('env default assumed', site, ids);
+          }
+          const conditional = mount.ids.find(id => model.layers[id]?.flags?.includes('cond'));
+          if (conditional !== undefined) model.issue('conditional outer server registration', site, ids);
+          return mount.ids;
+        }
         if (!mount.path || !endpoint.path.includes('<?>') && matchPath(mount.path, endpoint.path, true, true)) return mount.ids;
-        if (endpoint.path.includes('<?>') || matchPath(endpoint.path, mount.path, true, true)) {
+        if (endpoint.path.includes('<?>') || matchPath(endpoint.path, mount.path, true, true) || prefixOverlap(mount.path, endpoint.path)) {
           const layer = model.layers[mount.ids[0]];
-          if (layer) model.issue('app.use mount depends on request path', layer, [endpoint.id]);
+          if (layer) model.issue('app.use mount depends on request path', layer, ids);
         }
         return [];
       }),
     ];
+    const mounted = mountedFor(endpoint.method, [endpoint.id]);
     const rest = [
       ...app.hooks.post,
       ...app.hooks.late,
@@ -281,7 +324,7 @@ export function analyzeNest(root: string, project: Project, config?: EntryConfig
     if (endpoint.method === 'GET') {
       const headId = -1 - endpoint.id;
       const issues = model.issues.length;
-      const chain = [...mounted, ...middlewareBindings.forEndpoint(endpoint, 'HEAD', [headId]), ...rest];
+      const chain = [...mountedFor('HEAD', [headId]), ...middlewareBindings.forEndpoint(endpoint, 'HEAD', [headId]), ...rest];
       // Drop HEAD issues that the GET request already reports.
       const key = (issue: BackendIssue) => JSON.stringify([issue.reason, issue.file, issue.line]);
       const shared = new Set(model.issues.slice(0, issues).filter(issue => issue.endpoints?.includes(endpoint.id)).map(key));

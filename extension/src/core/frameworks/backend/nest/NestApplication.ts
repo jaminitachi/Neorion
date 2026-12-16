@@ -4,6 +4,7 @@ import { Node, SyntaxKind, type CallExpression, type SourceFile } from 'ts-morph
 import { array, common, conditional, core, definition, envValue, functionScope, imported, literal, localFunction, member, opaqueObject, prop,
   value } from './NestSyntax';
 import { NestModel, type Enhancer } from './NestModel';
+import { adapterServer, attachedServer, type OuterMount } from './NestOuterServer';
 
 const globalKinds: Record<string, Enhancer> = { useGlobalGuards: 'guard', useGlobalInterceptors: 'interceptor', useGlobalPipes: 'pipe' };
 const inertCalls = new Set(['get', 'select', 'getUrl', 'useLogger',
@@ -403,7 +404,7 @@ export function nestApplication(projectRoot: string, files: SourceFile[], model:
   });
   const globals: Record<Enhancer, number[]> = { guard: [], interceptor: [], pipe: [] };
   const excludes: Node[] = [];
-  const mounted: { path?: string; ids: number[] }[] = [];
+  const mounted: OuterMount[] = [];
   const hooks: Hooks = { early: [], post: [], late: [] };
   const hookEntries: HookEntry[] = [];
   // CORS on Fastify is an onRequest hook added after middie (see lateHooks above).
@@ -455,8 +456,12 @@ export function nestApplication(projectRoot: string, files: SourceFile[], model:
       fastifyHooks(adapter, fastify, second!, model, hookEntries);
     } else if (Node.isNewExpression(adapter)) {
       const instance = adapter.getArguments()[0];
+      // `new ExpressAdapter(server)` on a local express() server: its earlier `use` calls run before Nest's layers.
+      const outer = adapterName === 'ExpressAdapter' && second === adapter && adapter.getArguments().length === 1 ?
+        adapterServer(instance, factory, calls, model) : undefined;
+      if (outer) mounted.push(...outer);
       // A separately constructed adapter may already have middleware on its instance.
-      if (instance || second !== adapter && !adapter.getAncestors().some(ancestor => ancestor === second)) {
+      else if (instance || second !== adapter && !adapter.getAncestors().some(ancestor => ancestor === second)) {
         model.issue('pre-configured HTTP server unresolved', instance ?? second ?? factory);
       }
     }
@@ -479,7 +484,13 @@ export function nestApplication(projectRoot: string, files: SourceFile[], model:
       value(variable.getInitializer()) !== factory) model.issue('application receiver unresolved', factory);
   if (conditional(factory, body)) model.issue('conditional application creation', factory);
   const bootstrap = body.getParent();
-  if (Node.isFunctionDeclaration(bootstrap)) {
+  // An application whose Express instance the creating function returns, mounted on an outer server by the entry.
+  const outer = !third && !Node.isNewExpression(adapter) ? attachedServer(projectRoot, files, calls, factory, model) : undefined;
+  if (outer) mounted.push(...outer.mounts);
+  const skipped = new Set<Node>(outer?.skip);
+  if (outer?.attached) {
+    // Run once by the entry (see attachedServer).
+  } else if (Node.isFunctionDeclaration(bootstrap)) {
     const invocations = calls.filter(call => definition(call.getExpression()) === bootstrap);
     if (invocations.length !== 1 || conditional(invocations[0], invocations[0].getSourceFile())) {
       model.issue('bootstrap execution unresolved', factory);
@@ -587,6 +598,7 @@ export function nestApplication(projectRoot: string, files: SourceFile[], model:
     };
     list.forEach(place);
     for (const call of ordered) {
+      if (skipped.has(call)) continue;
       // `setupApp(app, register(app))` runs register first; the walk visits the outer call first.
       const ancestors = call.getAncestors();
       if (involves(call) && ancestors.slice(0, ancestors.indexOf(boundary as never)).some(ancestor => Node.isCallExpression(ancestor) &&
@@ -707,6 +719,18 @@ export function nestApplication(projectRoot: string, files: SourceFile[], model:
     }
   };
   const after = calls.filter(call => call.getSourceFile() === factory.getSourceFile() && call.getStart() > factory.getStart());
+  // `app.getHttpAdapter().getInstance().disable('x-powered-by')` on Express only changes a setting (express
+  // lib/application.js set/enable/disable/engine) and adds no layer.
+  if (!fastify) for (const call of after) {
+    const access = member(call.getExpression());
+    if (access?.getName() !== 'getHttpAdapter' || call.getArguments().length || !onApp(access.getExpression())) continue;
+    const instance = call.getParentIfKind(SyntaxKind.PropertyAccessExpression)?.getParentIfKind(SyntaxKind.CallExpression);
+    const setting = instance && member(instance.getExpression())?.getName() === 'getInstance' && !instance.getArguments().length ?
+      instance.getParentIfKind(SyntaxKind.PropertyAccessExpression) : undefined;
+    const settingCall = setting?.getParentIfKind(SyntaxKind.CallExpression);
+    if (setting && ['set', 'enable', 'disable', 'engine'].includes(setting.getName()) && settingCall?.getExpression() === setting &&
+        Node.isExpressionStatement(settingCall.getParent())) skipped.add(call).add(instance!);
+  }
   const frame = Node.isSourceFile(body) ? undefined : body.getParent();
   const { early: exited, dropped } = afterExit(body, frame, after,
     Node.isFunctionDeclaration(frame) ? frame.getName() ?? 'bootstrap' : 'bootstrap', model, factory.getStart());
