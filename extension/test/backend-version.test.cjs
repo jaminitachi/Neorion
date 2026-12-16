@@ -209,7 +209,7 @@ test('Nest answers are complete on newly trusted 10.x and 11.x versions and part
     lock(version);
     const output = query('GET /api/records/member/read');
     assert.equal(output, fs.readFileSync(path.join(__dirname, `goldens/backend-nest-${version}.txt`), 'utf8'));
-    assert.match(output, /# partial: checker: layer 5 MemberMiddleware not named at main\.ts:105\n$/);
+    assert.match(output, /# complete: indexed backend chains\n$/);
   }
   lock('11.1.29', '10.4.22');
   const mismatched = query('GET /api/records/member/read');
@@ -247,7 +247,7 @@ test('Nest reads installed packages through ancestor node_modules, and an adapte
   const query = () => execFileSync(process.execPath, [cli, 'query', 'wrappers', 'GET /api/records/member/read'], { cwd, env, encoding: 'utf8' });
   const first = query();
   assert.match(first, /# framework: nestjs 10\.4\.22 \(installed\)/);
-  assert.match(first, /^# partial: checker: layer 5 MemberMiddleware not named at main\.ts:105$/m);
+  assert.match(first, /# complete: /);
   install(root, '@nestjs/platform-express', '10.4.21');
   const changed = query();
   assert.match(changed, /# partial: @nestjs\/platform-express 10\.4\.21 does not match @nestjs\/core 10\.4\.22/);

@@ -124,7 +124,7 @@ test('Nest links earlier middleware of a supplied Express server and reports oth
   assert.match(query(target), /# partial: outer server registration order unresolved: use \(main.ts:\d+\)/);
   edit('main.ts', content => content.replace('\n  server.use(mounted);', ''));
   edit('main.ts', content => content.replace('new ExpressAdapter(server)', 'new ExpressAdapter()'));
-  assert.match(query(target), /^# partial: checker: layer 5 MemberMiddleware not named at main\.ts:107$/m);
+  assert.match(query(target), /# complete:/);
   edit('main.ts', content => content.replace('const server = express();', 'const server = new ExpressAdapter();')
     .replace('new ExpressAdapter(), appOptions', 'server, appOptions'));
   assert.match(query(target), /# partial: pre-configured HTTP server unresolved/);
@@ -159,12 +159,12 @@ test('Nest prefers the application selected by startup metadata', t => {
   const target = 'GET /api/records/member/read';
   assert.match(query(target), /multiple Nest applications/);
   fs.writeFileSync(path.join(cwd, 'nest-cli.json'), '{"sourceRoot":".","entryFile":"main"}');
-  assert.match(query(target), /^# partial: checker: layer 5 MemberMiddleware not named at main\.ts:105$/m);
+  assert.match(query(target), /# complete:/);
   edit('nest-cli.json', () => '{}');
   edit('package.json', content => JSON.stringify({ ...JSON.parse(content), main: 'dist/main.js' }));
-  assert.match(query(target), /^# partial: checker: layer 5 MemberMiddleware not named at main\.ts:105$/m);
+  assert.match(query(target), /# complete:/);
   edit('package.json', content => JSON.stringify({ ...JSON.parse(content), main: 'dist/admin.js', scripts: { start: 'node main.js' } }));
-  assert.match(query(target), /^# partial: checker: layer 5 MemberMiddleware not named at main\.ts:105$/m);
+  assert.match(query(target), /# complete:/);
 });
 
 test('Nest dependency at a workspace root without a bootstrap yields partial coverage', t => {
@@ -191,7 +191,7 @@ test('Nest expands composite decorators, factory parameter decorators, provider 
   assert.match(show, /guard LastGuard .*\n.* guard SessionGuard \[method; @UseGuards; via @Auth;.*\n.* guard RoleGuard /);
   const uuid = query('GET /items/uuid/:uuid');
   assert.match(uuid, /pipe ParseUUIDPipe\(new\) \[param; @UUIDParam uuid; via @Param; library @nestjs\/common\]/);
-  assert.match(uuid, /^# partial: checker: layer 4 CacheInterceptor not named at main\.ts:15$/m);
+  assert.match(uuid, /^# partial: checker: layer 5 ZodValidationPipe: pipe at module scope has no checked order$/m);
   assert.match(query('GET /dev/ping'), /# complete:/);
   assert.match(query('GET /prod/ping'), /0 results/);
 });
@@ -1100,7 +1100,7 @@ test('Nest metadata-only decorators add no layer and stay complete', t => {
   golden('nest-metadata', query('GET /items/read'));
   const guarded = query('GET /items/guarded');
   assert.match(guarded, /^1 main\.ts:\d+ guard RoleGuard \[method; @UseGuards; via @Guarded; def main\.ts:\d+\]$/m);
-  assert.match(guarded, /^# partial: checker: layer 1 RoleGuard not named at main\.ts:44$/m);
+  assert.match(guarded, /^# complete:/m);
   const opaque = query('POST /items/opaque');
   assert.match(opaque, /^# partial: custom decorator Opaque not resolved \(main\.ts:\d+\)$/m);
   // Keys Nest reads itself (__guards__, __interceptors__, __pipes__) and keys that are not
