@@ -1462,6 +1462,99 @@ test('FastAPI reports unresolved expressions and refreshes Python sources and ma
   assert.doesNotMatch(conditional, /# complete/);
 });
 
+// A ConfigParser-style object from a factory (annotated module binding) read at the shipped YAML template defaults:
+// CORS and metrics registrations that do not run at the defaults are dropped, and the loop over the configured auth
+// manager's middleware methods is expanded (subclass override first, early `return []` decided at the defaults).
+test('FastAPI decides config-read middleware guards and manager method loops at template defaults', t => {
+  const { query, edit } = wasmProject(t, 'fastapi-config-defaults');
+  const target = 'GET /api/v2/version';
+  const layers = output => output.split('\n').filter(line => /^\d+ /.test(line)).map(line => / middleware (\w+)/.exec(line)?.[1]);
+  const out = query(target);
+  assert.deepEqual(layers(out), ['HttpAccessLogMiddleware', 'GZipMiddleware', 'TokenRefreshMiddleware'], out);
+  assert.match(out, /^3 src\/pkg\/api\/core_api\/app\.py:\d+ middleware TokenRefreshMiddleware\(skip_path_prefixes=\(f"\{_STATIC_URL_PATH\}\/",\)\) \[app; add_middleware; def src\/pkg\/api\/auth\/middlewares\/refresh_token\.py:\d+\]\nhandler \S+ get_version$/m, out);
+  assert.doesNotMatch(out, /^\d+ .*(?:CORSMiddleware|HttpMetricsMiddleware|AllAdminMiddleware)|\[cond\]/m, out);
+  assert.match(out, /^# assumes core\.auth_manager unset -> default "pkg\.api\.auth\.managers\.simple\.simple_manager\.DefaultAuthManager" \(src\/pkg\/config_templates\/config\.yml:\d+; env may override\)$/m, out);
+  assert.match(out, /^# assumes allow_origins or allow_methods or allow_headers or allow_origin_regex is false at defaults: middleware CORSMiddleware not registered \(src\/pkg\/api\/core_api\/app\.py:36; env may override\)$/m, out);
+  assert.match(out, /^# assumes metrics_utils\.is_metrics_enabled\(\) is false at defaults: middleware HttpMetricsMiddleware not registered \(src\/pkg\/api\/app\.py:70; env may override\)$/m, out);
+  assert.match(out, /^# assumes api\.access_control_allow_origins unset -> default \[\] /m, out);
+  assert.match(out, /^# assumes metrics\.statsd_on unset -> default False /m, out);
+  assert.doesNotMatch(out, /conditional registration|middleware callable unresolved|loop registration unresolved|# complete/, out);
+
+  // (a) A template default that enables metrics keeps the layer, unconditionally.
+  edit('src/pkg/config_templates/config.yml', text => text.replace(/(statsd_on:[\s\S]*?default: )"False"/, '$1"True"'));
+  const metrics = query(target);
+  assert.deepEqual(layers(metrics), ['HttpAccessLogMiddleware', 'HttpMetricsMiddleware', 'GZipMiddleware', 'TokenRefreshMiddleware'], metrics);
+  assert.match(metrics, /^2 src\/pkg\/api\/app\.py:70 middleware HttpMetricsMiddleware \[app; add_middleware; def [^\]]+\]$/m, metrics);
+  edit('src/pkg/config_templates/config.yml', text => text.replace(/(statsd_on:[\s\S]*?default: )"True"/, '$1"False"'));
+
+  // (c) all_admins on: the subclass method returns its list, added after the refresh middleware (so it runs outside it).
+  edit('src/pkg/config_templates/config.yml', text => text.replace(/(all_admins:[\s\S]*?default: )"False"/, '$1"True"'));
+  const admins = query(target);
+  assert.deepEqual(layers(admins), ['HttpAccessLogMiddleware', 'GZipMiddleware', 'AllAdminMiddleware', 'TokenRefreshMiddleware'], admins);
+  assert.match(admins, /^# assumes core\.all_admins unset -> default True /m, admins);
+  edit('src/pkg/config_templates/config.yml', text => text.replace(/(all_admins:[\s\S]*?default: )"True"/, '$1"False"'));
+
+  // (b) The app's own source overrides an option: the CORS guard stays undecided.
+  for (const override of ['conf.set("api", "access_control_allow_origins", "http://localhost")',
+    'os.environ["PKG__API__ACCESS_CONTROL_ALLOW_ORIGINS"] = "http://localhost"']) {
+    edit('src/pkg/configuration.py', text => text.replace(/^conf\.validate\(\)\n(?:.*\n)?/m, `conf.validate()\n${override}\n`));
+    const cors = query(target);
+    assert.match(cors, /^1 src\/pkg\/api\/core_api\/app\.py:36 middleware CORSMiddleware\(.*\) \[app; add_middleware\] \[cond\]$/m, cors);
+    assert.match(cors, /^# partial: conditional registration \(src\/pkg\/api\/core_api\/app\.py:36\)$/m, cors);
+    assert.doesNotMatch(cors, /CORSMiddleware not registered|# complete/, cors);
+  }
+});
+
+// What the configured manager's method list holds (including nothing, or only routers) is known only at the defaults
+// that selected the class; a `default: ~` option, a root Dockerfile ENV or a shipped .cfg leaves its guard undecided.
+test('FastAPI keeps config-selected manager loops partial when they register nothing or only routers', t => {
+  const proj = wasmProject(t, 'fastapi-review/helpers-global');
+  for (const f of fs.readdirSync(proj.cwd)) if (f !== 'pyproject.toml') fs.rmSync(path.join(proj.cwd, f), { recursive: true, force: true });
+  const write = (rel, body) => { fs.mkdirSync(path.dirname(path.join(proj.cwd, rel)), { recursive: true }); fs.writeFileSync(path.join(proj.cwd, rel), body); };
+  for (const [rel, body] of Object.entries({
+    "src/pkg/__init__.py": "",
+    "src/pkg/configuration.py": "from configparser import ConfigParser\nfrom importlib import import_module\n\nclass BaseConfigParser(ConfigParser):\n    def getboolean(self, section: str, key: str, **kwargs) -> bool:\n        val = self.get(section, key, **kwargs)\n        return val if isinstance(val, bool) else str(val).lower().strip() in (\"t\", \"true\", \"1\", \"yes\", \"on\")\n\n    def getimport(self, section: str, key: str, **kwargs):\n        path = self.get(section=section, key=key, **kwargs)\n        mod, _, attr = path.rpartition(\".\")\n        return getattr(import_module(mod), attr) if path else None\n\ndef initialize_config() -> BaseConfigParser:\n    return BaseConfigParser()\n\nconf: BaseConfigParser = initialize_config()\n",
+    "src/pkg/auth.py": "from fastapi import APIRouter\nfrom pkg.configuration import conf\n\nlogin_router = APIRouter()\n\n@login_router.post(\"/auth/token\")\ndef token():\n    return {}\n\nclass AuthMiddleware:\n    def __init__(self, app):\n        self.app = app\n\nclass BaseAuthManager:\n    def get_fastapi_middlewares(self):\n        return []\n\n    def get_routers(self):\n        return []\n\nclass DefaultAuthManager(BaseAuthManager):\n    def get_fastapi_middlewares(self):\n        if not conf.getboolean(\"core\", \"enable_auth_middleware\", fallback=True):\n            return []\n        return [(AuthMiddleware, {})]\n\n    def get_routers(self):\n        return [login_router]\n",
+    "src/pkg/app.py": "from fastapi import FastAPI\nfrom starlette.middleware.gzip import GZipMiddleware\nfrom pkg.auth import BaseAuthManager\nfrom pkg.configuration import conf\n\nclass _ManagerState:\n    instance: BaseAuthManager | None = None\n\ndef init_auth_manager() -> BaseAuthManager:\n    cls = conf.getimport(section=\"core\", key=\"auth_manager\")\n    if _ManagerState.instance is None:\n        _ManagerState.instance = cls()\n    return _ManagerState.instance\n\ndef get_auth_manager() -> BaseAuthManager:\n    assert _ManagerState.instance is not None\n    return _ManagerState.instance\n\ndef create_app() -> FastAPI:\n    app = FastAPI()\n    init_auth_manager()\n    auth_manager = get_auth_manager()\n    for middleware_cls, middleware_kwargs in (*auth_manager.get_fastapi_middlewares(),):\n        app.add_middleware(middleware_cls, **middleware_kwargs)\n    app.add_middleware(GZipMiddleware, minimum_size=1024)\n\n    @app.get(\"/api/v2/version\")\n    def get_version():\n        return {\"version\": \"1.0.0\"}\n\n    return app\n\napp = create_app()\n",
+    "src/pkg/config_templates/config.yml": "---\ncore:\n  description: ~\n  options:\n    auth_manager:\n      type: string\n      default: \"pkg.auth.DefaultAuthManager\"\n    enable_auth_middleware:\n      type: boolean\n      default: ~\n"
+  })) write(rel, body);
+  const target = 'GET /api/v2/version';
+  const check = (label, more) => {
+    const out = proj.query(target);
+    assert.doesNotMatch(out, /# complete/, `${label}\n${out}`);
+    assert.match(out, /^1 src\/pkg\/app\.py:\d+ middleware GZipMiddleware/m, `${label}\n${out}`);
+    if (more) more(out);
+    return out;
+  };
+  const undecided = out => assert.match(out, /^# partial: FastAPI loop registration unresolved: guard .* undecided/m, out);
+  // `default: ~` declares no value: the guard (fallback=True at runtime) is not decided as False.
+  check('null default', undecided);
+  // A False default: the list is empty, and the manager class choice still holds only at its default.
+  const yml = 'src/pkg/config_templates/config.yml';
+  proj.edit(yml, text => text.replace('default: ~', 'default: "False"'));
+  check('empty list', out => {
+    assert.match(out, /^# assumes core\.auth_manager unset -> default "pkg\.auth\.DefaultAuthManager" /m, out);
+    assert.match(out, /^# partial: settings default assumed \(src\/pkg\/config_templates\/config\.yml:7\)$/m, out);
+  });
+  // A root Dockerfile that launches the app sets the option: undecided.
+  write('Dockerfile', 'FROM python:3.12\nENV PKG__CORE__ENABLE_AUTH_MIDDLEWARE=True\nCMD ["uvicorn", "pkg.app:app"]\n');
+  check('Dockerfile env', undecided);
+  fs.rmSync(path.join(proj.cwd, 'Dockerfile'));
+  // No template entry, `fallback=False`, and a shipped .cfg the parser may read sets it: undecided.
+  proj.edit(yml, text => text.replace(/    enable_auth_middleware:\n.*\n.*\n/, ''));
+  proj.edit('src/pkg/auth.py', text => text.replace('fallback=True', 'fallback=False'));
+  write('src/pkg/default.cfg', '[core]\nenable_auth_middleware = true\n');
+  check('shipped cfg', undecided);
+  fs.rmSync(path.join(proj.cwd, 'src/pkg/default.cfg'));
+  // A loop over the manager's routers: routes outside them also depend on which class was selected.
+  proj.edit('src/pkg/app.py', text => text.replace(/for middleware_cls, middleware_kwargs in \(\*auth_manager\.get_fastapi_middlewares\(\),\):\n(\s+)app\.add_middleware\(middleware_cls, \*\*middleware_kwargs\)/,
+    'for r in (*auth_manager.get_routers(),):\n$1app.include_router(r)'));
+  check('router loop', out => {
+    assert.doesNotMatch(out, /loop registration unresolved/, out);
+    assert.match(out, /^# partial: settings default assumed \(src\/pkg\/config_templates\/config\.yml:7\)$/m, out);
+  });
+});
+
 function monorepoProject(t) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'neorion-fastapi-monorepo-'));
   const repo = path.join(root, 'repo');
@@ -3287,7 +3380,7 @@ test('FastAPI treats code after a helper early return as conditional and follows
   // Early returns guarded by unset os.getenv evaluate at default without [cond] and record the assumption.
   write(header + 'def setup(app_):\n    if not os.getenv("X"):\n        return\n    app_.add_middleware(Added)\n\nsetup(app)\n');
   const offMw = query('GET /y');
-  assert.doesNotMatch(offMw, /middleware Added/m);
+  assert.doesNotMatch(offMw, /^\d+ .*middleware Added/m);
   assert.match(offMw, /^# assumes X unset -> default None \(main\.py:\d+; env may override\)$/m);
   assert.doesNotMatch(offMw, /^# complete:/m);
   write(header + 'def routes():\n    if os.getenv("X"):\n        return\n    app.include_router(r)\n\nroutes()\n');
@@ -6149,7 +6242,7 @@ test('FastAPI evaluates env, RunEnv, helper and BaseSettings configuration guard
         '@app.get("/ping")\ndef ping():\n    return {}\n'
     });
     const out = p.query('GET /ping');
-    assert.doesNotMatch(out, /AuditMiddleware/, out);
+    assert.doesNotMatch(out, /^\d+ .*AuditMiddleware/m, out);
     assert.match(out, /^# assumes default settings\.enable_audit=False \(main\.py:\d+; env may override\)$/m, out);
     assert.match(out, /^# partial: settings default assumed /m, out);
     assert.doesNotMatch(out, /^# complete/m, out);
@@ -6187,7 +6280,7 @@ test('FastAPI evaluates env, RunEnv, helper and BaseSettings configuration guard
     '@app.get("/ping")\ndef ping():\n    return {}\n';
 
   const unsetOut = mkApp({ 'main.py': helperCode }).query('GET /ping');
-  assert.doesNotMatch(unsetOut, /RootPathMiddleware|AuditMiddleware/, unsetOut);
+  assert.doesNotMatch(unsetOut, /^\d+ .*(?:RootPathMiddleware|AuditMiddleware)/m, unsetOut);
   assert.match(unsetOut, /^# assumes ROOT_PATHS unset -> default "" /m, unsetOut);
   assert.match(unsetOut, /^# assumes FLAG unset -> default "false" /m, unsetOut);
   assert.doesNotMatch(unsetOut, /^# complete/m, unsetOut);
@@ -6200,7 +6293,7 @@ test('FastAPI evaluates env, RunEnv, helper and BaseSettings configuration guard
 
   const dockerOut = mkApp({ 'main.py': helperCode, 'Dockerfile': 'FROM python:3.11\nENV ROOT_PATHS=x\n' }).query('GET /ping');
   assert.match(dockerOut, /^1 main\.py:\d+ middleware RootPathMiddleware \[app; add_middleware; def main\.py:\d+\]$/m, dockerOut);
-  assert.doesNotMatch(dockerOut, /AuditMiddleware|\[cond\]/, dockerOut);
+  assert.doesNotMatch(dockerOut, /^\d+ .*AuditMiddleware|\[cond\]/m, dockerOut);
 
   const scriptOut = mkApp({
     'main.py': helperCode,
@@ -6230,7 +6323,7 @@ test('FastAPI evaluates env, RunEnv, helper and BaseSettings configuration guard
   });
   const combo = comboProj.query('GET /items/42');
   assert.match(combo, /^1 main\.py:\d+ middleware ProdMw \[app; add_middleware; def main\.py:\d+\]$/m, combo);
-  assert.doesNotMatch(combo, /DebugMw|disabled_handler|\[cond\]/, combo);
+  assert.doesNotMatch(combo, /^\d+ .*DebugMw|disabled_handler|\[cond\]/m, combo);
   assert.match(combo, /^handler main\.py:\d+ fallback_handler$/m, combo);
   assert.match(combo, /^# partial: route GET \/items\/:id \(main\.py:\d+\) behind config\.is_beta\(\) \(ENABLE_BETA unset -> ""\), off at the default config; env may override \(main\.py:\d+\)$/m, combo);
 });

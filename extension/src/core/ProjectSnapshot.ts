@@ -30,7 +30,7 @@ export function projectSnapshot(root: string, backend?: import('./frameworks/Bac
                 visit(file + '/');
             } else if (inputs.test(file) || entry.name === 'pnpm-workspace.yaml' ||
                 backend === 'gin' && /(?:\.go|\bgo\.(?:mod|sum))$/.test(file) ||
-                backend === 'fastapi' && (launchFile(entry.name) || /(?:\.pyi?|\.toml|\.cfg|\.lock|Pipfile)$/.test(file)) ||
+                backend === 'fastapi' && (launchFile(entry.name) || /(?:\.pyi?|\.toml|\.cfg|\.ya?ml|\.lock|Pipfile)$/.test(file)) ||
                 (backend === 'nestjs' || backend === 'gin' || backend === 'fastapi') && runEnvFile(entry.name)) {
                 const info = statSync(join(root, file), { throwIfNoEntry: false });
                 if (info?.isFile()) hash.update(JSON.stringify([file, info.size, info.mtimeMs, info.ctimeMs]));

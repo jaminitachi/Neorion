@@ -1,0 +1,79 @@
+---
+core:
+  description: ~
+  options:
+    auth_manager:
+      description: |
+        The auth manager class that the API server should use. All auth managers
+        extend ``BaseAuthManager``.
+      version_added: 3.0.0
+      type: string
+      example: ~
+      default: "pkg.api.auth.managers.simple.simple_manager.DefaultAuthManager"
+    all_admins:
+      description: |
+        Whether every user is an admin.
+      version_added: 3.0.0
+      type: boolean
+      example: ~
+      default: "False"
+    unit_test_mode:
+      description: |
+        Turn unit test mode on.
+      type: boolean
+      example: ~
+      default: "False"
+api:
+  description: ~
+  options:
+    access_control_allow_headers:
+      description: |
+        Used in response to a preflight request to indicate which HTTP
+        headers can be used when making the actual request.
+      version_added: 2.1.0
+      type: string
+      example: ~
+      default: ""
+    access_control_allow_methods:
+      description: |
+        Specifies the method or methods allowed when accessing the resource.
+      version_added: 2.1.0
+      type: string
+      example: ~
+      default: ""
+    access_control_allow_origins:
+      description: |
+        Indicates whether the response can be shared with requesting code from the given origins.
+        Separate URLs with space.
+      version_added: 2.2.0
+      type: string
+      example: ~
+      default: ""
+    access_control_allow_origin_regex:
+      description: |
+        Origin regex.
+      version_added: 3.0.0
+      type: string
+      example: ~
+      default: ""
+metrics:
+  description: ~
+  options:
+    statsd_on:
+      description: |
+        Enables sending metrics to StatsD.
+      type: boolean
+      example: ~
+      default: "False"
+    otel_on:
+      description: |
+        Enables sending metrics to OpenTelemetry.
+      type: boolean
+      example: ~
+      default: "False"
+    statsd_datadog_enabled:
+      description: |
+        Enables datadog integration.
+      type: boolean
+      example: ~
+      default: "False"
