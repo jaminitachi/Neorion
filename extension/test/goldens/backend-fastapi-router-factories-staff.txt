@@ -8,4 +8,4 @@
 4 app/routing.py:40 dependency require_staff [router; via router dependencies; def app/deps.py:16]
 5 app/routers/staff.py:9 dependency rate_limit [route; via route dependencies; def app/deps.py:20]
 handler app/routers/staff.py:10 reports
-# complete: indexed backend chains
+# partial: checker: layer 3 TimedRoute not named at app/routing.py:40

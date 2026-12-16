@@ -124,7 +124,7 @@ test('Nest links earlier middleware of a supplied Express server and reports oth
   assert.match(query(target), /# partial: outer server registration order unresolved: use \(main.ts:\d+\)/);
   edit('main.ts', content => content.replace('\n  server.use(mounted);', ''));
   edit('main.ts', content => content.replace('new ExpressAdapter(server)', 'new ExpressAdapter()'));
-  assert.match(query(target), /# complete:/);
+  assert.match(query(target), /^# partial: checker: layer 5 MemberMiddleware not named at main\.ts:107$/m);
   edit('main.ts', content => content.replace('const server = express();', 'const server = new ExpressAdapter();')
     .replace('new ExpressAdapter(), appOptions', 'server, appOptions'));
   assert.match(query(target), /# partial: pre-configured HTTP server unresolved/);
@@ -159,12 +159,12 @@ test('Nest prefers the application selected by startup metadata', t => {
   const target = 'GET /api/records/member/read';
   assert.match(query(target), /multiple Nest applications/);
   fs.writeFileSync(path.join(cwd, 'nest-cli.json'), '{"sourceRoot":".","entryFile":"main"}');
-  assert.match(query(target), /# complete:/);
+  assert.match(query(target), /^# partial: checker: layer 5 MemberMiddleware not named at main\.ts:105$/m);
   edit('nest-cli.json', () => '{}');
   edit('package.json', content => JSON.stringify({ ...JSON.parse(content), main: 'dist/main.js' }));
-  assert.match(query(target), /# complete:/);
+  assert.match(query(target), /^# partial: checker: layer 5 MemberMiddleware not named at main\.ts:105$/m);
   edit('package.json', content => JSON.stringify({ ...JSON.parse(content), main: 'dist/admin.js', scripts: { start: 'node main.js' } }));
-  assert.match(query(target), /# complete:/);
+  assert.match(query(target), /^# partial: checker: layer 5 MemberMiddleware not named at main\.ts:105$/m);
 });
 
 test('Nest dependency at a workspace root without a bootstrap yields partial coverage', t => {
@@ -191,7 +191,7 @@ test('Nest expands composite decorators, factory parameter decorators, provider 
   assert.match(show, /guard LastGuard .*\n.* guard SessionGuard \[method; @UseGuards; via @Auth;.*\n.* guard RoleGuard /);
   const uuid = query('GET /items/uuid/:uuid');
   assert.match(uuid, /pipe ParseUUIDPipe\(new\) \[param; @UUIDParam uuid; via @Param; library @nestjs\/common\]/);
-  assert.match(uuid, /# complete:/);
+  assert.match(uuid, /^# partial: checker: layer 4 CacheInterceptor not named at main\.ts:15$/m);
   assert.match(query('GET /dev/ping'), /# complete:/);
   assert.match(query('GET /prod/ping'), /0 results/);
 });
@@ -204,7 +204,7 @@ test('Nest expands a hand-written decorator factory that applies Nest decorators
   const records = query('GET /api/v2/tables/:tableId/records');
   assert.match(records, permLayer, records);
   assert.match(records, /interceptor QueryLimitInterceptor \[controller;.*\n\d+ .* interceptor PermInterceptor \[method;/);
-  assert.match(records, /^# complete:/m);
+  assert.match(records, /^# partial: checker: layer 4 PermInterceptor not named at src\/controllers\/records\.controller\.ts:10$/m);
   assert.doesNotMatch(records, /not resolved/);
   for (const route of ['GET /api/v1/items/', 'GET /api/v2/items/']) {
     const items = query(route);
@@ -229,7 +229,7 @@ test('Nest expands a hand-written decorator factory that applies Nest decorators
   const guarded = query('GET /api/v2/tables/:tableId/records');
   // Nest order: guards (controller, then method) before interceptors (controller, then method).
   assert.match(guarded, /guard SessionGuard \[controller;.*\n\d+ .* guard PermGuard \[method; @UseGuards; via @Perm; def src\/access\/perm\.guard\.ts:1\]\n\d+ .* interceptor QueryLimitInterceptor \[controller;.*\n\d+ .* interceptor PermInterceptor \[method;/, guarded);
-  assert.match(guarded, /^# complete:/m);
+  assert.match(guarded, /^# partial: checker: layer 3 PermGuard not named at src\/controllers\/records\.controller\.ts:10$/m);
 });
 
 test('Nest keeps a hand-written decorator with a conditional or unknown inner call partial', t => {
@@ -1100,7 +1100,7 @@ test('Nest metadata-only decorators add no layer and stay complete', t => {
   golden('nest-metadata', query('GET /items/read'));
   const guarded = query('GET /items/guarded');
   assert.match(guarded, /^1 main\.ts:\d+ guard RoleGuard \[method; @UseGuards; via @Guarded; def main\.ts:\d+\]$/m);
-  assert.match(guarded, /^# complete:/m);
+  assert.match(guarded, /^# partial: checker: layer 1 RoleGuard not named at main\.ts:44$/m);
   const opaque = query('POST /items/opaque');
   assert.match(opaque, /^# partial: custom decorator Opaque not resolved \(main\.ts:\d+\)$/m);
   // Keys Nest reads itself (__guards__, __interceptors__, __pipes__) and keys that are not
@@ -1420,7 +1420,7 @@ test('FastAPI orders middleware, nested includes, dependencies, scopes and cache
   golden('fastapi-read', read);
   assert.equal(read.split('\n').filter(line => /^\d+ .* dependency leaf /.test(line)).length, 2);
   assert.equal(read.split('\n').filter(line => /^\d+ .* dependency scoped /.test(line)).length, 1);
-  assert.match(read, /# complete: indexed backend chains/);
+  assert.match(read, /^# partial: checker: assumed default$/m);
   assert.doesNotMatch(read, /handler .* create/);
   const create = query('POST /api/v1/inner/records/users');
   golden('fastapi-write', create);
@@ -1549,7 +1549,7 @@ def plain(role: str = Depends(plain_role("reader"))):
   const cached = query('GET /api/me');
   assert.match(cached, /^# partial: .*decorated dependency factory identity unresolved/m);
   assert.doesNotMatch(cached, /^# complete:/m);
-  assert.match(query('GET /plain'), /^# complete:/m);
+  assert.match(query('GET /plain'), /^# partial: checker: layer 1 plain_role not declared at def app\/main\.py:11$/m);
 });
 
 test('FastAPI follows signature-preserving endpoint decorator wrappers', t => {
@@ -1639,7 +1639,7 @@ app.include_router(router)
 `);
   fs.copyFileSync(path.join(repo, 'uv.lock'), path.join(repo, 'backend/uv.lock'));
   const below = query('POST /api/below');
-  assert.match(below, /^# complete:/m);
+  assert.match(below, /^# partial: checker: layer 3 has no source name \(decorator wrapper audited\)$/m);
   assert.match(below, /^1 app\/main\.py:\d+ dependency get_db .*\n2 app\/main\.py:\d+ dependency get_user .*\n3 app\/main\.py:56 route-middleware decorator wrapper audited \[route; @audit\("x"\); def app\/main\.py:16\]\n4 app\/main\.py:57 route-middleware decorator wrapper timer .*\nhandler app\/main\.py:58 below$/m);
   // Above the route decorator: the route already holds the undecorated function.
   const above = query('GET /api/above');
@@ -2152,7 +2152,7 @@ test('FastAPI unrolls include_router loops over literal collections in registrat
   assert.match(run('graph'), /fastapi router/);
   const middleware = '1 app/main.py:12 middleware TrustedHostMiddleware [app; add_middleware]\n' +
     '2 app/main.py:12 middleware GZipMiddleware [app; add_middleware]\n';
-  const complete = '# complete: indexed backend chains';
+  const complete = '# partial: checker: layer 1 TrustedHostMiddleware not named at app/main.py:12';
   // Dict literal via .items(): /api/me is matched by auth before the users `/{user_id}` route included after it.
   assert.equal(chainOf(query('GET /api/me')), '# route: app/routers/auth.py:6 GET /api/me\n' + middleware +
     '3 app/main.py:17 dependency verify_token [router; via router dependencies; def app/deps.py:4]\n' +
@@ -2318,11 +2318,12 @@ test('FastAPI resolves f-string paths so mounts keep their literal suffix', t =>
   const { query, edit } = wasmProject(t, 'fastapi-fstring-paths');
   const note = '# assumes default config.api_prefix="" (app/main.py:12; env may override)';
   const complete = '# complete: indexed backend chains';
+  const assumed = '# partial: checker: assumed default';
   // f"{config.api_prefix}/static" keeps its literal suffix, so the StaticFiles mount registered first only answers
   // under some .../static and the routes stay unambiguous. Inside an f-string the settings default is not assumed
   // (an env override would move the whole path): those answers are partial.
   const me = query('GET /users/me');
-  assert.equal(chainOf(me), '# route: app/main.py:22 GET /users/me\nhandler app/main.py:23 me\n' + complete);
+  assert.equal(chainOf(me), '# route: app/main.py:22 GET /users/me\nhandler app/main.py:23 me\n' + assumed);
   assert.match(me, new RegExp('^' + note.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '$', 'm'));
   const css = query('GET /static/x.css');
   assert.equal(chainOf(css), '# route: app/main.py:17 * /<?>/static/:path\nhandler app/main.py:17 mount StaticFiles\n' +
@@ -2336,7 +2337,7 @@ test('FastAPI resolves f-string paths so mounts keep their literal suffix', t =>
     assert.equal(chainOf(query(target)), '# route: app/main.py:17 * /<?>/static/:path\nhandler app/main.py:17 mount StaticFiles\n' +
       '# partial: mount path unresolved (app/main.py:17)', target);
   }
-  assert.equal(chainOf(query('GET /users/me')), '# route: app/main.py:22 GET /users/me\nhandler app/main.py:23 me\n' + complete);
+  assert.equal(chainOf(query('GET /users/me')), '# route: app/main.py:22 GET /users/me\nhandler app/main.py:23 me\n' + assumed);
   // Inside a segment the unknown value may change any path: the whole mount path stays unknown, as before. It never
   // beats a resolved route, which answers partial, naming the earlier mount.
   edit('app/main.py', text => text.replace('f"{os.environ[\'P\']}/static"', 'f"/api{os.environ[\'P\']}"'));
@@ -2382,7 +2383,7 @@ test('FastAPI keeps settings-gated and unresolved mounts from shadowing resolved
   // Registered after the routes, it cannot take their requests.
   edit('app/core/server.py', text => text.replace('    register_metrics(app)\n    register_router(app)\n',
     '    register_router(app)\n    register_metrics(app)\n'));
-  assert.match(query('GET /api/v1/users/me'), complete);
+  assert.match(query('GET /api/v1/users/me'), /^# partial: checker: assumed default$/m);
   // `if not settings.METRICS_ENABLE: return` inside the helper is the same gate.
   edit('app/core/server.py', text => text.replace('app.mount(os.environ["METRICS_PATH"], metrics_app)', 'app.mount(settings.METRICS_PATH, metrics_app)')
     .replace('    metrics_app = make_asgi_app()\n', '    if not settings.METRICS_ENABLE:\n        return\n    metrics_app = make_asgi_app()\n'));
@@ -2497,7 +2498,7 @@ test('FastAPI does not assume a settings default that the settings constructor o
     'def get_settings() -> Settings:\n    return Settings(api_prefix="/v2")\n\n\nconfig = get_settings()'));
   for (const target of ['GET /users/me', 'GET /static/x.css']) assert.doesNotMatch(query(target), complete, target);
   edit('app/main.py', text => text.replace('return Settings(api_prefix="/v2")', 'return Settings()'));
-  assert.match(query('GET /users/me'), /^# complete: indexed backend chains$/m);
+  assert.match(query('GET /users/me'), /^# partial: checker: assumed default$/m);
   assert.match(query('GET /users/me'), /^# assumes default config\.api_prefix=""/m);
 });
 
@@ -2780,7 +2781,7 @@ test('FastAPI follows router factories, APIRouter subclasses and route classes',
   const suppliers = query('POST /api/v1/suppliers/');
   assert.match(suppliers, /^3 app\/routers\/crud\.py:10 dependency guard \[router; via router dependencies; def app\/deps\.py:16\]$/m);
   assert.match(suppliers, /^handler app\/routers\/crud\.py:21 create_item$/m);
-  assert.match(suppliers, /# complete: indexed backend chains/);
+  assert.match(suppliers, /^# partial: checker: layer 3 guard not declared at def app\/deps\.py:16$/m);
   // A factory called behind a flag that is off at the default config.
   const legacy = query('GET /legacy/3');
   golden('fastapi-router-factories-legacy', legacy);
@@ -2793,7 +2794,7 @@ test('FastAPI follows router factories, APIRouter subclasses and route classes',
   assert.match(query('GET /b/1'), /^# partial: included router unresolved \(app\/main\.py:14\)$/m);
   assert.match(query('GET /api/v1/items/7'), /^# partial: included router unresolved \(app\/main\.py:14\)$/m);
   edit('app/main.py', text => text.replace(/^app\.include_router\(build_crud_router\("a".*\n/m, ''));
-  assert.match(query('GET /api/v1/items/7'), /# complete: indexed backend chains/);
+  assert.match(query('GET /api/v1/items/7'), /^# partial: checker: layer 3 guard not declared at def app\/deps\.py:12$/m);
 
   // A factory whose body returns on some paths only is not followed.
   edit('app/routers/crud.py', text => text.replace('    return router\n', '    if resource == "none":\n        return None\n    return router\n'));
@@ -2841,7 +2842,7 @@ test('FastAPI follows router factories, APIRouter subclasses and route classes',
   edit('app/routing.py', text => text.replace('class AuditedRoute(TimedRoute):\n',
     'class AuditedRoute(TimedRoute):\n    def matches(self, scope):\n        return super().matches(scope)\n\n'));
   const odd = query('GET /api/v1/items/7');
-  assert.match(odd, /# complete: indexed backend chains/);
+  assert.match(odd, /^# partial: checker: layer 3 guard not declared at def app\/deps\.py:12$/m);
   edit('app/routers/crud.py', text => text.replace('route_class=TimedRoute)', 'route_class=AuditedRoute)').replace('import TimedRoute', 'import AuditedRoute'));
   const unresolved = query('GET /api/v1/items/7');
   assert.match(unresolved, /^# partial: custom route class unresolved \(app\/routers\/crud\.py:10\)$/m);
@@ -2899,7 +2900,7 @@ test('Gin snapshots middleware at group creation and route registration', t => {
   assert.match(query('POST /v2/grouped'), /group-middleware Wrap\(true\)/);
   const spread = query('GET /v2/spread');
   assert.match(spread, /group-middleware Before .*\n\d+ .* group-middleware Wrap\(false\)/);
-  assert.match(spread, /# complete: indexed backend chains/);
+  assert.match(spread, /^# partial: checker: layer 6 Before not named at main\.go:62$/m);
   const plain = query('GET /plain');
   assert.match(plain, /engine-middleware Audit/);
   assert.doesNotMatch(plain, /gin\.Logger|gin\.Recovery/);
@@ -3107,7 +3108,7 @@ test('FastAPI names dotenv files that can override a settings-derived prefix', t
   edit('main.py', content => content.replace('env_file = ".env"', 'env_file = "prefix.env"'));
   assert.match(query('GET /api/ping'), /settings prefix may be overridden by env file \(prefix\.env:1\)/);
   edit('main.py', content => content.replace('    class Config:\n        env_file = "prefix.env"\n', ''));
-  assert.match(query('GET /api/ping'), /^# complete:/m);
+  assert.match(query('GET /api/ping'), /^# partial: checker: assumed default$/m);
   fs.renameSync(path.join(cwd, 'prefix.env'), path.join(cwd, '.env'));
   assert.match(query('GET /api/ping'), /settings prefix may be overridden by env file \(\.env:1\)/);
 });
@@ -4070,7 +4071,7 @@ test('Gin applies direct writes of a router handler list in program order with U
   assert.equal(chain(query('GET /cb')), 'C,B');
   const dac = query('GET /dac');
   assert.equal(chain(dac), 'D,A,C', dac);
-  assert.match(dac, /^# complete: indexed backend chains/m, dac);
+  assert.match(dac, /^# partial: checker: layer 2 A has its position set by a direct handler-list write, not checked against layer 1 D$/m, dac);
   // A library engine: its own entries are not shown, the written handler precedes every analyzed entry.
   const library = query('GET /lib');
   assert.equal(chain(library), 'Logger,A', library);
@@ -5306,7 +5307,7 @@ test('Gin follows a flag-dispatched subcommand to its engine and ignores the oth
     '\ttime.AfterFunc(time.Second, func() { w.Run() })\n}\n\n' +
     'func main() {\n\tswitch os.Args[1] {\n\tcase "serve":\n\t\t_ = (&Server{addr: ":8080"}).Run()\n\tcase "work":\n\t\twork()\n\t}\n}\n')('GET /ping');
   assert.match(output, /^1 main\.go:\d+ engine-middleware gin\.Recovery\(\)/m, output);
-  assert.match(output, /^# complete: indexed backend chains$/m, output);
+  assert.match(output, /^# partial: checker: handler func literal at main\.go:21 has no source name$/m, output);
 });
 
 test('Gin keeps the routes of a cobra app whose command selection the call graph cannot decide', t => {

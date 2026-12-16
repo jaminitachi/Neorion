@@ -25,4 +25,4 @@
 17 service/endpoints.py:16 dependency Checker() [param; via read.third; def service/dependencies.py:26]
 18 service/endpoints.py:16 dependency Constructed [param; via read.fourth; def service/dependencies.py:30]
 handler service/endpoints.py:11 read
-# complete: indexed backend chains
+# partial: checker: assumed default

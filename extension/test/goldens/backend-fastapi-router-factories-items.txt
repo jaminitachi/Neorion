@@ -7,4 +7,4 @@
 3 app/routers/crud.py:10 dependency guard [router; via router dependencies; def app/deps.py:12]
 4 app/routers/crud.py:17 dependency get_db [param; via read_item.db; def app/deps.py:4] [yield]
 handler app/routers/crud.py:17 read_item
-# complete: indexed backend chains
+# partial: checker: layer 3 guard not declared at def app/deps.py:12

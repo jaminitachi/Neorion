@@ -38,7 +38,7 @@ handler app/admin/apis/apis.go:6 apis.Login
 3 app/admin/router/sys_user.go:15 group-middleware middleware.AuthInit() [group; v1.Group("/sys-user").Use; def common/middleware/middleware.go:15]
 4 app/admin/router/sys_user.go:15 group-middleware middleware.AuthCheckRole() [group; v1.Group("/sys-user").Use(authMiddleware).Use; def common/middleware/middleware.go:19]
 handler app/admin/apis/apis.go:11 SysUser.Get
-# complete: indexed backend chains
+# partial: checker: layer 3 middleware.AuthInit not named at app/admin/router/sys_user.go:15
 ----
 # wrappers PUT /api/v1/sys-api/:id : 4 layers, 3 files (index <timestamp>, fresh)
 # route: app/admin/router/sys_api.go:18 PUT /api/v1/sys-api/:id
@@ -50,7 +50,7 @@ handler app/admin/apis/apis.go:11 SysUser.Get
 3 app/admin/router/sys_api.go:15 group-middleware middleware.AuthInit() [group; v1.Group("/sys-api").Use; def common/middleware/middleware.go:15]
 4 app/admin/router/sys_api.go:15 group-middleware middleware.AuthCheckRole() [group; v1.Group("/sys-api").Use(authMiddleware).Use; def common/middleware/middleware.go:19]
 handler app/admin/apis/apis.go:18 SysApi.Update
-# complete: indexed backend chains
+# partial: checker: layer 3 middleware.AuthInit not named at app/admin/router/sys_api.go:15
 ----
 # wrappers GET /api/v1/sys-user/1/x : 0 results (index <timestamp>, fresh)
 # framework: gin v1.10.0 (lockfile)
