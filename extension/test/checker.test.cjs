@@ -308,7 +308,7 @@ test('nest: an APP_GUARD that injects a dependency may be request-scoped, so its
 test('nest: a wildcard or regex route registered first takes the request', () => {
   const fallback = (id, path) => ({ id, method: 'GET', path, rawPath: path, site: { file: 'main.ts', line: 9 },
     handler: { file: 'main.ts', line: 10, name: 'Other.x' }, chain: [] });
-  for (const path of ['/records/(.*)', '/records/{*path}', '/records/:id(\\d+)', '/(.*)']) {
+  for (const path of ['/records/(.*)', '/records/{*path}', '/records/:id(\\d+)', '/(.*)', '/records/:name.:ext', '/records/:from-:to']) {
     assert.match(verdict(nest(({ endpoint, index }) => { endpoint.id = 1; index.endpoints.push(fallback(0, path)); })),
       /checker: request is taken first by GET /, path);
     assert.match(verdict(nest(({ endpoint, index }) => { endpoint.id = 1; index.endpoints.push(fallback(0, path)); }),
@@ -496,4 +496,28 @@ test('app aggregation: one checker decision over every app footer', () => {
   assert.equal(decide([{ text: 'a\n# partial: target unresolved' }]), '# partial: see app results');
   assert.equal(withoutComplete('x\n# complete: s'), 'x');
   assert.equal(withoutComplete('x\n# partial: s'), 'x\n# partial: s');
+});
+
+test('a pattern query is weighed against built-in and static routes it stands for', () => {
+  const docs = project('fastapi', { 'main.py': ['app = FastAPI()', '@app.get("/{slug}")', 'def page(slug): pass'].join('\n') }, [],
+    { id: 0, method: 'GET', path: '/:slug', rawPath: '/{slug}', site: { file: 'main.py', line: 2 }, handler: { file: 'main.py', line: 3, name: 'page' }, chain: [] },
+    { builtins: [{ file: 'main.py', line: 1, rawPath: '/docs', methods: ['GET', 'HEAD'], reason: 'FastAPI built-in docs route may answer this path' }] });
+  for (const request of ['GET /{slug}', 'GET /:slug', 'GET /docs']) {
+    assert.equal(verdict(docs, { request }), '# partial: checker: FastAPI built-in docs route may answer this path (main.py:1)', request);
+  }
+  assert.equal(verdict(docs, { request: 'GET /about' }), COMPLETE);
+  const staticFile = gin(({ extra }) => {
+    extra.builtins = [{ file: 'main.go', line: 5, rawPath: '/api/items/7', methods: ['GET', 'HEAD'], reason: 'Gin StaticFile route may answer this path' }];
+  });
+  assert.match(verdict(staticFile, { request: 'GET /api/items/:id' }), /checker: Gin StaticFile route may answer/);
+});
+
+test('gin: Static("/docs") serves /docs/*filepath, not an exact /docs route', () => {
+  const text = ['package main', 'func main() {', '\tr := gin.New()', '\tr.Static("/docs", "./docs")', '\tr.GET("/docs", Docs)', '\tr.GET("/:slug", Docs)', '}',
+    'func Docs(c *gin.Context) {}'].join('\n');
+  const route = (path, line) => project('gin', { 'main.go': text }, [],
+    { id: 0, method: 'GET', path, rawPath: path, site: { file: 'main.go', line }, handler: { file: 'main.go', line: 8, name: 'Docs' }, chain: [] },
+    { builtins: [{ file: 'main.go', line: 4, rawPath: '/docs/*filepath', methods: ['GET', 'HEAD'], reason: 'Gin Static route may answer this path' }] });
+  assert.equal(verdict(route('/docs', 5), { request: 'GET /docs' }), COMPLETE);
+  assert.match(verdict(route('/:slug', 6), { request: 'GET /docs' }), /checker: Gin Static route may answer this path/);
 });

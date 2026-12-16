@@ -140,11 +140,31 @@ function covers(raw: string, target: string) {
   return wanted.length >= cut && segments.slice(0, cut).every((segment, position) => segment === wanted[position]);
 }
 
+// Two route patterns may serve one request: segment by segment each pair is equal or holds a parameter, and a segment
+// that may span several segments (or none) ends the comparison. Used for a pattern query against routes the
+// framework adds, where neither side is a concrete request.
+function overlaps(left: string, right: string) {
+  const [a, b] = [left, right].map(raw => raw.toLowerCase().split('/').filter(Boolean));
+  const wild = (segment: string) => /[*?+(){}:[\]]|<\?>/.test(segment);
+  const open = (segment: string) => /[*?+(]|<\?>|:path\}/.test(segment);
+  for (let position = 0; position < Math.min(a.length, b.length); position++) {
+    if (open(a[position]) || open(b[position])) return true;
+    if (!wild(a[position]) && !wild(b[position]) && a[position] !== b[position]) return false;
+  }
+  const longer = a.length > b.length ? a : b;
+  return a.length === b.length || open(longer[Math.min(a.length, b.length)]);
+}
+
 // The path of a route whose matching `request()` cannot decide exactly, or undefined when the matcher models it:
 // Nest/Express regex groups, optional or repeated parts and `{*splat}`; Starlette converters other than the built-in
 // ones (and, in a pattern query, `{x:path}`, which the pattern matcher reads as one segment).
 function opaque(framework: BackendIndex['framework'], route: BackendEndpoint, pattern: boolean) {
-  if (framework === 'nestjs') return /[()*?+{}]/.test(route.path) ? route.path : undefined;
+  // Express reads a parameter anywhere in a segment (`:name.:ext`, `:from-:to`, `v:id`); the matcher models only a
+  // whole-segment `:name`.
+  if (framework === 'nestjs') {
+    const compound = route.path.split('/').some(segment => segment.includes(':') && !/^:\w+$/.test(segment));
+    return compound || /[()*?+{}]/.test(route.path) ? route.path : undefined;
+  }
   if (framework !== 'fastapi') return undefined;
   const converters = [...route.rawPath.matchAll(/\{\w+:(\w+)\}/g)].map(match => match[1]);
   const modelled = pattern ? ['int', 'float', 'str', 'uuid'] : ['int', 'float', 'str', 'uuid', 'path'];
@@ -251,9 +271,14 @@ class Chain {
     if (framework === 'fastapi' && !pattern && index.endpoints.some(other => starletteUuidDependent(other.rawPath, path))) {
       return 'uuid matching depends on the Starlette version';
     }
-    // Routes the framework or a static-file call adds (not indexed endpoints) may answer the request instead.
-    const builtin = index.builtins?.find(entry => (!method || entry.methods.includes(method)) && (pattern || gin ?
-      covers(entry.rawPath, gin ? ginTarget : path) || gin && matchGinPath(entry.rawPath, ginTarget) : matchStarlettePath(entry.rawPath, path)));
+    // Routes the framework or a static-file call adds (not indexed endpoints) may answer the request instead. A pattern
+    // query is weighed against every request it stands for. Gin: a request the static route's pattern matches, or one
+    // under its literal prefix unless this route is that exact literal path (`Static("/docs")` serves `/docs/*filepath`,
+    // and an exact `GET /docs` route keeps `/docs`).
+    const literalRoute = gin && endpoint.path === ginTarget && !/[:*]|<\?>/.test(endpoint.path);
+    const builtin = index.builtins?.find(entry => (!method || entry.methods.includes(method)) && (pattern ?
+      covers(entry.rawPath, gin ? ginTarget : path) || overlaps(entry.rawPath, gin ? ginTarget : path) :
+      gin ? matchGinPath(entry.rawPath, ginTarget) || !literalRoute && covers(entry.rawPath, ginTarget) : matchStarlettePath(entry.rawPath, path)));
     if (builtin) return `${builtin.reason} (${builtin.file}:${builtin.line})`;
     const appOf = (other: BackendEndpoint) => other.app ? `${other.app.file}:${other.app.line}` : '';
     for (const other of index.endpoints) {
