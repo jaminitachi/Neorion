@@ -6744,3 +6744,141 @@ test('Nest keeps an outer route partial when parameters face literals on both si
   // Different segment counts never meet.
   assert.doesNotMatch(query('GET /api/v1/health'), /outer server route depends on request/);
 });
+
+test('Nest inserts a loosely followed `await X.register()` entry like a settled sibling, keeping the insertion order', t => {
+  const { query } = dynamicRegisterProject(t, {
+    'src/main.ts': [
+      "import { NestFactory } from '@nestjs/core';",
+      "import { AppModule } from './app.module';",
+      'async function bootstrap() {',
+      '  const app = await NestFactory.create(await AppModule.register({ enableValidation: true }));',
+      '  await app.listen(3000);',
+      '}',
+      'bootstrap();', ''].join('\n'),
+    'src/core.module.ts': [
+      "import { CanActivate, Injectable, Module } from '@nestjs/common';",
+      "import { APP_GUARD } from '@nestjs/core';",
+      '@Injectable() export class JwtAuthGuard implements CanActivate { canActivate() { return true; } }',
+      '@Module({ providers: [{ provide: APP_GUARD, useClass: JwtAuthGuard }] }) export class AuthModule {}',
+      '@Module({ imports: [AuthModule] }) export class CoreModule {}', ''].join('\n'),
+    'src/users.module.ts': [
+      "import { CanActivate, Controller, Get, Injectable, Module } from '@nestjs/common';",
+      "import { APP_GUARD } from '@nestjs/core';",
+      '@Injectable() export class RolesGuard implements CanActivate { canActivate() { return true; } }',
+      "@Controller('users') export class UsersController { @Get() list() { return []; } }",
+      '@Module({ controllers: [UsersController], providers: [{ provide: APP_GUARD, useClass: RolesGuard }] })',
+      'export class UsersModule {}', ''].join('\n'),
+    'src/validation.service.ts': [
+      "import { Injectable } from '@nestjs/common';",
+      '@Injectable() export class ValidationService {}', ''].join('\n'),
+    'src/validation.module.ts': [
+      "import { CanActivate, DynamicModule, Injectable, Module } from '@nestjs/common';",
+      "import { APP_GUARD } from '@nestjs/core';",
+      '@Injectable() export class ValidationGuard implements CanActivate { canActivate() { return true; } }',
+      '@Module({})',
+      'export class ValidationModule {',
+      '  static async register(): Promise<DynamicModule> {',
+      "    const { ValidationService } = await import('./validation.service');",
+      '    return { module: ValidationModule, providers: [ValidationService, { provide: APP_GUARD, useClass: ValidationGuard }] };',
+      '  }',
+      '}', ''].join('\n'),
+    'src/app.module.ts': [
+      "import { DynamicModule, Module } from '@nestjs/common';",
+      "import { CoreModule } from './core.module';",
+      "import { UsersModule } from './users.module';",
+      "import { ValidationModule } from './validation.module';",
+      '@Module({})',
+      'export class AppModule {',
+      '  static async register(configs: { enableValidation: boolean }): Promise<DynamicModule> {',
+      '    const extra: DynamicModule[] = [];',
+      '    if (configs.enableValidation) extra.push(await ValidationModule.register());',
+      '    return { module: AppModule, imports: [CoreModule, UsersModule, ...extra] };',
+      '  }',
+      '}', ''].join('\n'),
+  });
+  // Nest inserts all three imports of AppModule before it scans CoreModule's static AuthModule.
+  const users = query('GET /users');
+  const guards = users.match(/^\d+ .* guard \w+/gm).map(row => row.split(' ').pop());
+  assert.deepEqual(guards, ['RolesGuard', 'ValidationGuard', 'JwtAuthGuard'], users);
+  assert.doesNotMatch(users, /dynamic module import order unresolved/);
+  assert.match(users, /^# partial: module graph through dynamic imports partially modelled \(src\/app.module.ts:10\)$/m, users);
+  assert.doesNotMatch(users, /# complete/);
+});
+
+test('Nest leaves the order unordered when a conditionally pushed module imports a module a strict path also imports', t => {
+  const files = {
+    'src/main.ts': [
+      "import { NestFactory } from '@nestjs/core';",
+      "import { AppModule } from './app.module';",
+      'async function bootstrap() {',
+      '  const app = await NestFactory.create(await AppModule.register({ isWorker: false }));',
+      '  await app.listen(3000);',
+      '}',
+      'bootstrap();', ''].join('\n'),
+    'src/edition.ts': "export function getEdition(): string { return process.env.EDITION || 'community'; }\n",
+    'src/auth.module.ts': [
+      "import { CanActivate, Controller, Get, Injectable, Module } from '@nestjs/common';",
+      "import { APP_GUARD } from '@nestjs/core';",
+      '@Injectable() export class AuthService {}',
+      '@Injectable() export class AuthGuard implements CanActivate { canActivate() { return true; } }',
+      "@Controller('auth') export class AuthController { @Get('me') me() { return {}; } }",
+      '@Module({ controllers: [AuthController], providers: [AuthService, { provide: APP_GUARD, useClass: AuthGuard }], exports: [AuthService] })',
+      'export class AuthModule {}', ''].join('\n'),
+    'src/sso.module.ts': [
+      "import { Injectable, Module } from '@nestjs/common';",
+      "import { AuthModule, AuthService } from './auth.module';",
+      '@Injectable() export class SsoService { constructor(private auth: AuthService) {} }',
+      '@Module({ imports: [AuthModule], providers: [SsoService] })',
+      'export class SsoModule {}', ''].join('\n'),
+    'src/tenant.module.ts': [
+      "import { CanActivate, Injectable, Module } from '@nestjs/common';",
+      "import { APP_GUARD } from '@nestjs/core';",
+      '@Injectable() export class TenantGuard implements CanActivate { canActivate() { return true; } }',
+      '@Module({ providers: [{ provide: APP_GUARD, useClass: TenantGuard }] })',
+      'export class TenantModule {}', ''].join('\n'),
+    'src/users.module.ts': [
+      "import { Controller, Get, Module } from '@nestjs/common';",
+      "import { AuthModule } from './auth.module';",
+      "@Controller('users') export class UsersController { @Get() list() { return []; } }",
+      '@Module({ imports: [AuthModule], controllers: [UsersController] })',
+      'export class UsersModule {}', ''].join('\n'),
+    'src/core.module.ts': [
+      "import { Module } from '@nestjs/common';",
+      "import { TenantModule } from './tenant.module';",
+      "import { UsersModule } from './users.module';",
+      '@Module({ imports: [TenantModule, UsersModule] })',
+      'export class CoreModule {}', ''].join('\n'),
+    'src/app.module.ts': [
+      "import { DynamicModule, Module } from '@nestjs/common';",
+      "import { getEdition } from './edition';",
+      "import { SsoModule } from './sso.module';",
+      "import { CoreModule } from './core.module';",
+      '@Module({})',
+      'export class AppModule {',
+      '  static async register(configs: { isWorker: boolean }): Promise<DynamicModule> {',
+      '    const extra = [];',
+      "    if (!configs.isWorker && getEdition() === 'enterprise') extra.push(SsoModule);",
+      '    return { module: AppModule, imports: [...extra, CoreModule] };',
+      '  }',
+      '}', ''].join('\n'),
+  };
+  const { edit, query } = dynamicRegisterProject(t, files);
+  // Without SsoModule, Nest runs TenantGuard then AuthGuard; with it, AuthGuard first. Neither order is asserted.
+  const users = query('GET /users');
+  assert.match(users, /^\d+ src\/auth.module.ts:6 guard AuthGuard \[module AuthModule; APP_GUARD; def src\/auth.module.ts:4\] \[unordered\]$/m, users);
+  assert.match(users, /^\d+ src\/tenant.module.ts:4 guard TenantGuard \[module; APP_GUARD; def src\/tenant.module.ts:3\] \[unordered\]$/m, users);
+  assert.doesNotMatch(users, /\[cond\]/);
+  assert.match(users, /^# partial: order depends on conditional dynamic import \(src\/app.module.ts:9\)$/m, users);
+  assert.doesNotMatch(users, /# complete/);
+  // A strict import path still discovers the shared module's controllers.
+  const me = query('GET /auth/me');
+  assert.match(me, /^handler src\/auth.module.ts:5 AuthController.me$/m, me);
+  assert.doesNotMatch(me, /# complete/);
+
+  // An unconditional loose entry ahead of the strict path keeps its controllers too.
+  edit('src/app.module.ts', content => content.replace("if (!configs.isWorker && getEdition() === 'enterprise') extra.push(SsoModule);",
+    'if (!configs.isWorker) extra.push(SsoModule);'));
+  const direct = query('GET /auth/me');
+  assert.match(direct, /^handler src\/auth.module.ts:5 AuthController.me$/m, direct);
+  assert.doesNotMatch(direct, /\[cond\]|# complete/);
+});
