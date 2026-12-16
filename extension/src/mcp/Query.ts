@@ -13,6 +13,7 @@ import { legacyKind, legacyTargets, kinds, queryName, tools, type QueryKind } fr
 import { DependencyGraph, annotatedRow, renderSuffix, hasGraph, type QueryResult as Result, type QueryRow as Row } from './Graph';
 import { scanExcludedRequests } from './ExcludedRequests';
 import { chainLayouts, type ChainLayout } from './ChainLayout';
+import { ChainWitness, certify, footer as coverageLine, type Coverage, type Source } from './Checker';
 import type { RenderEvidence } from '../core/analyzers/RenderEvidence';
 import { readCallableOwners, readDetailFacts, unpackGraph } from './GraphStorage';
 import { changes, validBase, type ChangeScope } from './Changes';
@@ -1652,7 +1653,24 @@ export class QueryEngine {
       }
       return !!status.get(file);
     };
-    // A wrapper chain (it has a pinned handler row) is fitted by folding and elision (see chainLayouts), not by
+    // The checker reads the chain's source lines once per query, and only when the answer could still be complete.
+  const sources = new Map<string, Source | undefined>();
+  const read = (file: string) => {
+    if (!sources.has(file)) {
+      try {
+        const content = readFileSync(this.checkPath(file));
+        sources.set(file, { lines: content.toString('utf8').split(/\r?\n/), sha1: createHash('sha1').update(content).digest('hex') });
+      } catch {
+        sources.set(file, undefined);
+      }
+    }
+    return sources.get(file);
+  };
+  const backendChain = tool === 'wrappers' && !!this.index.backend;
+  let witness: ChainWitness | undefined;
+  const checkedChain = () => witness ??= result.chain &&
+    ChainWitness.check({ subject: result.chain, request: target, files: this.index.files, read, expired });
+  // A wrapper chain (it has a pinned handler row) is fitted by folding and elision (see chainLayouts), not by
     // cutting its tail; its counts cover the unpinned rows only. Without an explicit limit it keeps up to
     // `chainRows` layer rows. `all` (wrappers only) lists every row and note without the output cap.
     const chain = result.rows.some(entry => entry.pinned);
@@ -1798,10 +1816,12 @@ export class QueryEngine {
         search: 'indexed name and path matches', impact: 'indexed dependency edges', callees: 'indexed outgoing edges',
         path: 'indexed directed edges', changes: 'git diff and indexed impacts', facts: 'indexed direct syntax'
       }[tool];
-      const coverage = reason ? `# partial: ${reason}` : `# complete: ${scope}`;
       const body = [header, ...(notesFirst ? extras : []).map(entry => entry.text),
         ...visible.map(entry => entry.text), ...(notesFirst ? [] : extras).map(entry => entry.text), ...(more ? [more] : [])].join('\n');
-      let footer = coverage;
+      const seal = (printed: string): Coverage => certify({ tool, scope, legacy: reason, backendWrappers: backendChain,
+        witness: reason ? undefined : checkedChain(), body: printed });
+      const coverage = seal(body);
+      let footer = coverageLine(coverage);
       if (tool === 'who_renders' && reason === truncationWithReason &&
           bytes(body) + 1 + bytes(footer) > outputCap) {
         footer = `# partial: ${[truncation, result.partial === DYNAMIC_RENDER_ISSUE ? 'dynamic ref' : undefined, workspaceIssue].filter(Boolean).join('; ')}`;
@@ -1841,9 +1861,11 @@ export class QueryEngine {
         });
         const standalone = evidenceLines(result.evidence ?? []);
         const evidenceNote = evidenceTotal > evidenceShown ? [omissionNote(evidenceTotal - evidenceShown)] : [];
-        const text = [header, ...(notesFirst ? extras : []).map(entry => entry.text), ...withEvidence, ...standalone,
-          ...(notesFirst ? [] : extras).map(entry => entry.text), ...(more ? [more] : []), ...evidenceNote, footer].join('\n');
-        return { text, targetResolved };
+        const printed = [header, ...(notesFirst ? extras : []).map(entry => entry.text), ...withEvidence, ...standalone,
+          ...(notesFirst ? [] : extras).map(entry => entry.text), ...(more ? [more] : []), ...evidenceNote].join('\n');
+        // The evidence lines changed the printed text: a complete answer is certified again on what is printed.
+        const sealed = coverage.kind === 'complete' ? coverageLine(seal(printed)) : footer;
+        return { text: `${printed}\n${sealed}`, targetResolved };
       }
       if (chain) attempt++;
       else if (noteCount) noteCount--;

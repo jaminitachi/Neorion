@@ -180,7 +180,8 @@ export function backendWrappers(index: BackendIndex, target: string, expired: ()
     rows, notes, title: label(method ?? endpoint.method, gap ? path : endpoint.path), ...gap ? {} : { targets: [handler.file] }, unit: 'layers',
     count: `${shown.length} layers, ${new Set(rows.flatMap(entry => entry.files)).size} files`,
     partial,
-    scope: 'indexed backend chains'
+    scope: 'indexed backend chains',
+    ...gap ? {} : { chain: { index, endpoint, ...head ? { head } : {}, shown } }
   } satisfies QueryResult };
 }
 

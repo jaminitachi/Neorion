@@ -1,3 +1,4 @@
+import type { ChainSubject } from './Checker';
 import { compileMiddlewareMatcher, middlewareMatcher } from '../core/analyzers/NextRouteMatch';
 import { AI_SDK_TRANSPORT, AI_SDK_URL_OVERRIDE, transportIssue, advanceRenderGuards, CALLABLE_WRITE_ISSUE, GRAPH_INDEX_REVISION, GraphReferenceKind, isTestFile, lexicalOwner, pagesRouteIssues, pagesUrlIssues, routeRewriteIssues, REWRITE_QUERY_REVISION, renderGuardKey, renderIssue, renderSiteKey,
   type ExternalCall, type FetchEntry, type FlowGate, type ModuleImport, type PageRenderCondition, type QueryIndex,
@@ -52,6 +53,8 @@ export type QueryResult = {
   unit?: string;
   routerTraversal?: ReadonlySet<number>;
   regenerate?: boolean;
+  // Backend wrappers: the endpoint and layers the rows show, for the checker (see Checker.ts).
+  chain?: ChainSubject;
 };
 export type ChangeOrigin = { file: string; name: string; ids: NodeId[]; removed?: boolean; startsAt?: number;
   renamed?: boolean; externalOnly?: boolean; importFiles?: ReadonlySet<string> };
