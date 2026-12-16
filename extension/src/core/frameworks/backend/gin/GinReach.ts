@@ -94,6 +94,15 @@ export class GinReach {
     return this.exhausted || result;
   }
 
+  // One declaration's own facts, without the module-wide call graph: whether it names a router itself, and the
+  // declarations it may call or read, resolved by static type where known. For a caller that walks the graph on its own,
+  // bounded. Past the work budget it counts as naming a router. CLI command trees are not followed (see targets).
+  step(start: Declaration): { seed: boolean; next: Declaration[] } {
+    const facts = this.scan(start, true);
+    if (this.exhausted) return { seed: true, next: [] };
+    return { seed: facts.seed, next: [...facts.edges].map(key => this.nodes.get(key)).filter(node => node !== undefined) };
+  }
+
   // Whether a call should be followed: it reaches Gin, runs a CLI command tree, or may write a package-level variable that
   // code reaching Gin (or a function such code calls) reads, such as a configuration value read when routes are registered.
   invokes(start: Declaration): boolean {

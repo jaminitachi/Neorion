@@ -225,12 +225,10 @@ export class GroupFlow {
   // `legacy` runs the forward search from main without the engine-anchored call graph (GinReach): every call is followed
   // and reach is decided by name. It is the fallback when that search cannot decide which CLI command serves Gin, fails or
   // exceeds its budget (see GinAdapter).
-  // `reach` may be shared by both searches over the same source: its facts do not depend on the search.
-  constructor(private readonly packages: GoPackages, private readonly index: BackendIndex, private readonly legacy = false,
-    reach?: GinReach) {
+  constructor(private readonly packages: GoPackages, private readonly index: BackendIndex, private readonly legacy = false) {
     this.gates = new ConfigGates(packages);
     this.prefixes = new ConfigPrefix(packages);
-    this.reach = reach ?? new GinReach(packages);
+    this.reach = new GinReach(packages);
   }
 
   run() {
@@ -1196,15 +1194,21 @@ export class GroupFlow {
         (this.mayRegister(value) || every && this.packages.reachesGinImports(value.def.file.pkg))) {
         // A function that may register routes or middleware, handed to code outside the analysis (`lib.Serve(run)`,
         // `once.Do(func() { r.Use(m) })`). It may run at any time, so every answer is partial, matched or not.
-        // Handed to a package that cannot reach Gin, the forward search confirms it by static type (see reachesByName).
-        const registers = this.mayRegister(value) && (!every || !this.legacy || this.reach.reaches(value.def));
-        if (registers) this.issue(frame, node, `Gin registration function ${value.name} passed to ${callee} unresolved`);
+        // Handed to a package that cannot reach Gin, the forward search (which matches methods by name) names it only when
+        // following it registered something.
+        const confirm = every && this.legacy;
+        const registers = this.mayRegister(value);
+        if (registers && !confirm) this.issue(frame, node, `Gin registration function ${value.name} passed to ${callee} unresolved`);
+        const before = this.registrations();
         // The library may call it there (a lifecycle hook, a run or init callback): it is followed as possibly called, in
         // argument order, with unknown arguments. What it registers is conditional and the answer stays partial.
         if (field(value.def.node, 'body')) {
           const via = [...frame.via, `${callee}(...) at ${frame.file.path}:${site(frame, node).line}`];
           const guards = [...frame.guards, { ...this.guard('branch', frame), library: true }];
           this.invoke(value.def, [], value.receiver, { ...frame, via, guards, conditional: true, idle: false, library: true }, value.closure);
+        }
+        if (registers && confirm && this.registrations() !== before) {
+          this.issue(frame, node, `Gin registration function ${value.name} passed to ${callee} unresolved`);
         }
       } else if (value.kind === 'address') {
         escape(this.evaluate(value.target, value.frame));
@@ -1228,6 +1232,12 @@ export class GroupFlow {
         }
       } else escape(arg.value);
     }
+  }
+
+  // How many routes, middleware layers and issues the analysis has recorded: unchanged across code that registered nothing
+  // and found nothing it could not resolve.
+  private registrations() {
+    return this.index.endpoints.length + this.index.layers.length + this.routerIssues.length + this.unmatched.length;
   }
 
   // Whether a function value handed to unanalyzed code may add routes or middleware. Its declaration reaches Gin, or it
@@ -2554,10 +2564,14 @@ export class GroupFlow {
     if (known !== undefined) return known;
     const seen = new Map<string, Declaration>([[key(start), start]]);
     const queue = [start];
-    const visit = (declaration: Declaration | undefined) => {
+    // Declarations reached from code in a package that cannot reach Gin, through its edges resolved by static type: they
+    // are read the same way (see below).
+    const typed = new Set<string>();
+    const visit = (declaration: Declaration | undefined, byType = false) => {
       if (declaration && !seen.has(key(declaration))) {
         seen.set(key(declaration), declaration);
         queue.push(declaration);
+        if (byType) typed.add(key(declaration));
       }
     };
     const types = new Set<string>();
@@ -2581,9 +2595,12 @@ export class GroupFlow {
       const { file, node } = queue[index];
       // Code in a package that cannot reach Gin through its imports reaches it only through values it is handed or reads
       // (an interface method, a function value): the engine-anchored call graph resolves those by static type where it can,
-      // instead of every method of the same name.
-      if (!this.packages.reachesGinImports(file.pkg)) {
-        reaches = this.reach.reaches(queue[index]);
+      // instead of every method of the same name, and so is everything it reaches that way. Only the edges of each
+      // declaration are read: the walk stays bounded.
+      if (typed.has(key(queue[index])) || !this.packages.reachesGinImports(file.pkg)) {
+        const step = this.reach.step(queue[index]);
+        reaches = step.seed;
+        for (const next of step.next) visit(next, true);
         continue;
       }
       const ginImport = (name: string) => file.imports.get(name)?.startsWith(ginModule) ?? false;
@@ -2618,7 +2635,10 @@ export class GroupFlow {
       }
     }
     if (reaches) this.nameReach.set(key(start), true);
-    else for (const id of seen.keys()) this.nameReach.set(id, false);
+    // Code read by static type is not known to reach nothing by name: only the rest is remembered.
+    else for (const [id, declaration] of seen) {
+      if (!typed.has(id) || !this.packages.reachesGinImports(declaration.file.pkg)) this.nameReach.set(id, false);
+    }
     return reaches;
   }
 
