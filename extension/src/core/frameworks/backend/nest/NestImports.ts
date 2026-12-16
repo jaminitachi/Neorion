@@ -1,11 +1,13 @@
-import { Node, SyntaxKind, type Identifier, type Statement } from 'ts-morph';
+import { Node, SyntaxKind, type Identifier, type ReturnStatement, type Statement } from 'ts-morph';
 import type { Assignment } from '../RunEnv';
-import { bindArguments, callable, type Callable, definition, envValue, functionScope, literal, localFunction, value, withArguments, type FunctionNode } from './NestSyntax';
+import { bindArguments, callable, type Callable, computedImport, definition, dynamicImport, envValue, fromComputedImport, functionScope, literal,
+  localFunction, value, withArguments, type FunctionNode } from './NestSyntax';
 
 // An environment variable whose literal fallback decided a static value.
 export type EnvDefault = { name: string; fallback?: string; assignment?: Assignment; node: Node };
 export type UndeterminedSpread = { node: Node; name: string };
-type ImportEntry = { node: Node; spreads?: UndeterminedSpread[] };
+// `cond` marks an entry added under a guard that cannot be decided before the application runs.
+type ImportEntry = { node: Node; spreads?: UndeterminedSpread[]; cond?: boolean };
 type ListNote = EnvDefault | { node: Node };
 
 const failed = Symbol('unresolved');
@@ -14,8 +16,10 @@ const failed = Symbol('unresolved');
 // of local functions or static methods of project classes (awaited when async, their parameters
 // bound to the call's arguments) that build an array from const/let arrays, `push` calls, an `if`
 // or a `switch` on a literal, a bound argument or `process.env.X || 'default'` (evaluated for the
-// default and reported through `defaults`, so callers mark the answer partial). Anything else is
-// reported through `unknown` and may contribute entries from multiple branches.
+// default and reported through `defaults`, so callers mark the answer partial). Entries an `if` that
+// cannot be decided adds are kept as `cond`; a `try` block runs as if nothing throws. An
+// `await import()` of a computed path is reported through `unknown`, and the modules it binds are
+// left out. Anything else is reported through `unknown` and may contribute entries from multiple branches.
 export function staticModules(node: Node | undefined, unknown: (node: Node) => void, defaults: EnvDefault[]): ImportEntry[] {
   if (!node) return [];
   const notes: ListNote[] = [];
@@ -29,6 +33,42 @@ export function staticModules(node: Node | undefined, unknown: (node: Node) => v
     else unknown(note.node);
   }
   return result;
+}
+
+// The `imports` of a module literal a method returns (`return { module: AppModule, imports: [...modules, ...imports] }`),
+// with the lists it names built by running the statements before that return (see step). Falls back to
+// staticModules unless the return is a statement of the method body itself and every statement before it runs.
+export function returnedModules(statement: ReturnStatement, field: Node | undefined, unknown: (node: Node) => void,
+  defaults: EnvDefault[]): ImportEntry[] | undefined {
+  if (!field) return [];
+  const body = statement.getParent();
+  if (!Node.isBlock(body)) return;
+  const notes: ListNote[] = [];
+  const env: Env = new Map();
+  const before = body.getStatements().slice(0, body.getStatements().indexOf(statement));
+  if (execute(before, env, notes, 0).kind !== 'next') return;
+  // Each spread that cannot be followed (`...modules` of a loader that returns an unknown call) is reported alone.
+  const result: ImportEntry[] = [];
+  for (const element of Node.isArrayLiteralExpression(field) ? field.getElements() : [field]) {
+    const entries = Node.isArrayLiteralExpression(field) && !Node.isSpreadElement(element) ? [{ node: element }] : list(element, env, notes, 0);
+    if (entries === failed) notes.push({ node: element });
+    else result.push(...entries);
+  }
+  for (const note of notes) {
+    if ('name' in note) defaults.push(note);
+    else unknown(note.node);
+  }
+  return result;
+}
+
+// `if (cached) return cached;`: a module an earlier call built and cached, returned again as it was.
+export function cacheHit(statement: Node) {
+  const returned = Node.isReturnStatement(statement) ? statement.getExpression() : undefined;
+  let branch: Node | undefined = statement.getParent();
+  if (Node.isBlock(branch) && branch.getStatements().length === 1) branch = branch.getParent();
+  if (!Node.isIfStatement(branch) || branch.getElseStatement() || !Node.isIdentifier(returned)) return false;
+  const test = branch.getExpression();
+  return Node.isIdentifier(test) && !!definition(test) && definition(test) === definition(returned);
 }
 
 type Env = Map<Node, ImportEntry[]>;
@@ -90,8 +130,15 @@ function awaited(node: Node | undefined): boolean {
   return Node.isVariableDeclaration(decl) && decl.getVariableStatement()?.getDeclarationKind() === 'const' && awaited(decl.getInitializer());
 }
 
-// `import('./x')`: binding its result (`const { XModule } = await import('./x')`) runs only the module's top level.
-const dynamicImport = (node: Node | undefined) => Node.isCallExpression(node) && node.getExpression().getKind() === SyntaxKind.ImportKeyword;
+const mutators = new Set(['push', 'unshift']);
+
+// An initializer that reads no list being built (`const isTest = process.env.NODE_ENV === 'test'`, a local arrow function).
+function inert(node: Node, env: Env) {
+  return ![node, ...node.getDescendantsOfKind(SyntaxKind.Identifier)].some(identifier => {
+    const decl = Node.isIdentifier(identifier) ? definition(identifier) : undefined;
+    return decl && env.has(decl);
+  });
+}
 
 // True when every variable a list name resolves through (`const extra = modules`) is only read:
 // spread into an array literal, used as an `imports:` value, returned, imported/exported under the
@@ -118,7 +165,7 @@ function unshared(node: Identifier, env: Env): boolean {
       if ((Node.isPropertyAssignment(parent) && parent.getInitializer() === reference || Node.isShorthandPropertyAssignment(parent)) &&
           parent.getName() === 'imports') continue;
       const call = parent?.getParent();
-      if (env.has(decl) && Node.isPropertyAccessExpression(parent) && parent.getName() === 'push' && parent.getExpression() === reference &&
+      if (env.has(decl) && Node.isPropertyAccessExpression(parent) && mutators.has(parent.getName()) && parent.getExpression() === reference &&
           Node.isCallExpression(call) && call.getExpression() === parent && Node.isExpressionStatement(call.getParent()) &&
           call.getFirstAncestor(entry => functionScope(entry)) === scope) continue;
       return false;
@@ -148,28 +195,37 @@ function run(fn: Callable, defaults: ListNote[], depth: number): ImportEntry[] |
 
 type Outcome = { kind: 'next' } | { kind: 'break' } | { kind: 'return'; value: ImportEntry[] } | { kind: 'fail' };
 
-function execute(statements: Statement[], env: Env, defaults: ListNote[], depth: number): Outcome {
+function execute(statements: Statement[], env: Env, defaults: ListNote[], depth: number, cond = false): Outcome {
   for (const statement of statements) {
-    const outcome = step(statement, env, defaults, depth);
+    const outcome = step(statement, env, defaults, depth, cond);
     if (outcome.kind !== 'next') return outcome;
   }
   return { kind: 'next' };
 }
 
-function step(statement: Statement, env: Env, defaults: ListNote[], depth: number): Outcome {
+function step(statement: Statement, env: Env, defaults: ListNote[], depth: number, cond = false): Outcome {
+  const mark = (entries: ImportEntry[]) => cond ? entries.map(entry => ({ ...entry, cond: true })) : entries;
   if (Node.isVariableStatement(statement)) {
     for (const decl of statement.getDeclarations()) {
       const init = decl.getInitializer();
       const resolved = value(init);
-      if (dynamicImport(resolved) && statement.getDeclarationKind() === 'const') continue;
-      if (!Node.isIdentifier(decl.getNameNode())) return { kind: 'fail' };
-      if (!init) continue;
+      if (dynamicImport(resolved) && statement.getDeclarationKind() === 'const') {
+        if (computedImport(resolved)) defaults.push({ node: resolved! });
+        continue;
+      }
+      const constant = statement.getDeclarationKind() === 'const' && !!init && inert(init, env);
+      if (!Node.isIdentifier(decl.getNameNode()) && !constant) return { kind: 'fail' };
+      if (!init || !Node.isIdentifier(decl.getNameNode())) continue;
       if (Node.isArrayLiteralExpression(resolved) || Node.isCallExpression(resolved) && callable(resolved.getExpression())) {
-        const entries = list(init, env, defaults, depth + 1);
+        const notes: ListNote[] = [];
+        const entries = list(init, env, notes, depth + 1);
+        // A call that does not build a list (`const cached = this.getCached(key)`) is a const like any other.
+        if (entries === failed && constant && Node.isCallExpression(resolved)) continue;
         if (entries === failed) return { kind: 'fail' };
-        env.set(decl, entries);
-      // Any other initializer may mutate a list (`const last = modules.pop()`); only strings are known inert.
-      } else if (statement.getDeclarationKind() !== 'const' || staticString(init, []) === undefined) return { kind: 'fail' };
+        defaults.push(...notes);
+        env.set(decl, mark(entries));
+      // Any other initializer may mutate a list (`const last = modules.pop()`); a const reading none is inert.
+      } else if (statement.getDeclarationKind() !== 'const' || staticString(init, []) === undefined && !inert(init, env)) return { kind: 'fail' };
     }
     return { kind: 'next' };
   }
@@ -178,24 +234,44 @@ function step(statement: Statement, env: Env, defaults: ListNote[], depth: numbe
     const access = Node.isCallExpression(call) ? call.getExpression() : undefined;
     const target = Node.isPropertyAccessExpression(access) ? access.getExpression() : undefined;
     const decl = Node.isIdentifier(target) ? definition(target) : undefined;
-    if (!Node.isCallExpression(call) || !Node.isPropertyAccessExpression(access) || access.getName() !== 'push' ||
+    if (!Node.isCallExpression(call) || !Node.isPropertyAccessExpression(access) || !mutators.has(access.getName()) ||
         !decl || !env.has(decl)) return { kind: 'fail' };
+    const added: ImportEntry[] = [];
     for (const arg of call.getArguments()) {
-      const entries = Node.isSpreadElement(arg) ? list(arg, env, defaults, depth + 1) : [{ node: arg }];
+      // A module bound from a computed `import()` path was reported where it is imported.
+      const entries = Node.isSpreadElement(arg) ? list(arg, env, defaults, depth + 1) : fromComputedImport(arg) ? [] : [{ node: arg }];
       if (entries === failed) return { kind: 'fail' };
-      env.get(decl)!.push(...entries);
+      added.push(...mark(entries));
     }
+    if (access.getName() === 'push') env.get(decl)!.push(...added);
+    else env.get(decl)!.unshift(...added);
     return { kind: 'next' };
   }
-  if (Node.isBlock(statement)) return execute(statement.getStatements(), env, defaults, depth);
+  if (Node.isBlock(statement)) return execute(statement.getStatements(), env, defaults, depth, cond);
   if (Node.isIfStatement(statement)) {
+    const then = statement.getThenStatement();
+    if (cacheHit(Node.isBlock(then) ? then.getStatements()[0] : then)) return { kind: 'next' };
     const test = envValue(statement.getExpression(), (name, node, assignment) => defaults.push({ name, node, assignment }));
-    if (!test) return { kind: 'fail' };
+    if (!test) {
+      // Either branch may run: both add their entries as conditional, and neither may leave the function.
+      for (const branch of [statement.getThenStatement(), statement.getElseStatement()]) {
+        const outcome = branch ? step(branch, env, defaults, depth, true) : { kind: 'next' };
+        if (outcome.kind !== 'next') return { kind: 'fail' };
+      }
+      return { kind: 'next' };
+    }
     const branch = test.value ? statement.getThenStatement() : statement.getElseStatement();
-    return branch ? step(branch, env, defaults, depth) : { kind: 'next' };
+    return branch ? step(branch, env, defaults, depth, cond) : { kind: 'next' };
   }
-  if (Node.isBreakStatement(statement)) return statement.getLabel() ? { kind: 'fail' } : { kind: 'break' };
+  if (Node.isTryStatement(statement)) {
+    const outcome = execute(statement.getTryBlock().getStatements(), env, defaults, depth, cond);
+    const final = statement.getFinallyBlock();
+    if (outcome.kind !== 'next' || !final) return outcome;
+    return execute(final.getStatements(), env, defaults, depth, cond);
+  }
+  if (Node.isBreakStatement(statement)) return statement.getLabel() || cond ? { kind: 'fail' } : { kind: 'break' };
   if (Node.isReturnStatement(statement)) {
+    if (cond) return { kind: 'fail' };
     const expression = statement.getExpression();
     const entries = expression ? list(expression, env, defaults, depth + 1) : failed;
     return entries === failed ? { kind: 'fail' } : { kind: 'return', value: entries };
@@ -215,7 +291,7 @@ function step(statement: Statement, env: Env, defaults: ListNote[], depth: numbe
     if (start === -1) return { kind: 'next' };
     // Cases fall through until a break or return.
     for (const clause of clauses.slice(start)) {
-      const outcome = execute(clause.getStatements(), env, defaults, depth);
+      const outcome = execute(clause.getStatements(), env, defaults, depth, cond);
       if (outcome.kind === 'break') return { kind: 'next' };
       if (outcome.kind !== 'next') return outcome;
     }

@@ -507,6 +507,46 @@ test('Nest follows an awaited register() and its loader, and binds the root dyna
   assert.match(unresolved, /guard McpDelegationGuard/);
 });
 
+const awaitedLoader = path.join(__dirname, 'fixtures/nest-awaited-loader');
+
+test('Nest reads the module graph an awaited register() builds through a loader helper and awaited register() calls', t => {
+  const { edit, query } = project(t, awaitedLoader);
+  const health = query('GET /api/health');
+  const rows = output => [...output.matchAll(/^\d+ \S+ (\w+) (\w+)/gm)].map(([, kind, name]) => `${kind} ${name}`);
+  assert.deepEqual(rows(health), [
+    'middleware GateMiddleware', 'middleware TraceMiddleware',
+    // A plain module class the loader lists, with its own configure(), registers after the root's (import distance 1).
+    'middleware ReqCtxMiddleware',
+    'guard DelegationGuard', 'guard EditionGuard', 'guard FeatureAbilityGuard',
+    // APP_INTERCEPTOR providers of the root first, then of the modules it imports, before useGlobalInterceptors.
+    'interceptor ScopeInterceptor', 'interceptor TokenScopeInterceptor', 'interceptor WarningsInterceptor',
+    'interceptor AuditTrailInterceptor', 'interceptor ResponseInterceptor', 'interceptor SsoInterceptor'], health);
+  assert.match(health, /^3 src\/modules\/req-ctx\/module.ts:9 middleware ReqCtxMiddleware \[module ReqCtxModule; forRoutes '\*' at src\/modules\/req-ctx\/module.ts:9; prefix "api" at src\/main.ts:9; via loader src\/modules\/app\/loader.ts:40; def src\/modules\/req-ctx\/middleware.ts:3\]$/m, health);
+  // A `global: true` module without @Module metadata, extending a base class that adds none.
+  assert.match(health, /^9 src\/modules\/validation\/module.ts:12 interceptor WarningsInterceptor \[module ValidationModule; APP_INTERCEPTOR; def src\/common\/interceptors.ts:13\]$/m, health);
+  // `return this.cacheModule(cacheKey, { ... imports: [await AuditTrailModule.register(configs)] })` after `if (cached) return cached;`.
+  assert.match(health, /^10 src\/modules\/audit-trail\/module.ts:14 interceptor AuditTrailInterceptor \[module AuditTrailModule; APP_INTERCEPTOR; /m, health);
+  // Pushed under `getEdition() !== EDITIONS.Cloud`, which cannot be decided: kept, marked conditional.
+  assert.match(health, /^5 src\/modules\/workflows\/module.ts:11 guard EditionGuard \[module WorkflowsModule; APP_GUARD; def src\/common\/guards.ts:13\] \[cond\]$/m, health);
+  // Pushed only when ENABLE_METRICS is 'true'.
+  assert.doesNotMatch(health, /MetricsMiddleware/);
+  // Only the computed `await import(`${...}/audit/module`)` stays unresolved, at that line.
+  assert.deepEqual(health.match(/^# partial: dynamic module.*$/gm), ['# partial: dynamic module imports unresolved (src/modules/app/loader.ts:60)'], health);
+  assert.doesNotMatch(health, /module imported as more than one module instance|middleware order across modules uncertain|^# complete/m, health);
+  const status = query('GET /api/migration-status');
+  assert.match(status, /^3 \S+ middleware ReqCtxMiddleware \[module ReqCtxModule;/m, status);
+  assert.match(status, /^8 \S+ interceptor WarningsInterceptor \[module ValidationModule;/m, status);
+
+  // A loader whose result cannot be followed is partial at its call, never complete; the rest of the graph still reads.
+  edit('src/modules/app/loader.ts', content => content.replace('    return [...staticModules, ...dynamicModules];', '    return someUnknownCall();')
+    .replace('const mainDbOptions', 'declare function someUnknownCall(): DynamicModule[];\nconst mainDbOptions'));
+  const unknown = query('GET /api/health');
+  assert.deepEqual(unknown.match(/^# partial: dynamic module.*$/gm), ['# partial: dynamic module imports unresolved (src/modules/app/module.ts:31)'], unknown);
+  assert.doesNotMatch(unknown, /^# complete/m, unknown);
+  assert.doesNotMatch(unknown, /ReqCtxMiddleware/, unknown);
+  assert.match(unknown, /interceptor WarningsInterceptor \[module ValidationModule;/, unknown);
+});
+
 // Replaces the dynamic-register fixture's sources with `files`.
 function dynamicRegisterProject(t, files) {
   const result = project(t, dynamicRegister);
@@ -576,12 +616,13 @@ test('Nest orders global enhancers by module insertion: a dynamic module\'s impo
   const scanned = query('GET /users/:id');
   assert.deepEqual(guards(scanned), ['guard JwtAuthGuard', 'guard RolesGuard'], scanned);
   assert.match(scanned, /^# complete:/m);
-  // A dynamic module among dynamic imports inserts its own imports interleaved with its siblings: undecided.
+  // A dynamic module among settled dynamic imports inserts its own imports after its siblings: every insert takes the
+  // same steps through Promise.all, so Nest adds the modules level by level (injector/container.js addDynamicModules).
   edit('src/app.module.ts', content => content.replace('@Module({ imports: [CoreModule, UsersModule] })', '@Module({})')
     .replace('imports: []', 'imports: [CoreModule.forRoot(), UsersModule]'));
   const nested = query('GET /users/:id');
-  assert.match(nested, /^# partial: dynamic module import order unresolved \(src\/app.module.ts:\d+\)$/m, nested);
-  assert.doesNotMatch(nested, /# complete:/);
+  assert.deepEqual(guards(nested), ['guard RolesGuard', 'guard JwtAuthGuard'], nested);
+  assert.match(nested, /^# complete:/m, nested);
 });
 
 test('Nest leaves a dynamic module\'s forwardRef or un-awaited pending imports unordered and inserts settled ones in place', t => {
@@ -1265,7 +1306,7 @@ test('Nest workspace packages shipping TypeScript source are not inert', t => {
     const output = query(target);
     // Analyzed as project source, forRoot()'s APP_GUARD provider is a global guard (or the import stays partial).
     if (!/^# partial: module (?:import|metadata) unresolved \(main\.ts:\d+\)$/m.test(output)) {
-      assert.match(output, /^\d+ workspace\/auth\/src\/auth\.module\.ts:\d+ guard AuthGuard \[module; APP_GUARD; /m, label);
+      assert.match(output, /^\d+ workspace\/auth\/src\/auth\.module\.ts:\d+ guard AuthGuard \[module AuthModule; APP_GUARD; /m, label);
     }
   }
 });
@@ -1290,7 +1331,7 @@ test('Nest local modules behind a tsconfig baseUrl alias are not judged as the s
     original.replace(/imports: \[InertModule, [^\n]*\] \}\)\nclass Inert/,
       'imports: [InertModule, InertModule.register({}), Feature, TypedModule, AppConfigModule.forRoot()] })\nclass Inert'));
   const output = query(target);
-  assert.match(output, /^1 config\/app-config\.module\.ts:7 guard ConfigGuard \[module; APP_GUARD; def config\/app-config\.module\.ts:3\]$/m);
+  assert.match(output, /^1 config\/app-config\.module\.ts:7 guard ConfigGuard \[module AppConfigModule; APP_GUARD; def config\/app-config\.module\.ts:3\]$/m);
 });
 
 test('Nest package verdicts are cached per scanned file and independent of order', t => {
@@ -5761,22 +5802,22 @@ bootstrap();
   const direct = query('GET /items');
   assert.deepEqual(layers(direct), ['RequestId', 'Audit'], direct);
   assert.match(direct, /^# complete:/m, direct);
-  // Global-first shipped in 11.0.5: 11.0.4 keeps the distance order, left partial.
+  // Global-first shipped in 11.0.5: 11.0.4 keeps the distance order (AppModule 0, RequestContextModule 1).
   for (const file of ['package.json', 'package-lock.json']) edit(file, content => content.replace(/11\.1\.29/g, '11.0.4'));
   const early = query('GET /items');
   assert.deepEqual(layers(early), ['Audit', 'RequestId'], early);
-  assert.match(early, /^# partial: middleware order across modules uncertain/m, early);
+  assert.doesNotMatch(early, /order across modules uncertain/, early);
   // A range read by its lower bound: ~11.1 is 11.1.0, after 11.0.5.
   edit('package.json', content => content.replace(/"@nestjs\/core":\s*"[^"]*"/, '"@nestjs/core":"~11.1"'));
   edit('package-lock.json', () => '{"lockfileVersion":3,"packages":{}}');
   const ranged = query('GET /items');
   assert.deepEqual(layers(ranged), ['RequestId', 'Audit'], ranged);
   for (const file of ['package.json', 'package-lock.json']) edit(file, () => fs.readFileSync(path.join(__dirname, 'fixtures/nest-catchall', file), 'utf8').replace(/7\.6\.18/g, '11.0.4'));
-  // Before Nest 11 every module orders by import distance: AppModule first, still left partial.
+  // Before Nest 11 every module orders by import distance: AppModule first.
   for (const file of ['package.json', 'package-lock.json']) edit(file, content => content.replace(/11\.0\.4/g, '10.4.22'));
   const nest10 = query('GET /items');
   assert.deepEqual(layers(nest10), ['Audit', 'RequestId'], nest10);
-  assert.match(nest10, /^# partial: middleware order across modules uncertain/m, nest10);
+  assert.doesNotMatch(nest10, /order across modules uncertain/, nest10);
   // An unknown version claims no order across modules.
   for (const file of ['package.json', 'package-lock.json']) edit(file, content => content.replace(/"version":"10\.4\.22"/g, '"version":"x"').replace(/\^10\.4\.22/g, '*'));
   const unknown = query('GET /items');

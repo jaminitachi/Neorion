@@ -5,7 +5,7 @@ import { bindArguments, common, core, definition, elements, imported, literal, l
   substitute, value, type Arguments, type FunctionNode } from './NestSyntax';
 
 export type Enhancer = 'guard' | 'interceptor' | 'pipe';
-export type Binding = { conditional?: boolean; unordered?: boolean; ids?: number[] };
+export type Binding = { conditional?: boolean; unordered?: boolean; ids?: number[]; owner?: string };
 
 const enhancerKinds: Record<string, Enhancer> = { UseGuards: 'guard', UseInterceptors: 'interceptor', UsePipes: 'pipe' };
 // @nestjs/common decorators that only define reflect metadata. SerializeOptions returns
@@ -159,7 +159,7 @@ export class NestModel {
         if (kind === 'middleware') continue;
       }
       output.push(this.add({
-        ...this.site(site), kind, scope, name: callee.getText(),
+        ...this.site(site), kind, scope, ...context.owner ? { owner: context.owner } : {}, name: callee.getText(),
         call: args !== undefined ? `(${Node.isNewExpression(resolved) ? 'new' + (args ? ' ' : '') : ''}${args})` : undefined,
         def: defSite && [defSite.file, defSite.line], via: library ? [...via, library] : via,
         flags: flags.length ? flags : undefined
