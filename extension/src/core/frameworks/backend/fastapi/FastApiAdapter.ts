@@ -835,26 +835,45 @@ class Registration {
     return named.map(param => ({ name: param.name, fallback: param.fallback && ref(cls.scope, param.fallback) }));
   }
 
-  // The fields an entry class matches request paths with: `<path>.startswith(self.<field>)` (prefixes) and
-  // `.endswith(...)` (suffixes) in its methods, also over each element (`any(path.startswith(p) for p in self.<field>)`).
+  // The fields an entry class matches request paths with. A method testing paths must be exactly `return <test> or
+  // <test> ...` with each test `<path>.startswith(self.<field>)` (prefixes), `.endswith(...)` (suffixes), or the same
+  // over each element (`any(path.startswith(p) for p in self.<field>)`). Any other shape (an exact-path `in` test, a
+  // negated or `and`-ed test, an exclusion list, statements before the return) leaves the matching undefined.
   private lazyMatching(cls: Ref) {
     const prefixes = new Set<string>(), suffixes = new Set<string>();
-    for (const node of cls.node.descendantsOfType('call')) {
-      const method = node ? field(callee(node), 'attribute')?.text : undefined;
-      if (method !== 'startswith' && method !== 'endswith') continue;
-      let source = unwrap(positional(node));
-      if (source?.type === 'identifier') {
-        const name = source.text;
-        for (let parent = node!.parent; parent && parent.id !== cls.node.id; parent = parent.parent) {
-          const clause = parent.type === 'for_statement' ? parent : children(parent).find(child => child.type === 'for_in_clause');
-          if (clause && field(clause, 'left')?.text === name) {
-            source = unwrap(field(clause, 'right'));
-            break;
-          }
+    const tests = (node: PyNode): boolean => node.type === 'call' && ['startswith', 'endswith'].includes(field(callee(node), 'attribute')?.text ?? '');
+    for (const method of statements(cls.node).map(definition)) {
+      if (method.type !== 'function_definition' || ![...method.descendantsOfType('call')].some(node => !!node && tests(node))) continue;
+      const params = children(field(method, 'parameters')).map(parameterName);
+      const path = params[1];
+      const body = statements(method).filter(node => !(node.type === 'expression_statement' && children(node)[0]?.type === 'string'));
+      if (!path || body.length !== 1 || body[0].type !== 'return_statement') return;
+      const terms: PyNode[] = [];
+      const split = (node: PyNode | undefined): boolean => {
+        node = unwrap(node);
+        if (!node) return false;
+        if (node.type === 'boolean_operator') return field(node, 'operator')?.text === 'or' && split(field(node, 'left')) && split(field(node, 'right'));
+        terms.push(node);
+        return true;
+      };
+      if (!split(children(body[0])[0])) return;
+      for (const term of terms) {
+        let test = term, element: string | undefined, source: PyNode | undefined;
+        if (term.type === 'call' && callee(term)?.type === 'identifier' && callee(term)!.text === 'any') {
+          const generator = field(term, 'arguments');
+          const clauses = generator?.type === 'generator_expression' ? children(generator).filter(child => child.id !== field(generator, 'body')?.id) : [];
+          const body = generator?.type === 'generator_expression' ? unwrap(field(generator, 'body')) : undefined;
+          if (!body || clauses.length !== 1 || clauses[0].type !== 'for_in_clause' || field(clauses[0], 'left')?.type !== 'identifier') return;
+          test = body;
+          element = field(clauses[0], 'left')!.text;
+          source = unwrap(field(clauses[0], 'right'));
         }
+        if (!tests(test) || field(callee(test), 'object')?.text !== path || argumentsOf(test).length !== 1) return;
+        const argument = unwrap(positional(test));
+        if (element !== undefined ? argument?.type !== 'identifier' || argument.text !== element : !(source = argument)) return;
+        if (source?.type !== 'attribute' || field(source, 'object')?.text !== params[0]) return;
+        (field(callee(test), 'attribute')!.text === 'startswith' ? prefixes : suffixes).add(field(source, 'attribute')!.text);
       }
-      const object = source?.type === 'attribute' ? field(source, 'object') : undefined;
-      if (object?.type === 'identifier') (method === 'startswith' ? prefixes : suffixes).add(field(source!, 'attribute')!.text);
     }
     return prefixes.size ? { prefixes, suffixes } : undefined;
   }
@@ -1607,7 +1626,9 @@ class Registration {
       if (!files.has(scope.module.file) && files.size === 1 && !this.lazyRun) {
         this.issue(router.issues, 'registration order across modules unresolved', binding);
       }
-      files.add(scope.module.file);
+      // A lazy registration runs at request time from the registry's module: it says nothing about the order of the
+      // app's own registrations, so it does not count as a registering module (a later module still does).
+      if (!this.lazyRun) files.add(scope.module.file);
       this.registrationFiles.set(router, files);
     }
     if (conditional && !this.gate) this.issue(registrationIssues, 'conditional registration', binding);

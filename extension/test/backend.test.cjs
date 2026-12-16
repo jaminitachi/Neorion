@@ -6644,6 +6644,76 @@ test('Nest keeps third-party routers, registered-on consts and unresolved alias 
   assert.doesNotMatch(alias, /^# complete/m);
 });
 
+test('FastAPI keeps a lazy registry partial when a test module registers on the app or matches() tests more than prefixes', t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'neorion-lazy-registry-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const cwd = path.join(root, 'app');
+  const files = {
+    'pyproject.toml': '[project]\nname = "demo"\nversion = "0.1.0"\ndependencies = ["fastapi==0.79.1"]\n',
+    'app/__init__.py': '', 'app/features/__init__.py': '',
+    'app/_lazy_features.py': 'import importlib\nfrom dataclasses import dataclass, field\nfrom typing import Callable\n\nfrom fastapi import FastAPI\n\n\n' +
+      'def _include_router(attr_name: str = "router") -> Callable[[FastAPI, object], None]:\n' +
+      '    def _register(app: FastAPI, module: object) -> None:\n        app.include_router(getattr(module, attr_name))\n    return _register\n\n\n' +
+      '@dataclass(frozen=True)\nclass LazyFeature:\n    name: str\n    module_path: str\n    path_prefixes: tuple[str, ...]\n' +
+      '    register_fn: Callable[[FastAPI, object], None] = field(default_factory=lambda: _include_router("router"))\n' +
+      '    exact_paths: tuple[str, ...] = ()\n\n    def matches(self, path: str) -> bool:\n' +
+      '        return any(path.startswith(p) for p in self.path_prefixes)\n\n\n' +
+      'LAZY_FEATURES = (\n' +
+      '    LazyFeature(name="models", module_path="app.features.models", exact_paths=("/v1/models",), path_prefixes=("/v1/models/",)),\n' +
+      '    LazyFeature(name="gateway", module_path="app.features.gateway", path_prefixes=("/v1/",)),\n)\n\n\n' +
+      'class LazyFeatureMiddleware:\n    def __init__(self, app, fastapi_app, features=LAZY_FEATURES):\n' +
+      '        self.app, self._fastapi_app, self._features = app, fastapi_app, features\n\n' +
+      '    async def __call__(self, scope, receive, send):\n        if scope["type"] == "http":\n' +
+      '            for feat in self._features:\n                if feat.matches(scope["path"]):\n' +
+      '                    feat.register_fn(self._fastapi_app, importlib.import_module(feat.module_path))\n' +
+      '        await self.app(scope, receive, send)\n',
+    'app/features/models.py': 'from fastapi import APIRouter, Depends\n\n\ndef require_models_scope():\n    return True\n\n\n' +
+      'router = APIRouter(dependencies=[Depends(require_models_scope)])\n\n\n@router.get("/v1/models")\nasync def list_models():\n    return []\n',
+    'app/features/gateway.py': 'from fastapi import APIRouter, Depends\n\n\ndef require_proxy_key():\n    return True\n\n\n' +
+      'router = APIRouter(dependencies=[Depends(require_proxy_key)])\n\n\n@router.get("/v1/{resource}")\nasync def get_v1_resource(resource: str):\n    return {}\n',
+    'app/main.py': 'from fastapi import FastAPI\n\nfrom app._lazy_features import LazyFeatureMiddleware\n\napp = FastAPI()\n\n\n' +
+      '@app.get("/health")\nasync def health():\n    return {"ok": True}\n\n\napp.add_middleware(LazyFeatureMiddleware, fastapi_app=app)\n'
+  };
+  for (const [file, content] of Object.entries(files)) {
+    fs.mkdirSync(path.dirname(path.join(cwd, file)), { recursive: true });
+    fs.writeFileSync(path.join(cwd, file), content);
+  }
+  const env = { ...process.env, XDG_CACHE_HOME: path.join(root, 'cache') };
+  const query = target => execFileSync(process.execPath, [cli, 'query', 'wrappers', target], { cwd, env, encoding: 'utf8' });
+  const edit = (file, change) => fs.writeFileSync(path.join(cwd, file), change(fs.readFileSync(path.join(cwd, file), 'utf8')));
+  // Without other registering modules the eager and the lazy chains are complete.
+  assert.match(query('GET /health'), /^# complete/m);
+  const gateway = query('GET /v1/things');
+  assert.match(gateway, /^# registered lazily via app\/_lazy_features\.py:\d+ LazyFeature "gateway" /m, gateway);
+  assert.match(gateway, /^# complete/m, gateway);
+  // The lazy registration (from the registry module) does not use up the cross-module check: a test module adding
+  // middleware to the app afterwards still leaves the registration order unresolved.
+  fs.mkdirSync(path.join(cwd, 'tests'));
+  fs.writeFileSync(path.join(cwd, 'tests/conftest.py'), 'from app.main import app\n\n\nclass TraceMiddleware:\n' +
+    '    def __init__(self, app):\n        self.app = app\n\n    async def __call__(self, scope, receive, send):\n' +
+    '        await self.app(scope, receive, send)\n\n\napp.add_middleware(TraceMiddleware)\n');
+  for (const target of ['GET /health', 'GET /v1/things']) {
+    const output = query(target);
+    assert.match(output, /^# partial: registration order across modules unresolved \(tests\/conftest\.py:\d+\)$/m, output);
+    assert.doesNotMatch(output, /^# complete/m, output);
+  }
+  fs.rmSync(path.join(cwd, 'tests'), { recursive: true });
+  // A matches() with another test (an exact-path `in`, a negation, an `and`) is not modeled: the registry stays partial
+  // instead of answering GET /v1/models with the gateway entry.
+  const plain = 'return any(path.startswith(p) for p in self.path_prefixes)';
+  for (const variant of [
+    'return path in self.exact_paths or any(path.startswith(p) for p in self.path_prefixes)',
+    'return not any(path.startswith(p) for p in self.path_prefixes)',
+    'return any(path.startswith(p) for p in self.path_prefixes) and not path.endswith("/")'
+  ]) {
+    edit('app/_lazy_features.py', content => content.replace(plain, variant));
+    const output = query('GET /v1/models');
+    assert.match(output, /^# partial: lazy feature registry LazyFeature entries unresolved \(app\/_lazy_features\.py:\d+\)$/m, output);
+    assert.doesNotMatch(output, /^# complete|get_v1_resource|registered lazily/m, output);
+    edit('app/_lazy_features.py', content => content.replace(variant, plain));
+  }
+});
+
 test('Nest keeps an outer route partial when parameters face literals on both sides', t => {
   const { query, edit } = project(t, outerServer);
   edit('src/health/health.controller.ts', content => content.replace("  @Post('events')",
