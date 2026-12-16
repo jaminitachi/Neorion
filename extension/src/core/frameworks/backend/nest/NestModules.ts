@@ -4,7 +4,7 @@ import { classValue, NestModel, type Enhancer } from './NestModel';
 import { analysisCache, argumentsBound, array, bindArguments, callable, common, core, definition, envValue, functionScope, imported, listRead, literal, localFunction, opaqueObject, prop,
   returned, staticMethod, unmutated, value, withArguments, type Arguments, type FunctionNode } from './NestSyntax';
 import { joinPath } from '../PathMatch';
-import { cacheHit, returnedModules, staticModules, type EnvDefault, type UndeterminedSpread } from './NestImports';
+import { cacheHit, cacheVariable, returnedModules, staticModules, type EnvDefault, type UndeterminedSpread } from './NestImports';
 import { inertPackage, packageName } from './NestPackages';
 
 const providerKinds: Record<string, Enhancer> = { APP_GUARD: 'guard', APP_INTERCEPTOR: 'interceptor', APP_PIPE: 'pipe' };
@@ -163,9 +163,24 @@ function readDynamicModule(call: Node | undefined) {
   const pending = method.isAsync() && [...body.getDescendantsOfKind(SyntaxKind.AwaitExpression),
     ...body.getDescendantsOfKind(SyntaxKind.ForOfStatement).filter(loop => loop.isAwaited())]
     .some(node => node.getFirstAncestor(parent => functionScope(parent)) === method);
-  // A method that returns its cached module again builds one module per class (the visited key is class + method).
-  const cached = ownReturns(method, body).some(cacheHit) ? `${type.getSourceFile().getFilePath()}:${type.getName()}.${method.getName()}` : undefined;
+  // A method that returns its cached module again builds one module per cache key: per class + method, or, when the
+  // key reads the method's parameters (`${name}:${isMainImport}`), per argument list as well.
+  const hit = ownReturns(method, body).map(cacheVariable).find(decl => decl);
+  const keyed = hit && readsParameter(method, hit.getInitializer()!);
+  const cached = hit ? `${type.getSourceFile().getFilePath()}:${type.getName()}.${method.getName()}` +
+    (keyed ? `(${call.getArguments().map(arg => arg.getText()).join(', ')})` : '') : undefined;
   return { type, returns, pending, cached, args: bindArguments(method as unknown as FunctionNode, call.getArguments()) };
+}
+
+// Whether an expression reads a parameter of `fn`, directly or through consts the function declares.
+function readsParameter(fn: Node, node: Node, depth = 0): boolean {
+  if (depth > 6) return true;
+  return [node, ...node.getDescendantsOfKind(SyntaxKind.Identifier)].some(identifier => {
+    const decl = Node.isIdentifier(identifier) ? definition(identifier) : undefined;
+    if (Node.isParameterDeclaration(decl)) return decl.getParent() === fn;
+    const init = Node.isVariableDeclaration(decl) && decl.getFirstAncestor(parent => functionScope(parent)) === fn ? decl.getInitializer() : undefined;
+    return !!init && readsParameter(fn, init, depth + 1);
+  });
 }
 
 // The class `forwardRef(() => Module)` names; Nest unwraps it where it compiles the module (core injector/compiler.js extractMetadata).
@@ -208,7 +223,7 @@ export function nestModules(root: Node | undefined, model: NestModel) {
   // `cond` when the module is imported under a guard that cannot be decided; `owner` names a module other than the root
   // in its layers; `distance` is Nest's import distance from the root (scanner.js calculateModulesDistance).
   const modules: { type: ClassDeclaration; controllers: ClassDeclaration[]; runtime?: Map<ClassDeclaration, Node>; global?: boolean; unordered?: boolean;
-    cond?: boolean; owner?: string; via?: string[]; distance?: number; enhancers: number[] }[] = [];
+    cond?: boolean; owner?: string; via?: string[]; distance?: number; ambiguous?: boolean; enhancers: number[] }[] = [];
   // How each module class was imported: as the class itself or through a call of its own static method.
   const reached = new Map<ClassDeclaration, string>();
   const paths = new Map<ClassDeclaration, string>();
@@ -325,6 +340,9 @@ export function nestModules(root: Node | undefined, model: NestModel) {
         importsOf[dynamic ? 'dynamic' : 'static'].set(parent, list);
       }
       for (const spread of spreads) if (!spreadStarts.has(spread)) spreadStarts.set(spread, modules.length);
+      // A project module imported under a guard that cannot be decided may or may not exist at run time (and mutually
+      // exclusive branches are both listed), so its layers are `cond` and the answer is partial.
+      if (cond && !(parent && conditional.has(parent))) model.issue('module import conditional on runtime', entry);
       visitModule(type, entry, via, returns, args, insert, cond || !!parent && conditional.has(parent), parent);
     };
     const resolved = value(entry);
@@ -517,15 +535,25 @@ export function nestModules(root: Node | undefined, model: NestModel) {
     // entry), so its order is left undecided. A `forwardRef` entry differs by version: 11.1.29 keys the wrapper and
     // the class apart (two instances), 11.2+ awaits its resolution (inserted after sync siblings), and 7-9 do not unwrap
     // it in compile at all.
-    const declared = (node: Node) => {
+    // A local helper's result and either branch of a conditional are read like `visit` follows them: an un-awaited
+    // `getAuthModule()` returning `AuthModule.register()` is that pending Promise.
+    const declared = (node: Node, depth = 0): 'pending' | 'settled' | undefined => {
       const resolved = value(node);
       const target = forwardRefTarget(resolved);
       const type = classValue(target ?? resolved);
       if (type) return type.getSourceFile().isDeclarationFile() ? undefined : target ? 'pending' : 'settled';
-      const dynamic = ownDynamicModule(resolved);
       let awaited: Node = node;
       while (Node.isParenthesizedExpression(awaited) || Node.isAsExpression(awaited) || Node.isNonNullExpression(awaited)) awaited = awaited.getExpression();
-      return dynamic && (dynamic.pending && !Node.isAwaitExpression(awaited) ? 'pending' : 'settled');
+      const settle = (state: 'pending' | 'settled' | undefined) => state && (Node.isAwaitExpression(awaited) ? 'settled' : state);
+      const helper = depth < 4 && Node.isCallExpression(resolved) && !Node.isPropertyAccessExpression(resolved.getExpression()) ?
+        returned(localFunction(resolved.getExpression())) : undefined;
+      if (helper) return settle(declared(helper, depth + 1));
+      if (depth < 4 && Node.isConditionalExpression(resolved)) {
+        const states = [resolved.getWhenTrue(), resolved.getWhenFalse()].map(branch => declared(branch, depth + 1));
+        return settle(states.includes('pending') ? 'pending' : states.find(state => state));
+      }
+      const dynamic = ownDynamicModule(resolved);
+      return settle(dynamic && (dynamic.pending ? 'pending' : 'settled'));
     };
     const inserted = dynamicImports.map(({ node }) => ({ node, state: declared(node) })).filter(({ state }) => state);
     const pending = inserted.find(({ node, state }) => state === 'pending' && (inserted.length > 1 || insert || forwardRefTarget(value(node))));
@@ -589,7 +617,29 @@ export function nestModules(root: Node | undefined, model: NestModel) {
     distances.set(modules[0].type, 0);
     walk(modules[0].type, 1);
   }
-  for (const module of modules) module.distance = distances.get(module.type);
+  // Versions compute the distance differently where a module is reached along more than one import path: 10.4.22 keeps
+  // the largest depth its walk meets, 11.1's TopologyTree moves a module only when the new path is at least two levels
+  // deeper, and older versions overwrite or skip nested imports. A module whose every ancestor is imported once (no
+  // second importer, no cycle) has the same distance in all of them; any other distance is `ambiguous`.
+  const importers = new Map<ClassDeclaration, Set<ClassDeclaration>>();
+  for (const kind of [importsOf.static, importsOf.dynamic]) {
+    for (const [parent, children] of kind) {
+      for (const child of children) importers.set(child, (importers.get(child) ?? new Set()).add(parent));
+    }
+  }
+  const single = new Map<ClassDeclaration, boolean>();
+  const singlePath = (type: ClassDeclaration): boolean => {
+    if (single.has(type)) return single.get(type)!;
+    single.set(type, false);
+    const from = [...importers.get(type) ?? []];
+    const result = type === modules[0]?.type ? from.length === 0 : from.length === 1 && singlePath(from[0]);
+    single.set(type, result);
+    return result;
+  };
+  for (const module of modules) {
+    module.distance = distances.get(module.type);
+    if (!singlePath(module.type)) module.ambiguous = true;
+  }
   return { modules, paths, globals, scoped };
 }
 

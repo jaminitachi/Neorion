@@ -61,14 +61,24 @@ export function returnedModules(statement: ReturnStatement, field: Node | undefi
   return result;
 }
 
-// `if (cached) return cached;`: a module an earlier call built and cached, returned again as it was.
+// `if (cached) return cached;`: a module an earlier call built and cached, returned again as it was. `cached` is a
+// variable of the function itself (`const cached = this.getCached(key)`); a parameter returned as it came
+// (`if (override) return override;`) is a value the caller chose, not a cache.
 export function cacheHit(statement: Node) {
+  return !!cacheVariable(statement);
+}
+
+// The variable `if (cached) return cached;` returns, declared with an initializer in the same function.
+export function cacheVariable(statement: Node) {
   const returned = Node.isReturnStatement(statement) ? statement.getExpression() : undefined;
   let branch: Node | undefined = statement.getParent();
   if (Node.isBlock(branch) && branch.getStatements().length === 1) branch = branch.getParent();
-  if (!Node.isIfStatement(branch) || branch.getElseStatement() || !Node.isIdentifier(returned)) return false;
+  if (!Node.isIfStatement(branch) || branch.getElseStatement() || !Node.isIdentifier(returned)) return;
   const test = branch.getExpression();
-  return Node.isIdentifier(test) && !!definition(test) && definition(test) === definition(returned);
+  const decl = Node.isIdentifier(test) ? definition(test) : undefined;
+  if (!Node.isVariableDeclaration(decl) || decl !== definition(returned) || !decl.getInitializer() ||
+      decl.getFirstAncestor(node => functionScope(node)) !== statement.getFirstAncestor(node => functionScope(node))) return;
+  return decl;
 }
 
 type Env = Map<Node, ImportEntry[]>;

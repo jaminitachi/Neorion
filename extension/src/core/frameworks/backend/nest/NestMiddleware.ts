@@ -32,7 +32,9 @@ type Registration = {
 };
 // A module as nestModules reaches it: imported under an undecided guard (`cond`), its name when it is not the root
 // (`owner`), the loader listing it (`via`), and its import distance from the root.
-type NestModuleEntry = { type: ClassDeclaration; global?: boolean; unordered?: boolean; cond?: boolean; owner?: string; via?: string[]; distance?: number };
+// `ambiguous` when that distance differs between Nest versions (a second import path or a cycle on the way, see nestModules).
+type NestModuleEntry = { type: ClassDeclaration; global?: boolean; unordered?: boolean; cond?: boolean; owner?: string; via?: string[]; distance?: number;
+  ambiguous?: boolean };
 
 const wildcard = (path: string) => /[+*?()[\]{}]/.test(path);
 const simpleWildcard = (path: string) => /^(?:\/(?:[\w.:-]+))*\/\*$/.test(path);
@@ -228,6 +230,7 @@ export function nestMiddleware(modules: NestModuleEntry[], controllers: Map<Clas
     forEndpoint(endpoint: BackendEndpoint, request = endpoint.method, ids = [endpoint.id]) {
       const result: number[] = [];
       const matchingModules = new Map<ClassDeclaration, boolean | undefined>();
+      let ambiguousDistance = false;
       const prefix = app.prefix;
       const methodMatches = (route: Route) => endpoint.method === '*' || route.method === '*' || route.method === request ||
         request === 'HEAD' && route.method === 'GET' && (nest7 || profile === 'nest11');
@@ -314,6 +317,7 @@ export function nestMiddleware(modules: NestModuleEntry[], controllers: Map<Clas
           const site = model.site(node);
           const prefixSite = app.prefixSite && model.site(app.prefixSite);
           matchingModules.set(registration.module, registration.global);
+          if (registration.imported?.ambiguous) ambiguousDistance = true;
           const mounts = Array.from({ length: runs }, () => model.bind(registration.apply.getArguments(), 'middleware', 'module',
             registration.applySite, [`forRoutes ${node.getText()} at ${site.file}:${site.line}`,
               ...prefixSite ? [`prefix ${JSON.stringify(prefix)} at ${prefixSite.file}:${prefixSite.line}`] : [],
@@ -328,9 +332,12 @@ export function nestMiddleware(modules: NestModuleEntry[], controllers: Map<Clas
         }
       }
       // Modules order by import distance; whether a global module goes first is undecided when the version is unknown, or,
-      // from 11.0.5, when a dynamic module may set `global`.
+      // from 11.0.5, when a dynamic module may set `global`. The distance itself is undecided for a module reached along
+      // more than one import path (versions differ there, see nestModules), and in Nest 7, which leaves nested imports
+      // at distance 0.
       const kinds = [...matchingModules.values()];
-      if (kinds.length > 1 && (Number.isFinite(major) ? globalFirst && kinds.includes(undefined) : kinds.some(global => global !== false))) {
+      if (kinds.length > 1 && (ambiguousDistance || nest7 ||
+          (Number.isFinite(major) ? globalFirst && kinds.includes(undefined) : kinds.some(global => global !== false)))) {
         model.issue('middleware order across modules uncertain', endpoint.site, ids);
       }
       return result;
