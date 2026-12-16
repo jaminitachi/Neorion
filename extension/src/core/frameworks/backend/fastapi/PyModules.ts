@@ -1,6 +1,6 @@
 import { posix } from 'node:path';
 import type { Tree } from 'web-tree-sitter';
-import { callee, children, definition, field, keyword, nameOf, positional, position, statements, stringLiteral, type PyModule, type PyNode, unwrap } from '../treesitter/PySyntax';
+import { argumentsOf, callee, children, definition, field, keyword, nameOf, positional, position, statements, stringLiteral, type PyModule, type PyNode, unwrap } from '../treesitter/PySyntax';
 import type { Site } from '../BackendTypes';
 
 export type Ref = { node: PyNode; scope: Scope };
@@ -12,6 +12,8 @@ export type Scope = {
   imports: Map<string, Import>;
   locals: Map<string, Ref | null>;
   args?: Map<string, Ref | null>;
+  // Parameters bound to a project module object (`importlib.import_module(...)` handed to a registration callback).
+  moduleArgs?: Map<string, Scope>;
 };
 export type Value = Ref | { external: string } | { module: Scope };
 export const ref = (scope: Scope, node: PyNode): Ref => ({ scope, node });
@@ -265,6 +267,8 @@ export class PyModules {
     const key = `${scope.key}/${name}`;
     if (seen.has(key) || seen.size >= 24) return;
     const path = new Set(seen).add(key);
+    const module = scope.moduleArgs?.get(name);
+    if (module) return { module };
     if (scope.args?.has(name) || scope.locals.has(name)) {
       const value = scope.args?.has(name) ? scope.args.get(name) : scope.locals.get(name);
       return value ? this.resolve(value, path) : undefined;
@@ -280,6 +284,17 @@ export class PyModules {
     const node = unwrap(value.node);
     if (!node) return;
     if (node.type === 'identifier') return this.lookup(scope, node.text, seen);
+    // `getattr(module, "name")` on a project module object reads that module's attribute, like `module.name`.
+    const fn = node.type === 'call' ? callee(node) : undefined;
+    const args = fn ? argumentsOf(node) : [];
+    const attribute = fn?.type === 'identifier' && fn.text === 'getattr' && args.length === 2 &&
+      args.every(arg => arg.type !== 'keyword_argument' && !arg.type.endsWith('_splat')) && !this.lookup(scope, 'getattr', seen);
+    const named = attribute ? this.local(ref(scope, args[1])) : undefined;
+    const literal = named && stringLiteral(named.node);
+    if (attribute && literal && /^[A-Za-z_]\w*$/.test(literal)) {
+      const receiver = this.resolve(ref(scope, args[0]), seen);
+      if (receiver && 'module' in receiver) return this.member(receiver.module, literal, seen)?.value;
+    }
     if (node.type === 'attribute') {
       const object = field(node, 'object');
       const name = field(node, 'attribute')?.text;
@@ -291,13 +306,18 @@ export class PyModules {
         return local ? { module: local } : { external };
       }
       if (receiver && 'module' in receiver) {
-        const mod = receiver.module;
-        if (mod.locals.has(name) || mod.imports.has(name)) return this.lookup(mod, name, seen);
-        const child = mod.module.file.endsWith('/__init__.py') && this.moduleAt(posix.join(posix.dirname(mod.module.file), name));
-        if (child) return { module: child };
+        const member = this.member(receiver.module, name, seen);
+        if (member) return member.value;
       }
     }
     return ref(scope, node);
+  }
+
+  // A module attribute: what the module binds to the name, else a submodule of a package. Undefined when neither.
+  private member(mod: Scope, name: string, seen: Set<string>): { value: Value | undefined } | undefined {
+    if (mod.locals.has(name) || mod.imports.has(name)) return { value: this.lookup(mod, name, seen) };
+    const child = mod.module.file.endsWith('/__init__.py') && this.moduleAt(posix.join(posix.dirname(mod.module.file), name));
+    if (child) return { value: { module: child } };
   }
 
   local(value: Ref | undefined) {
