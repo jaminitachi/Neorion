@@ -35,6 +35,9 @@ export type BackendEndpoint = {
   // Nest: the chain for a HEAD request to a GET handler, when it differs.
   // Issues for that request list `head.id` in their endpoints.
   head?: { id: number; chain: number[] };
+  // FastAPI: registered lazily by a registry entry on the first request whose path starts with one of `prefixes` or
+  // ends with one of `suffixes`; for any other request the route does not exist.
+  lazy?: { prefixes: string[]; suffixes: string[] };
 };
 // `prefix`: the literal path prefix under which an unresolved registration can add routes, when known.
 export type BackendIssue = Site & { reason: string; endpoints?: number[]; prefix?: string };

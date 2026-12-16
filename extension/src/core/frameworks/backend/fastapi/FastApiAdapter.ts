@@ -36,7 +36,11 @@ type Route = {
   // Signature-preserving endpoint decorator wrappers below the route decorator, outermost first.
   decorators?: BackendLayer[];
   off?: Gate;
+  lazy?: Lazy;
 };
+// A feature a lazy registry entry registers on the first request it matches (see lazyRegistry): its routes exist only
+// for request paths that start with one of the prefixes or end with one of the suffixes.
+type Lazy = { prefixes: string[]; suffixes: string[] };
 // A router prefix at a settings default (`include_router(r, prefix=settings.API_V1_STR)`, `APIRouter(prefix=...)`):
 // any env var may set another one, and the routes under it then match other requests.
 type Override = { name: string; issue: BackendIssue };
@@ -51,13 +55,14 @@ type Mount = {
   off?: BackendIssue;
   // The settings attribute whose default is the mount path (`settings.ADMIN_PREFIX`): any env var may set another one.
   settings?: string;
+  lazy?: Lazy;
 };
 // A guard condition that is off at the default config, and the registrations it keeps out.
 type Gate = { at: Site; text: string; env: boolean; detail: string; assumptions: GuardAssumption[] };
 type Include = {
   included: Router; binding: Ref; conditional: boolean; path: string; override?: Override;
   dependencies: Dependency[]; issues: BackendIssue[]; notes: string[];
-  at: number; issuesAt: number; callerModule: string; off?: Gate;
+  at: number; issuesAt: number; callerModule: string; off?: Gate; lazy?: Lazy;
 };
 type RouterStep =
   | { kind: 'route'; route: Route; module: string }
@@ -371,6 +376,12 @@ class Registration {
   private branchDepth = 0;
   // The module file currently running top-level statements (preserved across helper/factory calls made from it).
   private activeModule?: string;
+  // Whether the function or module body being scanned runs conditionally as a whole (see scan).
+  private bodyConditional = false;
+  // Lazy registry entries to register once every eager registration is known (see lazyRegistry and finalize).
+  private readonly lazyEntries: (() => void)[] = [];
+  // A lazy registry entry is registering: its place in the route order is known (after every eager registration).
+  private lazyRun = false;
   // Parallel per-issue source module tracking for Router.issues so same-file post-include issues stay excluded.
   private readonly issueModules = new WeakMap<BackendIssue[], string[]>();
   private readonly guards: ConfigGuards;
@@ -648,6 +659,336 @@ class Registration {
       def: at && [at.file, at.line], flags: conditional ? ['cond'] : undefined };
     if (via === 'middleware=') router.middleware.push(layer);
     else router.middleware.unshift(layer);
+  }
+
+  // Optional features a registry registers lazily: an ASGI middleware class whose module imports `<entry>.<module
+  // field>` with importlib.import_module (directly or handed to an executor or partial) and calls `<entry>.<register
+  // field>(app, module)`, given (or defaulting to) a module-level tuple or list of entries of one class. Each entry's
+  // registration runs after every eager registration of the app, in registry order (see finalize): routes are tried in
+  // registration order, so the eager ones come first. Its routes only answer requests the entry matches.
+  private lazyRegistry(router: Router, binding: Ref, cls: PyNode, conditional: boolean) {
+    const middleware = this.value(ref(binding.scope, cls));
+    if (middleware?.node.type !== 'class_definition' || !middleware.scope.module.tree.rootNode.text.includes('import_module')) return;
+    const loader = this.lazyLoader(middleware.scope);
+    if (!loader) return;
+    const label = nameOf(middleware.node);
+    // The registry: an argument of add_middleware, else a default of the class's __init__ parameters.
+    const init = statements(middleware.node).map(definition).find(node => node.type === 'function_definition' && nameOf(node) === '__init__');
+    const passed = argumentsOf(binding.node).filter(arg => arg.id !== cls.id && nameOf(arg) !== 'middleware_class');
+    // A positional or unpacked (`*args`, `**opts`) argument may bind the registry parameter: which one is not known.
+    if (passed.some(arg => arg.type !== 'keyword_argument')) {
+      this.issue(router.issues, `lazy feature registry of ${label} unresolved (positional or unpacked middleware arguments)`, binding);
+      return;
+    }
+    const candidates = [
+      ...passed.map(arg => arg.type === 'keyword_argument' ? field(arg, 'value') : arg.type.endsWith('_splat') ? undefined : arg)
+        .flatMap(node => node ? [ref(binding.scope, node)] : []),
+      ...children(field(init, 'parameters')).filter(param => !passed.some(arg => arg.type === 'keyword_argument' && nameOf(arg) === parameterName(param)))
+        .flatMap(param => field(param, 'value') ? [ref(middleware.scope, field(param, 'value')!)] : [])
+    ];
+    let registry: Ref | undefined, entry: Ref | undefined;
+    for (const candidate of candidates) {
+      const list = this.value(candidate);
+      if (!list || list.scope.parent || !['tuple', 'list'].includes(list.node.type)) continue;
+      const items = children(list.node);
+      const classes = items.map(item => item.type === 'call' ? this.value(ref(list.scope, callee(item)!)) : undefined);
+      if (items.length && classes.every(found => found?.node.type === 'class_definition' && found.node.id === classes[0]!.node.id)) {
+        registry = list;
+        entry = classes[0];
+        break;
+      }
+    }
+    if (!registry || !entry) {
+      this.issue(router.issues, `lazy feature registry of ${label} unresolved`, binding);
+      return;
+    }
+    const fields = this.lazyFields(entry);
+    const matching = this.lazyMatching(entry);
+    const moduleField = fields && [...loader.imports].filter(name => fields.some(item => item.name === name));
+    const registerField = fields && [...loader.calls].filter(name => fields.some(item => item.name === name) && !moduleField?.includes(name));
+    if (!fields || !matching || moduleField?.length !== 1 || registerField?.length !== 1) {
+      this.issue(router.issues, `lazy feature registry ${nameOf(entry.node)} entries unresolved`, registry);
+      return;
+    }
+    const gate = this.lazyGate(middleware, matching.methods);
+    if (gate) {
+      this.issue(router.issues, `lazy feature registry ${nameOf(entry.node)} loads under an unmodeled condition (${gate.text.replace(/\s+/g, ' ')})`, ref(middleware.scope, gate));
+      return;
+    }
+    // A registration in a branch that is not taken by default (`if disabled: <register all at startup>; return`) still
+    // registers every entry when that branch passes the same registry on.
+    let fn: PyNode | null = binding.node;
+    while (fn && fn.type !== 'function_definition') fn = fn.parent;
+    const inside = (node: PyNode, outer: PyNode) => node.startIndex >= outer.startIndex && node.endIndex <= outer.endIndex;
+    const returning = (node: PyNode) => {
+      for (let parent = node.parent; parent && parent.id !== fn!.id; parent = parent.parent) {
+        if (parent.type === 'block' && /^(?:if_statement|elif_clause|else_clause)$/.test(parent.parent?.type ?? '') &&
+            statements(parent).some(statement => statement.type === 'return_statement') && !inside(binding.node, parent)) return true;
+      }
+      return false;
+    };
+    const elsewhere = !!fn && [...descendants(fn)].some(node => node.type === 'call' && returning(node) &&
+      argumentsOf(node).some(arg => this.value(ref(binding.scope, arg.type === 'keyword_argument' ? field(arg, 'value') ?? arg : arg))?.node.id === registry!.node.id));
+    const lazyConditional = conditional && !(elsewhere && !this.bodyConditional);
+    const receiver = field(callee(binding.node), 'object')!;
+    const app = ref(binding.scope, receiver);
+    const assumptions = this.assumptions;
+    children(registry.node).forEach((item, index) => {
+      const call = ref(registry!.scope, item);
+      const values = this.lazyValues(call, fields);
+      const literal = (name: string) => {
+        const value = values?.get(name);
+        const resolved = value && this.value(value);
+        return resolved ? stringLiteral(resolved.node) : undefined;
+      };
+      const strings = (names: Set<string>) => [...names].flatMap(name => {
+        const value = values?.get(name);
+        const resolved = value && this.value(value);
+        if (!resolved) return [undefined];
+        if (['tuple', 'list'].includes(resolved.node.type)) return children(resolved.node).map(node => stringLiteral(this.value(ref(resolved.scope, node))?.node));
+        return [stringLiteral(resolved.node)];
+      });
+      const name = literal('name');
+      const entryLabel = `${nameOf(entry!.node)} ${name !== undefined ? JSON.stringify(name) : `#${index + 1}`}`;
+      const prefixes = strings(matching.prefixes), suffixes = strings(matching.suffixes);
+      const dotted = literal(moduleField[0]);
+      const register = values?.get(registerField[0]);
+      const unresolved = (reason: string) => this.issue(router.issues, `lazy feature ${entryLabel} ${reason}`, call);
+      if (!values) return unresolved('arguments unresolved');
+      if ([...prefixes, ...suffixes].some(value => value === undefined || value.includes('\\'))) return unresolved('path prefixes unresolved');
+      const target = dotted !== undefined ? this.modules.commandModule(dotted, ['']) : undefined;
+      if (!target) return unresolved(dotted !== undefined ? `module ${dotted} not found in the project` : 'module path unresolved');
+      const callback = register && this.lazyCallable(register);
+      const params = callback ? children(field(callback.node, 'parameters')).map(parameterName) : [];
+      if (!callback || params.length < 2 || params.slice(0, 2).some(param => !param)) return unresolved('registration callable unresolved');
+      const lazy: Lazy = { prefixes: prefixes as string[], suffixes: suffixes as string[] };
+      const at = site(call);
+      const under = [...lazy.prefixes.length ? [`under ${lazy.prefixes.join(', ')}`] : [], ...lazy.suffixes.length ? [`ending in ${lazy.suffixes.join(', ')}`] : []];
+      const note = `# registered lazily via ${at.file}:${at.line} ${entryLabel} (first request ${under.join(' or ')})`;
+      this.lazyEntries.push(() => {
+        this.module(target);
+        const steps = router.steps.length, issues = router.issues.length;
+        const args = new Map<string, Ref | null>(params.map((param, position) => [param!, position === 0 ? app :
+          position === 1 ? null : (fallback => fallback ? ref(callback.scope, fallback) : null)(field(children(field(callback.node, 'parameters'))[position], 'value'))]));
+        const scope = this.modules.scope(callback.scope.module, callback.node, `${identity(call)}#lazy>${identity(callback)}`, callback.scope, args);
+        scope.moduleArgs = new Map([[params[1]!, target]]);
+        const saved = { gate: this.gate, assumptions: this.assumptions, module: this.activeModule };
+        this.gate = undefined;
+        this.assumptions = assumptions;
+        this.activeModule = callback.scope.module.file;
+        this.lazyRun = true;
+        try {
+          this.scan(scope, field(callback.node, 'body')!, lazyConditional);
+        } finally {
+          this.gate = saved.gate;
+          this.assumptions = saved.assumptions;
+          this.activeModule = saved.module;
+          this.lazyRun = false;
+        }
+        const added = router.steps.slice(steps);
+        for (const step of added) {
+          const owner = step.kind === 'route' ? step.route : step.kind === 'mount' ? step.mount : step.include;
+          owner.lazy = lazy;
+          owner.notes.push(note);
+        }
+        if (!added.length || router.issues.length > issues) unresolved('registration unresolved');
+      });
+    });
+  }
+
+  // The fields a registry loader reads from an entry: `importlib.import_module(<entry>.<field>)` (also handed to an
+  // executor or partial with the field: `run_in_executor(None, importlib.import_module, <entry>.<field>)`) and the
+  // callable fields it calls with two arguments (`<entry>.<field>(app, module)`). Undefined without both.
+  private lazyLoader(scope: Scope) {
+    const imports = new Set<string>(), calls = new Set<string>();
+    const importer = (node: PyNode | undefined) => !!node && this.modules.external(ref(scope, node)) === 'importlib.import_module';
+    for (const node of scope.module.tree.rootNode.descendantsOfType('call')) {
+      if (!node) continue;
+      const fn = callee(node);
+      const args = argumentsOf(node);
+      if (importer(fn) || args.some(arg => arg.type !== 'keyword_argument' && importer(arg))) {
+        for (const arg of args) {
+          const value = unwrap(arg.type === 'keyword_argument' ? field(arg, 'value') : arg);
+          if (value?.type === 'attribute' && field(value, 'object')?.type === 'identifier') imports.add(field(value, 'attribute')!.text);
+        }
+      }
+      if (fn?.type === 'attribute' && field(fn, 'object')?.type === 'identifier' && args.length === 2 &&
+          args.every(arg => arg.type !== 'keyword_argument' && !arg.type.endsWith('_splat'))) calls.add(field(fn, 'attribute')!.text);
+    }
+    return imports.size && calls.size ? { imports, calls } : undefined;
+  }
+
+  // The fields of a registry entry class in constructor order, with their defaults: a dataclass or NamedTuple's annotated
+  // class attributes (ClassVar ones excluded), else the parameters of a plain class's __init__.
+  private lazyFields(cls: Ref): { name: string; fallback?: Ref }[] | undefined {
+    const decorators = cls.node.parent?.type === 'decorated_definition' ? children(cls.node.parent).filter(node => node.type === 'decorator') : [];
+    const dataclass = decorators.some(decorator => {
+      const expression = children(decorator)[0];
+      const target = expression?.type === 'call' ? callee(expression) : expression;
+      return !!target && this.modules.external(ref(cls.scope, target)) === 'dataclasses.dataclass';
+    });
+    const tuple = children(field(cls.node, 'superclasses')).some(base => /^typing(?:_extensions)?\.NamedTuple$/.test(this.modules.external(ref(cls.scope, base)) ?? ''));
+    if (dataclass || tuple) {
+      return statements(cls.node).flatMap(statement => {
+        const node = statement.type === 'expression_statement' ? children(statement)[0] : undefined;
+        const left = node?.type === 'assignment' ? field(node, 'left') : undefined;
+        const type = node && field(node, 'type');
+        if (left?.type !== 'identifier' || !type || /^(?:\w+\.)?ClassVar\b/.test(type.text)) return [];
+        const right = field(node!, 'right');
+        return [{ name: left.text, fallback: right ? ref(cls.scope, right) : undefined }];
+      });
+    }
+    const init = statements(cls.node).map(definition).find(node => node.type === 'function_definition' && nameOf(node) === '__init__');
+    if (!init || decorators.length) return;
+    const { named, star, doubleStar, supported } = parameters(init);
+    if (!supported || star || doubleStar) return;
+    return named.map(param => ({ name: param.name, fallback: param.fallback && ref(cls.scope, param.fallback) }));
+  }
+
+  // The first condition on the loader's path that is not one the registry model accounts for, starting from the
+  // middleware's methods (__init__ included) and following calls to (or functions handed to) its other methods and the
+  // module's functions. Accounted for: the entry's path test (`<entry>.matches(path)`), the ASGI scope type
+  // (`scope["type"] == "http"`) and an "already loaded" guard (`<x> in self.loaded` with the loader adding to it),
+  // combined with and/or/not. Anything else (a feature flag, a setting, a license check) may skip an entry's
+  // registration, so the routes it would register are not certain to exist.
+  private lazyGate(middleware: Ref, matchers: Set<string>): PyNode | undefined {
+    const functions = new Map<string, PyNode>(), methods = new Map<string, PyNode>();
+    for (const node of statements(middleware.scope.module.tree.rootNode).map(definition)) if (node.type === 'function_definition') functions.set(nameOf(node), node);
+    for (const node of statements(middleware.node).map(definition)) if (node.type === 'function_definition') methods.set(nameOf(node), node);
+    // __init__ included: a startup filter of the entries (`tuple(f for f in features if f.enabled)`) skips some.
+    const pending = [...methods.values()];
+    const seen = new Set<number>();
+    for (let index = 0; index < pending.length; index++) {
+      const fn = pending[index];
+      if (seen.has(fn.id)) continue;
+      seen.add(fn.id);
+      for (const node of descendants(fn)) {
+        if (node.type === 'identifier' && functions.has(node.text) && node.parent?.type !== 'function_definition') pending.push(functions.get(node.text)!);
+        if (node.type === 'attribute' && field(node, 'object')?.text === 'self' && methods.has(field(node, 'attribute')!.text)) pending.push(methods.get(field(node, 'attribute')!.text)!);
+      }
+    }
+    const reached = pending.filter((fn, index) => pending.findIndex(other => other.id === fn.id) === index);
+    const mutated = (target: string) => {
+      const escaped = target.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const pattern = new RegExp(`${escaped}\\s*(?:\\.\\s*(?:add|append|update|setdefault)\\s*\\(|\\[[^\\]]*\\]\\s*=(?!=))`);
+      return reached.some(fn => pattern.test(fn.text));
+    };
+    const accounted = (node: PyNode | undefined): boolean => {
+      node = unwrap(node);
+      if (!node) return false;
+      if (node.type === 'boolean_operator') return accounted(field(node, 'left')) && accounted(field(node, 'right'));
+      if (node.type === 'not_operator') return accounted(field(node, 'argument'));
+      if (node.type === 'call') return matchers.has(field(callee(node), 'attribute')?.text ?? '');
+      if (node.type !== 'comparison_operator') return false;
+      const operands = children(node);
+      if (operands.length !== 2) return false;
+      const scopeType = (operand: PyNode) => /^\w+\s*(?:\[\s*(['"])type\1\s*\]|\.get\(\s*(['"])type\2\s*\))$/.test(operand.text);
+      if (operands.some(scopeType)) return true;
+      const operator = node.text.slice(operands[0].endIndex - node.startIndex, operands[1].startIndex - node.startIndex).trim().replace(/\s+/g, ' ');
+      const store = unwrap(operands[1]);
+      return ['in', 'not in'].includes(operator) && !!store && (store.type === 'identifier' ||
+        store.type === 'attribute' && field(store, 'object')?.text === 'self') && mutated(store.text);
+    };
+    for (const fn of reached) {
+      for (const node of descendants(fn)) {
+        const condition = ['if_statement', 'elif_clause', 'while_statement'].includes(node.type) ? field(node, 'condition') ?? node :
+          node.type === 'conditional_expression' ? children(node)[1] ?? node :
+          node.type === 'if_clause' ? children(node)[0] ?? node :
+          node.type === 'boolean_operator' && node.parent?.type === 'expression_statement' ? node : undefined;
+        if (condition && !accounted(condition)) return condition;
+      }
+    }
+    return undefined;
+  }
+
+  // The fields an entry class matches request paths with. A method testing paths must be exactly `return <test> or
+  // <test> ...` with each test `<path>.startswith(self.<field>)` (prefixes), `.endswith(...)` (suffixes), or the same
+  // over each element (`any(path.startswith(p) for p in self.<field>)`). Any other shape (an exact-path `in` test, a
+  // negated or `and`-ed test, an exclusion list, statements before the return) leaves the matching undefined.
+  private lazyMatching(cls: Ref) {
+    const prefixes = new Set<string>(), suffixes = new Set<string>(), methods = new Set<string>();
+    const tests = (node: PyNode): boolean => node.type === 'call' && ['startswith', 'endswith'].includes(field(callee(node), 'attribute')?.text ?? '');
+    for (const method of statements(cls.node).map(definition)) {
+      if (method.type !== 'function_definition' || ![...method.descendantsOfType('call')].some(node => !!node && tests(node))) continue;
+      const params = children(field(method, 'parameters')).map(parameterName);
+      const path = params[1];
+      const body = statements(method).filter(node => !(node.type === 'expression_statement' && children(node)[0]?.type === 'string'));
+      if (!path || body.length !== 1 || body[0].type !== 'return_statement') return;
+      methods.add(nameOf(method));
+      const terms: PyNode[] = [];
+      const split = (node: PyNode | undefined): boolean => {
+        node = unwrap(node);
+        if (!node) return false;
+        if (node.type === 'boolean_operator') return field(node, 'operator')?.text === 'or' && split(field(node, 'left')) && split(field(node, 'right'));
+        terms.push(node);
+        return true;
+      };
+      if (!split(children(body[0])[0])) return;
+      for (const term of terms) {
+        let test = term, element: string | undefined, source: PyNode | undefined;
+        if (term.type === 'call' && callee(term)?.type === 'identifier' && callee(term)!.text === 'any') {
+          const generator = field(term, 'arguments');
+          const clauses = generator?.type === 'generator_expression' ? children(generator).filter(child => child.id !== field(generator, 'body')?.id) : [];
+          const body = generator?.type === 'generator_expression' ? unwrap(field(generator, 'body')) : undefined;
+          if (!body || clauses.length !== 1 || clauses[0].type !== 'for_in_clause' || field(clauses[0], 'left')?.type !== 'identifier') return;
+          test = body;
+          element = field(clauses[0], 'left')!.text;
+          source = unwrap(field(clauses[0], 'right'));
+        }
+        if (!tests(test) || field(callee(test), 'object')?.text !== path || argumentsOf(test).length !== 1) return;
+        const argument = unwrap(positional(test));
+        if (element !== undefined ? argument?.type !== 'identifier' || argument.text !== element : !(source = argument)) return;
+        if (source?.type !== 'attribute' || field(source, 'object')?.text !== params[0]) return;
+        (field(callee(test), 'attribute')!.text === 'startswith' ? prefixes : suffixes).add(field(source, 'attribute')!.text);
+      }
+    }
+    return prefixes.size ? { prefixes, suffixes, methods } : undefined;
+  }
+
+  // The value of each field of an entry built by `call`: its argument, else the field default (`field(default=...)` or
+  // `field(default_factory=lambda: ...)` of a dataclass). Undefined when an argument cannot be bound.
+  private lazyValues(call: Ref, fields: { name: string; fallback?: Ref }[]) {
+    const values = new Map<string, Ref>();
+    const args = argumentsOf(call.node);
+    if (args.some(arg => arg.type.endsWith('_splat'))) return;
+    const positionals = args.filter(arg => arg.type !== 'keyword_argument');
+    if (positionals.length > fields.length) return;
+    positionals.forEach((arg, index) => values.set(fields[index].name, ref(call.scope, arg)));
+    for (const arg of args.filter(arg => arg.type === 'keyword_argument')) {
+      const value = field(arg, 'value');
+      if (!value || values.has(nameOf(arg)) || !fields.some(item => item.name === nameOf(arg))) return;
+      values.set(nameOf(arg), ref(call.scope, value));
+    }
+    for (const { name, fallback } of fields) {
+      if (values.has(name) || !fallback) continue;
+      const node = unwrap(fallback.node);
+      if (node?.type === 'call' && this.modules.constructorName(ref(fallback.scope, node)) === 'dataclasses.field') {
+        const plain = keyword(node, 'default');
+        const factory = unwrap(keyword(node, 'default_factory'));
+        const body = factory?.type === 'lambda' && !children(field(factory, 'parameters')).length ? field(factory, 'body') : undefined;
+        if (plain) values.set(name, ref(fallback.scope, plain));
+        else if (body) values.set(name, ref(fallback.scope, body));
+      } else values.set(name, fallback);
+    }
+    return values;
+  }
+
+  // The function a registration callable value stands for: a project function, or the inner function a factory call
+  // returns (`_include_router("router")` returning its nested `_register`), with the factory's arguments bound.
+  private lazyCallable(value: Ref): Ref | undefined {
+    const node = unwrap(value.node);
+    if (node?.type === 'call') {
+      const factory = this.value(ref(value.scope, callee(node)!));
+      const local = factory?.node.type === 'function_definition' ? bindFunction(this.modules, factory, ref(value.scope, node)) : undefined;
+      const body = factory && field(factory.node, 'body');
+      const last = factory && statements(factory.node).at(-1);
+      const returned = last?.type === 'return_statement' ? unwrap(children(last)[0]) : undefined;
+      if (!local || !body || returned?.type !== 'identifier' || [...returns(body)].length !== 1) return;
+      const inner = this.value(ref(local, returned));
+      return inner?.node.type === 'function_definition' ? inner : undefined;
+    }
+    const fn = node && this.value(ref(value.scope, node));
+    return fn?.node.type === 'function_definition' ? fn : undefined;
   }
 
   private constructorOptions(router: Router) {
@@ -1349,10 +1690,12 @@ class Registration {
     const registrationIssues: BackendIssue[] = [];
     if (routeOperations.has(operation) || ['include_router', 'add_middleware', 'middleware', 'mount'].includes(operation)) {
       const files = this.registrationFiles.get(router) ?? new Set<string>();
-      if (!files.has(scope.module.file) && files.size === 1) {
+      if (!files.has(scope.module.file) && files.size === 1 && !this.lazyRun) {
         this.issue(router.issues, 'registration order across modules unresolved', binding);
       }
-      files.add(scope.module.file);
+      // A lazy registration runs at request time from the registry's module: it says nothing about the order of the
+      // app's own registrations, so it does not count as a registering module (a later module still does).
+      if (!this.lazyRun) files.add(scope.module.file);
       this.registrationFiles.set(router, files);
     }
     if (conditional && !this.gate) this.issue(registrationIssues, 'conditional registration', binding);
@@ -1396,6 +1739,7 @@ class Registration {
         const cls = positional(node) ?? keyword(node, 'middleware_class');
         this.middleware(binding, cls, argumentsOf(node).filter(arg => arg.id !== cls?.id && nameOf(arg) !== 'middleware_class'),
           'add_middleware', conditional, router);
+        if (router.app && cls) this.lazyRegistry(router, binding, cls, conditional);
       } else {
         const mode = stringLiteral(positional(node) ?? keyword(node, 'middleware_type'));
         if (decorators?.length) this.issue(router.issues, 'middleware decorator unresolved', ref(handler!.scope, decorators[0]));
@@ -1484,14 +1828,16 @@ class Registration {
   }
 
   private scan(scope: Scope, container: PyNode, conditional: boolean, main = false) {
-    const outer = this.gate, outerAssumptions = this.assumptions, outerDepth = this.branchDepth;
+    const outer = this.gate, outerAssumptions = this.assumptions, outerDepth = this.branchDepth, outerConditional = this.bodyConditional;
     this.branchDepth = 0;
+    this.bodyConditional = conditional;
     try {
       return this.scanStatements(scope, container, conditional, main);
     } finally {
       this.gate = outer;
       this.assumptions = outerAssumptions;
       this.branchDepth = outerDepth;
+      this.bodyConditional = outerConditional;
     }
   }
 
@@ -2030,6 +2376,7 @@ class Registration {
   // router have been processed, excluding routes/issues added later in the same caller module and marking late
   // cross-module mutations as order-unresolved.
   finalize() {
+    for (let run; (run = this.lazyEntries.shift());) run();
     const materialized = new Map<Router, MaterializedRouter>();
     const visiting = new Set<Router>();
     const materialize = (router: Router): MaterializedRouter => {
@@ -2080,7 +2427,8 @@ class Registration {
               ...route, path: router.prefix + include.path + route.path, conditional: include.conditional || route.conditional,
               ...looseRoute(router, include.override ? '\0' : include.path, route.loose ?? route.path, [include.override, ...route.overrides ?? []]),
               dependencies: [...route.inject ? [...router.dependencies, ...include.dependencies, ...route.dependencies] : []],
-              issues: [...issues, ...route.issues], notes: [...notes, ...route.notes], off: route.off ?? include.off
+              issues: [...issues, ...route.issues], notes: [...notes, ...route.notes], off: route.off ?? include.off,
+              lazy: route.lazy ?? include.lazy
             };
             routes.push(expanded);
             items.push({ kind: 'route', route: expanded, stepIndex, module: step.module });
@@ -2131,7 +2479,7 @@ function mayMatch(loose: string, path: string) {
 
 type Entry = {
   route?: Route; mount?: Mount; path: string; loose?: string; middleware: BackendLayer[]; issues: BackendIssue[]; notes: string[]; conditional: boolean;
-  shadow?: BackendEndpoint['shadow'];
+  shadow?: BackendEndpoint['shadow']; lazy?: Lazy;
 };
 
 // What an app answers, in the order its router tries it, with each mounted app's entries in place of its mount (at
@@ -2145,7 +2493,7 @@ type Entry = {
 // a shadow entry: Starlette's Mount matches only under its own prefix, so it never takes a request from a resolved
 // route; it only adds a partial to the answers it may precede (see backendWrappers).
 function* entries(router: Router, prefix = '', middleware = router.middleware, issues: BackendIssue[] = [], notes: string[] = [],
-  conditional = false, path = new Set([router]), shadow?: Entry['shadow']): Generator<Entry> {
+  conditional = false, path = new Set([router]), shadow?: Entry['shadow'], lazy?: Lazy): Generator<Entry> {
   let next = 0;
   for (let index = 0; index <= router.routes.length; index++) {
     for (; next < router.mounts.length && router.mounts[next].index === index; next++) {
@@ -2165,15 +2513,15 @@ function* entries(router: Router, prefix = '', middleware = router.middleware, i
         chain = [...middleware, ...target.middleware];
         inherited.push(...target.issues);
         seen.push(...target.notes);
-        yield* entries(target, at, chain, inherited, seen, cond, new Set(path).add(target), hidden);
+        yield* entries(target, at, chain, inherited, seen, cond, new Set(path).add(target), hidden, mount.lazy ?? lazy);
         reason = 'no indexed route of the mounted application matches';
       }
-      yield { mount, path: at + '/{path:path}', middleware: chain, conditional: cond, notes: seen, shadow: hidden,
+      yield { mount, path: at + '/{path:path}', middleware: chain, conditional: cond, notes: seen, shadow: hidden, lazy: mount.lazy ?? lazy,
         issues: reason ? [...inherited, { ...site(mount.binding), reason }] : inherited };
     }
     const route = router.routes[index];
     if (route) yield { route, path: prefix + route.path, loose: route.loose && prefix + route.loose, middleware, issues: [...issues, ...route.issues], notes: [...notes, ...route.notes],
-      conditional: conditional || route.conditional, shadow };
+      conditional: conditional || route.conditional, shadow, lazy: route.lazy ?? lazy };
   }
 }
 
@@ -2461,7 +2809,7 @@ export async function analyzeFastApi(root: string) {
             id: backend.endpoints.length, path,
             rawPath: entry.path, method, handler, site: site(route?.binding ?? mount!.binding), chain,
             flags: entry.conditional ? ['cond'] : undefined, notes: [...notes], app: apps.length > 1 ? site(app.binding) : undefined,
-            shadow
+            shadow, ...entry.lazy ? { lazy: entry.lazy } : {}
           };
           backend.endpoints.push(endpoint);
           for (const issue of issues) backend.issues.push({ ...issue, endpoints: [endpoint.id] });
