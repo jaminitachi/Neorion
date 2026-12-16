@@ -6,6 +6,7 @@ import { array, bindArguments, common, core, definition, functionScope, imported
 import { joinPath } from '../PathMatch';
 import { staticModules, type EnvDefault, type UndeterminedSpread } from './NestImports';
 import { inertPackage, packageName } from './NestPackages';
+import { looseModules } from './NestLooseImports';
 
 const providerKinds: Record<string, Enhancer> = { APP_GUARD: 'guard', APP_INTERCEPTOR: 'interceptor', APP_PIPE: 'pipe' };
 const enhancerTokens = new Set(['APP_GUARD', 'APP_INTERCEPTOR', 'APP_PIPE', 'APP_FILTER']);
@@ -99,7 +100,10 @@ function field(result: DynamicReturn, key: string) {
 // and the method's parameters bound to the call's arguments. Undefined unless every return statement
 // of the method is such a literal, and an object built in a variable is only returned. `pending` when the
 // method is async and awaits, so the Promise a call returns is not yet settled when Nest awaits it.
-function ownDynamicModule(call: Node | undefined) {
+// `loose` (modules reached through NestLooseImports only, whose answer stays partial) also reads
+// `return this.helper(key, { ... })` / `return helper(key, { ... })` where the helper returns that argument,
+// and skips an early `if (cached) return cached;`.
+function ownDynamicModule(call: Node | undefined, loose = false) {
   if (!Node.isCallExpression(call)) return;
   const callee = call.getExpression();
   if (!Node.isPropertyAccessExpression(callee)) return;
@@ -113,19 +117,75 @@ function ownDynamicModule(call: Node | undefined) {
   if (!statements.length) return;
   const returns: DynamicReturn[] = [];
   for (const statement of statements) {
-    const result = value(statement.getExpression());
+    if (loose && cachedReturn(statement)) continue;
+    const passed = loose ? passedThrough(statement.getExpression(), type) : undefined;
+    const result = passed ?? value(statement.getExpression());
     const fields = Node.isObjectLiteralExpression(result) ? moduleFields(result) : undefined;
     if (!fields) return;
-    if (!unmutated(statement.getExpression(), reference => Node.isReturnStatement(reference.getParent()))) return;
+    if (!passed && !unmutated(statement.getExpression(), reference => Node.isReturnStatement(reference.getParent()))) return;
     const entry = { site: result as ObjectLiteralExpression, fields };
     const module = value(field(entry, 'module'));
     if (!Node.isThisExpression(module) && classValue(module) !== type) return;
     returns.push(entry);
   }
+  if (!returns.length) return;
   const pending = method.isAsync() && [...body.getDescendantsOfKind(SyntaxKind.AwaitExpression),
     ...body.getDescendantsOfKind(SyntaxKind.ForOfStatement).filter(loop => loop.isAwaited())]
     .some(node => node.getFirstAncestor(parent => functionScope(parent)) === method);
   return { type, returns, pending, args: bindArguments(method as unknown as FunctionNode, call.getArguments()) };
+}
+
+// `if (cached) return cached;`: an early return of the value the condition tests.
+function cachedReturn(statement: Node) {
+  const expression = (statement as import('ts-morph').ReturnStatement).getExpression();
+  const test = statement.getParentWhile(parent => Node.isBlock(parent) && parent.getStatements().length === 1) ?? statement;
+  const branch = Node.isIfStatement(test.getParent()) ? test.getParent() as import('ts-morph').IfStatement : undefined;
+  return !!expression && Node.isIdentifier(expression) && branch?.getThenStatement() === test && !branch.getElseStatement() &&
+    branch.getExpression().getText() === expression.getText();
+}
+
+// The object literal `this.cacheModule(key, { ... })` or `cacheModule(key, { ... })` passes to a project helper
+// (a static method of the class or a base class, or a local function) whose every return is that parameter.
+function passedThrough(node: Node | undefined, type: ClassDeclaration) {
+  const call = value(node);
+  if (!Node.isCallExpression(call)) return;
+  const callee = call.getExpression();
+  let fn: import('ts-morph').MethodDeclaration | FunctionNode | undefined;
+  if (Node.isPropertyAccessExpression(callee)) {
+    const owner = callee.getExpression();
+    if (!Node.isThisExpression(owner) && classValue(owner) !== type) return;
+    for (let current: ClassDeclaration | undefined = type, hops = 0; current && !fn && hops < 8; current = current.getBaseClass(), hops++) {
+      fn = current.getStaticMethod(callee.getName());
+    }
+  } else fn = localFunction(callee);
+  const body = fn?.getBody();
+  if (!fn || !Node.isBlock(body) || fn.getSourceFile().isDeclarationFile() ||
+      /[\\/]node_modules[\\/]/.test(fn.getSourceFile().getFilePath())) return;
+  const returns = body.getDescendantsOfKind(SyntaxKind.ReturnStatement)
+    .filter(statement => statement.getFirstAncestor(parent => functionScope(parent)) === fn);
+  const parameters = fn.getParameters();
+  const index = returns.length ? parameters.findIndex(parameter => returns.every(statement => {
+    const returned = statement.getExpression();
+    return Node.isIdentifier(returned) && definition(returned) === parameter;
+  })) : -1;
+  if (index === -1 || parameters[index].isRestParameter()) return;
+  const argument = call.getArguments()[index];
+  return Node.isObjectLiteralExpression(argument) ? argument : undefined;
+}
+
+// An entry that is, or is a const holding, `await <expression>`: the value it holds is settled.
+function awaitedEntry(node: Node | undefined) {
+  for (let hops = 0; node && hops < 8; hops++) {
+    if (Node.isAwaitExpression(node)) return true;
+    if (Node.isParenthesizedExpression(node) || Node.isAsExpression(node) || Node.isSatisfiesExpression(node) ||
+        Node.isNonNullExpression(node)) node = node.getExpression();
+    else if (Node.isIdentifier(node)) {
+      const declaration = definition(node);
+      if (!Node.isVariableDeclaration(declaration) || declaration.getVariableStatement()?.getDeclarationKind() !== 'const') return false;
+      node = declaration.getInitializer();
+    } else return false;
+  }
+  return false;
 }
 
 // The class `forwardRef(() => Module)` names; Nest unwraps it where it compiles the module (core injector/compiler.js extractMetadata).
@@ -165,7 +225,8 @@ function sameExpression(a: Node, b: Node) {
 export function nestModules(root: Node | undefined, model: NestModel) {
   // `runtime` lists controllers a dynamic module's returned metadata adds on some branches only.
   // `global` is undefined when a dynamic module return may set it (`{ module: X, global: ... }`).
-  const modules: { type: ClassDeclaration; controllers: ClassDeclaration[]; runtime?: Map<ClassDeclaration, Node>; global?: boolean; unordered?: boolean; enhancers: number[] }[] = [];
+  const modules: { type: ClassDeclaration; controllers: ClassDeclaration[]; runtime?: Map<ClassDeclaration, Node>; global?: boolean; unordered?: boolean;
+    enhancers: number[]; cond?: boolean; owner?: string; via?: string[] }[] = [];
   // How each module class was imported: as the class itself or through a call of its own static method.
   const reached = new Map<ClassDeclaration, string>();
   const paths = new Map<ClassDeclaration, string>();
@@ -215,17 +276,79 @@ export function nestModules(root: Node | undefined, model: NestModel) {
     }
   };
 
+  // Modules reached only through NestLooseImports (and the modules they import): `cond` when an undecided condition
+  // guards the import, `via` the loader helper element that names it, `depth` the import depth from the first one.
+  type Reach = { cond: boolean; via?: string; depth: number };
+  type Entry = { node: Node; spreads?: UndeterminedSpread[]; reach?: Reach };
+  const reachDepth = 6;
+  const loaderVia = (node: Node) => {
+    const site = model.site(node);
+    return `via loader ${site.file}:${site.line}`;
+  };
+  const inherit = (entries: Entry[], parent: Reach | undefined): Entry[] => parent ? entries.map(entry => ({ ...entry,
+    reach: { cond: parent.cond || !!entry.reach?.cond, via: entry.reach?.via ?? parent.via, depth: parent.depth + 1 } })) : entries;
+  // A conditional loose entry marks its import edge like an undetermined env spread: a module it reaches that another
+  // path also imports may sit ahead of its position on that path, so the order from there on is left unordered.
+  const conditional = new Set<UndeterminedSpread>();
+  // Modules NestLooseImports reached first, with what a later import on a strict path restores (see upgrade).
+  const looseRecords = new Map<ClassDeclaration, { record: (typeof modules)[number]; controllers: ClassDeclaration[];
+    runtime: Map<ClassDeclaration, Node> }>();
+  // A module reached loosely is imported for sure once a strict path imports it (`strict`), or an unconditional loose
+  // one does: its `cond` is dropped, and on a strict path its controllers are discovered as master does. The modules
+  // its own imports name always come along; ones behind an undetermined spread or a condition keep their state.
+  const upgrade = (type: ClassDeclaration, strict: boolean, seen = new Set<ClassDeclaration>()) => {
+    const loose = looseRecords.get(type);
+    if (!loose || seen.has(type)) return;
+    seen.add(type);
+    const { record } = loose;
+    if (record.cond) {
+      record.cond = false;
+      for (const id of record.enhancers) {
+        const layer = model.layers[id];
+        if (layer.flags?.includes('cond')) {
+          const flags = layer.flags.filter(flag => flag !== 'cond');
+          layer.flags = flags.length ? flags : undefined;
+        }
+      }
+    }
+    if (strict) {
+      record.controllers = loose.controllers;
+      if (loose.runtime.size) record.runtime = loose.runtime;
+      looseRecords.delete(type);
+    }
+    for (const edge of edges.get(type) ?? []) if (!edge.spreads.length) upgrade(edge.type, strict, seen);
+  };
+
   // Module imports, including spreads of local functions and awaited loaders that build the list (see NestImports).
-  const imports = (node: Node | undefined, reason = 'module imports unresolved') => {
+  // `loose` (a dynamic module's returned imports) falls back to NestLooseImports for a spread NestImports cannot
+  // evaluate; the modules it finds are added, and the answer is kept partial at `loose.site`.
+  const imports = (node: Node | undefined, reason = 'module imports unresolved', loose?: { site: Node; args?: Arguments }): Entry[] => {
     if (!node) return [];
     // A spread of a loader's result is reported at the loader call.
     const unknown = (entry: Node) => {
       const target = value(Node.isSpreadElement(entry) ? entry.getExpression() : entry);
       model.issue(reason, Node.isCallExpression(target) ? target : entry);
     };
-    const evaluated = (entry: Node) => {
+    const evaluated = (entry: Node): Entry[] => {
       const defaults: EnvDefault[] = [];
-      const result = staticModules(entry, unknown, defaults);
+      const unknowns: Node[] = [];
+      const result = staticModules(entry, node => unknowns.push(node), defaults);
+      if (loose && !result.length && unknowns.length === 1 && unknowns[0] === entry) {
+        const found = looseModules(entry, loose.args, {
+          skip: node => model.issue(reason, node),
+          undecided: node => model.issue('dynamic module imports depend on runtime', node),
+          assumed: (name, site, assignment) => assumeRunEnv('module imports', { name, node: site, assignment }),
+        });
+        if (found) {
+          model.issue('module graph through dynamic imports partially modelled', loose.site);
+          return found.map(({ node, cond, helper }) => {
+            const mark = cond ? { node, name: '' } : undefined;
+            if (mark) conditional.add(mark);
+            return { node, ...mark ? { spreads: [mark] } : {}, reach: { cond, via: helper ? loaderVia(node) : undefined, depth: 1 } };
+          });
+        }
+      }
+      unknowns.forEach(unknown);
       for (const assumption of defaults) assumeRunEnv('module imports', assumption);
       return result;
     };
@@ -254,22 +377,23 @@ export function nestModules(root: Node | undefined, model: NestModel) {
   };
 
   // `insert` only adds a module the project declares, leaving the scan of its imports for when the scan reaches it.
-  const visit = (entry: Node, parent?: ClassDeclaration, spreads: UndeterminedSpread[] = [], insert = false): void => {
-    const follow = (entry: Node) => visit(entry, parent, spreads);
+  const visit = (entry: Node, parent?: ClassDeclaration, spreads: UndeterminedSpread[] = [], insert = false, reach?: Reach): void => {
+    const follow = (entry: Node) => visit(entry, parent, spreads, false, reach);
     const register = (type: ClassDeclaration, via: string, returns?: DynamicReturn[], args?: Arguments) => {
       const imports = edges.get(parent) ?? [];
       imports.push({ type, spreads });
       edges.set(parent, imports);
       for (const spread of spreads) if (!spreadStarts.has(spread)) spreadStarts.set(spread, modules.length);
-      visitModule(type, entry, via, returns, args, insert);
+      visitModule(type, entry, via, returns, args, insert, reach);
     };
+    if (reach && reach.depth > reachDepth) return model.issue('dynamic module imports unresolved', entry);
     const resolved = value(entry);
     if (inertCoreModules.has(core(resolved) ?? '')) return;
     const type = classValue(resolved);
     const target = forwardRefTarget(resolved);
-    if (target) return visit(target, parent, spreads, insert);
+    if (target) return visit(target, parent, spreads, insert, reach);
     if (insert) {
-      const dynamic = type ? undefined : ownDynamicModule(resolved);
+      const dynamic = type ? undefined : ownDynamicModule(resolved, !!reach);
       if (dynamic) register(dynamic.type, `${resolved!.getSourceFile().getFilePath()}:${resolved!.getStart()}`, dynamic.returns, dynamic.args);
       else if (type && !type.getSourceFile().isDeclarationFile()) register(type, 'static');
       return;
@@ -289,7 +413,7 @@ export function nestModules(root: Node | undefined, model: NestModel) {
             /^(?:forRoot|forFeature)(?:Async)?$/.test(callee.getName())) return;
         }
       }
-      const dynamic = ownDynamicModule(resolved);
+      const dynamic = ownDynamicModule(resolved, !!reach);
       // Each evaluated call returns a fresh object, and Nest 11's default by-reference module key gives each its own
       // instance (injector/opaque-key-factory/by-reference-module-opaque-key-factory, 11.1.29), so two calls with the
       // same text are still two instances; a call reached through one shared binding is one.
@@ -305,7 +429,8 @@ export function nestModules(root: Node | undefined, model: NestModel) {
   // Nest merges a dynamic module's returned metadata after the class's static @Module metadata
   // (core scanner.js reflectImports/reflectProviders/reflectControllers, 11.1.29:113-137), and awaits
   // a Promise of one (scanner.js:47, injector/compiler.js:12).
-  const visitModule = (type: ClassDeclaration, entry: Node, via: string, returns?: DynamicReturn[], args?: Arguments, insert = false) => {
+  const visitModule = (type: ClassDeclaration, entry: Node, via: string, returns?: DynamicReturn[], args?: Arguments, insert = false,
+                       reach?: Reach) => {
     // The class itself and each distinct dynamic module of it are separate module instances, each
     // registering the class's controllers and middleware.
     const previous = reached.get(type);
@@ -317,6 +442,7 @@ export function nestModules(root: Node | undefined, model: NestModel) {
         unscanned.delete(type);
         scan();
       }
+      if (!reach || !reach.cond) upgrade(type, !reach);
       return;
     }
     visited.add(type);
@@ -332,7 +458,7 @@ export function nestModules(root: Node | undefined, model: NestModel) {
       return controller ? [controller] : [];
     });
     const runtime = new Map<ClassDeclaration, Node>();
-    const dynamicImports: { node: Node; spreads?: UndeterminedSpread[] }[] = [];
+    const dynamicImports: Entry[] = [];
     // The providers of a module's only returned literal, read like static metadata.
     let dynamicProviders: Node[] | undefined;
     // The method's parameters stand for the call's arguments while its returned fields are read.
@@ -351,7 +477,8 @@ export function nestModules(root: Node | undefined, model: NestModel) {
         if (controllerLists.some(list => !list.some(other => classValue(other) === controller))) runtime.set(controller, node);
       }
       // Spreads of awaited loaders (`...(await Loader.loadModules(configs))`) are followed to the array they return.
-      const importLists = returns.map(result => imports(field(result, 'imports'), 'dynamic module imports unresolved'));
+      const importLists = returns.map(result => inherit(imports(field(result, 'imports'), 'dynamic module imports unresolved',
+        { site: result.site, args }), reach));
       for (const entry of importLists.flat()) {
         // A conditional import can carry global enhancers and middleware for every route.
         if (importLists.some(list => !list.some(other => sameExpression(entry.node, other.node)))) unresolved(entry.node);
@@ -376,7 +503,11 @@ export function nestModules(root: Node | undefined, model: NestModel) {
     const global = type.getDecorators().some(decorator => common(decorator.getCallExpression()?.getExpression()) === 'Global') ||
       (returns?.some(result => result.fields.has('global')) ? undefined : false);
     const enhancers: number[] = [];
-    modules.push({ type, controllers, global, enhancers, ...runtime.size ? { runtime } : {} });
+    // A module only NestLooseImports reached names itself on its rows, and adds middleware and global enhancers
+    // only: its controllers are left undiscovered.
+    const loose = reach && { cond: reach.cond, owner: type.getName() ?? 'module', via: reach.via ? [reach.via] : [] };
+    modules.push({ type, controllers: loose ? [] : controllers, global, enhancers, ...runtime.size && !loose ? { runtime } : {}, ...loose ?? {} });
+    if (loose) looseRecords.set(type, { record: modules[modules.length - 1], controllers, runtime });
     // Nest scans modules depth-first and scans each module's providers in declaration order, the
     // providers of a dynamic module after the class's static ones (scanner.js reflectProviders).
     const providers = [...array(prop(metadata, 'providers'), node => model.issue('providers unresolved', node), assumed('providers')),
@@ -410,7 +541,8 @@ export function nestModules(root: Node | undefined, model: NestModel) {
           model.issue('global enhancer scope unresolved', node);
         }
         if (implementation) {
-          const ids = model.bind([implementation], kind, 'module', node, [name, ...implementation === produced ? ['useFactory'] : []], {}, false);
+          const ids = model.bind([implementation], kind, 'module', node, [name, ...implementation === produced ? ['useFactory'] : [],
+            ...loose?.via ?? []], loose ? { conditional: loose.cond, owner: loose.owner } : {}, false);
           (isScoped(scope) || !scope && isScoped(classScope) ? scoped : globals)[kind].push(...ids);
           enhancers.push(...ids);
         } else model.issue(`${name} implementation unresolved`, node);
@@ -424,22 +556,23 @@ export function nestModules(root: Node | undefined, model: NestModel) {
     // when an entry is an un-awaited Promise that settles later (injector/compiler.js compile awaits each entry).
     // A `forwardRef` entry differs by version: 11.1.29 keys the wrapper and the class apart (two instances), 11.2+
     // awaits its resolution (inserted after sync siblings), and 7-9 do not unwrap it in compile at all.
-    const declared = (node: Node) => {
+    // A loose entry built with `await X.register()` before the list is returned holds the settled module.
+    const declared = (node: Node, loose: boolean) => {
       const resolved = value(node);
       const target = forwardRefTarget(resolved);
       const type = classValue(target ?? resolved);
       if (type) return type.getSourceFile().isDeclarationFile() ? undefined : target ? 'pending' : 'settled';
-      const dynamic = ownDynamicModule(resolved);
-      return dynamic && (dynamic.pending ? 'pending' : 'settled');
+      const dynamic = ownDynamicModule(resolved, loose);
+      return dynamic && (dynamic.pending && !(loose && awaitedEntry(node)) ? 'pending' : 'settled');
     };
-    const inserted = dynamicImports.map(({ node }) => ({ node, state: declared(node) })).filter(({ state }) => state);
+    const inserted = dynamicImports.map(({ node, reach }) => ({ node, state: declared(node, !!reach) })).filter(({ state }) => state);
     const pending = inserted.find(({ node, state }) => state === 'pending' && (inserted.length > 1 || forwardRefTarget(value(node))));
     if (insert && inserted.length || pending) {
       model.issue('dynamic module import order unresolved', pending?.node ?? entry);
-    } else for (const { node, spreads } of dynamicImports) visit(node, type, spreads ?? [], true);
+    } else for (const entry of dynamicImports) visit(entry.node, type, entry.spreads ?? [], true, entry.reach);
     const scan = () => {
-      for (const { node, spreads } of imports(prop(metadata, 'imports'))) visit(node, type, spreads);
-      for (const { node, spreads } of dynamicImports) visit(node, type, spreads ?? []);
+      for (const entry of inherit(imports(prop(metadata, 'imports')), reach)) visit(entry.node, type, entry.spreads, false, entry.reach);
+      for (const entry of dynamicImports) visit(entry.node, type, entry.spreads ?? [], false, entry.reach);
     };
     if (insert) unscanned.set(type, scan);
     else scan();
@@ -463,7 +596,8 @@ export function nestModules(root: Node | undefined, model: NestModel) {
       new Set(modules.slice(0, start).map(module => module.type)));
     const first = modules.findIndex(({ type }, index) => index >= start && inside.has(type) && outside.has(type));
     if (first === -1) continue;
-    model.issue(`order depends on undetermined process.env.${spread.name}`, spread.node);
+    model.issue(conditional.has(spread) ? 'order depends on conditional dynamic import' : `order depends on undetermined process.env.${spread.name}`,
+      spread.node);
     unorderedFrom = Math.min(unorderedFrom, first);
   }
   for (const module of modules.slice(unorderedFrom)) {

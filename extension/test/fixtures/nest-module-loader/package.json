@@ -1,0 +1,1 @@
+{"name":"module-loader","private":true,"scripts":{"start":"nest start"},"dependencies":{"@nestjs/core":"^10.4.22","@nestjs/common":"^10.4.22","@nestjs/platform-express":"^10.4.22","@nestjs/config":"^3.2.0","@nestjs/typeorm":"^10.0.2","@nestjs/event-emitter":"^2.0.4","@nestjs/schedule":"^4.1.0","@nestjs/serve-static":"^4.0.2"}}

@@ -7,6 +7,8 @@ export type BackendLayer = Site & {
   call?: string;
   def?: [string, number];
   scope: 'app' | 'module' | 'group' | 'controller' | 'method' | 'router' | 'route' | 'param';
+  // The module a `module` layer comes from, when it is not the root module (shown as `module <owner>`).
+  owner?: string;
   via?: string[];
   flags?: ('cond' | 'yield' | 'possible' | 'unordered')[];
 };
