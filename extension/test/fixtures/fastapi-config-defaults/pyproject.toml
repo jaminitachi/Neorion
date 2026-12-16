@@ -1,0 +1,7 @@
+[project]
+name = "pkg"
+version = "1.0.0"
+dependencies = ["fastapi==0.115.0", "starlette==0.38.6"]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/pkg"]

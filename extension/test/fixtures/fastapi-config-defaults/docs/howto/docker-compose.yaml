@@ -1,0 +1,7 @@
+services:
+  api-server:
+    image: pkg:latest
+    environment:
+      PKG__CORE__AUTH_MANAGER: pkg.providers.fab.auth_manager.FabAuthManager
+      PKG__API__ACCESS_CONTROL_ALLOW_ORIGINS: "http://localhost:3000"
+      PKG__METRICS__STATSD_ON: "True"

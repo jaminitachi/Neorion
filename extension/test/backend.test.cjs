@@ -1462,6 +1462,49 @@ test('FastAPI reports unresolved expressions and refreshes Python sources and ma
   assert.doesNotMatch(conditional, /# complete/);
 });
 
+// A ConfigParser-style object from a factory (annotated module binding) read at the shipped YAML template defaults:
+// CORS and metrics registrations that do not run at the defaults are dropped, and the loop over the configured auth
+// manager's middleware methods is expanded (subclass override first, early `return []` decided at the defaults).
+test('FastAPI decides config-read middleware guards and manager method loops at template defaults', t => {
+  const { query, edit } = wasmProject(t, 'fastapi-config-defaults');
+  const target = 'GET /api/v2/version';
+  const layers = output => output.split('\n').filter(line => /^\d+ /.test(line)).map(line => / middleware (\w+)/.exec(line)?.[1]);
+  const out = query(target);
+  assert.deepEqual(layers(out), ['HttpAccessLogMiddleware', 'GZipMiddleware', 'TokenRefreshMiddleware'], out);
+  assert.match(out, /^3 src\/pkg\/api\/core_api\/app\.py:\d+ middleware TokenRefreshMiddleware\(skip_path_prefixes=\(f"\{_STATIC_URL_PATH\}\/",\)\) \[app; add_middleware; def src\/pkg\/api\/auth\/middlewares\/refresh_token\.py:\d+\]\nhandler \S+ get_version$/m, out);
+  assert.doesNotMatch(out, /^\d+ .*(?:CORSMiddleware|HttpMetricsMiddleware|AllAdminMiddleware)|\[cond\]/m, out);
+  assert.match(out, /^# assumes core\.auth_manager unset -> default "pkg\.api\.auth\.managers\.simple\.simple_manager\.DefaultAuthManager" \(src\/pkg\/config_templates\/config\.yml:\d+; env may override\)$/m, out);
+  assert.match(out, /^# assumes allow_origins or allow_methods or allow_headers or allow_origin_regex is false at defaults: middleware CORSMiddleware not registered \(src\/pkg\/api\/core_api\/app\.py:36; env may override\)$/m, out);
+  assert.match(out, /^# assumes metrics_utils\.is_metrics_enabled\(\) is false at defaults: middleware HttpMetricsMiddleware not registered \(src\/pkg\/api\/app\.py:70; env may override\)$/m, out);
+  assert.match(out, /^# assumes api\.access_control_allow_origins unset -> default \[\] /m, out);
+  assert.match(out, /^# assumes metrics\.statsd_on unset -> default False /m, out);
+  assert.doesNotMatch(out, /conditional registration|middleware callable unresolved|loop registration unresolved|# complete/, out);
+
+  // (a) A template default that enables metrics keeps the layer, unconditionally.
+  edit('src/pkg/config_templates/config.yml', text => text.replace(/(statsd_on:[\s\S]*?default: )"False"/, '$1"True"'));
+  const metrics = query(target);
+  assert.deepEqual(layers(metrics), ['HttpAccessLogMiddleware', 'HttpMetricsMiddleware', 'GZipMiddleware', 'TokenRefreshMiddleware'], metrics);
+  assert.match(metrics, /^2 src\/pkg\/api\/app\.py:70 middleware HttpMetricsMiddleware \[app; add_middleware; def [^\]]+\]$/m, metrics);
+  edit('src/pkg/config_templates/config.yml', text => text.replace(/(statsd_on:[\s\S]*?default: )"True"/, '$1"False"'));
+
+  // (c) all_admins on: the subclass method returns its list, added after the refresh middleware (so it runs outside it).
+  edit('src/pkg/config_templates/config.yml', text => text.replace(/(all_admins:[\s\S]*?default: )"False"/, '$1"True"'));
+  const admins = query(target);
+  assert.deepEqual(layers(admins), ['HttpAccessLogMiddleware', 'GZipMiddleware', 'AllAdminMiddleware', 'TokenRefreshMiddleware'], admins);
+  assert.match(admins, /^# assumes core\.all_admins unset -> default True /m, admins);
+  edit('src/pkg/config_templates/config.yml', text => text.replace(/(all_admins:[\s\S]*?default: )"True"/, '$1"False"'));
+
+  // (b) The app's own source overrides an option: the CORS guard stays undecided.
+  for (const override of ['conf.set("api", "access_control_allow_origins", "http://localhost")',
+    'os.environ["PKG__API__ACCESS_CONTROL_ALLOW_ORIGINS"] = "http://localhost"']) {
+    edit('src/pkg/configuration.py', text => text.replace(/^conf\.validate\(\)\n(?:.*\n)?/m, `conf.validate()\n${override}\n`));
+    const cors = query(target);
+    assert.match(cors, /^1 src\/pkg\/api\/core_api\/app\.py:36 middleware CORSMiddleware\(.*\) \[app; add_middleware\] \[cond\]$/m, cors);
+    assert.match(cors, /^# partial: conditional registration \(src\/pkg\/api\/core_api\/app\.py:36\)$/m, cors);
+    assert.doesNotMatch(cors, /CORSMiddleware not registered|# complete/, cors);
+  }
+});
+
 function monorepoProject(t) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'neorion-fastapi-monorepo-'));
   const repo = path.join(root, 'repo');
@@ -3287,7 +3330,7 @@ test('FastAPI treats code after a helper early return as conditional and follows
   // Early returns guarded by unset os.getenv evaluate at default without [cond] and record the assumption.
   write(header + 'def setup(app_):\n    if not os.getenv("X"):\n        return\n    app_.add_middleware(Added)\n\nsetup(app)\n');
   const offMw = query('GET /y');
-  assert.doesNotMatch(offMw, /middleware Added/m);
+  assert.doesNotMatch(offMw, /^\d+ .*middleware Added/m);
   assert.match(offMw, /^# assumes X unset -> default None \(main\.py:\d+; env may override\)$/m);
   assert.doesNotMatch(offMw, /^# complete:/m);
   write(header + 'def routes():\n    if os.getenv("X"):\n        return\n    app.include_router(r)\n\nroutes()\n');
@@ -6149,7 +6192,7 @@ test('FastAPI evaluates env, RunEnv, helper and BaseSettings configuration guard
         '@app.get("/ping")\ndef ping():\n    return {}\n'
     });
     const out = p.query('GET /ping');
-    assert.doesNotMatch(out, /AuditMiddleware/, out);
+    assert.doesNotMatch(out, /^\d+ .*AuditMiddleware/m, out);
     assert.match(out, /^# assumes default settings\.enable_audit=False \(main\.py:\d+; env may override\)$/m, out);
     assert.match(out, /^# partial: settings default assumed /m, out);
     assert.doesNotMatch(out, /^# complete/m, out);
@@ -6187,7 +6230,7 @@ test('FastAPI evaluates env, RunEnv, helper and BaseSettings configuration guard
     '@app.get("/ping")\ndef ping():\n    return {}\n';
 
   const unsetOut = mkApp({ 'main.py': helperCode }).query('GET /ping');
-  assert.doesNotMatch(unsetOut, /RootPathMiddleware|AuditMiddleware/, unsetOut);
+  assert.doesNotMatch(unsetOut, /^\d+ .*(?:RootPathMiddleware|AuditMiddleware)/m, unsetOut);
   assert.match(unsetOut, /^# assumes ROOT_PATHS unset -> default "" /m, unsetOut);
   assert.match(unsetOut, /^# assumes FLAG unset -> default "false" /m, unsetOut);
   assert.doesNotMatch(unsetOut, /^# complete/m, unsetOut);
@@ -6200,7 +6243,7 @@ test('FastAPI evaluates env, RunEnv, helper and BaseSettings configuration guard
 
   const dockerOut = mkApp({ 'main.py': helperCode, 'Dockerfile': 'FROM python:3.11\nENV ROOT_PATHS=x\n' }).query('GET /ping');
   assert.match(dockerOut, /^1 main\.py:\d+ middleware RootPathMiddleware \[app; add_middleware; def main\.py:\d+\]$/m, dockerOut);
-  assert.doesNotMatch(dockerOut, /AuditMiddleware|\[cond\]/, dockerOut);
+  assert.doesNotMatch(dockerOut, /^\d+ .*AuditMiddleware|\[cond\]/m, dockerOut);
 
   const scriptOut = mkApp({
     'main.py': helperCode,
@@ -6230,7 +6273,7 @@ test('FastAPI evaluates env, RunEnv, helper and BaseSettings configuration guard
   });
   const combo = comboProj.query('GET /items/42');
   assert.match(combo, /^1 main\.py:\d+ middleware ProdMw \[app; add_middleware; def main\.py:\d+\]$/m, combo);
-  assert.doesNotMatch(combo, /DebugMw|disabled_handler|\[cond\]/, combo);
+  assert.doesNotMatch(combo, /^\d+ .*DebugMw|disabled_handler|\[cond\]/m, combo);
   assert.match(combo, /^handler main\.py:\d+ fallback_handler$/m, combo);
   assert.match(combo, /^# partial: route GET \/items\/:id \(main\.py:\d+\) behind config\.is_beta\(\) \(ENABLE_BETA unset -> ""\), off at the default config; env may override \(main\.py:\d+\)$/m, combo);
 });

@@ -1,7 +1,9 @@
+import { readdirSync, readFileSync, statSync } from 'node:fs';
+import { join } from 'node:path';
 import type { BackendIssue, Site } from '../BackendTypes';
 import { RunEnv } from '../RunEnv';
 import {
-  argumentsOf, callee, children, descendants, field, keyword, nameOf, positional, statements, stringLiteral, unwrap,
+  argumentsOf, callee, children, definition, descendants, field, keyword, nameOf, positional, statements, stringLiteral, unwrap,
   type PyModule, type PyNode
 } from '../treesitter/PySyntax';
 import { identity, ref, site, type PyModules, type Ref, type Scope } from './PyModules';
@@ -31,7 +33,128 @@ export class ConfigGuards {
   private readonly unsafeGlobals = new WeakMap<PyModule['tree'], Set<string>>();
   private readonly constants = new Map<string, { value: EvalVal; assumptions: GuardAssumption[] }>();
   private readonly rebindCache = new WeakMap<PyModule['tree'], Map<string, { sites: PyNode[]; unsafe: boolean }>>();
-  constructor(private readonly modules: PyModules, private readonly runEnv: RunEnv, private readonly settings: SettingsLookup) {}
+  // Option defaults of the configuration templates under each package directory: `section\0key` -> declarations.
+  private readonly templates = new Map<string, Map<string, { value: string | null; at: Site }[]>>();
+  private readonly overrides = new Map<string, boolean>();
+  private readonly readers = new Map<string, boolean>();
+  private runtimeTexts?: string[];
+  constructor(private readonly modules: PyModules, private readonly runEnv: RunEnv, private readonly settings: SettingsLookup,
+    private readonly root = '', private readonly runtime: (file: string) => boolean = () => true) {}
+
+  /** The dotted path `reader.getimport(section, key)` reads at its template default, with the assumption it took. */
+  importPath(scope: Scope, node: PyNode): { value: string; assumptions: GuardAssumption[] } | undefined {
+    const fn = node.type === 'call' ? callee(node) : undefined, recv = field(fn, 'object'), assumptions: GuardAssumption[] = [];
+    if (fn?.type !== 'attribute' || field(fn, 'attribute')?.text !== 'getimport' || !recv || !this.reader(ref(scope, recv))) return;
+    const value = this.read(ref(scope, node), 'get', assumptions, n => this.eval(ref(scope, n), new Map(), assumptions, new Set(), 1));
+    return typeof value === 'string' && value ? { value, assumptions } : undefined;
+  }
+
+  // A module-level configuration object: the value of a call of a class that is a ConfigParser or defines typed getters,
+  // or of a project factory whose return annotation (or returned local) is such a class.
+  private reader(recv: Ref): boolean {
+    const bound = this.modules.local(recv), fn = bound?.node.type === 'call' && !bound.scope.parent ? callee(bound.node) : undefined;
+    if (!fn) return false;
+    const cached = this.readers.get(identity(bound!));
+    if (cached !== undefined) return cached;
+    const res = this.readerCall(bound!, fn);
+    this.readers.set(identity(bound!), res);
+    return res;
+  }
+
+  private readerCall(bound: Ref, fn: PyNode): boolean {
+    const target = this.modules.local(ref(bound.scope, fn));
+    if (target?.node.type === 'class_definition') return this.readerClass(target, 0);
+    if (target?.node.type !== 'function_definition') return false;
+    const annotation = field(target.node, 'return_type'), returned = [...descendants(target.node)].filter(n => n.type === 'return_statement').map(r => children(r)[0]);
+    const local = this.modules.scope(target.scope.module, target.node, identity(target) + '#reader', target.scope);
+    const made = returned.length === 1 && returned[0]?.type === 'identifier' ? this.modules.local(ref(local, returned[0])) : undefined;
+    const named = annotation?.type === 'type' ? children(annotation)[0] : annotation;
+    const cls = named ? this.modules.local(ref(target.scope, named))
+      : made?.node.type === 'call' ? this.modules.local(ref(made.scope, callee(made.node)!)) : undefined;
+    return cls?.node.type === 'class_definition' && this.readerClass(cls, 0);
+  }
+
+  private readerClass(cls: Ref, depth: number): boolean {
+    const getters = statements(cls.node).map(definition).filter(d => d.type === 'function_definition' && /^get(?:boolean|int|float|list|import)$/.test(nameOf(d)));
+    return getters.length >= 2 || depth < 8 && children(field(cls.node, 'superclasses')).some(base => {
+      const v = this.modules.resolve(ref(cls.scope, base));
+      return !!v && ('external' in v ? /^configparser\.(?:Raw|Safe)?ConfigParser$/.test(v.external) : 'node' in v && v.node.type === 'class_definition' && this.readerClass(v, depth + 1));
+    });
+  }
+
+  // `reader.get*(section, key, fallback=...)` at the shipped template default (`<section>: options: <key>: default:`),
+  // else the fallback. Undetermined when the app's own source or run configuration (.env, start script) overrides the
+  // option, or the templates disagree; overrides in docs, examples, tests, CI, Dockerfiles or compose files do not count.
+  private read(call: Ref, method: string, out: GuardAssumption[], sub: (n: PyNode) => EvalVal | undefined): EvalVal | undefined {
+    const node = call.node, arg = (i: number, name: string) => { const n = positional(node, i) ?? keyword(node, name); return n && sub(n); };
+    if (argumentsOf(node).some(a => a.type.endsWith('splat') || a.type === 'keyword_argument' && !/^(?:section|key|option|fallback)$/.test(nameOf(a)))) return;
+    const section = arg(0, 'section'), key = arg(1, 'key') ?? arg(1, 'option');
+    if (typeof section !== 'string' || typeof key !== 'string' || !/^\w+$/.test(section + key) || this.overridden(call, section, key)) return;
+    const fbNode = keyword(node, 'fallback'), found = [...new Map((this.template(call.scope.module.file).get(`${section}\0${key.toLowerCase()}`) ?? []).map(d => [d.value, d])).values()];
+    if (found.length > 1) return;
+    // configparser returns the fallback as given; a declared value goes through the getter's conversion.
+    const raw = found[0]?.value, t = raw?.trim().toLowerCase() ?? '';
+    const val: EvalVal | undefined = !found.length ? (fbNode ? sub(fbNode) : undefined) : method === 'get' ? raw!
+      : method === 'getlist' ? (t ? raw!.split(',').map(v => v.trim()).filter(Boolean) : [])
+      : method === 'getboolean' ? (/^(?:1|t|y|yes|true|on)$/.test(t) ? true : /^(?:0|f|n|no|false|off|)$/.test(t) ? false : undefined)
+      : /^-?\d+$/.test(t) ? Number(t) : undefined;
+    if (val === undefined) return;
+    const at = found[0]?.at ?? site(call), summary = `${section}.${key}=${pyRepr(val)}`;
+    out.push({ note: `# assumes ${section}.${key} unset -> ${found.length ? 'default' : 'fallback'} ${pyRepr(val)} (${at.file}:${at.line}; env may override)`, at, kind: 'settings', summary });
+    return val;
+  }
+
+  private overridden(call: Ref, section: string, key: string): boolean {
+    const id = `${section}\0${key}`.toLowerCase(), cached = this.overrides.get(id);
+    if (cached !== undefined) return cached;
+    const env = new RegExp(`(?:^|_)${section}__${key}$`, 'i'), sets = new RegExp(`(['"])[\\w]*${section}__${key}\\1|\\.set\\(\\s*(?:section\\s*=\\s*)?(['"])${section}\\2\\s*,\\s*(?:(?:key|option)\\s*=\\s*)?(['"])${key}\\3`, 'i');
+    this.runtimeTexts ??= [...this.modules.modules.values()].filter(m => this.runtime(m.module.file)).map(m => m.module.tree.rootNode.text);
+    const hit = this.runEnv.names(call.scope.module.file).some(([name, source]) => env.test(name) && !/(?:^|\/)(?:Dockerfile[^/]*|[^/]*\.dockerfile)$/i.test(source))
+      || this.runtimeTexts.some(text => sets.test(text));
+    this.overrides.set(id, hit);
+    return hit;
+  }
+
+  // YAML templates in the package that defines the reading module (its top-level package directory), parsed for
+  // `<section>: options: <key>: default: <scalar>`; block scalars (`description: |`) are skipped.
+  private template(file: string) {
+    let dir = file.split('/').slice(0, -1).join('/');
+    while (dir.includes('/') && this.modules.modules.has(dir.replace(/\/[^/]+$/, '/__init__.py'))) dir = dir.replace(/\/[^/]+$/, '');
+    let map = this.templates.get(dir);
+    if (map) return map;
+    this.templates.set(dir, map = new Map());
+    const files: string[] = [];
+    const walk = (d: string, depth: number) => {
+      let entries; try { entries = readdirSync(join(this.root, d), { withFileTypes: true }); } catch { return; }
+      for (const e of entries) {
+        const rel = d ? `${d}/${e.name}` : e.name;
+        if (e.name.startsWith('.') || /^(?:node_modules|__pycache__|venv|build|dist)$/.test(e.name) || !this.runtime(rel + (e.isDirectory() ? '/' : ''))) continue;
+        if (e.isDirectory() && depth < 8) walk(rel, depth + 1);
+        else if (e.isFile() && /\.ya?ml$/.test(e.name) && files.length < 64) files.push(rel);
+      }
+    };
+    walk(dir, 0);
+    for (const f of files) {
+      let text: string;
+      try { if (statSync(join(this.root, f)).size > 1 << 20) continue; text = readFileSync(join(this.root, f), 'utf8'); } catch { continue; }
+      const stack: { indent: number; key: string }[] = []; let block = -1;
+      text.split(/\r?\n/).forEach((line, i) => {
+        const indent = /^\s*/.exec(line)![0].length;
+        if (block >= 0 && (!line.trim() || indent > block)) return;
+        block = -1;
+        const m = /^(\s*)([A-Za-z_][\w.-]*)\s*:(?:\s+(.*?))?\s*$/.exec(line.replace(/\s+#.*$/, ''));
+        if (!m) return;
+        while (stack.length && stack[stack.length - 1].indent >= indent) stack.pop();
+        stack.push({ indent, key: m[2] });
+        const v = m[3] ?? '';
+        if (/^[|>][-+\d]*$/.test(v)) { block = indent; return; }
+        if (stack.length !== 4 || stack[1].key !== 'options' || stack[3].key !== 'default') return;
+        const value = /^(?:~|null|)$/i.test(v) ? null : /^"([^"\\]*)"$|^'([^']*)'$/.exec(v)?.slice(1).find(x => x !== undefined) ?? (/^[^"'|>&*!{[%@`]/.test(v) ? v : undefined);
+        if (value !== undefined) { const k = `${stack[0].key}\0${stack[2].key.toLowerCase()}`; map!.set(k, [...map!.get(k) ?? [], { value, at: { file: f, line: i + 1 } }]); }
+      });
+    }
+    return map;
+  }
 
   /** Evaluates `condition` under defaults/RunEnv, returning undefined when runtime or conflicting. */
   evaluate(scope: Scope, condition: PyNode | undefined): GuardResult | undefined {
@@ -248,11 +371,13 @@ export class ConfigGuards {
       const v = args.length ? sub(args[0]) : undefined; if (args.length && v === undefined) return;
       return fnNode.text === 'len' ? (typeof v === 'string' || Array.isArray(v) ? v.length : undefined)
         : fnNode.text === 'bool' ? (v !== undefined ? truthy(v) : false)
+        : fnNode.text === 'any' || fnNode.text === 'all' ? (Array.isArray(v) ? (fnNode.text === 'any' ? v.some(truthy) : v.every(truthy)) : undefined)
         : fnNode.text === 'list' ? (!args.length ? [] : typeof v === 'string' ? [...v] : Array.isArray(v) ? [...v] : undefined) : undefined;
     }
     if (fnNode.type === 'attribute') {
       const recvNode = field(fnNode, 'object'), method = field(fnNode, 'attribute')?.text, mod = recvNode?.type === 'identifier' ? this.modules.resolve(ref(call.scope, recvNode)) : undefined;
       if (recvNode && method && !(mod && 'module' in mod)) {
+        if (/^get(?:boolean|int|float|list)?$/.test(method) && this.reader(ref(call.scope, recvNode))) return this.read(call, method, out, n => sub(n));
         const recv = sub(recvNode);
         if (typeof recv === 'string') {
           const pos = args.map(a => a.type !== 'keyword_argument' ? sub(a) : undefined);
