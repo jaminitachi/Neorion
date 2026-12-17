@@ -1720,7 +1720,7 @@ class Registration {
   }
 
   applications(external: { site: Site; app?: Router }[] = []) {
-    this.boot.fuel.reset();
+    this.boot.fuel.enter();
     const inCode = this.launches.map(binding => {
       const node = positional(binding.node) ?? keyword(binding.node, 'app');
       if (!node) return;
@@ -1777,12 +1777,13 @@ class Registration {
     this.visited.add(scope);
     const prevModule = this.activeModule;
     this.activeModule = scope.module.file;
-    this.boot.fuel.reset();
+    const fuel = this.boot.fuel.enter();
     try {
       this.withoutGuard(() => this.scan(scope, scope.module.tree.rootNode, false));
     } finally {
       this.activeModule = prevModule;
       this.outOfFuel();
+      this.boot.fuel.leave(fuel);
     }
   }
 
@@ -2196,7 +2197,7 @@ export async function analyzeFastApi(root: string) {
         const layers: BackendLayer[] = [];
         if (route) {
           if (/\{[^}]+:(?:path|(?!(?:int|float|str|uuid)\})\w+)\}/.test(entry.path)) issues.push({ ...site(route.binding), reason: 'path match uncertain' });
-          registration.boot.fuel.reset();
+          registration.boot.fuel.enter();
           const depends = new Depends(modules, registration.boot, (reason, at) => issues.push({ ...at, reason }),
             { legacy: backend.version.verified, atLeast: target => versionAtLeast(backend.version, target) });
           for (const dependency of route.dependencies) {

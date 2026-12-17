@@ -235,9 +235,11 @@ function escapes(region: PyNode, name: string, allowed: Set<number>): boolean {
 }
 
 /**
- * Bounded evaluation work: a step budget per analysis root (Registration resets it for each module it scans and each
- * launch command), and the factory/helper call stack Registration runs bodies on, with its depth limit. Steps count
- * AST nodes evaluated, so output does not depend on timing. NEORION_PY_FUEL overrides the step budget.
+ * Bounded evaluation work: a step budget for each value asked of BootEval (a guard, an iterable, a constant), within a
+ * larger budget per analysis root (a module scan, a launch command), and the factory/helper call stack Registration
+ * runs bodies on, with its depth limit. Steps count AST nodes evaluated, so output does not depend on timing. A module
+ * scan started inside another (an import) runs on its own budget and hands the outer one back. NEORION_PY_FUEL
+ * overrides the per-value budget.
  */
 export class Fuel {
   readonly factories = new Set<string>();
@@ -245,15 +247,28 @@ export class Fuel {
   readonly depth = 8;
   calls = 0;
   private left: number;
+  private total: number;
+  private nesting = 0;
   private stopped?: Site;
-  constructor(private readonly budget = fuelBudget()) { this.left = budget; }
-  reset() { this.left = this.budget; this.stopped = undefined; }
+  constructor(private readonly budget = fuelBudget()) { this.left = budget; this.total = budget * 100; }
+  /** Starts an analysis root on a full budget; returns the state leave() restores. */
+  enter() {
+    const saved = { left: this.left, total: this.total, stopped: this.stopped };
+    this.left = this.budget; this.total = this.budget * 100; this.stopped = undefined;
+    return saved;
+  }
+  leave(saved: ReturnType<Fuel['enter']>) { this.left = saved.left; this.total = saved.total; this.stopped = saved.stopped; }
+  /** Runs one request for a value: the outermost one starts a full per-value budget. */
+  run<T>(fn: () => T): T {
+    if (this.nesting++ === 0) this.left = this.budget;
+    try { return fn(); } finally { this.nesting--; }
+  }
   spend(at: Ref): boolean {
-    if (this.left-- > 0) return true;
+    if (this.left > 0 && this.total > 0) { this.left--; this.total--; return true; }
     this.stopped ??= site(at);
     return false;
   }
-  /** The site where the budget ran out since the last call, once. */
+  /** The site where a budget ran out since the last call, once. */
   exhausted(): Site | undefined {
     const at = this.stopped;
     this.stopped = undefined;
@@ -310,6 +325,10 @@ export class BootEval {
 
   /** Evaluates `condition` under defaults/RunEnv, returning undefined when runtime or conflicting. */
   guard(scope: Scope, condition: PyNode | undefined): GuardResult | undefined {
+    return this.fuel.run(() => this.guardOf(scope, condition));
+  }
+
+  private guardOf(scope: Scope, condition: PyNode | undefined): GuardResult | undefined {
     // In a function that rebinds a parameter, registrations in the branch may read the rebound value, which the
     // registration side does not replay: the guard stays undetermined.
     for (let s: Scope | undefined = scope; condition && s?.parent; s = s.parent)
@@ -326,7 +345,7 @@ export class BootEval {
 
   /** The exact value of an expression: a constant with no assumption behind it, else undefined. */
   prim(value: Ref | undefined): Prim | undefined {
-    const out: GuardAssumption[] = [], v = value && this.eval(value, new Map(), out, new Set(), 0);
+    const out: GuardAssumption[] = [], v = value && this.fuel.run(() => this.eval(value, new Map(), out, new Set(), 0));
     return v === undefined || typeof v === 'object' && v !== null || out.length ? undefined : v;
   }
 
@@ -334,7 +353,7 @@ export class BootEval {
    * assumptions it rests on; the env files that may override a settings field are added to issues. */
   attrValue(value: Ref, issues: BackendIssue[]): { value: Prim; assumptions: GuardAssumption[] } | undefined {
     if (unwrap(value.node)?.type !== 'attribute') return;
-    const out: GuardAssumption[] = [], found: BackendIssue[] = [], v = this.evalAttr(value, out, new Set(), 0, found);
+    const out: GuardAssumption[] = [], found: BackendIssue[] = [], v = this.fuel.run(() => this.evalAttr(value, out, new Set(), 0, found));
     if (v === undefined || typeof v === 'object' && v !== null) return;
     issues.push(...found);
     return { value: v, assumptions: out };
@@ -504,6 +523,10 @@ export class BootEval {
    * Anything else (sets, unknown calls, a name changed elsewhere, more than 64 elements, out of fuel) is undefined.
    */
   items(value: Ref, at?: PyNode, mode?: 'keys' | 'values' | 'items', depth = 0): Items | undefined {
+    return this.fuel.run(() => this.itemsAt(value, at, mode, depth));
+  }
+
+  private itemsAt(value: Ref, at: PyNode | undefined, mode: 'keys' | 'values' | 'items' | undefined, depth: number): Items | undefined {
     const node = unwrap(value.node);
     if (!node || depth > 12 || !this.fuel.spend(value)) return;
     const { scope } = value, got = this.itemsOf(node, scope, value, at, mode, depth);
