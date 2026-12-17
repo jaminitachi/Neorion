@@ -2601,6 +2601,174 @@ test('FastAPI path prefixes come from the boot evaluator: exact dataclass defaul
   assert.doesNotMatch(env, /assumes default/, env);
 });
 
+const pyGzip = 'from starlette.middleware.gzip import GZipMiddleware\n';
+const pyTrusted = 'from starlette.middleware.trustedhost import TrustedHostMiddleware\n';
+const pyPing = '\n\n@app.get("/ping")\ndef ping():\n    return {}\n';
+const pyAdmin = 'from fastapi import FastAPI, APIRouter\n\nadmin_router = APIRouter()\n\n\n@admin_router.get("/admin")\ndef admin():\n    return {}\n\n\n';
+
+test('FastAPI boot evaluator refuses a module container another module may change through a helper, an alias or getattr', t => {
+  // Checked with stub fastapi/starlette modules: each plugin adds TrustedHostMiddleware (or turns gzip on) at import.
+  const registry = pyGzip + '\nMIDDLEWARE = [GZipMiddleware]\nFEATURES = {"gzip": False}\n';
+  const loop = 'from fastapi import FastAPI\nfrom app import plugins\nfrom app.registry import MIDDLEWARE\n\napp = FastAPI()\nfor cls in MIDDLEWARE:\n    app.add_middleware(cls)\n' + pyPing;
+  const plugin = body => 'from app import registry\n' + pyTrusted + body;
+  const { query, write } = bootProject(t, { 'app/registry.py': registry, 'app/main.py': loop, 'app/plugins.py': plugin('print(len(registry.MIDDLEWARE))\n') });
+  // A read that cannot change it keeps the loop exact.
+  assert.match(query('GET /ping'), /^1 app\/main\.py:7 middleware GZipMiddleware \[app; add_middleware\]\nhandler app\/main\.py:11 ping\n# complete/m);
+  for (const [label, body] of [
+    ['passed to a helper of another module', null],
+    ['local alias appended to', 'target = registry.MIDDLEWARE\ntarget.append(TrustedHostMiddleware)\n'],
+    ['getattr of the module', 'getattr(registry, "MIDDLEWARE").append(TrustedHostMiddleware)\n'],
+    ['loop target appended to', 'for l in (registry.MIDDLEWARE,):\n    l.append(TrustedHostMiddleware)\n'],
+    ['alias extended with +=', 'mw = registry.MIDDLEWARE\nmw += [TrustedHostMiddleware]\n']]) {
+    if (body) write('app/plugins.py', plugin(body));
+    else {
+      write('app/security.py', pyTrusted + '\n\ndef add_security(stack):\n    stack.insert(0, TrustedHostMiddleware)\n');
+      write('app/plugins.py', 'from app.registry import MIDDLEWARE\nfrom app.security import add_security\n\nadd_security(MIDDLEWARE)\n');
+    }
+    const out = query('GET /ping');
+    assert.match(out, /^# partial: FastAPI loop registration unresolved \(app\/main\.py:6\)$/m, `${label}\n${out}`);
+    notComplete(out, label);
+  }
+  // A dict turned on through an alias in another module: the guard is undecided.
+  write('app/plugins.py', plugin('feats = registry.FEATURES\nfeats["gzip"] = True\n'));
+  write('app/main.py', 'from fastapi import FastAPI\nfrom app import registry, plugins\n' + pyGzip + '\napp = FastAPI()\nif registry.FEATURES["gzip"]:\n    app.add_middleware(GZipMiddleware)\n' + pyPing);
+  const dict = query('GET /ping');
+  assert.match(dict, /^1 app\/main\.py:7 middleware GZipMiddleware \[app; add_middleware\] \[cond\]$/m, dict);
+  notComplete(dict);
+});
+
+test('FastAPI boot evaluator reads a value as of its guard: later uses and tuples of scalars do not refuse it', t => {
+  // A helper returning () when SERVER_ROOT_PATHS is unset, then passed to the middleware it guards.
+  const { query, write } = bootProject(t, {
+    'app/main.py': 'import os\nfrom fastapi import FastAPI\n' + pyGzip + '\n\ndef get_server_root_paths():\n    configured = os.getenv("SERVER_ROOT_PATHS", "")\n' +
+      '    if not configured.strip():\n        return ()\n    return tuple(configured.split(","))\n\n\napp = FastAPI()\n_root_paths = get_server_root_paths()\n' +
+      'if _root_paths:\n    app.add_middleware(GZipMiddleware, root_paths=_root_paths)\n' + pyPing
+  });
+  const tuple = query('GET /ping');
+  assert.match(tuple, /^# assumes SERVER_ROOT_PATHS unset -> default "" \(app\/main\.py:7; env may override\)$/m, tuple);
+  assert.doesNotMatch(tuple, /middleware GZipMiddleware/, tuple);
+  for (const [label, source, note] of [
+    ['list read by the guard, passed on after it', 'import os\nfrom fastapi import FastAPI\nfrom starlette.middleware.cors import CORSMiddleware\n\n' +
+      'ALLOWED_ORIGINS = [o for o in os.getenv("CORS_ORIGINS", "").split(",") if o]\napp = FastAPI()\nif ALLOWED_ORIGINS:\n' +
+      '    app.add_middleware(CORSMiddleware, allow_origins=ALLOWED_ORIGINS)\n' + pyPing, /^# assumes CORS_ORIGINS unset -> default ""/m],
+    ['tuple passed to print', 'from fastapi import FastAPI\n' + pyGzip + '\nMODES = ("prod", "staging")\nprint(MODES)\napp = FastAPI()\n' +
+      'if "dev" in MODES:\n    app.add_middleware(GZipMiddleware)\n' + pyPing, /^# assumes "dev" in MODES is false/m],
+    ['dict printed after the guard', 'from fastapi import FastAPI\n' + pyGzip + '\nFLAGS = {"gzip": False}\napp = FastAPI()\nif FLAGS["gzip"]:\n' +
+      '    app.add_middleware(GZipMiddleware)\nprint(FLAGS)\n' + pyPing, /^# assumes FLAGS\["gzip"\] is false/m]]) {
+    write('app/main.py', source);
+    const out = query('GET /ping');
+    assert.match(out, note, `${label}\n${out}`);
+    assert.doesNotMatch(out, /^1 /m, `${label}\n${out}`);
+  }
+  // Changed before the guard, or in a loop around it, the value is not read.
+  write('app/main.py', 'from fastapi import FastAPI\n' + pyGzip + '\nFLAGS = {"gzip": False}\nprint(FLAGS)\napp = FastAPI()\nif FLAGS["gzip"]:\n    app.add_middleware(GZipMiddleware)\n' + pyPing);
+  assert.match(query('GET /ping'), /^1 app\/main\.py:8 middleware GZipMiddleware \[app; add_middleware\] \[cond\]$/m);
+});
+
+test('FastAPI boot evaluator follows nested and aliased in-place changes, and module stores only on the module object', t => {
+  const conditional = /^handler app\/main\.py:7 admin \[cond\]$/m;
+  const tail = 'app = FastAPI()\nif CONFIG["features"]["admin"]:\n    app.include_router(admin_router)\n';
+  const { query, write } = bootProject(t, { 'app/main.py': pyAdmin + 'CONFIG = {"features": {"admin": True}}\nCONFIG["features"]["admin"] = False\n' + tail });
+  for (const [label, change] of [['nested subscript store', null], ['alias of an element', 'features = CONFIG["features"]\nfeatures["admin"] = False\n'],
+    ['element from get()', 'CONFIG.get("features")["admin"] = False\n'], ['loop over values()', 'for f in CONFIG.values():\n    f["admin"] = False\n']]) {
+    if (change) write('app/main.py', pyAdmin + 'CONFIG = {"features": {"admin": True}}\n' + change + tail);
+    const out = query('GET /admin');
+    assert.match(out, conditional, `${label}\n${out}`);
+    notComplete(out, label);
+  }
+  // `obj.DEBUG = True` on an instance another module imports is not a store on app.main's DEBUG.
+  write('app/cfg.py', 'class Obj:\n    DEBUG = False\n\n\nobj = Obj()\n');
+  write('app/other.py', 'from app.cfg import obj\n\nobj.DEBUG = True\n');
+  write('app/main.py', 'from fastapi import FastAPI\n' + pyGzip + 'from app import other\n\nDEBUG = False\napp = FastAPI()\nif DEBUG:\n    app.add_middleware(GZipMiddleware)\n' + pyPing);
+  const instance = query('GET /ping');
+  assert.match(instance, /^# assumes DEBUG is false \(app\/main\.py:7\)$/m, instance);
+  assert.match(instance, /^# complete: indexed backend chains$/m, instance);
+  // A chained or walrus rebinding of a module flag leaves it unread.
+  for (const rebind of ['other = ENABLE_ADMIN = False\n', '_ = (ENABLE_ADMIN := False)\n', 'ENABLE_ADMIN, other = False, 1\n']) {
+    write('app/main.py', pyAdmin + 'ENABLE_ADMIN = True\n' + rebind + 'app = FastAPI()\nif ENABLE_ADMIN:\n    app.include_router(admin_router)\n');
+    const out = query('GET /admin');
+    assert.match(out, conditional, `${rebind}\n${out}`);
+    notComplete(out, rebind);
+  }
+});
+
+test('FastAPI dependency lists, constructor options, path names, docs paths and launch targets are read through the boot evaluator', t => {
+  const { query, write } = bootProject(t, {
+    'app/deps.py': 'from fastapi import Depends\n\n\ndef auth():\n    return 1\n\n\nDEPS = [Depends(auth)]\n',
+    'app/patch.py': 'from fastapi import Depends\nfrom app.deps import DEPS\n\n\ndef admin():\n    return 1\n\n\nDEPS.append(Depends(admin))\n',
+    'app/main.py': 'from fastapi import FastAPI, APIRouter\nfrom app.deps import DEPS\nfrom app import patch\n\nrouter = APIRouter(dependencies=DEPS)\n\n\n' +
+      '@router.get("/items")\ndef items():\n    return {}\n\n\napp = FastAPI()\napp.include_router(router)\n'
+  });
+  const deps = query('GET /items');
+  assert.match(deps, /^# partial: dependencies list unresolved \(app\/main\.py:5\)$/m, deps);
+  write('app/patch.py', '');
+  assert.match(query('GET /items'), /^1 app\/deps\.py:8 dependency auth \[router; via router dependencies; def app\/deps\.py:4\]$/m);
+  // `FastAPI(**APP_KWARGS)` where another module stores a middleware list in it.
+  write('app/opts.py', 'APP_KWARGS = {"title": "x"}\n');
+  write('app/main.py', 'from fastapi import FastAPI\nfrom app import patch\nfrom app.opts import APP_KWARGS\n\napp = FastAPI(**APP_KWARGS)\n\n\n@app.post("/items")\ndef items():\n    return {}\n');
+  assert.match(query('POST /items'), /^handler app\/main\.py:9 items\n# complete/m);
+  write('app/patch.py', 'from starlette.middleware import Middleware\n' + pyGzip + 'from app.opts import APP_KWARGS\n\nAPP_KWARGS["middleware"] = [Middleware(GZipMiddleware)]\n');
+  const kwargs = query('POST /items');
+  assert.match(kwargs, /^# partial: constructor options spread unresolved \(app\/main\.py:5\)$/m, kwargs);
+  // A prefix constant a function rebinds with `global`.
+  write('app/config.py', 'PREFIX = "/api"\n\n\ndef override():\n    global PREFIX\n    PREFIX = "/v2"\n\n\noverride()\n');
+  write('app/r.py', pyRouter('items', '/items'));
+  write('app/main.py', 'from fastapi import FastAPI\nfrom app.config import PREFIX\nfrom app.r import router\n\napp = FastAPI()\napp.include_router(router, prefix=PREFIX)\n');
+  const prefix = query('GET /v2/items');
+  assert.match(prefix, /^# partial: prefix unresolved \(app\/main\.py:6\)$/m, prefix);
+  // docs_url decided by a constant: no built-in docs route.
+  write('app/main.py', 'from fastapi import FastAPI\n\nDISABLE_DOCS = True\nDOCS_URL = None if DISABLE_DOCS else "/docs"\napp = FastAPI(docs_url=DOCS_URL)\n\n\n' +
+    '@app.get("/{path:path}")\ndef page(path: str):\n    return {}\n');
+  assert.doesNotMatch(query('GET /docs'), /built-in docs route/);
+  // uvicorn.run(get_target()) picks app.main:app over app.admin:app.
+  write('app/main.py', 'from fastapi import FastAPI\n\napp = FastAPI()\n\n\n@app.get("/items")\ndef items():\n    return {}\n');
+  write('app/admin.py', 'from fastapi import FastAPI\n\napp = FastAPI()\n\n\n@app.get("/items")\ndef items2():\n    return {}\n');
+  write('serve.py', 'import uvicorn\n\n\ndef get_target():\n    return "app.main:app"\n\n\nuvicorn.run(get_target())\n');
+  assert.match(query('GET /items'), /^handler app\/main\.py:7 items\n# complete/m);
+});
+
+test('FastAPI keeps registrations on a rebound router parameter, names comprehension elements and finds a factory app built in a branch', t => {
+  const { query, write } = bootProject(t, {
+    'app/main.py': 'from fastapi import FastAPI\n' + pyGzip + '\n\ndef register(app, fallback=None):\n    if fallback is not None:\n        app = fallback\n' +
+      '    app.add_middleware(GZipMiddleware)\n\n\napp = FastAPI()\nregister(app)\n' + pyPing
+  });
+  const rebound = query('GET /ping');
+  assert.match(rebound, /^1 app\/main\.py:8 middleware GZipMiddleware \[app; add_middleware\]$/m, rebound);
+  assert.match(rebound, /^# partial: router parameter app rebound in its function body \(app\/main\.py:8\)$/m, rebound);
+  // fastapi 0.79.1 / starlette 0.19.1: middleware= is outermost first; add_middleware puts the last one outermost.
+  write('app/main.py', 'from fastapi import FastAPI\nfrom starlette.middleware import Middleware\n' + pyGzip + pyTrusted +
+    '\napp = FastAPI(middleware=[Middleware(cls) for cls in [GZipMiddleware, TrustedHostMiddleware]])\n' + pyPing);
+  assert.match(query('GET /ping'), /^1 app\/main\.py:6 middleware GZipMiddleware \[app; middleware=\]\n2 app\/main\.py:6 middleware TrustedHostMiddleware \[app; middleware=\]$/m);
+  write('app/main.py', 'from fastapi import FastAPI\n' + pyGzip + pyTrusted + '\napp = FastAPI()\nfor cls in [m for m in [GZipMiddleware, TrustedHostMiddleware]]:\n' +
+    '    app.add_middleware(cls)\n' + pyPing);
+  assert.match(query('GET /ping'), /^1 app\/main\.py:7 middleware TrustedHostMiddleware \[app; add_middleware\]\n2 app\/main\.py:7 middleware GZipMiddleware \[app; add_middleware\]$/m);
+  write('app/main.py', 'from fastapi import FastAPI\n\n\ndef create_app(mode="prod"):\n    if mode == "prod":\n        app = FastAPI()\n\n' +
+    '        @app.get("/health")\n        def health():\n            return {}\n        return app\n    return FastAPI()\n\n\napp = create_app()\n');
+  const factory = query('GET /health');
+  assert.match(factory, /^handler app\/main\.py:9 health$/m, factory);
+  notComplete(factory);
+});
+
+test('FastAPI boot evaluation fuel is per value read, and a nested module scan keeps the outer exhaustion', t => {
+  // Many cheap guards in one module stay within the per-value budget.
+  process.env.NEORION_PY_FUEL = '40';
+  t.after(() => { delete process.env.NEORION_PY_FUEL; });
+  const guards = Array.from({ length: 200 }, (_, i) => `if os.getenv("FLAG_${i}"):\n    pass\n`).join('');
+  const { query } = bootProject(t, {
+    'app/main.py': 'import os\nfrom fastapi import FastAPI\n' + pyGzip + '\napp = FastAPI()\n' + guards + 'if os.getenv("SERVER_ROOT_PATHS"):\n    app.add_middleware(GZipMiddleware)\n' + pyPing
+  });
+  const many = query('GET /ping');
+  assert.doesNotMatch(many, /fuel exhausted|middleware GZipMiddleware/, many);
+  assert.match(many, /^# assumes SERVER_ROOT_PATHS unset -> default None/m, many);
+  // Fuel runs out in app/main.py before it imports app.b: the partial stays.
+  process.env.NEORION_PY_FUEL = '2';
+  const inner = bootProject(t, { 'app/b.py': pyRouter('items', '/items'),
+    'app/main.py': 'import os\nfrom fastapi import FastAPI\n\nX = 1 + 2 + 3 + 4 + 5\nif X == 15:\n    pass\nfrom app.b import router\napp = FastAPI()\napp.include_router(router)\n' });
+  const nested = inner.query('GET /items');
+  assert.match(nested, /^# partial: Python boot evaluation fuel exhausted \(app\/main\.py:4\)$/m, nested);
+  notComplete(nested);
+});
+
 test('Starlette constructor and added middleware wrap native routes without FastAPI injection', t => {
   const { query } = wasmProject(t, 'fastapi-starlette');
   const output = query('HEAD /health');
