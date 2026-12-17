@@ -1,5 +1,6 @@
 import type { BackendLayer, Site } from '../BackendTypes';
-import { argumentsOf, callee, callText, children, descendants, field, keyword, nameOf, positional, statements, stringLiteral, unwrap, type PyNode } from '../treesitter/PySyntax';
+import { argumentsOf, callee, callText, children, descendants, field, keyword, nameOf, positional, unwrap, type PyNode } from '../treesitter/PySyntax';
+import { classMember, type BootEval } from './BootEval';
 import { identity, ref, site, type PyModules, type Ref, type Scope } from './PyModules';
 
 // annotation: the parameter type a `Depends()` without a callable falls back to, in the scope it was written in.
@@ -28,92 +29,6 @@ const literalDefault = new Set(['true', 'false', 'none', 'integer', 'float', 'st
   'list', 'tuple', 'dictionary', 'set', 'ellipsis', 'unary_operator', 'lambda']);
 export const parameterName = (node: PyNode) => nameOf(node) || (node.type === 'identifier' ? node.text :
   children(node).find(child => child.type === 'identifier')?.text);
-
-function terminal(node: PyNode | undefined, module: PyModules, scope: Scope): string | boolean | number | null | undefined {
-  const value = module.local(node && ref(scope, node));
-  if (!value) return;
-  switch (value.node.type) {
-    case 'true': return true;
-    case 'false': return false;
-    case 'none': return null;
-    case 'integer': return Number(value.node.text.replace(/_/g, ''));
-    default: return stringLiteral(value.node);
-  }
-}
-
-function condition(node: PyNode, module: PyModules, scope: Scope): boolean | undefined {
-  if (node.type === 'comparison_operator') {
-    const [left, right] = children(node);
-    if (!left || !right || children(node).length !== 2) return;
-    const a = terminal(left, module, scope);
-    const b = terminal(right, module, scope);
-    const operator = node.children.find(child => ['==', '!=', 'is', 'is not'].includes(child.type))?.type;
-    if (a !== undefined && b !== undefined && operator) return ['==', 'is'].includes(operator) ? a === b : a !== b;
-    return;
-  }
-  if (node.type === 'not_operator') {
-    const operand = children(node)[0];
-    const value = operand && condition(operand, module, scope);
-    return value === undefined ? undefined : !value;
-  }
-  const value = terminal(node, module, scope);
-  return value === undefined ? undefined : Boolean(value);
-}
-
-// With unknown set, every parameter is left unbound (for calls whose *args/**kwargs cannot be matched).
-export function bindFunction(module: PyModules, fn: Ref, call: Ref, unknown = false) {
-  if (!unknown && argumentsOf(call.node).some(arg => arg.type.endsWith('_splat'))) return;
-  const args = new Map<string, Ref | null>();
-  let index = 0;
-  let keywordOnly = false;
-  for (const param of children(field(fn.node, 'parameters'))) {
-    if (param.type === 'keyword_separator') keywordOnly = true;
-    const name = parameterName(param);
-    if (!name) continue;
-    const actual = unknown ? undefined : keyword(call.node, name) ?? (!keywordOnly ? positional(call.node, index++) : undefined);
-    const fallback = field(param, 'value');
-    args.set(name, actual ? ref(call.scope, actual) : fallback && !unknown ? ref(fn.scope, fallback) : null);
-  }
-  return module.scope(fn.scope.module, fn.node, identity(call) + '>' + identity(fn), fn.scope, args);
-}
-
-function returned(fn: Ref, scope: Scope, module: PyModules): Ref | undefined {
-  const body = statements(fn.node).filter(node => node.type !== 'function_definition' &&
-    !(node.type === 'expression_statement' && children(node)[0]?.type === 'string'));
-  let result: PyNode | undefined;
-  if (body.length === 1 && body[0].type === 'return_statement') result = children(body[0])[0];
-  if (body[0]?.type === 'if_statement' && body.length <= 2) {
-    const test = field(body[0], 'condition');
-    const yes = statements(field(body[0], 'consequence') ?? body[0]);
-    const alternative = field(body[0], 'alternative');
-    const otherwise = field(alternative, 'body');
-    const no = alternative ? body.length === 1 && alternative.type === 'else_clause' && statements(otherwise ?? alternative) : body.slice(1);
-    if (!test || yes.length !== 1 || yes[0].type !== 'return_statement' || !no || no.length !== 1 || no[0].type !== 'return_statement') return;
-    const value = condition(test, module, scope);
-    if (value !== undefined) result = children(value ? yes[0] : no[0])[0];
-  }
-  if (result?.type === 'conditional_expression') {
-    const [yes, test, no] = children(result);
-    const value = test && condition(test, module, scope);
-    result = value === undefined ? undefined : value ? yes : no;
-  }
-  return result && ref(scope, result);
-}
-
-export function classMember(module: PyModules, cls: Ref, name: string, seen = new Set<string>()): Ref | undefined {
-  if (seen.size >= 12 || seen.has(identity(cls))) return;
-  const path = new Set(seen).add(identity(cls));
-  const body = module.scope(cls.scope.module, cls.node, identity(cls), cls.scope);
-  const own = body.locals.get(name);
-  if (own) return own.node.type === 'function_definition' ? ref(cls.scope, own.node) : own;
-  for (const base of children(field(cls.node, 'superclasses'))) {
-    const parent = module.local(ref(cls.scope, base));
-    if (parent?.node.type === 'class_definition') {
-      const member = classMember(module, parent, name, path);
-      if (member) return member;
-    }
-  }
-}
 
 // With `spreads`, a `*name` or `*(name or [])` entry whose name is bound to a list literal or None adds that list's
 // entries in place (an APIRouter subclass concatenating its own dependencies with the ones its caller passes).
@@ -181,7 +96,7 @@ export class Depends {
   readonly layers: BackendLayer[] = [];
   readonly notes = new Map<string, string>();
 
-  constructor(private readonly module: PyModules, private readonly issue: Diagnostic, private readonly version: FastApiVersion) {
+  constructor(private readonly module: PyModules, private readonly boot: BootEval, private readonly issue: Diagnostic, private readonly version: FastApiVersion) {
     const admitted = eras.filter(era => (!era.from || version.atLeast(era.from) !== false) && (!era.to || version.atLeast(era.to) !== true));
     this.eras = version.legacy ? [legacyEra] : admitted.length ? admitted : [eras[eras.length - 1]];
   }
@@ -412,7 +327,7 @@ export class Depends {
           this.issue('security scopes unresolved', at);
           ownKnown = false;
         } else for (const item of children(values.node)) {
-          const value = terminal(item, this.module, values.scope);
+          const value = this.boot.literal(item, values.scope);
           if (typeof value === 'string') own.push(value);
           else {
             this.issue('security scopes unresolved', at);
@@ -432,10 +347,10 @@ export class Depends {
     // 0.80 to 0.120 key a dependant when it is built, before its sub-dependencies extend the shared list.
     const snapshots = lists.map(list => [...new Set(list)].sort());
     const cacheOption = keyword(node, 'use_cache');
-    const useCache = cacheOption ? terminal(cacheOption, this.module, scope) : true;
+    const useCache = cacheOption ? this.boot.literal(cacheOption, scope) : true;
     if (typeof useCache !== 'boolean') this.issue('dependency use_cache unresolved', at);
     const scopeOption = keyword(node, 'scope');
-    const declared = scopeOption ? terminal(scopeOption, this.module, scope) : null;
+    const declared = scopeOption ? this.boot.literal(scopeOption, scope) : null;
     if (declared !== null && typeof declared !== 'string' && this.eras.some(era => era.computed)) this.issue('dependency scope unresolved', at);
 
     let name = raw.node.text.trim();
@@ -481,8 +396,8 @@ export class Depends {
           possible = true;
         }
         if (target && 'node' in target && target.node.type === 'function_definition') {
-          const local = bindFunction(this.module, target, resolved);
-          const value = local && this.module.resolve(returned(target, local, this.module));
+          const local = this.boot.bind(target, resolved);
+          const value = local && this.module.resolve(this.boot.returned(target, local));
           if (value && 'node' in value && ['function_definition', 'class_definition'].includes(value.node.type)) {
             def = value;
             key = identity(value);

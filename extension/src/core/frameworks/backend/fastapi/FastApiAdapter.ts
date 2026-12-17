@@ -5,11 +5,10 @@ import type { Parser } from 'web-tree-sitter';
 import { BACKEND_INDEX_REVISION } from '../../../../mcp/Index';
 import { pythonManifestPaths, readPythonManifest } from '../../BackendProbe';
 import type { BackendEndpoint, BackendIndex, BackendIssue, BackendLayer, Site } from '../BackendTypes';
-import { RunEnv } from '../RunEnv';
 import { loadParser } from '../treesitter/Load';
 import { argumentsOf, callee, callText, children, definition, descendants, field, keyword, nameOf, positional, statements, stringLiteral, unwrap, type PyModule, type PyNode } from '../treesitter/PySyntax';
-import { ConfigGuards, type GuardAssumption, type GuardResult } from './ConfigGuards';
-import { bindFunction, classMember, dependencyList, Depends, parameterName, type Dependency } from './Depends';
+import { BootEval, type GuardAssumption, type GuardResult } from './BootEval';
+import { dependencyList, Depends, parameterName, type Dependency } from './Depends';
 import { launchCommands, pyprojectEntrypoint, type Launch, type ScriptTarget } from './Launchers';
 import { identity, importDependencies, moduleFileAt, PyModules, ref, site, statementImports, treeImports, type Ref, type Scope, type Value } from './PyModules';
 
@@ -373,17 +372,14 @@ class Registration {
   private activeModule?: string;
   // Parallel per-issue source module tracking for Router.issues so same-file post-include issues stay excluded.
   private readonly issueModules = new WeakMap<BackendIssue[], string[]>();
-  private readonly guards: ConfigGuards;
+  readonly boot: BootEval;
   // applications() selected the served app from launch targets that all agree.
   launchResolved = false;
   // Launch sites whose targets are unresolved or disagree, reported when no single route answers.
   readonly launchConflicts: BackendIssue[] = [];
 
   constructor(private readonly modules: PyModules, private readonly root: string, private readonly frontend = false) {
-    this.guards = new ConfigGuards(modules, new RunEnv(root), {
-      property: (value, name, issues) => this.settingsProperty(value, name, issues),
-      fallback: member => this.settingsDefault(member)
-    });
+    this.boot = new BootEval(modules, root, (issues, reason, at) => this.issue(issues, reason, at));
   }
 
   private value(value: Ref | undefined) {
@@ -409,138 +405,6 @@ class Registration {
     if (!this.cutoffs.some(issue => issue.file === at.file && issue.line === at.line && issue.reason === reason)) {
       this.cutoffs.push({ ...at, reason });
     }
-  }
-
-  private settingsClass(candidate: Ref, seen = new Set<string>()): boolean {
-    if (seen.has(identity(candidate)) || seen.size >= 12) return false;
-    const path = new Set(seen).add(identity(candidate));
-    return children(field(candidate.node, 'superclasses')).some(base => {
-      const value = this.modules.resolve(ref(candidate.scope, base));
-      return !!value && ('external' in value ? /^pydantic(?:_settings|\.env_settings)?\.BaseSettings$/.test(value.external) :
-        'node' in value && value.node.type === 'class_definition' && this.settingsClass(value, path));
-    });
-  }
-
-  private settingsProperty(value: Ref, name: string, issues?: BackendIssue[]) {
-    const object = field(value.node, 'object');
-    const receiver = this.value(object && ref(value.scope, object));
-    if (receiver?.node.type !== 'call') return;
-    const fn = callee(receiver.node);
-    const target = this.value(fn && ref(receiver.scope, fn));
-    if (target?.node.type === 'class_definition' && this.settingsClass(target)) {
-      if (overridesSettings(receiver.node)) return;
-      return this.settingsMember(target, receiver, name, issues);
-    }
-    if (target?.node.type === 'function_definition') {
-      const annotation = field(target.node, 'return_type');
-      // The class default holds only when every return builds the class without field values (e.g. an lru_cache'd
-      // `return Settings()`); `Settings(prefix="/x")` or any other return may override it.
-      const body = field(target.node, 'body');
-      const returns = body ? [...descendants(body)].filter(node => node.type === 'return_statement') : [];
-      const first = !annotation && returns.length ? unwrap(children(returns[0])[0]) : undefined;
-      const firstFn = first?.type === 'call' ? callee(first) : undefined;
-      const cls = this.value(annotation ? ref(target.scope, annotation) : firstFn && ref(target.scope, firstFn));
-      if (cls?.node.type !== 'class_definition' || !this.settingsClass(cls)) return;
-      // A return may also build a class picked at runtime (`config = environments[env]; return config()`): the default
-      // holds only when every candidate class reads the same field declaration and nothing else sets it.
-      const local = this.modules.scope(target.scope.module, target.node, identity(target) + '#settings', target.scope);
-      const candidates: Ref[] = [];
-      const plain = returns.length > 0 && returns.every(node => {
-        const value = unwrap(children(node)[0]);
-        if (value?.type !== 'call' || overridesSettings(value)) return false;
-        const fn = callee(value);
-        if (this.value(fn && ref(target.scope, fn))?.node === cls.node) return candidates.push(cls) > 0;
-        // A picked class built with any argument (e.g. a per-profile `_env_file=`) is not read here: stay unresolved.
-        const picked = fn && !argumentsOf(value).length && this.pickedClasses(local, fn);
-        return !!picked && candidates.push(...picked) > 0;
-      });
-      if (!plain) return;
-      // Every return contributes its class; a lone direct construction keeps the plain default.
-      if (candidates.every(candidate => candidate.node === cls.node)) return this.settingsMember(cls, receiver, name, issues);
-      const found = new Map<string, BackendIssue>();
-      const members = candidates.map(candidate => {
-        const own: BackendIssue[] = [];
-        const member = this.settingsTouched(candidate, name) ? undefined : this.settingsMember(candidate, receiver, name, issues && own);
-        for (const issue of own) found.set(`${issue.file}:${issue.line}:${issue.reason}`, issue);
-        return member;
-      });
-      if (members.every(member => member && identity(member) === identity(members[0]!))) {
-        issues?.push(...found.values());
-        return members[0];
-      }
-    }
-  }
-
-  // Settings classes a local callee picks (`config = environments[env]`): every value of a module-level dict, tuple
-  // or list literal it subscripts, or either branch of a conditional; undefined unless all are settings classes.
-  private pickedClasses(scope: Scope, node: PyNode): Ref[] | undefined {
-    const bound = node.type === 'identifier' ? scope.locals.get(node.text) : ref(scope, node);
-    const picked = bound && unwrap(bound.node);
-    if (!bound || !picked) return;
-    let entries: Ref[] = [];
-    if (picked.type === 'conditional_expression') {
-      const [yes, , no] = children(picked);
-      if (yes && no) entries = [ref(bound.scope, yes), ref(bound.scope, no)];
-    } else if (picked.type === 'subscript') {
-      const object = field(picked, 'value');
-      const literal = this.value(object && ref(bound.scope, object));
-      if (!literal || literal.scope.parent || !['dictionary', 'tuple', 'list'].includes(literal.node.type)) return;
-      const values = children(literal.node).map(entry => literal.node.type !== 'dictionary' ? entry : entry.type === 'pair' ? field(entry, 'value') : undefined);
-      if (values.some(entry => !entry || entry.type === 'list_splat')) return;
-      entries = values.map(entry => ref(literal.scope, entry!));
-    }
-    const classes = entries.map(entry => this.value(entry));
-    return classes.length && classes.every(cls => cls?.node.type === 'class_definition' && this.settingsClass(cls)) ? classes as Ref[] : undefined;
-  }
-
-  // A local settings class (or base) that may set a field at construction: an __init__, a root/model validator, or a
-  // field validator naming it.
-  private settingsTouched(cls: Ref, name: string, seen = new Set<string>()): boolean {
-    if (seen.has(identity(cls)) || seen.size >= 12) return seen.size >= 12;
-    seen.add(identity(cls));
-    const sets = (decorator: PyNode) => decorator.type === 'decorator' && (/(?:root|model)_validator\b/.test(decorator.text) ||
-      /validator\b/.test(decorator.text) && [...descendants(decorator)].some(arg => ['*', name].includes(stringLiteral(arg) ?? '')));
-    const touches = statements(cls.node).some(statement => nameOf(definition(statement)) === '__init__' || children(statement).some(sets));
-    return touches || children(field(cls.node, 'superclasses')).some(base => {
-      const parent = this.value(ref(cls.scope, base));
-      return parent?.node.type === 'class_definition' && this.settingsTouched(parent, name, seen);
-    });
-  }
-
-  private settingsMember(cls: Ref, receiver: Ref, name: string, issues?: BackendIssue[]) {
-    if (issues) {
-      const config = classMember(this.modules, cls, 'Config');
-      const envFile = config?.node.type === 'class_definition' && classMember(this.modules, config, 'env_file');
-      const modelConfig = classMember(this.modules, cls, 'model_config');
-      const envEntry = modelConfig?.node.type === 'dictionary' &&
-        children(modelConfig.node).find(entry => stringLiteral(field(entry, 'key')) === 'env_file');
-      const configured = keyword(receiver.node, '_env_file') ??
-        (modelConfig && keyword(modelConfig.node, 'env_file')) ??
-        (envEntry ? field(envEntry, 'value') : undefined) ?? (envFile || undefined)?.node;
-      const files = configured?.type === 'tuple' || configured?.type === 'list' ? children(configured) :
-        configured && configured.type !== 'none' ? [configured] : [];
-      if (statSync(join(this.root, '.env'), { throwIfNoEntry: false })?.isFile()) {
-        issues.push({ file: '.env', line: 1, reason: 'settings prefix may be overridden by env file' });
-      }
-      for (const file of files) {
-        const path = stringLiteral(file);
-        if (!path) this.issue(issues, 'settings env_file unresolved', ref(cls.scope, file));
-        else if (path !== '.env' || !issues.some(issue => issue.file === '.env')) {
-          issues.push({ file: path, line: 1, reason: 'settings prefix may be overridden by env file' });
-        }
-      }
-    }
-    return classMember(this.modules, cls, name);
-  }
-
-  // The default a settings field declares: its value, or the default of `Field(default)` / `Field(default=...)`
-  // (pydantic). `Field(...)` (required) and `default_factory=` have no literal default.
-  private settingsDefault(member: Ref): Ref | undefined {
-    if (member.node.type !== 'call') return member;
-    if (!/^pydantic(?:\.fields)?\.Field$/.test(this.modules.constructorName(member) ?? '') || keyword(member.node, 'default_factory') ||
-        argumentsOf(member.node).some(arg => arg.type.endsWith('_splat'))) return;
-    const value = positional(member.node) ?? keyword(member.node, 'default');
-    return value && value.type !== 'ellipsis' ? ref(member.scope, value) : undefined;
   }
 
   private withoutGuard<T>(fn: () => T): T {
@@ -586,8 +450,8 @@ class Registration {
     // Inside an f-string a settings default is not assumed: an env override would move the whole path while the
     // override partial stays on the answers indexed under the default.
     if (resolved?.node.type === 'attribute' && !nested) {
-      const member = this.settingsProperty(resolved, field(resolved.node, 'attribute')?.text ?? '', issues);
-      const fallback = stringLiteral(member && this.settingsDefault(member)?.node);
+      const member = this.boot.settingsProperty(resolved, field(resolved.node, 'attribute')?.text ?? '', issues);
+      const fallback = stringLiteral(member && this.boot.settingsDefault(member)?.node);
       if (member && fallback !== undefined && !fallback.includes('\\')) {
         const at = site(member);
         notes.push(`# assumes default ${resolved.node.text}=${JSON.stringify(fallback)} (${at.file}:${at.line}; env may override)`);
@@ -674,7 +538,7 @@ class Registration {
       const resolved = this.value(value && ref(binding.scope, value));
       let dictionary = resolved?.node;
       if (resolved?.node.type === 'attribute') {
-        const property = this.settingsProperty(resolved, field(resolved.node, 'attribute')?.text ?? '');
+        const property = this.boot.settingsProperty(resolved, field(resolved.node, 'attribute')?.text ?? '');
         const body = property && statements(property.node);
         dictionary = body?.length === 1 && body[0].type === 'return_statement' ? children(body[0])[0] : undefined;
       }
@@ -804,7 +668,7 @@ class Registration {
     const fn = callee(call.node);
     const target = this.value(fn && ref(call.scope, fn));
     if (target?.node.type !== 'function_definition' || this.activeFactories.has(identity(target))) return;
-    const local = bindFunction(this.modules, target, call);
+    const local = this.boot.bind(target, call);
     const body = field(target.node, 'body');
     const top = body ? statements(body) : [];
     const last = top.at(-1);
@@ -857,12 +721,12 @@ class Registration {
     const target = this.value(fn && ref(binding.scope, fn));
     if (target?.node.type !== 'function_definition') return false;
     const key = identity(target);
-    const local = bindFunction(this.modules, target, binding);
+    const local = this.boot.bind(target, binding);
     const body = field(target.node, 'body');
     if (!body) return false;
     if (!local) {
       // *args/**kwargs cannot be bound. A helper that may still reach a router (e.g. a module-level app) is partial.
-      const unbound = bindFunction(this.modules, target, binding, true);
+      const unbound = this.boot.bind(target, binding, true);
       const cut = { hit: false };
       if (unbound && (this.registers(unbound, body, new Set(), cut, new Set([key])) || cut.hit)) {
         this.cutoff('FastAPI registration helper arguments unresolved', binding);
@@ -915,7 +779,7 @@ class Registration {
       }
       seen.add(visit);
       // Arguments that cannot be bound (*args/**kwargs) leave every parameter unknown.
-      const local = bindFunction(this.modules, target, call) ?? bindFunction(this.modules, target, call, true);
+      const local = this.boot.bind(target, call) ?? this.boot.bind(target, call, true);
       const inner = field(target.node, 'body');
       return !!local && !!inner && this.registers(local, inner, seen, cut, new Set(path).add(identity(target)), allowImports);
     });
@@ -973,7 +837,7 @@ class Registration {
     if (path.has(identity(target))) return true;
     if (seen.size >= 64) return false;
     seen.add(`${identity(target)}@${identity(ref(scope, call))}`);
-    const local = bindFunction(this.modules, target, ref(scope, call));
+    const local = this.boot.bind(target, ref(scope, call));
     const body = field(target.node, 'body');
     if (!local || !body) return false;
     const next = new Set(path).add(identity(target));
@@ -1005,7 +869,7 @@ class Registration {
         this.cutoff('FastAPI app factory depth exceeded', resolved);
         return;
       }
-      const local = bindFunction(this.modules, target, resolved);
+      const local = this.boot.bind(target, resolved);
       if (!local) return;
       const bodyNode = field(target.node, 'body') ?? target.node;
       const body = statements(bodyNode);
@@ -1504,7 +1368,7 @@ class Registration {
     for (const branch of branches) {
       if (!branch.block) continue;
       let gate = outerGate, branchCond = conditional, takenGate: Gate | undefined;
-      const guard = !offGate && branch.cond && decided ? this.guards.evaluate(scope, branch.cond) : undefined;
+      const guard = !offGate && branch.cond && decided ? this.boot.guard(scope, branch.cond) : undefined;
       if (offGate) gate = offGate;
       else if (branch.cond && decided && !guard) { decided = false; branchCond = true; }
       else if (guard) {
@@ -2436,7 +2300,7 @@ export async function analyzeFastApi(root: string) {
         const layers: BackendLayer[] = [];
         if (route) {
           if (/\{[^}]+:(?:path|(?!(?:int|float|str|uuid)\})\w+)\}/.test(entry.path)) issues.push({ ...site(route.binding), reason: 'path match uncertain' });
-          const depends = new Depends(modules, (reason, at) => issues.push({ ...at, reason }),
+          const depends = new Depends(modules, registration.boot, (reason, at) => issues.push({ ...at, reason }),
             { legacy: backend.version.verified, atLeast: target => versionAtLeast(backend.version, target) });
           for (const dependency of route.dependencies) {
             depends.solve(dependency, [`${dependency.scope} dependencies`], [], new Set());
@@ -2473,10 +2337,4 @@ export async function analyzeFastApi(root: string) {
     for (const module of [...parsed, ...synthetic]) module.tree.delete();
     parser.delete();
   }
-}
-
-// Field values passed to a settings constructor (`Settings(api_prefix="/x")`, positional or ** arguments) override the
-// class defaults; underscore options such as `_env_file` do not.
-function overridesSettings(call: PyNode) {
-  return argumentsOf(call).some(arg => arg.type !== 'keyword_argument' || !(field(arg, 'name')?.text ?? '').startsWith('_'));
 }
