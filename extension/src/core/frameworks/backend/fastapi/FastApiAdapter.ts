@@ -505,12 +505,26 @@ class Registration {
     }
     const at = 'node' in target ? site(target) : undefined;
     const call = args.length ? '(' + args.map(arg => arg.text.replace(/\s*\r?\n\s*/g, ' ')).join(', ') + ')' : undefined;
-    // A loop target shows the element it is bound to in this iteration.
-    const element = name.type === 'identifier' && this.loops.has(binding.scope) ? binding.scope.args?.get(name.text) : undefined;
+    // A loop or comprehension target shows the element it is bound to in this iteration.
+    const element = name.type === 'identifier' ? this.element(ref(binding.scope, name)) : undefined;
     const layer: BackendLayer = { ...site(binding), kind: 'middleware', name: element?.node.text ?? name.text, call, scope: 'app', via: [via],
       def: at && [at.file, at.line], flags: conditional ? ['cond'] : undefined };
     if (via === 'middleware=') router.middleware.push(layer);
     else router.middleware.unshift(layer);
+  }
+
+  // The element a loop or comprehension target is bound to in this iteration, through targets bound to other targets
+  // (`for cls in [m for m in items]`); undefined for any other name.
+  private element(value: Ref): Ref | undefined {
+    let found: Ref | undefined;
+    for (let depth = 0, at = value; depth < 8 && at.node.type === 'identifier'; depth++) {
+      let scope: Scope | undefined = at.scope;
+      while (scope && !scope.args?.has(at.node.text) && !scope.locals.has(at.node.text)) scope = scope.parent;
+      const bound = scope && (this.loops.has(scope) || this.boot.elementScopes.has(scope)) ? scope.args?.get(at.node.text) : undefined;
+      if (!bound) break;
+      found = at = bound;
+    }
+    return found;
   }
 
   private constructorOptions(router: Router) {
@@ -800,6 +814,7 @@ class Registration {
       if (bindings?.has(value.node.text)) return bindings.get(value.node.text);
     }
     const resolved = this.value(value);
+    if (!resolved && value?.node.type === 'identifier') return this.reboundParameter(value);
     if (resolved?.node.type !== 'call') return;
     const key = identity(resolved);
     const existing = this.routers.get(key);
@@ -836,7 +851,7 @@ class Registration {
         const returnedValue = returned && ref(local, returned);
         const result = this.router(returnedValue);
         if (!result && !branches.length && returned?.type === 'identifier' &&
-            !body.some(statement => children(statement)[0]?.type === 'assignment')) return;
+            ![...executed(bodyNode)].some(node => node.type === 'assignment')) return;
         if (result) this.routers.set(key, result);
         if (target.node.type !== 'lambda' && !this.evaluatedCalls.has(key)) {
           this.evaluatedCalls.add(key);
@@ -899,6 +914,21 @@ class Registration {
       const routeClass = !app ? option('route_class') : undefined;
       if (routeClass) router.routeClass = this.routeClass(routeClass, 'router', router.issues);
     });
+    return router;
+  }
+
+  // A parameter its function body also assigns (`if fallback: app = fallback`) has no single value. When its argument
+  // is a router, a registration on the name is kept on that router with a partial: the body may have rebound it.
+  private reboundParameter(value: Ref): Router | undefined {
+    const name = value.node.text;
+    let scope: Scope | undefined = value.scope;
+    while (scope && !scope.args?.has(name) && !scope.locals.has(name)) scope = scope.parent;
+    const argument = scope?.args?.has(name) && scope.locals.has(name) ? scope.args.get(name) : undefined;
+    const router = argument ? this.router(argument) : undefined;
+    if (router) {
+      const at = site(value), reason = `router parameter ${name} rebound in its function body`;
+      if (!router.issues.some(issue => issue.file === at.file && issue.line === at.line && issue.reason === reason)) this.issue(router.issues, reason, value);
+    }
     return router;
   }
 

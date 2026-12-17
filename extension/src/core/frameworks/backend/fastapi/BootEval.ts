@@ -309,6 +309,8 @@ export class BootEval {
   // Arguments each bound `*args` parameter collected, by the scope that binds it.
   private readonly starItems = new WeakMap<Scope, Map<string, Ref[]>>();
   readonly fuel = new Fuel();
+  // Scopes binding a comprehension target to one element (see comprehension).
+  readonly elementScopes = new WeakSet<Scope>();
   // Dataclass field declarations read as exact defaults (see dataField).
   private readonly exactMembers = new WeakSet<PyNode>();
   private wildcardStores?: boolean;
@@ -606,6 +608,7 @@ export class BootEval {
       const bound = destructure(names!, element);
       if (!bound) return;
       const inner = this.modules.scope(scope.module, node, `${identity(value)}#comp[${index}]`, scope, bound);
+      this.elementScopes.add(inner);
       let kept = true;
       for (const clause of rest) {
         const guard = this.guard(inner, children(clause)[0]);
