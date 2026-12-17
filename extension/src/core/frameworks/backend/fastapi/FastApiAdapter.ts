@@ -441,13 +441,15 @@ class Registration {
 
   // A path string: a literal, a name bound to one, a settings attribute default, or an f-string of literals and names.
   private pathText(value: Ref, issues: BackendIssue[], notes: string[], kind: string, nested = false): string | undefined {
-    const resolved = this.value(value);
-    const literal = stringLiteral(resolved?.node);
-    if (literal !== undefined) return literal.includes('\\') ? undefined : literal;
-    // Inside an f-string a settings default is not assumed: an env override would move the whole path while the
-    // override partial stays on the answers indexed under the default.
-    // The evaluator decides it: an exact default (a dataclass field) is used as is; a settings field default the run
-    // environment does not set is assumed, with its note; anything else (an env var, a config file) is not a path.
+    // An exact value (a literal, a constant nothing rebinds, `"/" + name`, a dataclass default) is used as is.
+    const exact = this.boot.prim(value);
+    if (typeof exact === 'string') return exact.includes('\\') ? undefined : exact;
+    // A name the module or another one may rebind has no single value.
+    const resolved = this.boot.rebound(value) ? undefined : this.value(value);
+    // A settings field default the run environment does not set is assumed: its note, and a partial, since an env
+    // override moves the path. Inside an f-string it is not assumed: the override would move the whole path while the
+    // override partial stays on the answers indexed under the default. Anything else (an env var, a config file) is
+    // not a path.
     if (resolved?.node.type === 'attribute' && !nested) {
       const got = this.boot.attrValue(resolved, issues);
       if (typeof got?.value === 'string' && !got.value.includes('\\') && got.assumptions.every(item => item.kind === 'settings')) {
@@ -456,9 +458,6 @@ class Registration {
       }
     }
     if (resolved?.node.type === 'string' && !nested) return this.formattedPath(resolved, issues, notes, kind);
-    // Any other expression whose value is exact (`"/" + name`, a constant built from constants): never an assumed one.
-    const exact = this.boot.prim(value);
-    return typeof exact === 'string' && !exact.includes('\\') ? exact : undefined;
   }
 
   // f"/api/{VERSION}", f"{settings.api_prefix}/static": literal parts and interpolations in order. An interpolation that cannot be
@@ -535,19 +534,24 @@ class Registration {
       }
     }
     for (const arg of argumentsOf(binding.node).filter(arg => arg.type.endsWith('_splat'))) {
-      const value = children(arg)[0];
-      const resolved = this.value(value && ref(binding.scope, value));
-      let dictionary = resolved?.node;
-      if (resolved?.node.type === 'attribute') {
+      const value = children(arg)[0], spread = value && ref(binding.scope, value);
+      const resolved = spread && !this.boot.rebound(spread) ? this.value(spread) : undefined;
+      // The keys the spread passes: a settings property returning a dict literal, else the keys BootEval reads (a dict
+      // literal, a name nothing else changes).
+      let keys: Ref[] | undefined;
+      if (arg.type === 'dictionary_splat' && resolved?.node.type === 'attribute') {
         const property = this.boot.settingsProperty(resolved, field(resolved.node, 'attribute')?.text ?? '');
         const body = property && statements(property.node);
-        dictionary = body?.length === 1 && body[0].type === 'return_statement' ? children(body[0])[0] : undefined;
+        const dictionary = body?.length === 1 && body[0].type === 'return_statement' ? children(body[0])[0] : undefined;
+        if (dictionary?.type === 'dictionary') keys = this.boot.items(ref(property!.scope, dictionary), undefined, 'keys')?.items.map(([key]) => key);
+      } else if (arg.type === 'dictionary_splat' && spread) {
+        const got = this.boot.items(spread, binding.node, 'keys');
+        keys = got && !got.assumptions.length ? got.items.map(([key]) => key) : undefined;
       }
-      // A proven literal dictionary of configuration-only options cannot bind wrappers.
+      // A proven dictionary of configuration-only options cannot bind wrappers.
       const harmless = new Set(['debug', 'docs_url', 'openapi_prefix', 'openapi_url', 'redoc_url', 'title', 'version',
         'description', 'root_path', 'root_path_in_servers', 'terms_of_service', 'contact', 'license_info', 'openapi_tags']);
-      if (dictionary?.type !== 'dictionary' || !children(dictionary).every(entry =>
-        entry.type === 'pair' && harmless.has(stringLiteral(field(entry, 'key')) ?? ''))) {
+      if (!keys?.every(key => harmless.has(stringLiteral(key.node) ?? ''))) {
         this.issue(router.issues, 'constructor options spread unresolved', ref(binding.scope, arg));
       }
     }
@@ -568,6 +572,10 @@ class Registration {
     const values = (name: string, fallback: string): (string | null)[] => {
       const node = keyword(binding.node, name);
       if (!node) return [fallback];
+      // The value BootEval decides; else each branch of a conditional expression, or any path.
+      const exact = this.boot.prim(ref(binding.scope, node));
+      if (exact === null || typeof exact === 'string' && !exact.includes('\\')) return [exact || null];
+      if (this.boot.rebound(ref(binding.scope, node))) return ['/{path:path}'];
       const resolved = this.value(ref(binding.scope, node));
       const value = unwrap(resolved?.node);
       const branches = value?.type === 'conditional_expression' ? [children(value)[0], children(value)[2]] : [value];
@@ -1725,8 +1733,7 @@ class Registration {
       const node = positional(binding.node) ?? keyword(binding.node, 'app');
       if (!node) return;
       // A "module:attr" string, written out or built from constants.
-      const text = stringLiteral(node) ?? (unwrap(node)?.type === 'identifier' || unwrap(node)?.type === 'string' || unwrap(node)?.type === 'binary_operator' ?
-        this.boot.prim(ref(binding.scope, node)) : undefined);
+      const text = stringLiteral(node) ?? this.boot.prim(ref(binding.scope, node));
       const target = typeof text !== 'string' ? ref(binding.scope, node) : this.modules.launchTarget(binding.scope, text);
       if (!target) return;
       const app = this.servedApp(target);

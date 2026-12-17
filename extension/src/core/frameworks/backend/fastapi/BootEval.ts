@@ -359,9 +359,18 @@ export class BootEval {
     return { value: v, assumptions: out };
   }
 
+  /** Whether the module-level binding a name or attribute read resolves to may be rebound where its value is not
+   * read: by a `global` statement or a second binding in its module, or a store on the module object elsewhere. */
+  rebound(value: Ref): boolean {
+    const target = this.modules.local(value);
+    const left = target?.node.parent?.type === 'assignment' ? field(target.node.parent, 'left') : undefined;
+    return !!target && !target.scope.parent && left?.type === 'identifier' &&
+      (this.unsafeGlobal(target.scope.module, left.text) || this.elsewhere(target.scope, left.text).stored);
+  }
+
   /** The exact truth of a condition, without assumptions. */
   decided(scope: Scope, condition: PyNode): boolean | undefined {
-    const out: GuardAssumption[] = [], v = this.eval(ref(scope, condition), new Map(), out, new Set(), 0);
+    const out: GuardAssumption[] = [], v = this.fuel.run(() => this.eval(ref(scope, condition), new Map(), out, new Set(), 0));
     return v === undefined || out.length ? undefined : truthy(v);
   }
 

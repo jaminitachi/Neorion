@@ -35,9 +35,11 @@ export const parameterName = (node: PyNode) => nameOf(node) || (node.type === 'i
 // other iterable BootEval knows the items of.
 export function dependencyList(boot: BootEval, module: PyModules, value: Ref | undefined, scope: Dependency['scope'], issue: Diagnostic): Dependency[] {
   if (!value) return [];
-  const list = module.local(value);
-  if (list?.node.type === 'none') return [];
-  if (!list || !['list', 'tuple'].includes(list.node.type)) {
+  if (boot.prim(value) === null) return [];
+  // A list written inline: its entries, spreads expanded. Any other value (a name, a call) is read by BootEval, which
+  // refuses one a later or indirect change may alter.
+  const inline = unwrap(value.node), list = inline && ['list', 'tuple'].includes(inline.type) ? ref(value.scope, inline) : undefined;
+  if (!list) {
     const known = boot.items(value);
     if (known && !known.assumptions.length && known.items.every(item => item.length === 1)) return known.items.map(([binding]) => ({ binding, scope }));
     issue('dependencies list unresolved', site(value));
