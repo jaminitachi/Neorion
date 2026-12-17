@@ -2416,6 +2416,189 @@ test('FastAPI boot evaluator binds annotated *args/**kwargs parameters and keeps
   notComplete(output);
 });
 
+// A FastAPI project of just `files` (plus the verified fastapi/starlette pin).
+function bootProject(t, files) {
+  const result = wasmProject(t, 'fastapi-booteval/launch');
+  for (const entry of fs.readdirSync(result.cwd)) if (entry !== 'pyproject.toml') fs.rmSync(path.join(result.cwd, entry), { recursive: true });
+  for (const [file, content] of Object.entries({ 'app/__init__.py': '', ...files })) {
+    fs.mkdirSync(path.dirname(path.join(result.cwd, file)), { recursive: true });
+    fs.writeFileSync(path.join(result.cwd, file), content);
+  }
+  const write = (file, content) => {
+    fs.mkdirSync(path.dirname(path.join(result.cwd, file)), { recursive: true });
+    fs.writeFileSync(path.join(result.cwd, file), content);
+  };
+  return { ...result, write };
+}
+
+const pyRouter = (name, route) => `from fastapi import APIRouter\n\nrouter = APIRouter()\n\n\n@router.get("${route}")\ndef ${name}():\n    return {}\n`;
+
+test('FastAPI boot evaluator reads a settings default unless a validator may write that field', t => {
+  // pydantic v1 BaseSettings: a root validator that writes EMAILS_FROM_NAME leaves API_V1_STR at its default.
+  const settings = 'from pydantic import BaseSettings, root_validator\n\n\nclass Settings(BaseSettings):\n    API_V1_STR: str = "/api/v1"\n' +
+    '    EMAILS_FROM_NAME: str = ""\n\n    @root_validator\n    def names(cls, values):\n        values["EMAILS_FROM_NAME"] = "x"\n        return values\n\n\nsettings = Settings()\n';
+  const { query, write } = bootProject(t, {
+    'app/config.py': settings, 'app/users.py': pyRouter('users', '/users'),
+    'app/main.py': 'from fastapi import FastAPI\nfrom app.config import settings\nfrom app.users import router\n\napp = FastAPI()\napp.include_router(router, prefix=settings.API_V1_STR)\n'
+  });
+  const kept = query('GET /api/v1/users');
+  assert.match(kept, /^# route: app\/users\.py:6 GET \/api\/v1\/users$/m, kept);
+  assert.match(kept, /^# assumes default settings\.API_V1_STR="\/api\/v1" \(app\/config\.py:5; env may override\)$/m, kept);
+  // A validator that writes the field, returns a new object, or validates it (BaseSettings validates defaults).
+  for (const change of ['values["API_V1_STR"] = "/v2"', 'return {k: v for k, v in values.items()}']) {
+    write('app/config.py', settings.replace('values["EMAILS_FROM_NAME"] = "x"', change));
+    const out = query('GET /api/v1/users');
+    assert.match(out, /^# partial: prefix unresolved \(app\/main\.py:6\)$/m, `${change}\n${out}`);
+    notComplete(out, change);
+  }
+  write('app/config.py', settings.replaceAll('root_validator', 'validator').replace('@validator', '@validator("API_V1_STR")'));
+  assert.match(query('GET /api/v1/users'), /^# partial: prefix unresolved \(app\/main\.py:6\)$/m);
+});
+
+test('FastAPI boot evaluator does not replay a module list past a call that may read it', t => {
+  // fastapi 0.79.1: create_app() runs before ROUTERS.append(debug.router), so /api/debug is not served.
+  const main = 'from fastapi import FastAPI\nfrom app import users, debug\n\nROUTERS = [users.router]\n\n\ndef create_app():\n' +
+    '    application = FastAPI()\n    for r in ROUTERS:\n        application.include_router(r, prefix="/api")\n    return application\n\n\n' +
+    'app = create_app()\nROUTERS.append(debug.router)\n';
+  const { query, write } = bootProject(t, { 'app/main.py': main, 'app/users.py': pyRouter('users', '/users'), 'app/debug.py': pyRouter('debug_ep', '/debug') });
+  for (const target of ['GET /api/debug', 'GET /api/users']) {
+    const out = query(target);
+    assert.match(out, /^# partial: FastAPI loop registration unresolved \(app\/main\.py:9\)$/m, out);
+    assert.doesNotMatch(out, /^handler app\/debug\.py/m, out);
+    notComplete(out, target);
+  }
+  // Appended before the call, the router is served (the append keeps its own partial: a router passed to a call).
+  write('app/main.py', main.replace('app = create_app()\nROUTERS.append(debug.router)\n', 'ROUTERS.append(debug.router)\napp = create_app()\n'));
+  const appended = query('GET /api/debug');
+  assert.match(appended, /^handler app\/debug\.py:7 debug_ep\n# partial: router passed to an unresolved call \(app\/main\.py:14\)$/m, appended);
+  assert.doesNotMatch(appended, /loop registration unresolved/, appended);
+  // A dependency list read through a helper while building the router, then appended to.
+  write('app/main.py', 'from fastapi import FastAPI, APIRouter, Depends\n\n\ndef auth():\n    return 1\n\n\ndef audit():\n    return 1\n\n\n' +
+    'DEPS = [Depends(auth)]\n\n\ndef get_deps():\n    return DEPS\n\n\nrouter = APIRouter(dependencies=get_deps())\nDEPS.append(Depends(audit))\n\n\n' +
+    '@router.get("/items")\ndef items():\n    return {}\n\n\napp = FastAPI()\napp.include_router(router)\n');
+  const deps = query('GET /items');
+  assert.match(deps, /^# partial: dependencies list unresolved \(app\/main\.py:19\)$/m, deps);
+  assert.doesNotMatch(deps, /dependency audit/, deps);
+});
+
+test('FastAPI boot evaluator keeps the assumptions behind an empty iterable', t => {
+  const { query, write } = bootProject(t, {
+    'app/main.py': 'import os\nfrom fastapi import FastAPI\nfrom starlette.middleware.cors import CORSMiddleware\n\n\ndef get_middlewares():\n' +
+      '    return [CORSMiddleware] if os.getenv("ENABLE_CORS", "false") == "true" else []\n\n\napp = FastAPI()\nfor cls in get_middlewares():\n' +
+      '    app.add_middleware(cls)\n\n\n@app.get("/health")\ndef health():\n    return {}\n'
+  });
+  const empty = query('GET /health');
+  assert.match(empty, /^# partial: FastAPI loop registration unresolved \(app\/main\.py:11\)$/m, empty);
+  notComplete(empty);
+  // `custom() or [default]`: the default list is used because custom() was empty under an env assumption.
+  write('app/main.py', 'import os\nfrom fastapi import FastAPI\nfrom app.routers import router as a, extra\n\n\ndef custom_routers():\n' +
+    '    if os.getenv("USE_CUSTOM") == "1":\n        return [extra]\n    return []\n\n\napp = FastAPI()\nfor r in custom_routers() or [a]:\n    app.include_router(r)\n');
+  write('app/routers.py', pyRouter('default_ep', '/default') + '\n\nextra = APIRouter()\n\n\n@extra.get("/default")\ndef extra_ep():\n    return {}\n');
+  const fallback = query('GET /default');
+  assert.match(fallback, /^# assumes USE_CUSTOM unset -> default None \(app\/main\.py:7; env may override\)$/m, fallback);
+  assert.match(fallback, /^handler app\/routers\.py:7 default_ep$/m, fallback);
+  notComplete(fallback);
+});
+
+test('FastAPI boot evaluator does not read a container some use may change in place', t => {
+  const admin = 'from fastapi import FastAPI, APIRouter\n\nadmin_router = APIRouter()\n\n\n@admin_router.get("/admin")\ndef admin():\n    return {}\n\n\n';
+  const conditional = /^handler app\/main\.py:7 admin \[cond\]$/m;
+  const { query, write } = bootProject(t, {
+    'app/main.py': admin + 'def disable_admin(flags):\n    flags["admin"] = False\n\n\ndef create_app():\n    app = FastAPI()\n    flags = {"admin": True}\n' +
+      '    disable_admin(flags)\n    if flags["admin"]:\n        app.include_router(admin_router)\n    return app\n\n\napp = create_app()\n'
+  });
+  for (const [label, source] of [
+    ['local dict passed to a helper', null],
+    ['module dict from a call, then a key stored', admin + 'def default_flags():\n    return {"admin": True}\n\n\nFLAGS = default_flags()\nFLAGS["admin"] = False\n\napp = FastAPI()\nif FLAGS["admin"]:\n    app.include_router(admin_router)\n'],
+    ['module list from +, then appended', admin + 'ITEMS = ["a"] + ["b"]\nITEMS.append("c")\n\napp = FastAPI()\nif ITEMS == ["a", "b"]:\n    app.include_router(admin_router)\n'],
+    ['set compared as a set', admin + 'ROLES = {"admin", "user"}\n\napp = FastAPI()\nif ROLES != {"user", "admin"}:\n    app.include_router(admin_router)\n'],
+    ['tuple is not a list', admin + 'ROLES = ("admin",)\n\napp = FastAPI()\nif ROLES == ["admin"]:\n    app.include_router(admin_router)\n']]) {
+    if (source) write('app/main.py', source);
+    const out = query('GET /admin');
+    if (label === 'set compared as a set' || label === 'tuple is not a list') {
+      assert.match(out, /^# partial: route GET \/admin \(app\/main\.py:6\) behind .*, off at the default config/m, `${label}\n${out}`);
+    } else {
+      assert.match(out, conditional, `${label}\n${out}`);
+      notComplete(out, label);
+    }
+  }
+  // A module constant another module stores as an attribute (`config.ADMIN_ENABLED = False`).
+  write('app/config.py', 'ADMIN_ENABLED = True\n');
+  write('app/cli.py', 'from app import config\n\n\ndef main():\n    config.ADMIN_ENABLED = False\n');
+  write('app/main.py', admin.replace('from fastapi', 'from app import config\nfrom fastapi') + 'app = FastAPI()\nif config.ADMIN_ENABLED:\n    app.include_router(admin_router)\n');
+  const stored = query('GET /admin');
+  assert.match(stored, /^handler app\/main\.py:8 admin \[cond\]$/m, stored);
+  notComplete(stored);
+  // An alias another module imports a list under and appends to.
+  write('app/cli.py', '');
+  write('app/plugins.py', 'from app.r import public\n\nROUTERS = [public]\n');
+  write('app/patch.py', 'from app.plugins import ROUTERS as R\nfrom app.r import secret\n\nR.append(secret)\n');
+  write('app/r.py', 'from fastapi import APIRouter\n\npublic = APIRouter()\nsecret = APIRouter()\n\n\n@public.get("/public")\ndef pub():\n    return {}\n\n\n' +
+    '@secret.get("/secret")\ndef sec():\n    return {}\n');
+  write('app/main.py', 'from fastapi import FastAPI\nimport app.patch\nfrom app.plugins import ROUTERS\n\napp = FastAPI()\nfor r in ROUTERS:\n    app.include_router(r)\n');
+  for (const target of ['GET /public', 'GET /secret']) {
+    const out = query(target);
+    assert.match(out, /^# partial: FastAPI loop registration unresolved \(app\/main\.py:6\)$/m, out);
+    notComplete(out, target);
+  }
+});
+
+test('FastAPI boot evaluator reads a rebound parameter through the rebinding, never as its default', t => {
+  const { query, write } = bootProject(t, {
+    'app/main.py': 'from fastapi import FastAPI\nfrom app.r import router\n\n\ndef mount_api(app, prefix="/api"):\n    prefix = prefix + "/v1"\n' +
+      '    app.include_router(router, prefix=prefix)\n\n\napp = FastAPI()\nmount_api(app)\n',
+    'app/r.py': pyRouter('items', '/items')
+  });
+  assert.match(query('GET /api/v1/items'), /^handler app\/r\.py:7 items\n# complete: indexed backend chains$/m);
+  assert.doesNotMatch(query('GET /api/items'), /^handler /m);
+  write('app/main.py', 'from fastapi import FastAPI, Depends\n\n\ndef dep_a():\n    return 1\n\n\ndef dep_b():\n    return 2\n\n\n' +
+    'def make_dep(checker=dep_a):\n    if True:\n        checker = dep_b\n    return checker\n\n\napp = FastAPI()\n\n\n@app.get("/items")\ndef items(x=Depends(make_dep())):\n    return {}\n');
+  const dep = query('GET /items');
+  assert.doesNotMatch(dep, /-> dep_a/, dep);
+  assert.match(dep, /^# partial: dependency factory not resolved \(app\/main\.py:22\)$/m, dep);
+});
+
+test('FastAPI boot evaluator reads configparser files only in the order and form Python reads them', t => {
+  const tail = '\napp = FastAPI()\nif config.getboolean("web", "gzip", fallback=False):\n    app.add_middleware(GZipMiddleware)\n\n\n@app.get("/public")\ndef public():\n    return {}\n';
+  const head = 'import os\nimport configparser\nfrom fastapi import FastAPI\nfrom starlette.middleware.gzip import GZipMiddleware\n\n';
+  const { query, write } = bootProject(t, { 'prod.ini': '[web]\ngzip = true\n', 'app/main.py': head + 'config = configparser.ConfigParser()\nconfig.read("prod.ini")\n' + tail });
+  assert.match(query('GET /public'), /^# assumes \[web\] gzip=True \(prod\.ini; deployed config may differ\)$/m);
+  for (const [label, body] of [
+    ['read under a condition', 'config = configparser.ConfigParser()\nif os.getenv("ENV") == "prod":\n    config.read("prod.ini")\n'],
+    ['read in an uncalled function', 'config = configparser.ConfigParser()\n\n\ndef load():\n    config.read("prod.ini")\n'],
+    ['passed to a helper that writes it', 'def disable(c):\n    c.set("web", "gzip", "false")\n\n\nconfig = configparser.ConfigParser()\nconfig.read("prod.ini")\ndisable(config)\n']]) {
+    write('app/main.py', head + body + tail);
+    const out = query('GET /public');
+    assert.match(out, /^1 app\/main\.py:\d+ middleware GZipMiddleware \[app; add_middleware\] \[cond\]$/m, `${label}\n${out}`);
+    assert.doesNotMatch(out, /# assumes \[web\]/, label);
+    notComplete(out, label);
+  }
+  // Read after the guard: the guard sees no file, so the fallback.
+  write('app/main.py', head + 'config = configparser.ConfigParser()\n' + tail + 'config.read("prod.ini")\n');
+  assert.match(query('GET /public'), /^# assumes \[web\] gzip absent from config files \(no file read\) -> fallback False/m);
+  // configparser merges files first: a section option in any file beats [DEFAULT] in a later one.
+  write('override.ini', '[DEFAULT]\ngzip = false\n');
+  write('app/main.py', head + 'config = configparser.ConfigParser()\nconfig.read(["prod.ini", "override.ini"])\n' + tail);
+  assert.match(query('GET /public'), /^# assumes \[web\] gzip=True \(prod\.ini; deployed config may differ\)$/m);
+});
+
+test('FastAPI path prefixes come from the boot evaluator: exact dataclass defaults, no default the run env sets', t => {
+  const { query, write } = bootProject(t, {
+    'app/main.py': 'from dataclasses import dataclass\nfrom fastapi import FastAPI, APIRouter\n\n\n@dataclass\nclass Config:\n    prefix: str = "/api"\n\n\n' +
+      'router = APIRouter(prefix=Config().prefix)\n\n\n@router.get("/users")\ndef users():\n    return {}\n\n\napp = FastAPI()\napp.include_router(router)\n'
+  });
+  const exact = query('GET /api/users');
+  assert.doesNotMatch(exact, /# assumes/, exact);
+  assert.match(exact, /^# complete: indexed backend chains$/m, exact);
+  write('Dockerfile', 'FROM python:3.11\nENV API_PREFIX=/v2\nCMD ["uvicorn", "app.main:app"]\n');
+  write('app/main.py', 'from pydantic import BaseSettings\nfrom fastapi import FastAPI\nfrom app.r import router\n\n\nclass Settings(BaseSettings):\n' +
+    '    api_prefix: str = "/api"\n\n\nsettings = Settings()\napp = FastAPI()\napp.include_router(router, prefix=settings.api_prefix)\n');
+  write('app/r.py', pyRouter('items', '/items'));
+  const env = query('GET /api/items');
+  assert.match(env, /^# partial: prefix unresolved \(app\/main\.py:12\)$/m, env);
+  assert.doesNotMatch(env, /assumes default/, env);
+});
+
 test('Starlette constructor and added middleware wrap native routes without FastAPI injection', t => {
   const { query } = wasmProject(t, 'fastapi-starlette');
   const output = query('HEAD /health');
@@ -2609,6 +2792,14 @@ test('FastAPI keeps answers after a mount at a settings default partial, since e
   // before GET /ops/health; the Dockerfile sets ADMIN_PREFIX=/ops. BaseSettings reads every field from the environment,
   // so at runtime the mount is at /ops and the admin app (require_admin) answers GET /ops/health.
   const { cwd, query, edit } = wasmProject(t, 'fastapi-settings-mount-env');
+  // The Dockerfile ENV sets the field: the evaluator does not take the class default, so the mount path is unknown.
+  const set = query('GET /ops/health');
+  assert.match(set, /^handler app\/main\.py:11 ops_health\n# partial: mount admin with unresolved path \/<\?> registered earlier may match \(app\/main\.py:7\)$/m, set);
+  const setInternal = query('GET /internal/health');
+  assert.doesNotMatch(setInternal, /assumes default/, setInternal);
+  notComplete(setInternal);
+  // Without it the default is assumed, and env may still move the mount.
+  edit('Dockerfile', text => text.replace('ENV ADMIN_PREFIX=/ops\n', ''));
   const moved = '# partial: mount path from Settings().admin_prefix may be overridden by environment (app/main.py:7)';
   const ops = query('GET /ops/health');
   assert.match(ops, /^handler app\/main\.py:11 ops_health$/m, ops);
@@ -2652,6 +2843,13 @@ test('FastAPI keeps answers after routes under a settings-default prefix partial
   fs.writeFileSync(path.join(cwd, 'app/main.py'), 'from fastapi import FastAPI\n\nfrom app.api import router\nfrom app.config import Settings\n\n' +
     'settings = Settings()\napp = FastAPI()\napp.include_router(router, prefix=settings.API_V1_STR)\n\n\n' +
     '@app.get("/api/health")\ndef later_health():\n    return {"ok": True}\n');
+  // The Dockerfile ENV sets the field: the prefix is unknown, not the class default.
+  const set = query('GET /api/health');
+  assert.match(set, /^# partial: chosen over 1 route matched through an unresolved path \(app\/api\.py:11\)$/m, set);
+  assert.doesNotMatch(set, /assumes default/, set);
+  notComplete(set);
+  // Without it the default is assumed, and env may still move the prefix.
+  edit('Dockerfile', text => text.replace('ENV API_V1_STR=/api\n', ''));
   const moved = '# partial: prefix from settings.API_V1_STR may be overridden by environment (app/main.py:8)';
   const later = query('GET /api/health');
   assert.match(later, /^handler app\/main\.py:12 later_health$/m, later);
