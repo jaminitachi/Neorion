@@ -6,7 +6,7 @@ import {
   argumentsOf, callee, children, definition, descendants, field, keyword, nameOf, positional, statements, stringLiteral, unwrap,
   type PyModule, type PyNode
 } from '../treesitter/PySyntax';
-import { identity, ref, site, type PyModules, type Ref, type Scope } from './PyModules';
+import { identity, importBindings, ref, site, type Import, type PyModules, type Ref, type Scope } from './PyModules';
 
 // One assumption a value rests on: an env var or settings field read at its default, rendered as a `# assumes` note.
 // An empty list means the value is exact.
@@ -175,6 +175,15 @@ function safeUse(node: PyNode, region: PyNode, deep: boolean, allowed: Set<numbe
 
 const isName = (name: string) => (node: PyNode) => node.type === 'identifier' && node.text === name;
 
+// The name a resolved binding is stored under in its own scope: the target of the assignment its value comes from,
+// or a definition's name. A re-export (`from m import X as Y`, `m.Y` on a module that imports it) resolves to X's
+// binding, whose rebinding and changes are tracked under X, not under the name the reader used.
+function bindingName(target: Ref, used: string): string {
+  const parent = target.node.parent, left = parent?.type === 'assignment' && field(parent, 'right')?.id === target.node.id ? field(parent, 'left') : undefined;
+  if (left?.type === 'identifier') return left.text;
+  return /^(?:function|class)_definition$/.test(target.node.type) && nameOf(target.node) || used;
+}
+
 // The uses in `region` (nodes isUse accepts) that are not safeUse.
 function mutatingUses(region: PyNode, isUse: (node: PyNode) => boolean, deep: boolean, allowed: Set<number>, depth = 0): PyNode[] {
   const found: PyNode[] = [];
@@ -321,6 +330,7 @@ export class BootEval {
   private readonly containerUses = new Map<string, PyNode[] | undefined>();
   // The env files (base names) the settings class of a field reads.
   private readonly envFiles = new WeakMap<PyNode, string[]>();
+  private readonly allImports = new WeakMap<PyModule['tree'], { name: string; import: Import }[]>();
   constructor(private readonly modules: PyModules, private readonly root: string, private readonly report: IssueSink) {
     this.runEnv = new RunEnv(root);
   }
@@ -576,10 +586,11 @@ export class BootEval {
         return right && joinItems([left!, right]);
       }
       case 'boolean_operator': {
-        // `name or []`: the right side when the left is None or empty.
+        // `name or []`: the right side when the left is exactly None (the evaluator refuses a name that may be rebound
+        // or changed) or empty.
         if (mode || field(node, 'operator')?.type !== 'or') return;
         const left = field(node, 'left');
-        if (this.modules.local(left && ref(scope, left))?.node.type === 'none') return sub(field(node, 'right'));
+        if (left && this.prim(ref(scope, left)) === null) return sub(field(node, 'right'));
         // An empty left side hands over to the right one, and its assumptions with it.
         const got = sub(left);
         if (!got || got.items.length) return got;
@@ -687,7 +698,7 @@ export class BootEval {
       if (s.imports.has(name)) {
         const resolved = this.modules.resolve(ref(s, node));
         if (!resolved || !('node' in resolved) || resolved.scope.parent) return;
-        const module = resolved.scope, member = s.imports.get(name)!.member ?? name;
+        const module = resolved.scope, member = bindingName(resolved, s.imports.get(name)!.member ?? name);
         if (!module.locals.has(member) || this.changedElsewhere(module, member, node)) return;
         return this.replay(member, node, module.module.tree.rootNode, module.module.tree.rootNode, module, undefined, undefined, mode, depth,
           !!enclosingFunction(at ?? node));
@@ -772,13 +783,13 @@ export class BootEval {
     found = { stored: false, uses: [] };
     for (const other of this.modules.modules.values()) {
       if (other === module || !this.text(other).includes(name)) continue;
-      const aliases = new Set([...other.imports].filter(([alias, imported]) => imported.member === name || alias === '*' && imported.member === '*')
-        .map(([alias, imported]) => imported.member === '*' ? name : alias));
+      const bindings = this.importsOf(other);
+      const aliases = new Set(bindings.filter(entry => entry.import.member === name || entry.name === '*').map(entry => entry.name === '*' ? name : entry.name));
       const walk = (node: PyNode) => {
         if (node.type === 'identifier' && aliases.has(node.text)) { found!.uses.push(node); return; }
         if (node.type === 'attribute' && field(node, 'attribute')?.text === name) {
-          const object = field(node, 'object'), target = object && this.modules.resolve(ref(other, object));
-          if (target && 'module' in target && target.module === module) {
+          const object = field(node, 'object');
+          if (object && this.importedModules(other, object, bindings).includes(module)) {
             const parent = node.parent;
             if (parent && (/assignment$/.test(parent.type) && field(parent, 'left')?.id === node.id || parent.type === 'delete_statement')) found!.stored = true;
             else found!.uses.push(node);
@@ -795,6 +806,24 @@ export class BootEval {
     }
     this.foreign.set(key, found);
     return found;
+  }
+
+  // Every import binding of a module, wherever it runs (see importBindings).
+  private importsOf(scope: Scope) {
+    let found = this.allImports.get(scope.module.tree);
+    if (!found) this.allImports.set(scope.module.tree, found = importBindings(scope.module.tree));
+    return found;
+  }
+
+  // The project modules an expression in `other` (`registry`, `app.registry`) may name: through the module's own
+  // scope, and through each import binding of its root name anywhere in the module (a lazy or conditional import
+  // binds it only where it runs).
+  private importedModules(other: Scope, object: PyNode, bindings: { name: string; import: Import }[]): Scope[] {
+    let root: PyNode | undefined = object;
+    while (root?.type === 'attribute') root = field(root, 'object');
+    const scopes = [other, ...root?.type !== 'identifier' ? [] : bindings.filter(entry => entry.name === root!.text).map((entry, index): Scope =>
+      ({ key: `${other.key}#import${index}`, module: other.module, imports: new Map([[entry.name, entry.import]]), locals: new Map() }))];
+    return scopes.flatMap(scope => { const target = this.modules.resolve(ref(scope, object)); return target && 'module' in target ? [target.module] : []; });
   }
 
   // Whether another module may rebind a module-level name, or change the container it holds before `reader` reads it.
@@ -1124,8 +1153,19 @@ export class BootEval {
       const parent = use.parent, member = parent?.type === 'attribute' && field(parent, 'object')?.id === use.id ? field(parent, 'attribute')?.text : undefined;
       const call = member && parent!.parent?.type === 'call' && callee(parent!.parent)?.id === parent!.id ? parent!.parent : undefined;
       if (parent?.type === 'attribute' && field(parent, 'attribute')?.id === use.id) continue;
-      if (parent?.type === 'subscript' && field(parent, 'value')?.id === use.id && !(/assignment$/.test(parent.parent?.type ?? '') && field(parent.parent!, 'left')?.id === parent.id) &&
-          parent.parent?.type !== 'delete_statement') continue;
+      if (parent?.type === 'subscript' && field(parent, 'value')?.id === use.id) {
+        // `config["web"]` is a live section proxy and `config["web"]["key"]` an option: a store or delete through
+        // either changes the parser. An option value read is a string; a section read must not hand the proxy on.
+        let top = parent;
+        while (top.parent?.type === 'subscript' && field(top.parent, 'value')?.id === top.id) top = top.parent;
+        const at = top.parent;
+        if (!at || /assignment$/.test(at.type) && field(at, 'left')?.id === top.id || /^(?:delete_statement|pattern_list|tuple_pattern|list_pattern)$/.test(at.type)) return null;
+        if (top.id !== parent.id) continue;
+        const method = at.type === 'attribute' && field(at, 'object')?.id === top.id ? field(at, 'attribute')?.text : undefined;
+        if (method && readers.test(method) && at.parent?.type === 'call' && callee(at.parent)?.id === at.id) continue;
+        if (safeUse(top, root, false, new Set())) continue;
+        return null;
+      }
       if (call && readers.test(member!)) continue;
       // A read of literal files, as its own top-level statement of the module.
       if (!call || member !== 'read' || call.parent?.type !== 'expression_statement' || call.parent.parent?.id !== root.id ||
@@ -1150,7 +1190,7 @@ export class BootEval {
       if (other.module === module) continue;
       const text = this.text(other);
       if (!text.includes(binding)) continue;
-      const aliases = [...other.imports].filter(([, imported]) => imported.member === binding).map(([alias]) => alias);
+      const aliases = [...new Set(this.importsOf(other).filter(entry => entry.import.member === binding || entry.name === '*').map(entry => entry.name === '*' ? binding : entry.name))];
       for (const alias of aliases) {
         for (const match of text.matchAll(new RegExp(String.raw`(?<![\w.])${alias}\b`, 'g'))) {
           const line = text.slice(text.lastIndexOf('\n', match.index) + 1, text.indexOf('\n', match.index) >>> 0);
@@ -1289,6 +1329,7 @@ export class BootEval {
   // when no use of the name may change it in place.
   private evalBinding(target: Ref, name: string, reader: PyNode, out: GuardAssumption[], seen: Set<string>, depth: number): EvalVal | undefined {
     const module = !target.scope.parent;
+    name = bindingName(target, name);
     if (module && (this.unsafeGlobal(target.scope.module, name) || this.elsewhere(target.scope, name).stored)) return;
     let found: { value: EvalVal; assumptions: GuardAssumption[] } | undefined;
     if (!module) {

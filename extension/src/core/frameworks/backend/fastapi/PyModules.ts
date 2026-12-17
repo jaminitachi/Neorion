@@ -57,6 +57,12 @@ export function statementImports(node: PyNode): Import[] {
   return boundImports(node).map(entry => entry.import);
 }
 
+/** Every import binding a module makes anywhere: at top level, under a condition or try, or inside a function body
+ * (a lazy import), each with the name it binds where it runs. */
+export function importBindings(tree: Tree): { name: string; import: Import }[] {
+  return tree.rootNode.descendantsOfType(['import_statement', 'import_from_statement']).flatMap(node => node ? boundImports(node) : []);
+}
+
 // Each import of a statement with the name it binds in the importing scope.
 function boundImports(node: PyNode): { name: string; import: Import }[] {
   const from = field(node, 'module_name');

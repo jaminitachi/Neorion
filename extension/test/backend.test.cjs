@@ -2769,6 +2769,77 @@ test('FastAPI boot evaluation fuel is per value read, and a nested module scan k
   notComplete(nested);
 });
 
+test('FastAPI boot evaluator sees changes made through lazy or conditional imports and re-exported names', t => {
+  const admin = 'from fastapi import FastAPI\nfrom app.config import FLAGS\nfrom app.plugin import disable\n\ndisable()\napp = FastAPI()\nif FLAGS["admin"]:\n' +
+    '    @app.get("/admin")\n    def admin():\n        return {}\n' + pyPing;
+  const { query, write } = bootProject(t, { 'app/config.py': 'FLAGS = {"admin": True}\n', 'app/main.py': admin,
+    'app/plugin.py': 'def disable():\n    from app.config import FLAGS\n    FLAGS["admin"] = False\n' });
+  // A dict changed in another module's function through an import made inside it.
+  const lazy = query('GET /admin');
+  assert.match(lazy, /^handler app\/main\.py:9 admin \[cond\]$/m, lazy);
+  notComplete(lazy);
+  // A list appended to under an import that runs only on a condition.
+  write('app/alpha.py', pyRouter('alpha', '/alpha'));
+  write('app/beta.py', pyRouter('beta', '/beta'));
+  write('app/registry.py', 'from app.alpha import router as alpha\n\nROUTERS = [alpha]\n');
+  write('app/plugin.py', 'import os\nfrom app.beta import router as beta\n\nif os.getenv("ENABLE_BETA"):\n    from app.registry import ROUTERS\n    ROUTERS.append(beta)\n');
+  write('app/main.py', 'from fastapi import FastAPI\nfrom app import plugin\nfrom app.registry import ROUTERS\n\napp = FastAPI()\nfor r in ROUTERS:\n    app.include_router(r)\n');
+  const loop = query('GET /alpha');
+  assert.match(loop, /^# partial: FastAPI loop registration unresolved \(app\/main\.py:6\)$/m, loop);
+  notComplete(loop);
+  // A config parser set through a lazy import in another module.
+  write('app.ini', '[web]\ngzip = true\n');
+  write('app/cfg.py', 'import configparser\n\nconfig = configparser.ConfigParser()\nconfig.read("app.ini")\n');
+  write('app/plugin.py', 'def override():\n    from app.cfg import config\n    config.set("web", "gzip", "false")\n');
+  write('app/main.py', 'from fastapi import FastAPI\n' + pyGzip + 'from app.cfg import config\nfrom app.plugin import override\n\noverride()\napp = FastAPI()\n' +
+    'if config.getboolean("web", "gzip", fallback=False):\n    app.add_middleware(GZipMiddleware)\n' + pyPing);
+  const parser = query('GET /ping');
+  assert.match(parser, /^1 app\/main\.py:9 middleware GZipMiddleware \[app; add_middleware\] \[cond\]$/m, parser);
+  assert.doesNotMatch(parser, /# assumes \[web\]/, parser);
+  // A name re-exported under another name: changes to the original binding count, by import or module attribute.
+  write('app/flags.py', 'FLAGS = {"admin": True}\n\n\ndef disable():\n    FLAGS["admin"] = False\n\n\ndisable()\n');
+  write('app/settings.py', 'from app.flags import FLAGS as FEATURE_FLAGS\n');
+  for (const [label, source] of [['imported', 'from app.settings import FEATURE_FLAGS\n'], ['module attribute', 'from app import settings\n']]) {
+    const read = label === 'imported' ? 'FEATURE_FLAGS' : 'settings.FEATURE_FLAGS';
+    write('app/main.py', 'from fastapi import FastAPI\n' + source + '\napp = FastAPI()\nif ' + read + '["admin"]:\n    @app.get("/admin")\n    def admin():\n        return {}\n' + pyPing);
+    const out = query('GET /admin');
+    assert.match(out, /^handler app\/main\.py:7 admin \[cond\]$/m, `${label}\n${out}`);
+    notComplete(out, label);
+  }
+  write('app/cfg.py', 'PREFIX = "/v1"\n\n\ndef bump():\n    global PREFIX\n    PREFIX = "/v2"\n\n\nbump()\n');
+  write('app/settings.py', 'from app.cfg import PREFIX as API_PREFIX\n');
+  write('app/main.py', 'from fastapi import FastAPI\nfrom app.settings import API_PREFIX\n\napp = FastAPI()\n\n\n@app.get(API_PREFIX + "/items")\ndef items():\n    return {}\n');
+  const prefix = query('GET /v2/items');
+  assert.match(prefix, /^# partial: route path unresolved \(app\/main\.py:7\)$/m, prefix);
+  notComplete(prefix);
+  // Control: an unchanged re-export stays exact.
+  write('app/cfg.py', 'PREFIX = "/v1"\n');
+  assert.match(query('GET /v1/items'), /^handler app\/main\.py:8 items\n# complete/m);
+});
+
+test('FastAPI boot evaluator refuses `name or []` over a rebound None and a section store on a config parser', t => {
+  const loop = '\n\napp = FastAPI()\nfor r in (EXTRA_ROUTERS or []):\n    app.include_router(r)\n\n\n@app.get("/health")\ndef health():\n    return {}\n';
+  const { query, write } = bootProject(t, { 'app/admin.py': pyRouter('admin', '/admin'),
+    'app/main.py': 'from fastapi import FastAPI\nfrom app.admin import router as admin\n\nEXTRA_ROUTERS = None\n\n\ndef enable():\n    global EXTRA_ROUTERS\n    EXTRA_ROUTERS = [admin]\n\n\nenable()' + loop });
+  const rebound = query('GET /health');
+  assert.match(rebound, /^# partial: FastAPI loop registration unresolved \(app\/main\.py:15\)$/m, rebound);
+  notComplete(rebound);
+  write('app/main.py', 'from fastapi import FastAPI\n\nEXTRA_ROUTERS = None' + loop);
+  assert.match(query('GET /health'), /^handler app\/main\.py:\d+ health\n# complete/m);
+  // `config["web"]["gzip"] = ...` writes through the section proxy; reading an option through it does not.
+  write('app.ini', '[web]\ngzip = true\n');
+  const parser = body => 'import configparser\nfrom fastapi import FastAPI\n' + pyGzip + '\nconfig = configparser.ConfigParser()\nconfig.read("app.ini")\n' + body +
+    'app = FastAPI()\nif config.getboolean("web", "gzip", fallback=False):\n    app.add_middleware(GZipMiddleware)\n' + pyPing;
+  for (const body of ['config["web"]["gzip"] = "false"\n', 'del config["web"]["gzip"]\n', 'section = config["web"]\nsection["gzip"] = "false"\n']) {
+    write('app/main.py', parser(body));
+    const out = query('GET /ping');
+    assert.match(out, /^1 app\/main\.py:\d+ middleware GZipMiddleware \[app; add_middleware\] \[cond\]$/m, `${body}\n${out}`);
+    assert.doesNotMatch(out, /# assumes \[web\]/, body);
+  }
+  write('app/main.py', parser('print(config["web"]["gzip"], config["web"].getboolean("gzip"))\n'));
+  assert.match(query('GET /ping'), /^# assumes \[web\] gzip=True \(app\.ini; deployed config may differ\)$/m);
+});
+
 test('Starlette constructor and added middleware wrap native routes without FastAPI injection', t => {
   const { query } = wasmProject(t, 'fastapi-starlette');
   const output = query('HEAD /health');
