@@ -3,7 +3,7 @@ import { readFileSync, readdirSync, statSync } from 'node:fs';
 import { dirname, join, posix, resolve } from 'node:path';
 import type { Parser } from 'web-tree-sitter';
 import { BACKEND_INDEX_REVISION } from '../../../../mcp/Index';
-import { pythonManifestPaths, readPythonManifest } from '../../BackendProbe';
+import { pythonLinkTarget, pythonManifestPaths, readPythonManifest } from '../../BackendProbe';
 import type { BackendEndpoint, BackendIndex, BackendIssue, BackendLayer, Site } from '../BackendTypes';
 import { RunEnv } from '../RunEnv';
 import { loadParser } from '../treesitter/Load';
@@ -115,12 +115,19 @@ function parameters(fn: PyNode) {
   return { named, star, doubleStar, self: selfName, supported: supported && !!selfName };
 }
 
-function* pythonFiles(root: string, directory = ''): Generator<string> {
+// A directory symlink whose target stays in the enclosing git checkout is listed under its in-project path, as Python
+// imports it; `open` holds the real paths of the linked directories being walked (a link back into one is a cycle).
+function* pythonFiles(root: string, directory = '', open = new Set<string>(), links = new Map<string, string | undefined>()): Generator<string> {
   for (const entry of readdirSync(join(root, directory), { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
     if (entry.name.startsWith('.') || ignored.has(entry.name)) continue;
     const file = directory + entry.name;
-    if (entry.isDirectory()) yield* pythonFiles(root, file + '/');
-    else if (entry.isFile() && entry.name.endsWith('.py')) yield file;
+    const target = entry.isSymbolicLink() ? pythonLinkTarget(root, join(root, file), links) : undefined;
+    if (entry.isDirectory()) yield* pythonFiles(root, file + '/', open, links);
+    else if (target && !open.has(target)) {
+      open.add(target);
+      yield* pythonFiles(root, file + '/', open, links);
+      open.delete(target);
+    } else if (entry.isFile() && entry.name.endsWith('.py')) yield file;
   }
 }
 
@@ -355,8 +362,12 @@ class Registration {
   private readonly routeDecorators = new Set<string>();
   // Registration traversal stopped at a depth or size limit: every app keeps a partial at the call site.
   private readonly cutoffs: BackendIssue[] = [];
+  // Notes of the defaults that selected a configured class whose method list a loop unrolled (see unroll).
+  private readonly selectedNotes: string[] = [];
   // Per-iteration scopes of unrolled `for` loops (see unroll): names they do not bind resolve in the enclosing scope.
   private readonly loops = new Set<Scope>();
+  // Why the last loop unroll() tried could not expand an iterable element, named by the loop's partial.
+  private loopMiss?: string;
   // Apps mounted in another app: served through it, not as applications of their own.
   private readonly mounted = new Set<Router>();
   // Apps built by argument-free calls of each app factory (keyed by the function), for launch commands that call it.
@@ -383,7 +394,7 @@ class Registration {
     this.guards = new ConfigGuards(modules, new RunEnv(root), {
       property: (value, name, issues) => this.settingsProperty(value, name, issues),
       fallback: member => this.settingsDefault(member)
-    });
+    }, root, file => !nonRuntimePath.test(file));
   }
 
   private value(value: Ref | undefined) {
@@ -641,7 +652,13 @@ class Registration {
       return;
     }
     const at = 'node' in target ? site(target) : undefined;
-    const call = args.length ? '(' + args.map(arg => arg.text.replace(/\s*\r?\n\s*/g, ' ')).join(', ') + ')' : undefined;
+    // `**kwargs` bound to a dictionary literal (a loop element) shows its entries as keywords.
+    const shown = args.flatMap(arg => {
+      const dict = arg.type === 'dictionary_splat' ? this.value(ref(binding.scope, children(arg)[0]))?.node : undefined;
+      return dict?.type === 'dictionary' && children(dict).every(pair => pair.type === 'pair' && /^\w+$/.test(stringLiteral(field(pair, 'key')) ?? ''))
+        ? children(dict).map(pair => `${stringLiteral(field(pair, 'key'))}=${field(pair, 'value')!.text}`) : [arg.text];
+    });
+    const call = shown.length ? '(' + shown.map(text => text.replace(/\s*\r?\n\s*/g, ' ')).join(', ') + ')' : undefined;
     // A loop target shows the element it is bound to in this iteration.
     const element = name.type === 'identifier' && this.loops.has(binding.scope) ? binding.scope.args?.get(name.text) : undefined;
     const layer: BackendLayer = { ...site(binding), kind: 'middleware', name: element?.node.text ?? name.text, call, scope: 'app', via: [via],
@@ -1390,6 +1407,9 @@ class Registration {
     if (operation === 'add_middleware' || operation === 'middleware' && handler) {
       if (this.gate) {
         this.applyGuard(router.notes, router.issues, true);
+        const cls = operation === 'add_middleware' ? positional(node) ?? keyword(node, 'middleware_class') : undefined, at = site(binding);
+        const note = `# assumes ${this.gate.text} is false at defaults: middleware ${cls?.text ?? nameOf(handler!.node)} not registered (${at.file}:${at.line}${this.gate.assumptions.length ? '; env may override' : ''})`;
+        if (!router.notes.includes(note)) router.notes.push(note);
         return;
       }
       if (operation === 'add_middleware') {
@@ -1584,8 +1604,9 @@ class Registration {
             return this.registers(scope, node, new Set(), cut, new Set());
           });
           if (registering || cut.hit) {
-            this.cutoff('FastAPI loop registration unresolved', ref(scope, entry));
+            this.cutoff(`FastAPI loop registration unresolved${this.loopMiss ? `: ${this.loopMiss}` : ''}`, ref(scope, entry));
           }
+          this.loopMiss = undefined;
         }
         const mainGuard = entry.type === 'if_statement' &&
           /^(?:__name__\s*==\s*['"]__main__['"]|['"]__main__['"]\s*==\s*__name__)$/.test(field(entry, 'condition')?.text ?? '');
@@ -1721,9 +1742,12 @@ class Registration {
     if (!literal) return false;
     const elements = children(literal.node);
     let items: Ref[][];
+    const selected: GuardAssumption[] = [];
     if (['list', 'tuple'].includes(literal.node.type) && !mode) {
-      if (elements.some(element => element.type.endsWith('splat'))) return false;
-      items = elements.map(element => [ref(literal.scope, element)]);
+      const expanded = elements.map(element => element.type === 'list_splat' ? this.managerList(literal.scope, element, selected) :
+        element.type.endsWith('splat') ? undefined : [ref(literal.scope, element)]);
+      if (expanded.some(list => !list)) return false;
+      items = expanded.flatMap(list => list!.map(element => [element]));
     } else if (literal.node.type === 'dictionary') {
       // Keys that may compare equal collapse into one entry: only distinct string literal keys are unrolled.
       const keys = elements.map(element => element.type === 'pair' ? stringLiteral(field(element, 'key')) : undefined);
@@ -1746,11 +1770,23 @@ class Registration {
       if (parts.length !== names.length) return false;
       bindings.push(new Map(names.map((name, index) => [name, parts[index]])));
     }
-    bindings.forEach((args, index) => {
-      const iteration = this.modules.scope(scope.module, body, `${scope.key}#for${loop.startIndex}[${index}]`, scope, args);
-      this.loops.add(iteration);
-      this.scan(iteration, body, conditional, main);
-    });
+    // The configured class's registrations hold at the defaults that selected it.
+    const outer = this.assumptions;
+    this.assumptions = [...outer, ...selected];
+    try {
+      bindings.forEach((args, index) => {
+        const iteration = this.modules.scope(scope.module, body, `${scope.key}#for${loop.startIndex}[${index}]`, scope, args);
+        this.loops.add(iteration);
+        this.scan(iteration, body, conditional, main);
+      });
+    } finally { this.assumptions = outer; }
+    // Which class was selected (and so which registrations exist at all, including none) holds only at those defaults:
+    // every served chain records them, whatever the loop registered or on which router.
+    for (const item of selected) {
+      const reason = item.kind === 'env' ? 'env default assumed' : 'settings default assumed';
+      if (!this.cutoffs.some(o => o.file === item.at.file && o.line === item.at.line && o.reason === reason)) this.cutoffs.push({ ...item.at, reason });
+      if (!this.selectedNotes.includes(item.note)) this.selectedNotes.push(item.note);
+    }
     // After the loop the targets and body names hold the last iteration's values: later reads stay unresolved.
     if (!this.bindings.has(scope)) this.bindings.set(scope, new Map());
     for (const name of [...names, ...pending]) {
@@ -1758,6 +1794,90 @@ class Registration {
       this.wrappedBindings.get(scope)?.delete(name);
     }
     return true;
+  }
+
+  // `*m.method()` in a loop iterable, `m = get()` returning a class-level singleton (`State.instance`) that one function
+  // assigns `cls()`, `cls` read from a configuration import path (`conf.getimport(...)`) at its default: the list literal
+  // the method returns on that class (subclass first), its early `if <guard>: return ...` decided at the defaults.
+  private managerList(scope: Scope, splat: PyNode, out: GuardAssumption[]): Ref[] | undefined {
+    const miss = (why: string) => { this.loopMiss ??= why; return undefined; };
+    const call = unwrap(children(splat)[0]), fn = call?.type === 'call' && !argumentsOf(call).length ? callee(call) : undefined;
+    const method = fn?.type === 'attribute' ? field(fn, 'attribute')?.text : undefined, bound = method ? this.value(ref(scope, field(fn!, 'object')!)) : undefined;
+    const getter = bound?.node.type === 'call' && !argumentsOf(bound.node).length ? this.value(ref(bound.scope, callee(bound.node)!)) : undefined;
+    if (getter?.node.type !== 'function_definition') return miss(`${call?.text ?? splat.text} is not a method of a resolved object`);
+    const fnScope = (f: Ref) => this.modules.scope(f.scope.module, f.node, identity(f) + '#call', f.scope);
+    const returns = [...descendants(getter.node)].filter(n => n.type === 'return_statement').map(r => children(r)[0]);
+    const attr = returns[0], holder = attr?.type === 'attribute' ? this.value(ref(fnScope(getter), field(attr, 'object')!)) : undefined;
+    if (holder?.node.type !== 'class_definition' || returns.some(r => r?.text !== attr!.text)) return miss(`${callee(bound!.node)!.text}() does not return a class attribute`);
+    const name = field(attr!, 'attribute')!.text, holderName = nameOf(holder.node);
+    // Every write of `Holder.attr` in the project: resets to None (cache purges) do not select a class; each other write
+    // must construct the class a configuration import path names, and all must name the same one.
+    const owner = (n: PyNode | undefined) => { while (n && n.type !== 'function_definition') n = n.parent ?? undefined; return n; };
+    const writes: Ref[] = [];
+    for (const top of this.modules.modules.values()) {
+      const { module } = top;
+      if (!module.tree.rootNode.text.includes(holderName)) continue;
+      for (const n of module.tree.rootNode.descendantsOfType(['assignment', 'augmented_assignment', 'call'])) {
+        if (n?.type === 'call') {
+          if (callee(n)?.text === 'setattr' && unwrap(positional(n))?.text.split('.').pop() === holderName) return miss(`${holderName}.${name} is set with setattr`);
+          continue;
+        }
+        const left = n && field(n, 'left'), right = n && field(n, 'right');
+        if (left?.type !== 'attribute' || field(left, 'attribute')?.text !== name || field(left, 'object')?.text.split('.').pop() !== holderName) continue;
+        if (n!.type === 'augmented_assignment' || !right || !owner(n!)) return miss(`${holderName}.${name} is not assigned one configured class`);
+        if (right.type !== 'none') writes.push(ref(this.modules.scope(module, owner(n!)!, `${module.file}:${owner(n!)!.startIndex}#write`, top), right));
+      }
+    }
+    let path: ReturnType<ConfigGuards['importPath']>;
+    for (const write of writes) {
+      const made = write.node;
+      if (made.type !== 'call' || argumentsOf(made).length || callee(made)?.type !== 'identifier') return miss(`${holderName}.${name} is assigned ${made.text}, not a configured class`);
+      // Follow the class name through locals and argument-free helper calls to the configuration read.
+      let at: Ref | undefined = ref(write.scope, callee(made)!), found: typeof path;
+      for (let depth = 0; at && !found && depth < 6; depth++) {
+        const v = this.value(at);
+        found = v?.node.type === 'call' ? this.guards.importPath(v.scope, v.node) : undefined;
+        const helper = !found && v?.node.type === 'call' && !argumentsOf(v.node).length ? this.value(ref(v.scope, callee(v.node)!)) : undefined;
+        const rets = helper?.node.type === 'function_definition' ? [...descendants(helper.node)].filter(n => n.type === 'return_statement') : [];
+        at = rets.length === 1 && children(rets[0])[0] ? ref(fnScope(helper!), children(rets[0])[0]) : undefined;
+      }
+      if (!found || path && path.value !== found.value) return miss(`${holderName}.${name} is assigned ${made.text}, not one configured class`);
+      path ??= found;
+    }
+    if (!path) return miss(`${holderName}.${name} is never assigned a configured class`);
+    const dot = path ? path.value.lastIndexOf('.') : -1, module = dot > 0 ? this.modules.commandModule(path!.value.slice(0, dot), []) : undefined;
+    const cls = module?.locals.get(path!.value.slice(dot + 1));
+    if (!path || cls?.node.type !== 'class_definition') return miss(path ? `configured class ${path.value} not found` : `${holderName}.${name} class is not read from configuration`);
+    out.push(...path.assumptions);
+    return this.methodList(cls, method!, out, miss, 0);
+  }
+
+  private methodList(cls: Ref, method: string, out: GuardAssumption[], miss: (why: string) => undefined, depth: number): Ref[] | undefined {
+    const def = statements(cls.node).map(definition).find(d => d.type === 'function_definition' && nameOf(d) === method);
+    if (!def) {
+      for (const base of children(field(cls.node, 'superclasses'))) {
+        const parent = depth < 8 ? this.value(ref(cls.scope, base.type === 'subscript' ? field(base, 'value')! : base)) : undefined;
+        if (parent?.node.type === 'class_definition') return this.methodList(parent, method, out, miss, depth + 1);
+      }
+      return miss(`${nameOf(cls.node)}.${method} not found`);
+    }
+    const scope = this.modules.scope(cls.scope.module, def, identity(ref(cls.scope, def)) + '#method', cls.scope);
+    const list = (expr: PyNode | undefined) => {
+      const node = unwrap(expr);
+      return node && ['list', 'tuple'].includes(node.type) && !children(node).some(c => c.type.endsWith('splat')) ? children(node).map(c => ref(scope, c))
+        : miss(`${nameOf(cls.node)}.${method} does not return a list literal`);
+    };
+    for (const stmt of statements(def)) {
+      if (stmt.type === 'return_statement') return list(children(stmt)[0]);
+      if (/^(?:import_statement|import_from_statement|pass_statement)$/.test(stmt.type) || stmt.type === 'expression_statement' && children(stmt)[0]?.type === 'string') continue;
+      const body = stmt.type === 'if_statement' && !children(stmt).some(c => /^(?:elif|else)_clause$/.test(c.type)) ? statements(field(stmt, 'consequence')!) : [];
+      if (body.length !== 1 || body[0].type !== 'return_statement') return miss(`${nameOf(cls.node)}.${method} body is not a returned list`);
+      const guard = this.guards.evaluate(scope, field(stmt, 'condition'));
+      if (!guard) return miss(`guard ${field(stmt, 'condition')!.text} in ${nameOf(cls.node)}.${method} undecided`);
+      out.push(...guard.assumptions);
+      if (guard.value) return list(children(body[0])[0]);
+    }
+    return miss(`${nameOf(cls.node)}.${method} does not return`);
   }
 
   private appArguments(binding: Ref, depth = 0): Router[] {
@@ -1991,6 +2111,7 @@ class Registration {
     const first = selected[0];
     if (first && selected.every(app => app === first)) {
       first.issues.push(...this.wrappers.get(first) ?? [], ...this.cutoffs);
+      for (const note of this.selectedNotes) if (!first.notes.includes(note)) first.notes.push(note);
       this.launchResolved = commands.length > 0;
       return this.served([first]);
     }
@@ -2002,6 +2123,7 @@ class Registration {
     }
     for (const app of apps) {
       app.issues.push(...this.wrappers.get(app) ?? [], ...this.cutoffs);
+      for (const note of this.selectedNotes) if (!app.notes.includes(note)) app.notes.push(note);
       for (const launch of this.launches) this.issue(app.issues, 'uvicorn target unresolved or conflicting', launch);
       for (const launch of commands) app.issues.push({ ...launch.site, reason: 'uvicorn target unresolved or conflicting' });
     }

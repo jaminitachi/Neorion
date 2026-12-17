@@ -15,10 +15,19 @@ export class RunEnv {
   constructor(root: string) { this.root = resolve(root); }
 
   get(name: string, file: string) {
+    const assignment = this.at(file).get(name);
+    return assignment === false ? null : assignment;
+  }
+
+  /** Every variable the run configuration for `file` mentions, with the file that sets it ('' when unknown). */
+  names(file: string): [string, string][] {
+    return [...this.at(file)].map(([name, value]) => [name, value ? value.source : '']);
+  }
+
+  private at(file: string) {
     const directory = dirname(resolve(this.root, file));
     const path = relative(this.root, directory);
-    const assignment = this.variables(path === '..' || path.startsWith('..' + sep) || isAbsolute(path) ? this.root : directory).get(name);
-    return assignment === false ? null : assignment;
+    return this.variables(path === '..' || path.startsWith('..' + sep) || isAbsolute(path) ? this.root : directory);
   }
 
   private variables(directory: string): Variables {

@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { lstatSync, readFileSync, readdirSync, realpathSync, statSync } from 'node:fs';
 import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 
-import { pythonManifestPaths } from './frameworks/BackendProbe';
+import { pythonLinkTarget, pythonManifestPaths } from './frameworks/BackendProbe';
 import { launchFile } from './frameworks/backend/LaunchFiles';
 import { runEnvFile } from './frameworks/backend/RunEnv';
 import { nestPackages, packageCandidates } from './frameworks/backend/nest/NestVersion';
@@ -15,6 +15,8 @@ const inputs = /\.(?:[cm]?[jt]sx?|json|mdx?|png|jpe?g|gif|txt|xml)$/i;
 // additions before the next graph build has resolved the tsconfig and imports.
 export function projectSnapshot(root: string, backend?: import('./frameworks/BackendProbe').BackendFramework) {
     const hash = createHash('sha256');
+    // FastAPI: directory symlinks Python resolution follows (see pythonFiles), with their target identity.
+    const open = new Set<string>(), links = new Map<string, string | undefined>();
     function visit(relative: string) {
         let entries;
         try {
@@ -26,11 +28,17 @@ export function projectSnapshot(root: string, backend?: import('./frameworks/Bac
         for (const entry of entries.sort((a, b) => a.name.localeCompare(b.name))) {
             if (ignored.has(entry.name) || backend && ['.venv', 'venv', '__pycache__', 'site-packages'].includes(entry.name)) continue;
             const file = relative + entry.name;
+            const target = backend === 'fastapi' && entry.isSymbolicLink() ? pythonLinkTarget(root, join(root, file), links) : undefined;
             if (entry.isDirectory()) {
                 visit(file + '/');
+            } else if (target && !open.has(target)) {
+                hash.update(JSON.stringify([file, 'link', target]));
+                open.add(target);
+                visit(file + '/');
+                open.delete(target);
             } else if (inputs.test(file) || entry.name === 'pnpm-workspace.yaml' ||
                 backend === 'gin' && /(?:\.go|\bgo\.(?:mod|sum))$/.test(file) ||
-                backend === 'fastapi' && (launchFile(entry.name) || /(?:\.pyi?|\.toml|\.cfg|\.lock|Pipfile)$/.test(file)) ||
+                backend === 'fastapi' && (launchFile(entry.name) || /(?:\.pyi?|\.toml|\.cfg|\.ya?ml|\.lock|Pipfile)$/.test(file)) ||
                 (backend === 'nestjs' || backend === 'gin' || backend === 'fastapi') && runEnvFile(entry.name)) {
                 const info = statSync(join(root, file), { throwIfNoEntry: false });
                 if (info?.isFile()) hash.update(JSON.stringify([file, info.size, info.mtimeMs, info.ctimeMs]));
