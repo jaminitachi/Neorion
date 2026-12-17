@@ -1,0 +1,17 @@
+# wrappers POST /api/login : 8 layers, 4 files (index <timestamp>, fresh)
+# route: api/user/auth.go:12 POST /api/login
+# framework: gin v1.12.0 (lockfile)
+# not shown: Gin router internals, static files, and 404/405 handlers
+# registered via: webkit.RegisterInitFunc(...) at main.go:26 > router.InitRouter() at main.go:29 > user.InitAuthRouter(root) at router/routers.go:32
+# partial: conditional registration (api/user/auth.go:12)
+# partial: Gin registration function func literal at main.go:26 passed to webkit.RegisterInitFunc unresolved (main.go:26)
+1 router/routers.go:19 engine-middleware gin.Logger [app; gin.Default()]
+2 router/routers.go:19 engine-middleware gin.Recovery [app; gin.Default()]
+3 router/routers.go:26 engine-middleware middleware.UnixPeerAddr() [app; r.Use; def middleware/middleware.go:10]
+4 router/routers.go:27 engine-middleware audit.LoggingMiddleware() [app; r.Use; def api/audit/access_log.go:19]
+5 router/routers.go:28 engine-middleware middleware.ScopedBodyLimit() [app; r.Use; def middleware/middleware.go:14]
+6 router/routers.go:29 engine-middleware middleware.CORS() [app; r.Use; def middleware/middleware.go:18]
+7 router/routers.go:31 group-middleware middleware.IPWhiteList() [group; r.Group; def middleware/middleware.go:22]
+8 api/user/auth.go:12 route-middleware middleware.EncryptedParams() [route; root.POST; def middleware/middleware.go:26]
+handler api/user/auth.go:15 user.Login [cond]
+# partial: Gin handler slice mutation unresolved (router/access_log.go:20)

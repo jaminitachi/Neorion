@@ -26,6 +26,9 @@ export async function analyzeGin(root: string) {
     for (const file of packages.files) {
       if (file.tree.rootNode.hasError) backend.issues.push({ file: file.path, line: 1, reason: 'Go syntax unresolved' });
     }
+    // Dependency source read for an engine a library builds (see GroupFlow.libraryEngine): editing or removing it refreshes.
+    const inputs = packages.dependencyPaths();
+    if (inputs.length) backend.packageInputs = inputs;
     if (!verified) backend.issues.unshift({
       file: 'go.mod', line: 1,
       reason: value ? `semantics not verified for gin ${value}` : 'gin version unknown'

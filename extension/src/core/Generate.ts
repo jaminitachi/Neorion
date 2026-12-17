@@ -146,7 +146,7 @@ async function analyzeBackendOnly(root: string, framework: 'fastapi' | 'gin', op
     if (index) {
         index.detailFacts = { handlers: {}, symbols: {}, renders: {}, requests: [], untracedStateOwners: [], unresolvedJsxHandlers: [] };
         index.backend = backend;
-        index.backend.dependencies = backendDependencySnapshot(root, framework);
+        index.backend.dependencies = backendDependencySnapshot(root, framework, backend.packageInputs);
         index.projectSnapshot = snapshot;
         for (const file of files) index.files[file] = fingerprint(path.join(root, file));
     }

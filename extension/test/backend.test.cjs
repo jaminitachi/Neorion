@@ -6762,3 +6762,124 @@ test('Nest keeps an outer route partial when parameters face literals on both si
   // Different segment counts never meet.
   assert.doesNotMatch(query('GET /api/v1/health'), /outer server route depends on request/);
 });
+
+// The app of gin-library-engine gets its engine from a required module (example.com/webkit) whose source is only in a
+// module cache (gin-library-engine-gomodcache, the layout `go build` leaves). GOMODCACHE points at a copy of it unless
+// `cache` is false; HOME is an empty directory and GOPATH is unset, so no real cache is read.
+function libraryEngineProject(t, { cache = true } = {}) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'neorion-gin-library-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const cwd = path.join(root, 'app');
+  const modcache = path.join(root, 'gomodcache');
+  fs.cpSync(path.join(__dirname, 'fixtures/gin-library-engine'), cwd, { recursive: true });
+  fs.cpSync(path.join(__dirname, 'fixtures/gin-library-engine-gomodcache'), modcache, { recursive: true });
+  fs.mkdirSync(path.join(root, 'home'));
+  const env = { ...process.env, XDG_CACHE_HOME: path.join(root, 'cache'), HOME: path.join(root, 'home') };
+  delete env.GOPATH;
+  delete env.GOMODCACHE;
+  if (cache) env.GOMODCACHE = modcache;
+  const query = target => execFileSync(process.execPath, [cli, 'query', 'wrappers', target, '--all'], { cwd, env, encoding: 'utf8' })
+    .replace(/^Project: .*\n/m, '').replace(/\(index \d{4}-\d{2}-\d{2}T\d{2}:\d{2}Z, /, '(index <timestamp>, ');
+  const edit = (base, file, change) => {
+    const target = path.join(base === 'cache' ? path.join(modcache, 'example.com/webkit@v1.4.2') : cwd, file);
+    fs.writeFileSync(target, change(fs.readFileSync(target, 'utf8')));
+  };
+  return { root, cwd, modcache, env, query, edit };
+}
+
+const libraryRows = output => output.split('\n').filter(line => /^\d+ |^handler /.test(line))
+  .map(line => line.replace(/^\d+ /, '').split(' ').filter((_, index) => index !== 1).slice(0, 2).join(' '));
+
+test('Gin seeds an engine a required module builds with its constructor middleware from the module cache', t => {
+  const { query } = libraryEngineProject(t);
+  const health = query('GET /healthz');
+  // The library's constructor entries come first; the app's in-place swap replaces gin.Logger() at its slot. /healthz is
+  // registered before the app's first Use, so it copies only those.
+  assert.deepEqual(libraryRows(health), [
+    'example.com/webkit@v1.4.2/router/router.go:14 recovery()',
+    'example.com/webkit@v1.4.2/router/router.go:16 limitRequestBody()',
+    'router/access_log.go:20 audit.AccessLogger(nil)',
+    'handler public.Healthz'], health);
+  assert.match(health, /^# wrappers GET \/healthz : 3 layers/m, health);
+  assert.match(health, /^# engine: webkit\.GetEngine\(\) > router\.GetEngine\(\) > gin\.New\(\) in router\.Init \(example\.com\/webkit@v1\.4\.2\/router\/router\.go:12; dependency source\)$/m, health);
+  assert.match(health, /^1 \S+ engine-middleware recovery\(\) \[app; lib example\.com\/webkit; r\.Use\]$/m, health);
+  // Exactly one seeded entry is the Gin logger: the swap always happens, so the row is not conditional.
+  assert.match(health, /^3 router\/access_log\.go:20 engine-middleware audit\.AccessLogger\(nil\) \[app; r\.Handlers; replaces gin\.Logger\(\) from example\.com\/webkit@v1\.4\.2\/router\/router\.go:18; def api\/audit\/access_log\.go:11\]$/m, health);
+  const login = query('POST /api/login');
+  assert.deepEqual(libraryRows(login), [
+    'example.com/webkit@v1.4.2/router/router.go:14 recovery()',
+    'example.com/webkit@v1.4.2/router/router.go:16 limitRequestBody()',
+    'router/access_log.go:20 audit.AccessLogger(nil)',
+    'router/routers.go:25 middleware.UnixPeerAddr()',
+    'router/routers.go:26 audit.LoggingMiddleware()',
+    'router/routers.go:27 middleware.ScopedBodyLimit()',
+    'router/routers.go:28 middleware.CORS()',
+    'router/routers.go:30 middleware.IPWhiteList()',
+    'api/user/auth.go:12 middleware.EncryptedParams()',
+    'handler user.Login'], login);
+  for (const output of [health, login]) {
+    // gin.Logger() was replaced; NoRoute is no layer; the http.Handler wrapper outside Gin is not a layer either.
+    assert.doesNotMatch(output, /gin\.Logger\(\) \[|NoRoute|LargeUploads|slot unknown|engine origin unresolved|router_test/, output);
+    assert.doesNotMatch(output, /^3 .*\[cond\]/m, output);
+  }
+});
+
+test('Gin keeps the library engine unresolved without its source, a decided constructor or a decided swap', t => {
+  // (a) No module cache at all: master's output, byte for byte.
+  const bare = libraryEngineProject(t, { cache: false });
+  golden('gin-library-engine-nocache-healthz', bare.query('GET /healthz'));
+  golden('gin-library-engine-nocache-login', bare.query('POST /api/login'));
+
+  // (b) A test no seeded entry passes: nothing is replaced, the library's logger stays at its slot.
+  const unmatched = libraryEngineProject(t);
+  unmatched.edit('app', 'router/access_log.go', source => source.replace('gin.LoggerWithConfig.', 'gin.LoggerWithWriter.'));
+  for (const target of ['GET /healthz', 'POST /api/login']) {
+    const output = unmatched.query(target);
+    assert.match(output, /^3 example\.com\/webkit@v1\.4\.2\/router\/router\.go:18 engine-middleware gin\.Logger\(\) \[app; lib example\.com\/webkit; r\.Use\]$/m, output);
+    assert.doesNotMatch(output, /AccessLogger|slot unknown|engine origin unresolved/, output);
+  }
+  // A test of another shape keeps the unknown slot (the generic placement, ahead of the known entries).
+  const opaque = libraryEngineProject(t);
+  opaque.edit('app', 'router/access_log.go', source => source.replace('\tfn := runtime', '\tif handler == nil {\n\t\treturn false\n\t}\n\tfn := runtime'));
+  const shapeless = opaque.query('GET /healthz');
+  assert.match(shapeless, /^1 router\/access_log\.go:20 engine-middleware audit\.AccessLogger\(nil\) .*\[cond\]/m, shapeless);
+  assert.match(shapeless, /^# partial: handler list entry written at router\/access_log\.go:20 replaces a library-provided or unknown entry: library entries and slot unknown/m, shapeless);
+
+  // (c) Two functions build the engine and the app calls neither: master's output.
+  const ambiguous = libraryEngineProject(t);
+  ambiguous.edit('cache', 'router/router.go', source => source + '\nfunc InitDebug() {\n\tr = gin.New()\n\tr.Use(gin.Logger())\n}\n');
+  ambiguous.edit('app', 'main.go', source => source.replace('\tkitRouter.Init()\n', ''));
+  golden('gin-library-engine-ambiguous-healthz', ambiguous.query('GET /healthz'));
+  // Calling one of them decides it.
+  ambiguous.edit('app', 'main.go', source => source.replace('\tkitKernel.Boot(ctx)\n', '\tkitRouter.Init()\n\tkitKernel.Boot(ctx)\n'));
+  assert.match(ambiguous.query('GET /healthz'), /^1 \S+router\.go:14 engine-middleware recovery\(\)/m);
+
+  // (d) A local replace directive is read in place (no module cache).
+  const local = libraryEngineProject(t, { cache: false });
+  fs.cpSync(path.join(local.modcache, 'example.com/webkit@v1.4.2'), path.join(local.cwd, 'third_party/webkit'), { recursive: true });
+  local.edit('app', 'go.mod', source => source + '\nreplace example.com/webkit => ./third_party/webkit\n');
+  assert.deepEqual(libraryRows(local.query('GET /healthz')), ['third_party/webkit/router/router.go:14 recovery()',
+    'third_party/webkit/router/router.go:16 limitRequestBody()', 'router/access_log.go:20 audit.AccessLogger(nil)', 'handler public.Healthz']);
+
+  // (e) An upper-case module path is escaped in the cache (`!w` for `W`).
+  const upper = libraryEngineProject(t);
+  const escaped = path.join(upper.modcache, 'example.com/!web!kit@v1.4.2');
+  fs.renameSync(path.join(upper.modcache, 'example.com/webkit@v1.4.2'), escaped);
+  const rename = directory => {
+    for (const entry of fs.readdirSync(directory, { withFileTypes: true })) {
+      const file = path.join(directory, entry.name);
+      if (entry.isDirectory()) rename(file);
+      else fs.writeFileSync(file, fs.readFileSync(file, 'utf8').replace(/^\t"example\.com\/webkit"$/m, '\twebkit "example.com/WebKit"')
+        .replaceAll('example.com/webkit', 'example.com/WebKit'));
+    }
+  };
+  rename(upper.cwd);
+  rename(escaped);
+  assert.deepEqual(libraryRows(upper.query('GET /healthz')), ['example.com/WebKit@v1.4.2/router/router.go:14 recovery()',
+    'example.com/WebKit@v1.4.2/router/router.go:16 limitRequestBody()', 'router/access_log.go:20 audit.AccessLogger(nil)', 'handler public.Healthz']);
+
+  // (f) An app building its own engine with gin.Default() reads no library source: master's output.
+  const own = libraryEngineProject(t);
+  own.edit('app', 'router/routers.go', source => source.replace('r := webkit.GetEngine()', 'r := gin.Default()\n\t_ = webkit.GetEngine'));
+  golden('gin-library-engine-own-default', own.query('POST /api/login'));
+});

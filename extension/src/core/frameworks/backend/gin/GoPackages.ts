@@ -1,7 +1,8 @@
 import { readFileSync, readdirSync, statSync } from 'node:fs';
-import { basename, join, posix } from 'node:path';
+import { basename, join, posix, relative } from 'node:path';
 import type { Node, Parser, Tree } from 'web-tree-sitter';
 import { children, field, fields, goString } from '../treesitter/GoSyntax';
+import { GoModules, type DependencyPackage } from './GoModules';
 
 export type GoFile = { path: string; pkg: string; packageName: string; imports: Map<string, string>; tree: Tree };
 export type Declaration = { file: GoFile; node: Node };
@@ -25,12 +26,71 @@ export class GoPackages {
   private readonly aliases = new Map<string, string>();
   private readonly pointerAliases = new Set<string>();
   readonly module: string;
+  private parser?: Parser;
+  private modules?: GoModules;
+  // Packages of other modules parsed on demand (see dependency), by import path.
+  private readonly dependencies = new Map<string, { files: GoFile[]; source: DependencyPackage } | undefined>();
+  // Absolute paths of the dependency source files read.
+  readonly dependencyInputs: string[] = [];
 
   constructor(readonly root: string, readonly manifest: string) {
     this.module = /^\s*module\s+(\S+)/m.exec(manifest)?.[1]?.replace(/^"|"$/g, '') ?? '';
   }
 
+  // The non-test files of a package of a required module, parsed only when asked for and kept until close: those in a
+  // build no default build includes and those marked ignore are left out. Undefined when its source is not on disk
+  // (see GoModules) or holds no Go file. Their paths are the display paths of the source (see GoModules).
+  dependency(importPath: string) {
+    if (this.dependencies.has(importPath)) return this.dependencies.get(importPath);
+    let found: { files: GoFile[]; source: DependencyPackage } | undefined;
+    const source = this.parser && !this.sourcePackages(importPath).length ?
+      (this.modules ??= new GoModules(this.root, this.manifest)).locate(importPath) : undefined;
+    if (source) {
+      const files: GoFile[] = [];
+      let entries: string[] = [];
+      try {
+        entries = readdirSync(source.dir).filter(name => name.endsWith('.go') && !name.endsWith('_test.go') && !/^[._]/.test(name)).sort();
+      } catch {
+        // Unreadable: no source.
+      }
+      for (const name of entries.slice(0, 256)) {
+        const absolute = join(source.dir, name);
+        let text: string;
+        try {
+          if (!statSync(absolute).isFile() || statSync(absolute).size > 1024 * 1024) continue;
+          text = readFileSync(absolute, 'utf8');
+        } catch {
+          continue;
+        }
+        const tree = this.parser!.parse(text);
+        if (!tree) continue;
+        const file: GoFile = { path: posix.join(source.display, name), pkg: importPath, imports: new Map(), tree,
+          packageName: children(children(tree.rootNode).find(node => node.type === 'package_clause'))[0]?.text ?? '' };
+        if (ignored(tree) || defaultBuild(file) === false || file.packageName.endsWith('_test')) {
+          tree.delete();
+          continue;
+        }
+        this.dependencyInputs.push(absolute);
+        for (const spec of children(tree.rootNode).filter(node => node.type === 'import_declaration')
+          .flatMap(node => children(node)).flatMap(node => node.type === 'import_spec_list' ? children(node) : [node])) {
+          const path = goString(field(spec, 'path')?.text ?? '');
+          if (path) file.imports.set(field(spec, 'name')?.text ?? importName(path), path);
+        }
+        files.push(file);
+      }
+      if (files.length) found = { files, source };
+    }
+    this.dependencies.set(importPath, found);
+    return found;
+  }
+
+  // The dependency source files read, relative to the root (installed inputs that decided the analysis).
+  dependencyPaths() {
+    return this.dependencyInputs.map(file => relative(this.root, file).split('\\').join('/')).sort();
+  }
+
   read(parser: Parser, incomplete: (file: string, reason: string) => void) {
+    this.parser = parser;
     const packageNames = new Map<string, string>();
     let bytesLeft = 32 * 1024 * 1024;
     let limited = false;
@@ -183,6 +243,9 @@ export class GoPackages {
 
   close() {
     for (const file of this.files) file.tree.delete();
+    for (const found of this.dependencies.values()) for (const file of found?.files ?? []) file.tree.delete();
+    this.dependencies.clear();
+    this.parser = undefined;
   }
 }
 
@@ -193,7 +256,7 @@ const platform = new Set([...goos.split(' '), ...goarch.split(' ')]);
 
 // The package name an unaliased import of a module outside the analyzed source binds: its last path element without a
 // major version suffix (`github.com/go-chi/chi/v5` is chi, `gopkg.in/yaml.v3` is yaml).
-function importName(path: string) {
+export function importName(path: string) {
   const parts = path.split('/');
   if (parts.length > 1 && /^v\d+$/.test(parts.at(-1)!)) parts.pop();
   return parts.at(-1)!.replace(/\.v\d+$/, '');

@@ -6,6 +6,7 @@ import { children, field, fields, goString } from '../treesitter/GoSyntax';
 import { ConfigGates } from './ConfigGates';
 import { ConfigPrefix, type ConfigField } from './ConfigPrefix';
 import { GinReach } from './GinReach';
+import { libraryEngine, nameTest, type LibraryEngine } from './LibraryEngine';
 import type { Scalar } from './SettingsDefaults';
 import { constrained, constraintOf, declarationName, type Binding, type Declaration, type GoFile, type GoPackages } from './GoPackages';
 
@@ -48,6 +49,10 @@ type Group = {
   anchored?: { order: number };
   // Notes of the settings defaults its path assumed (see Assumed). Replaced, never mutated.
   assumed?: string[];
+  // An engine a required module builds (see libraryEngine): the entries its constructor added, by layer, with the name
+  // runtime.FuncForPC gives each handler when known and how it is shown; and the note naming where it was built.
+  seeded?: Map<number, { runtime?: string; label: string }>;
+  engineNote?: string;
 };
 // A cobra.Command literal keeps its hook fields as members, the commands added to it, and whether anything outside the
 // analysis could change them (an unresolved AddCommand argument, or the command escaping to an unknown call).
@@ -948,13 +953,64 @@ export class GroupFlow {
   private anchor(key: string | undefined, engine: boolean, node: Node, frame: Frame, detached = false): Group {
     const known = key === undefined ? undefined : this.anchors.get(key);
     if (known) return known;
-    const group: Group = { kind: 'group', path: engine ? '/' : '/<?>', engine, layers: [], issues: [], routes: [], prefix: [],
-      origin: detached ? { guards: new Set(), calls: new Set() } :
-        { guards: new Set(frame.guards.map(guard => guard.id)), calls: new Set(frame.invocations) } };
+    const origin: Origin = detached ? { guards: new Set(), calls: new Set() } :
+      { guards: new Set(frame.guards.map(guard => guard.id)), calls: new Set(frame.invocations) };
+    const library = engine && key !== undefined ? this.libraryEngine(key) : undefined;
+    const group: Group = library ? this.seededEngine(library, origin, frame) :
+      { kind: 'group', path: engine ? '/' : '/<?>', engine, layers: [], issues: [], routes: [], prefix: [], origin };
     if (key !== undefined) this.anchors.set(key, group);
     this.registries.push(group.routes);
     this.engines.push(group);
-    this.issue(frame, node, 'engine origin unresolved', group);
+    if (!library) this.issue(frame, node, 'engine origin unresolved', group);
+    return group;
+  }
+
+  // The engine a required module builds and the app gets from its getter (`lib.GetEngine()`, the anchor key
+  // `<pkg>#<function>()`), when its source is on disk and the constructor the app's entry path calls is the only one.
+  private readonly libraryEngines = new Map<string, LibraryEngine | undefined>();
+  private libraryEngine(key: string): LibraryEngine | undefined {
+    if (this.libraryEngines.has(key)) return this.libraryEngines.get(key);
+    const match = /^([^#]+)#(\w+)\(\)$/.exec(key);
+    const found = match && !this.packages.sourcePackages(match[1]).length ?
+      libraryEngine(this.packages, match[1], match[2], (pkg, name) => this.calledFromEntry(pkg, name)) : undefined;
+    this.libraryEngines.set(key, found);
+    return found;
+  }
+
+  // Whether a function the walk from main entered calls `<alias>.<name>(...)` of that package (found from the source
+  // text of the files importing it), wherever in it.
+  private calledFromEntry(pkg: string, name: string) {
+    for (const file of this.packages.files) {
+      for (const [alias, path] of file.imports) {
+        if (path !== pkg || !/^\w+$/.test(alias)) continue;
+        for (const match of this.source(file).matchAll(new RegExp(`(?<![\\w.])${alias}\\s*\\.\\s*${name}\\s*\\(`, 'g'))) {
+          const selector = file.tree.rootNode.descendantForIndex(match.index!)?.parent;
+          const call = selector?.parent;
+          if (selector?.type !== 'selector_expression' || call?.type !== 'call_expression' || !field(call, 'function')?.equals(selector)) continue;
+          const fn = enclosingFunction(call);
+          if (fn && this.entered.has(nodeKey(file, fn))) return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  // The library's constructor entries start the engine's handler list, ahead of everything the app adds. An entry
+  // added in a branch of the constructor is conditional, and positions after it are unknown.
+  private seededEngine(library: LibraryEngine, origin: Origin, frame: Frame): Group {
+    const group: Group = { kind: 'group', path: '/', engine: true, layers: [], issues: [], routes: [], origin, server: library.server,
+      seeded: new Map(), engineNote: library.note };
+    for (const entry of library.entries) {
+      const id = this.raw.push({ guards: entry.cond ? [this.guard('branch', frame)] : [], layer: { file: entry.file, line: entry.line,
+        kind: 'engine-middleware', scope: 'app', name: entry.name, call: entry.call, via: [`lib ${library.module}`, entry.via] } }) - 1;
+      group.layers.push(id);
+      group.seeded!.set(id, { runtime: entry.runtime, label: `${entry.name}${entry.call ?? ''} from ${entry.file}:${entry.line}` });
+      if (entry.cond) group.inexact = true;
+    }
+    for (const issue of library.issues) {
+      this.routerIssues.push(issue);
+      group.issues.push(issue);
+    }
     return group;
   }
 
@@ -1731,6 +1787,8 @@ export class GroupFlow {
         return { value: values[0], leaks: this.reachable([...values, ...named, ...frame.roots, ...captured, ...this.global.values()]) };
       }
       case 'for_statement': {
+        const replaced = this.replaceSeeded(node, frame);
+        if (replaced) return replaced.result;
         const unrolled = this.unroll(node, frame);
         if (unrolled) return unrolled.result;
         return this.conditional(node, frame);
@@ -2312,7 +2370,7 @@ export class GroupFlow {
     // guard or after entries of unknown number: it replaces an entry that exists at write time, so it precedes every later
     // Use() or append and every router created later has it. It most likely replaces a library entry: it is shown ahead of
     // the analyzed entries, which then stay unordered relative to it, and the library entries and the slot stay unknown.
-    if (left.type === 'index_expression' && group.prefix && (at === undefined || unsure || group.inexact)) {
+    if (left.type === 'index_expression' && (group.prefix || group.seeded) && (at === undefined || unsure || group.inexact)) {
       this.mutable(group, frame);
       const start = group.layers.length;
       this.addLayers(group, this.expanded(added, frame, group), node, frame, group.engine ? 'app' : 'group', list);
@@ -2329,7 +2387,7 @@ export class GroupFlow {
       }
       for (const id of layers) this.fronted.add(id);
       group.layers = [...layers, ...group.layers];
-      group.prefix = [...layers.map(() => -1), ...group.prefix];
+      group.prefix = [...layers.map(() => -1), ...group.prefix ?? []];
       this.issue(frame, node, `handler list entry written at ${file}:${line} replaces a library-provided or unknown entry: library entries and slot unknown`, group);
       return true;
     }
@@ -2367,6 +2425,77 @@ export class GroupFlow {
     const { file, line } = site(frame, node);
     this.issue(frame, node, `handler list written at ${file}:${line}: library prefix unknown`, group);
     return true;
+  }
+
+  // `for i, h := range r.Handlers { if test(h) { r.Handlers[i] = X; return } }` on an engine a library built (see
+  // seededEngine): the loop replaces in place each entry whose handler's runtime function name passes the test (see
+  // nameTest), only the first when the if body then returns or breaks. Decided when every entry of the list is a seeded
+  // one with a known name: the replacement then runs whenever the loop does, and is conditional only when several
+  // entries match. No match: the body never runs. Any other loop or test is left to the generic walk (an index write at
+  // an unknown slot: see handlersWrite). Returns undefined when not decided.
+  private replaceSeeded(node: Node, frame: Frame): { result: Result | undefined } | undefined {
+    const clause = children(node).find(child => child.type === 'range_clause');
+    const list = clause && field(clause, 'right');
+    const names = children(field(clause, 'left'));
+    if (!list || list.type !== 'selector_expression' || field(list, 'field')?.text !== 'Handlers' || names.length !== 2 ||
+      names.some(name => name.type !== 'identifier' || name.text === '_') || frame.mutations ||
+      !/^\s*:=/.test(clause!.text.slice(field(clause!, 'left')!.endIndex - clause!.startIndex))) return;
+    const operand = field(list, 'operand')!;
+    if (!/^[\w.]+$/.test(operand.text)) return;
+    // Only a seeded engine is looked up here: any other list keeps the generic walk, which meets it first where written.
+    const receiver = this.dereference(this.evaluate(operand, frame));
+    const library = typeof receiver === 'object' && receiver.kind === 'reference' && receiver.external && !receiver.def &&
+      [...frame.file.imports.values()].some(path => path.startsWith(ginModule)) &&
+      this.libraryEngine(`${receiver.external}${receiver.call ?? ''}`);
+    const group = isGroup(receiver) ? receiver : library ? this.handlersOf(list, frame) : undefined;
+    if (!group?.seeded || group.inexact || group.byValue) return;
+    const body = children(children(field(node, 'body'))[0]?.type === 'statement_list' ? children(field(node, 'body'))[0] : field(node, 'body'));
+    const test = body.length === 1 && body[0].type === 'if_statement' && !field(body[0], 'alternative') && !field(body[0], 'initializer') ?
+      nameTest(this.packages, frame.file, field(body[0], 'condition')!, names[1].text) : undefined;
+    if (!test) return;
+    const block = field(body[0], 'consequence');
+    const statements = children(children(block)[0]?.type === 'statement_list' ? children(block)[0] : block);
+    const isWrite = (statement: Node) => {
+      const [left, ...more] = statement.type === 'assignment_statement' && field(statement, 'operator')?.text === '=' ?
+        children(field(statement, 'left')) : [];
+      return !more.length && left?.type === 'index_expression' && field(left, 'operand')?.text === list.text &&
+        field(left, 'index')?.text === names[0].text && children(field(statement, 'right')).length === 1;
+    };
+    const writes = statements.filter(isWrite);
+    if (writes.length !== 1) return;
+    const exits = statements.slice(statements.indexOf(writes[0]) + 1).some(statement =>
+      statement.type === 'return_statement' || statement.type === 'break_statement' && !children(statement).length);
+    const entries = group.layers.map(id => group.seeded!.get(id));
+    if (entries.some(entry => !entry?.runtime)) return;
+    const matches = entries.flatMap((entry, index) => test(entry!.runtime!) ? [index] : []);
+    if (!matches.length) return { result: undefined };
+    const targets = exits ? matches.slice(0, 1) : matches;
+    const inner: Frame = { ...frame, locals: new Map(frame.locals), declared: new Set(names.map(name => name.text)) };
+    for (const name of names) inner.locals.set(name.text, undefined);
+    let result: Result | undefined;
+    for (const statement of statements) {
+      if (statement.equals(writes[0])) {
+        const value = this.assignmentValue(children(field(statement, 'right'))[0], inner);
+        const guards = matches.length === 1 ? inner.guards : [...inner.guards, this.guard('branch', inner)];
+        const layers = group.layers.slice();
+        for (const index of targets) {
+          const layer = this.layer(value, statement, { ...inner, guards }, 'engine-middleware', 'app', list.text);
+          if (layer !== undefined) this.raw[layer].layer.via!.push(`replaces ${entries[index]!.label}`);
+          else this.issue(frame, statement, 'handler value unresolved', group);
+          layers[index] = layer ?? -1;
+        }
+        if (matches.length > 1 || layers.includes(-1)) group.inexact = true;
+        group.layers = layers.filter(id => id >= 0);
+        continue;
+      }
+      if (statement.type === 'break_statement') break;
+      result = this.statements(statement, inner);
+      if (result) break;
+    }
+    frame.conditional ||= inner.conditional;
+    frame.guards = inner.guards;
+    for (const name of frame.locals.keys()) if (!inner.declared.has(name)) frame.locals.set(name, inner.locals.get(name));
+    return { result };
   }
 
   // A registration made in, or naming a function declared in, a file with build constraints holds only for some builds.
@@ -2501,7 +2630,8 @@ export class GroupFlow {
         path, rawPath: path, site: binding, chain,
         handler: { name: name ? name + (typeof value === 'object' && value.kind === 'reference' ? value.call ?? '' : '') : '<?>',
           file: def?.file.path ?? binding.file, line: def ? def.node.startPosition.row + 1 : binding.line },
-        notes: frame.via.length || assumed.length ? [...frame.via.length ? [viaNote(frame.via)] : [], ...new Set(assumed)] : undefined,
+        notes: frame.via.length || assumed.length || current.engineNote ? [...current.engineNote ? [current.engineNote] : [],
+          ...frame.via.length ? [viaNote(frame.via)] : [], ...new Set(assumed)] : undefined,
         flags: open ? ['cond'] : undefined,
         // Not registered at the default settings: it never answers, but a request it matches names the assumption.
         shadow: absent && { ...absent.issue, absent: true, reason: `${endpointLabel(candidate, path)} not registered at default ` +
