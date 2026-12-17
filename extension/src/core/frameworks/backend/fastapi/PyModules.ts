@@ -114,6 +114,18 @@ export function treeImports(tree: Tree): { imports: Import[]; launches: string[]
   return { imports: imports.map(entry => entry.import), launches, decorated: named(decoratorNames), forwarded: named(returnedCalls) };
 }
 
+// The names walrus expressions in a statement bind (not inside a nested function, class or lambda).
+function* walruses(node: PyNode): Generator<string> {
+  for (const child of children(node)) {
+    if (/^(?:function_definition|class_definition|decorated_definition|lambda)$/.test(child.type)) continue;
+    if (child.type === 'named_expression') {
+      const name = field(child, 'name')?.text;
+      if (name) yield name;
+    }
+    yield* walruses(child);
+  }
+}
+
 export class PyModules {
   readonly modules = new Map<string, Scope>();
 
@@ -138,6 +150,8 @@ export class PyModules {
     const collect = (container: PyNode, conditional = false) => {
       for (const statement of statements(container)) {
         const node = definition(statement);
+        // A walrus anywhere in a statement (outside nested definitions) rebinds its name here.
+        if (!['function_definition', 'class_definition'].includes(node.type)) for (const name of walruses(node)) bind(name, null);
         if (['function_definition', 'class_definition'].includes(node.type)) {
           bind(nameOf(node), conditional ? null : ref(scope, node));
         } else if (node.type === 'expression_statement') {
@@ -150,10 +164,20 @@ export class PyModules {
             }
           }
           if (!['assignment', 'augmented_assignment'].includes(assign?.type)) continue;
-          const left = field(assign, 'left');
-          const right = field(assign, 'right');
-          if (left?.type === 'identifier') bind(left.text, !conditional && right && right.type !== 'assignment' ? ref(scope, right) : null);
-          if (left?.type === 'subscript') mutate(field(left, 'value'));
+          // Every target of a chained assignment (`a = b = value`), of a tuple target (`a, b = ...`) or of an
+          // augmented one has no single value expression; only a lone `name = value` binds one.
+          const targets: PyNode[] = [];
+          let right: PyNode | undefined = assign;
+          do { targets.push(field(right, 'left')!); right = field(right, 'right'); } while (assign.type === 'assignment' && right?.type === 'assignment');
+          const single = !conditional && assign.type === 'assignment' && targets.length === 1 && targets[0]?.type === 'identifier' && right;
+          for (const left of targets) {
+            if (left?.type === 'identifier') bind(left.text, single ? ref(scope, right!) : null);
+            else if (left?.type === 'subscript') mutate(field(left, 'value'));
+            else if (left && /^(?:pattern_list|tuple_pattern|list_pattern)$/.test(left.type)) for (const part of children(left)) {
+              if (part.type === 'identifier') bind(part.text, null);
+              else if (part.type === 'subscript') mutate(field(part, 'value'));
+            }
+          }
         } else if (node.type === 'type_alias_statement') {
           // `type X = ...` (PEP 695) binds X to a TypeAliasType: the statement itself stands for that value, so
           // readers can tell it from a plain assignment of the aliased expression.
