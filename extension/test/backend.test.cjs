@@ -2243,6 +2243,179 @@ test('FastAPI does not unroll loops whose body mutates an element or calls a hel
   assert.doesNotMatch(asserted, /^# complete/m, asserted);
 });
 
+// The shared Python boot evaluator (BootEval). Every positive below was checked against fastapi 0.79.1 / starlette 0.19.1
+// by importing the fixture app and listing app.user_middleware and app.routes (see the PR for the script). A value the
+// answer rests on that is assumed (a config fallback or file value, an env default) keeps it partial; one that is not
+// known keeps the existing partial; neither may end in `# complete`.
+function notComplete(output, label = '') {
+  assert.doesNotMatch(output, /^# complete/m, `${label}\n${output}`);
+}
+
+test('FastAPI boot evaluator reads configparser files and fallbacks, env defaults and dataclass defaults', t => {
+  const { cwd, query, edit } = wasmProject(t, 'fastapi-booteval/config');
+  const admin = query('GET /admin/admin');
+  assert.equal(chainOf(admin), '# route: app/routers/admin.py:6 GET /admin/admin\n' +
+    '# partial: config default assumed (app/main.py:29)\n# partial: env default assumed (app/main.py:33)\n' +
+    '1 app/main.py:30 middleware CORSMiddleware(allow_origins=["*"]) [app; add_middleware]\n' +
+    '2 app/main.py:26 middleware GZipMiddleware [app; add_middleware]\n' +
+    'handler app/routers/admin.py:7 admin\n# partial: config default assumed (app/main.py:25)', admin);
+  for (const line of ['# assumes [web] gzip=True (app.ini; deployed config may differ)',
+    '# assumes [web] cors absent from config files (app.ini) -> fallback True (app/main.py:29)',
+    '# assumes ENABLE_TRUSTED unset -> default "0" (app/main.py:33; env may override)',
+    '# partial: config default assumed (app/main.py:29)', '# partial: env default assumed (app/main.py:33)']) {
+    assert.ok(admin.split('\n').includes(line), `${line}\n${admin}`);
+  }
+  // A dataclass default read through a helper parameter: the audit router is not included at the defaults.
+  const audit = query('GET /audit/audit');
+  assert.match(audit, /^# partial: route GET \/audit\/audit \(app\/routers\/audit\.py:6\) behind features\.audit, off at the default config \(app\/main\.py:42\)$/m, audit);
+  notComplete(audit);
+  // With only exact values (the dataclass default), the answer is complete.
+  const main = path.join(cwd, 'app/main.py');
+  const original = fs.readFileSync(main, 'utf8');
+  const only = original.replace(/^# A key the config file sets[\s\S]*?(?=^# Dataclass field defaults)/m, '');
+  fs.writeFileSync(main, only);
+  assert.match(query('GET /admin/admin'), /^handler app\/routers\/admin\.py:7 admin\n# complete: indexed backend chains$/m);
+  // Not read, so not assumed: the guard stays undecided and the registration stays conditional.
+  const undecided = [
+    // A project subclass may override the readers.
+    ['config = configparser.ConfigParser()', 'class Conf(configparser.ConfigParser):\n    def getboolean(self, *args, **kwargs):\n        return False\n\n\nconfig = Conf()'],
+    // The parser is filled from something other than literal files.
+    ['config.read("app.ini")', 'config.read("app.ini")\nconfig.read_dict({"web": {"gzip": "no"}})'],
+    // No fallback: a missing key raises.
+    ['config.getboolean("web", "gzip", fallback=False)', 'config.getboolean("web", "gzip")'],
+    // A receiver of unknown type.
+    ['config.getboolean("web", "gzip", fallback=False)', 'settings_store.getboolean("web", "gzip", fallback=False)']
+  ];
+  for (const [from, to] of undecided) {
+    const content = original.replace(from, to).replace('from .routers import', 'from store import settings_store\nfrom .routers import');
+    fs.writeFileSync(main, content);
+    const line = content.split('\n').findIndex(text => text.includes('app.add_middleware(GZipMiddleware)')) + 1;
+    const output = query('GET /public');
+    assert.ok(output.split('\n').includes(`# partial: conditional registration (app/main.py:${line})`), `${to}\n${output}`);
+    assert.doesNotMatch(output, /# assumes \[web\] gzip/, to);
+    notComplete(output, to);
+  }
+  // A dataclass field that may be set elsewhere, or after construction, has no known default.
+  for (const [from, to] of [
+    ['    admin: bool = True\n', '    admin: bool = field(default_factory=lambda: True)\n'],
+    ['    audit: bool = False\n', '    audit: bool = False\n\n    def __post_init__(self):\n        self.admin = False\n'],
+    ['app = FastAPI()\n', 'app = FastAPI()\n\n\ndef disable(features):\n    features.admin = False\n']]) {
+    fs.writeFileSync(main, only.replace(from, to).replace('from dataclasses import dataclass', 'from dataclasses import dataclass, field'));
+    const output = query('GET /admin/admin');
+    assert.match(output, /^# partial: conditional registration \(app\/main\.py:\d+\)$/m, `${to}\n${output}`);
+    notComplete(output, to);
+  }
+  // An env file that sets the variable: its value is used, and the answer stays partial.
+  fs.writeFileSync(main, original);
+  fs.writeFileSync(path.join(cwd, '.env'), 'ENABLE_TRUSTED=1\n');
+  const env = query('GET /public');
+  assert.match(env, /^1 app\/main\.py:34 middleware TrustedHostMiddleware\(allowed_hosts=\["example\.com"\]\) \[app; add_middleware\]$/m, env);
+  assert.match(env, /^# assumes ENABLE_TRUSTED="1" \(\.env; env may override\)$/m, env);
+  notComplete(env);
+  edit('.env', () => '');
+});
+
+test('FastAPI boot evaluator unrolls loops over appended lists, function and method returns, comprehensions and continue guards', t => {
+  const { cwd, query } = wasmProject(t, 'fastapi-booteval/loops');
+  const middleware = '1 app/main.py:25 middleware TrustedHostMiddleware [app; add_middleware]\n' +
+    '2 app/main.py:25 middleware GZipMiddleware [app; add_middleware]\n';
+  const complete = '# complete: indexed backend chains';
+  assert.equal(chainOf(query('GET /mod/alpha')), '# route: app/routers/alpha.py:6 GET /mod/alpha\n' + middleware + 'handler app/routers/alpha.py:7 alpha\n' + complete);
+  // The appended router: the append call receives a router, which keeps its own partial.
+  assert.equal(chainOf(query('GET /mod/beta')), '# route: app/routers/beta.py:6 GET /mod/beta\n' + middleware +
+    'handler app/routers/beta.py:7 beta\n# partial: router passed to an unresolved call (app/main.py:12)');
+  for (const [target, name] of [['GET /core/core', 'core'], ['GET /extra/extra', 'extra'], ['GET /c/gamma/gamma', 'gamma'], ['GET /on/gamma/gamma', 'gamma']]) {
+    assert.equal(chainOf(query(target)), `# route: app/routers/${name}.py:6 ${target}\n` + middleware + `handler app/routers/${name}.py:7 ${name}\n` + complete);
+  }
+  // The element its guard skips is not registered at the default config.
+  const delta = query('GET /on/delta/delta');
+  assert.match(delta, /^# partial: route GET \/on\/delta\/delta \(app\/routers\/delta\.py:6\) behind ENABLED\[name\], off at the default config \(app\/main\.py:39\)$/m, delta);
+  notComplete(delta);
+  const main = path.join(cwd, 'app/main.py'), plugins = path.join(cwd, 'app/plugins.py');
+  const original = fs.readFileSync(main, 'utf8'), manager = fs.readFileSync(plugins, 'utf8');
+  const loop = 'for router in ROUTERS:\n    app.include_router(router, prefix="/mod")\n';
+  // Lists whose items are not known where the loop reads them: the loop stays partial.
+  const cases = [
+    ['appended after the loop', main, original.replace(loop, loop + 'ROUTERS.append(gamma.router)\n'), 'GET /mod/alpha', 13],
+    ['appended in a function', main, original.replace(loop, 'def grow():\n    ROUTERS.append(gamma.router)\n\n\n' + loop), 'GET /mod/alpha', 17],
+    ['passed to a call', main, original.replace(loop, 'print(ROUTERS)\n' + loop), 'GET /mod/alpha', 14],
+    ['aliased', main, original.replace(loop, 'OTHER = ROUTERS\n' + loop), 'GET /mod/alpha', 14],
+    ['more than 64 items', main, original.replace('ROUTERS = [alpha.router]', `ROUTERS = [${Array(65).fill('alpha.router').join(', ')}]`), 'GET /mod/alpha', 13],
+    ['a generator', main, original.replace('    return middleware\n', '    yield from middleware\n'), 'GET /mod/alpha', 24],
+    ['a skip guard not decided at boot', main, original.replace('if not ENABLED[name]:', 'if not input(name):'), 'GET /on/gamma/gamma', 38],
+    ['a break', main, original.replace('        continue\n', '        break\n'), 'GET /on/gamma/gamma', 38],
+    ['a class with __getattr__', plugins, manager.replace('class Manager:\n', 'class Manager:\n    def __getattr__(self, name):\n        return lambda: []\n\n'), 'GET /core/core', 29]
+  ];
+  for (const [label, file, content, target, line] of cases) {
+    fs.writeFileSync(main, original);
+    fs.writeFileSync(plugins, manager);
+    fs.writeFileSync(file, content);
+    const output = query(target);
+    assert.ok(output.split('\n').includes(`# partial: FastAPI loop registration unresolved (app/main.py:${line})`), `${label}\n${output}`);
+    notComplete(output, label);
+  }
+});
+
+test('FastAPI boot evaluator follows an app factory past an early return its argument decides and include_router through helpers', t => {
+  const { cwd, query } = wasmProject(t, 'fastapi-booteval/factories');
+  const chain = '1 app/registry.py:11 middleware GZipMiddleware [app; add_middleware]\n';
+  for (const name of ['api', 'admin']) {
+    assert.equal(chainOf(query(`GET /v1/${name}`)), `# route: app/routers/${name}.py:6 GET /v1/${name}\n` + chain +
+      `handler app/routers/${name}.py:7 ${name}\n# complete: indexed backend chains`);
+  }
+  const main = path.join(cwd, 'app/main.py');
+  const original = fs.readFileSync(main, 'utf8');
+  // An early return decided by an env default: followed, under that assumption.
+  fs.writeFileSync(main, 'import os\n' + original.replace('if mode == "test":', 'if os.getenv("TEST_MODE") == "1":'));
+  const env = query('GET /v1/api');
+  assert.match(env, /^handler app\/routers\/api\.py:7 api$/m, env);
+  assert.match(env, /^# assumes TEST_MODE unset -> default None \(app\/main\.py:9; env may override\)$/m, env);
+  assert.match(env, /^# partial: env default assumed \(app\/main\.py:9\)$/m, env);
+  notComplete(env);
+  // One not decided at boot returns on some paths only: no app is chosen.
+  fs.writeFileSync(main, original.replace('if mode == "test":', 'if mode == input():'));
+  const open = query('GET /v1/api');
+  assert.match(open, /conditional factory return unresolved|FastAPI app registration unresolved/, open);
+  notComplete(open);
+});
+
+test('FastAPI boot evaluator reads a uvicorn.run target built from constants', t => {
+  const { cwd, query } = wasmProject(t, 'fastapi-booteval/launch');
+  assert.equal(chainOf(query('GET /api')), '# route: app/routers/api.py:6 GET /api\nhandler app/routers/api.py:7 api\n# complete: indexed backend chains');
+  // A target read from the environment is not exact: both apps stay candidates.
+  const serve = path.join(cwd, 'serve.py');
+  fs.writeFileSync(serve, fs.readFileSync(serve, 'utf8').replace('MODULE = "app.main"', 'import os\nMODULE = os.getenv("APP_MODULE", "app.main")'));
+  const output = query('GET /api');
+  assert.match(output, /^# partial: uvicorn target unresolved or conflicting \(serve\.py:\d+\)$/m, output);
+  notComplete(output);
+});
+
+test('FastAPI boot evaluator reports running out of fuel as a partial', t => {
+  process.env.NEORION_PY_FUEL = '3';
+  t.after(() => { delete process.env.NEORION_PY_FUEL; });
+  const { query } = wasmProject(t, 'fastapi-booteval/loops');
+  const output = query('GET /extra/extra');
+  assert.match(output, /^# partial: Python boot evaluation fuel exhausted \(app\/[\w/]+\.py:\d+\)$/m, output);
+  notComplete(output);
+});
+
+test('FastAPI boot evaluator binds annotated *args/**kwargs parameters and keeps unbindable helpers partial', t => {
+  // Checked against fastapi 0.79.1: GET /v1/api and GET /v1/admin (through include(..., *tags: str)) and GET /late/admin
+  // (registered by the helper whose call is the return value of setup()).
+  const { cwd, query } = wasmProject(t, 'fastapi-booteval/factories');
+  const registry = path.join(cwd, 'app/registry.py');
+  fs.writeFileSync(registry, fs.readFileSync(registry, 'utf8').replace('include(target, router)\n', 'include(target, router, "v1")\n')
+    .replace('def include(target, router):', 'def include(target, router, *tags: str, **options: object):'));
+  assert.match(query('GET /v1/api'), /^handler app\/routers\/api\.py:7 api\n# complete: indexed backend chains$/m);
+  // A registering helper reached only through a returned call: its annotated *names parameter must not stop the search.
+  fs.writeFileSync(path.join(cwd, 'app/main.py'), 'from fastapi import FastAPI\n\nfrom .routers import admin, api\n\n' +
+    'app = FastAPI()\napp.include_router(api.router, prefix="/v1")\n\n\ndef audit(*names: str):\n' +
+    '    app.include_router(admin.router, prefix="/late")\n    return names\n\n\ndef setup():\n    return audit("admin")\n\n\nsetup()\n');
+  const output = query('GET /v1/api');
+  assert.match(output, /^# partial: FastAPI registration in unexecuted expression unresolved \(app\/main\.py:15\)$/m, output);
+  notComplete(output);
+});
+
 test('Starlette constructor and added middleware wrap native routes without FastAPI injection', t => {
   const { query } = wasmProject(t, 'fastapi-starlette');
   const output = query('HEAD /health');
