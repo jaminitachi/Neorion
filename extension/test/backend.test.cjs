@@ -1420,7 +1420,9 @@ test('FastAPI orders middleware, nested includes, dependencies, scopes and cache
   golden('fastapi-read', read);
   assert.equal(read.split('\n').filter(line => /^\d+ .* dependency leaf /.test(line)).length, 2);
   assert.equal(read.split('\n').filter(line => /^\d+ .* dependency scoped /.test(line)).length, 1);
-  assert.match(read, /# complete: indexed backend chains/);
+  // The router prefix is a settings default: assumed, so the answer is partial.
+  assert.match(read, /^# partial: settings default assumed \(service\/main\.py:8\)$/m);
+  notComplete(read);
   assert.doesNotMatch(read, /handler .* create/);
   const create = query('POST /api/v1/inner/records/users');
   golden('fastapi-write', create);
@@ -2692,11 +2694,13 @@ test('FastAPI resolves f-string paths so mounts keep their literal suffix', t =>
   const { query, edit } = wasmProject(t, 'fastapi-fstring-paths');
   const note = '# assumes default config.api_prefix="" (app/main.py:12; env may override)';
   const complete = '# complete: indexed backend chains';
+  // prefix=config.api_prefix rests on the assumed settings default: partial.
+  const assumed = '# partial: settings default assumed (app/main.py:12)';
   // f"{config.api_prefix}/static" keeps its literal suffix, so the StaticFiles mount registered first only answers
   // under some .../static and the routes stay unambiguous. Inside an f-string the settings default is not assumed
   // (an env override would move the whole path): those answers are partial.
   const me = query('GET /users/me');
-  assert.equal(chainOf(me), '# route: app/main.py:22 GET /users/me\nhandler app/main.py:23 me\n' + complete);
+  assert.equal(chainOf(me), '# route: app/main.py:22 GET /users/me\nhandler app/main.py:23 me\n' + assumed);
   assert.match(me, new RegExp('^' + note.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '$', 'm'));
   const css = query('GET /static/x.css');
   assert.equal(chainOf(css), '# route: app/main.py:17 * /<?>/static/:path\nhandler app/main.py:17 mount StaticFiles\n' +
@@ -2710,12 +2714,12 @@ test('FastAPI resolves f-string paths so mounts keep their literal suffix', t =>
     assert.equal(chainOf(query(target)), '# route: app/main.py:17 * /<?>/static/:path\nhandler app/main.py:17 mount StaticFiles\n' +
       '# partial: mount path unresolved (app/main.py:17)', target);
   }
-  assert.equal(chainOf(query('GET /users/me')), '# route: app/main.py:22 GET /users/me\nhandler app/main.py:23 me\n' + complete);
+  assert.equal(chainOf(query('GET /users/me')), '# route: app/main.py:22 GET /users/me\nhandler app/main.py:23 me\n' + assumed);
   // Inside a segment the unknown value may change any path: the whole mount path stays unknown, as before. It never
   // beats a resolved route, which answers partial, naming the earlier mount.
   edit('app/main.py', text => text.replace('f"{os.environ[\'P\']}/static"', 'f"/api{os.environ[\'P\']}"'));
-  assert.equal(chainOf(query('GET /users/me')), '# route: app/main.py:22 GET /users/me\nhandler app/main.py:23 me\n' +
-    '# partial: mount StaticFiles with unresolved path /<?> registered earlier may match (app/main.py:17)');
+  assert.equal(chainOf(query('GET /users/me')), '# route: app/main.py:22 GET /users/me\n' +
+    '# partial: mount StaticFiles with unresolved path /<?> registered earlier may match (app/main.py:17)\nhandler app/main.py:23 me\n' + assumed);
   assert.equal(chainOf(query('GET /nothing')), '# route: app/main.py:17 * /<?>/:path\nhandler app/main.py:17 mount StaticFiles\n' +
     '# partial: mount path unresolved (app/main.py:17)');
 });
@@ -2747,16 +2751,20 @@ test('FastAPI keeps settings-gated and unresolved mounts from shadowing resolved
     .replace('    if settings.METRICS_ENABLE:\n        register_metrics(app)\n', '    register_metrics(app)\n'));
   const shadowed = query('GET /api/v1/users/me');
   assert.equal(chainOf(shadowed), '# route: app/api/v1/users.py:9 GET /api/v1/users/me\n' +
+    '# partial: settings default assumed (app/core/config.py:10)\n' +
+    '# partial: mount metrics_app with unresolved path /<?> registered earlier may match (app/core/server.py:21)\n' +
     '1 app/core/server.py:12 middleware CORSMiddleware(allow_origins=settings.CORS_ORIGINS) [app; add_middleware]\n' +
     '2 app/api/v1/users.py:10 dependency current_user [param; via read_me.user; def app/core/deps.py:1]\n' +
     'handler app/api/v1/users.py:10 read_me\n' +
-    '# partial: mount metrics_app with unresolved path /<?> registered earlier may match (app/core/server.py:21)');
+    '# partial: settings default assumed (app/core/config.py:9)');
   assert.doesNotMatch(shadowed, /ambiguous/);
   assert.match(query('GET /nope'), /^handler app\/core\/server\.py:21 mount metrics_app$/m);
   // Registered after the routes, it cannot take their requests.
   edit('app/core/server.py', text => text.replace('    register_metrics(app)\n    register_router(app)\n',
     '    register_router(app)\n    register_metrics(app)\n'));
-  assert.match(query('GET /api/v1/users/me'), complete);
+  // Only the assumed settings prefixes keep it partial.
+  const after = query('GET /api/v1/users/me');
+  assert.deepEqual([...new Set(after.match(/^# (?:partial|complete).*$/gm).map(line => line.replace(/ \(.*$/, '')))], ['# partial: settings default assumed'], after);
   // `if not settings.METRICS_ENABLE: return` inside the helper is the same gate.
   edit('app/core/server.py', text => text.replace('app.mount(os.environ["METRICS_PATH"], metrics_app)', 'app.mount(settings.METRICS_PATH, metrics_app)')
     .replace('    metrics_app = make_asgi_app()\n', '    if not settings.METRICS_ENABLE:\n        return\n    metrics_app = make_asgi_app()\n'));
@@ -2886,7 +2894,7 @@ test('FastAPI does not assume a settings default that the settings constructor o
     'def get_settings() -> Settings:\n    return Settings(api_prefix="/v2")\n\n\nconfig = get_settings()'));
   for (const target of ['GET /users/me', 'GET /static/x.css']) assert.doesNotMatch(query(target), complete, target);
   edit('app/main.py', text => text.replace('return Settings(api_prefix="/v2")', 'return Settings()'));
-  assert.match(query('GET /users/me'), /^# complete: indexed backend chains$/m);
+  assert.match(query('GET /users/me'), /^# partial: settings default assumed \(app\/main\.py:12\)$/m);
   assert.match(query('GET /users/me'), /^# assumes default config\.api_prefix=""/m);
 });
 
@@ -3499,7 +3507,9 @@ test('FastAPI names dotenv files that can override a settings-derived prefix', t
   edit('main.py', content => content.replace('env_file = ".env"', 'env_file = "prefix.env"'));
   assert.match(query('GET /api/ping'), /settings prefix may be overridden by env file \(prefix\.env:1\)/);
   edit('main.py', content => content.replace('    class Config:\n        env_file = "prefix.env"\n', ''));
-  assert.match(query('GET /api/ping'), /^# complete:/m);
+  const plain = query('GET /api/ping');
+  assert.doesNotMatch(plain, /overridden by env file/, plain);
+  assert.match(plain, /^# partial: settings default assumed \(main\.py:7\)$/m, plain);
   fs.renameSync(path.join(cwd, 'prefix.env'), path.join(cwd, '.env'));
   assert.match(query('GET /api/ping'), /settings prefix may be overridden by env file \(\.env:1\)/);
 });

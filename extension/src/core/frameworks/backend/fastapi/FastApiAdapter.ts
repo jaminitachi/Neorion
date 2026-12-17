@@ -453,7 +453,7 @@ class Registration {
     if (resolved?.node.type === 'attribute' && !nested) {
       const got = this.boot.attrValue(resolved, issues);
       if (typeof got?.value === 'string' && !got.value.includes('\\') && got.assumptions.every(item => item.kind === 'settings')) {
-        for (const item of got.assumptions) if (!notes.includes(item.note)) notes.push(item.note);
+        this.assume(notes, issues, got.assumptions);
         return got.value;
       }
     }

@@ -3,6 +3,7 @@
 # framework: fastapi 0.79.1 (manifest-range)
 # not shown: ServerErrorMiddleware, ExceptionMiddleware, AsyncExitStackMiddleware (FastAPI), exception handlers
 # assumes default settings.prefix="/api" (service/main.py:8; env may override)
+# partial: dependency factory not resolved (service/endpoints.py:32)
 1 service/main.py:26 middleware LastMiddleware(enabled=True) [app; add_middleware; def service/main.py:12]
 2 service/main.py:25 middleware FirstMiddleware [app; add_middleware; def service/main.py:11]
 3 service/main.py:24 middleware ConstructorMiddleware [app; middleware=; def service/main.py:10]
@@ -15,4 +16,4 @@
 10 service/endpoints.py:31 dependency middle [route; via route dependencies; def service/dependencies.py:8]
 11 service/endpoints.py:32 dependency choose(enforce=external_flag()) [param; via dynamic.unresolved; def service/dependencies.py:20] [possible]
 handler service/endpoints.py:32 dynamic
-# partial: dependency factory not resolved (service/endpoints.py:32)
+# partial: settings default assumed (service/main.py:8)

@@ -3,5 +3,6 @@
 # framework: fastapi 0.79.1 (manifest-range)
 # not shown: ServerErrorMiddleware, ExceptionMiddleware, AsyncExitStackMiddleware (FastAPI), exception handlers
 # assumes default settings.api_prefix="/api" (main.py:7; env may override)
+# partial: settings default assumed (main.py:7)
 handler main.py:16 ping
 # partial: settings prefix may be overridden by env file (.env:1)

@@ -4,7 +4,9 @@
 # not shown: ServerErrorMiddleware, ExceptionMiddleware, AsyncExitStackMiddleware (FastAPI), exception handlers
 # assumes default settings.API_V1_STR="/api/v1" (app/core/config.py:9; env may override)
 # assumes default settings.USERS_PREFIX="/users" (app/core/config.py:10; env may override)
+# partial: settings default assumed (app/core/config.py:10)
+# partial: mount path from settings.METRICS_PATH may be overridden by environment (app/core/server.py:19)
 1 app/core/server.py:10 middleware CORSMiddleware(allow_origins=settings.CORS_ORIGINS) [app; add_middleware]
 2 app/api/v1/users.py:10 dependency current_user [param; via read_me.user; def app/core/deps.py:1]
 handler app/api/v1/users.py:10 read_me
-# partial: mount path from settings.METRICS_PATH may be overridden by environment (app/core/server.py:19)
+# partial: settings default assumed (app/core/config.py:9)
