@@ -226,9 +226,10 @@ export class BootEval {
   readonly fuel = new Fuel();
   // Dataclass field declarations read as exact defaults (see dataField).
   private readonly exactMembers = new WeakSet<PyNode>();
-  private stores?: Set<string>;
-  // Names changed in place by some module, with those modules (see unchangedElsewhere), and module source texts.
-  private mutated?: Map<string, Set<string>>;
+  private wildcardStores?: boolean;
+  private readonly storedNames = new Map<string, boolean>();
+  // Per name, the modules that change it in place (see unchangedElsewhere).
+  private readonly mutated = new Map<string, Set<string>>();
   private readonly texts = new WeakMap<PyModule['tree'], string>();
   private readonly changedConstants = new Map<string, boolean>();
   // The env files (base names) the settings class of a field reads.
@@ -619,24 +620,22 @@ export class BootEval {
     return !mode ? current : dictionary && this.items(ref(scope, dictionary), undefined, mode, depth + 1);
   }
 
-  // Whether a module-level name is never changed in place by another module that imports it.
   // Whether a module-level name is never changed in place from another module (`from m import X; X.append(...)`,
   // `m.X += [...]`, `m.X[k] = v`) nor stored as an attribute (`m.X = ...`) anywhere. Text-based and by name, so it errs
-  // toward "changed"; one pass over the sources on first use.
+  // toward "changed". Per name on first use: only sources that contain the name are matched.
   private unchangedElsewhere(module: Scope, name: string): boolean {
-    if (!this.mutated) {
-      this.mutated = new Map();
-      const pattern = /(?:^|[^\w.])(?:[A-Za-z_]\w*[ \t]*\.[ \t]*)*([A-Za-z_]\w*)[ \t]*(?:\.[ \t]*(?:append|extend|insert|remove|pop|clear|sort|reverse|update|setdefault|add|discard|popitem)[ \t]*\(|\+=|\|=|\[[^\]\n]*\][ \t]*=(?!=))/gm;
+    if (this.attributeStored(name)) return false;
+    let files = this.mutated.get(name);
+    if (!files) {
+      files = new Set();
+      const pattern = new RegExp(`\\b${name}[ \\t]*(?:\\.[ \\t]*(?:append|extend|insert|remove|pop|clear|sort|reverse|update|setdefault|add|discard|popitem)[ \\t]*\\(|\\+=|\\|=|\\[[^\\]\\n]*\\][ \\t]*=(?!=))`);
       for (const other of this.modules.modules.values()) {
-        for (const match of this.text(other).matchAll(pattern)) {
-          const files = this.mutated.get(match[1]) ?? new Set<string>();
-          files.add(other.module.file);
-          this.mutated.set(match[1], files);
-        }
+        const text = this.text(other);
+        if (text.includes(name) && pattern.test(text)) files.add(other.module.file);
       }
+      this.mutated.set(name, files);
     }
-    return ![...this.mutated.get(name) ?? []].some(file => file !== module.module.file) && !this.storedAttributes().has(name) &&
-      !this.storedAttributes().has('*');
+    return ![...files].some(file => file !== module.module.file);
   }
 
   // A module's source text, read once (crossing into tree-sitter for a big file is not free).
@@ -830,7 +829,7 @@ export class BootEval {
   // it since: no __init__/__post_init__ (or attrs hook) in the class or a base, every base a plain dataclass, and no
   // attribute store or setattr of that name anywhere in the project. The default is then exact, not assumed.
   private dataField(cls: Ref, receiver: Ref, name: string): Ref | undefined {
-    if (argumentsOf(receiver.node).length || this.settingsTouched(cls, name) || this.storedAttributes().has(name) || this.storedAttributes().has('*')) return;
+    if (argumentsOf(receiver.node).length || this.settingsTouched(cls, name) || this.attributeStored(name)) return;
     const bases = children(field(cls.node, 'superclasses'));
     if (bases.some(base => { const parent = this.modules.local(ref(cls.scope, base)); return parent?.node.type !== 'class_definition' || !this.dataClass(parent); })) return;
     const member = classMember(this.modules, cls, name);
@@ -839,19 +838,26 @@ export class BootEval {
     return member;
   }
 
-  // Attribute names stored anywhere in the indexed project (`x.name = `, `x.name += `, setattr(x, "name", ...); '*'
-  // for a setattr whose name is not a literal), from one pass over the sources on first use.
-  private storedAttributes(): Set<string> {
-    if (this.stores) return this.stores;
-    const stores = new Set<string>();
-    for (const scope of this.modules.modules.values()) {
-      const text = this.text(scope);
-      for (const match of text.matchAll(/[\w)\]][ \t]*\.[ \t]*([A-Za-z_]\w*)[ \t]*(?:[-+*/|&%^@]|\/\/|\*\*|<<|>>)?=(?!=)/g)) stores.add(match[1]);
-      for (const match of text.matchAll(/\bsetattr\s*\([^,]*,\s*(?:(["'])([A-Za-z_]\w*)\1)?/g)) stores.add(match[2] ?? '*');
-      // Writes that can set any attribute: object.__setattr__, the instance __dict__, vars(x).update / vars(x)[k] =.
-      if (/__setattr__\s*\(|__dict__|\bvars\s*\([^)]*\)\s*(?:\.\s*update|\[)/.test(text)) stores.add('*');
+  // Whether an attribute of this name may be stored anywhere in the indexed project (`x.name = `, `x.name += `,
+  // setattr(x, "name", ...)), or any attribute may be (a setattr whose name is not a literal, object.__setattr__, an
+  // instance __dict__, vars(x).update / vars(x)[k] =). Per name on first use: only sources that contain it are matched.
+  private attributeStored(name: string): boolean {
+    if (this.wildcardStores === undefined) {
+      this.wildcardStores = [...this.modules.modules.values()].some(scope => {
+        const text = this.text(scope);
+        if (text.includes('setattr') && [...text.matchAll(/\bsetattr\s*\([^,]*,\s*(?:(["'])([A-Za-z_]\w*)\1)?/g)].some(match => !match[2])) return true;
+        return (text.includes('__setattr__') || text.includes('__dict__') || text.includes('vars')) &&
+          /__setattr__\s*\(|__dict__|\bvars\s*\([^)]*\)\s*(?:\.\s*update|\[)/.test(text);
+      });
     }
-    return this.stores = stores;
+    if (this.wildcardStores) return true;
+    let stored = this.storedNames.get(name);
+    if (stored === undefined) {
+      const store = new RegExp(`[\\w)\\]][ \\t]*\\.[ \\t]*${name}[ \\t]*(?:[-+*/|&%^@]|//|\\*\\*|<<|>>)?=(?!=)|\\bsetattr\\s*\\([^,]*,\\s*(["'])${name}\\1`);
+      stored = [...this.modules.modules.values()].some(scope => { const text = this.text(scope); return text.includes(name) && store.test(text); });
+      this.storedNames.set(name, stored);
+    }
+    return stored;
   }
 
   // An f-string of literal parts and interpolations without conversion or format spec.
