@@ -1,0 +1,23 @@
+# wrappers GET /feed/:id : 8 layers, 5 files (index <timestamp>, fresh)
+# route: internal/feed/controller.go:90 GET /feed/:id
+# framework: gin v1.12.0 (lockfile)
+# not shown: Gin router internals, static files, and 404/405 handlers
+# registered via: runServer() at main.go:120 > feedServer.Start() at main.go:77 > s.initRouter() at internal/feed/server.go:153 > NewFeedController(g, WithFeedPath(LinksPath), WithFeedJsonPath(JsonPath), WithFeedJsonEnabled(jsonEnable), WithFeedPage(page), WithFeedRateLimit(limiter, trusted), ) at internal/feed/server.go:130 > a.initRouter(g) at internal/feed/controller.go:82
+# assumes default feedEnable="true" (internal/panel/service/setting.go:12; config may override)
+# assumes default feedPath="/feed/" (internal/panel/service/setting.go:13; config may override)
+# assumes default feedDomain="" (internal/panel/service/setting.go:16; config may override)
+# partial: settings default assumed (internal/feed/server.go:150)
+# partial: settings default assumed (internal/feed/server.go:49)
+# partial: settings default assumed (internal/feed/server.go:115)
+# partial: conditional registration (internal/feed/server.go:117)
+# partial: Gin engine not reached by the walk from main: followed from feedServer.Start() through its static callers (main.go:77)
+1 internal/feed/server.go:42 engine-middleware gin.Logger [app; gin.Default()]
+2 internal/feed/server.go:42 engine-middleware gin.Recovery [app; gin.Default()]
+3 internal/feed/server.go:43 engine-middleware middleware.DatabaseWork(service.BeginDatabaseWork) [app; engine.Use; def internal/middleware/middleware.go:10]
+4 internal/feed/server.go:80 engine-middleware func literal at internal/feed/server.go:80 [app; engine.Use; def internal/feed/server.go:80]
+5 internal/feed/server.go:94 engine-middleware locale.LocalizerMiddleware() [app; engine.Use; def internal/locale/locale.go:5]
+6 internal/feed/server.go:117 engine-middleware func literal at internal/feed/server.go:117 [app; engine.Use; def internal/feed/server.go:117] [cond]
+7 internal/feed/controller.go:88 group-middleware feed.feedRateLimitGuard(a.rateLimiter, a.trustedProxyCIDRs) [group; g.Use; copied into /feed/ at internal/feed/controller.go:89; def internal/feed/service.go:39]
+8 internal/feed/controller.go:89 group-middleware feed.setNoCacheHeaders [group; g.Group; def internal/feed/controller.go:99]
+handler internal/feed/controller.go:104 FeedController.links
+# partial: settings default assumed (internal/feed/server.go:53)

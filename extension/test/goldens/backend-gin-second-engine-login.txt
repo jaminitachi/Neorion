@@ -1,0 +1,13 @@
+# wrappers POST /login : 4 layers, 3 files (index <timestamp>, fresh)
+# route: internal/panel/server.go:46 POST /login
+# framework: gin v1.12.0 (lockfile)
+# not shown: Gin router internals, static files, and 404/405 handlers
+# registered via: runServer() at main.go:120 > server.Start() at main.go:69 > s.start(true, true) at internal/panel/server.go:72 > s.initRouter() at internal/panel/server.go:53
+# assumes default panelDomain="" (internal/panel/service/setting.go:11; config may override)
+# partial: 85 more notes not tied to this route (53 Gin registration call depth exceeded, 31 Gin registration function func literal at ... passed to ... unresolved, 1 Gin registration analysis budget exceeded; use --all to list)
+1 internal/panel/server.go:34 engine-middleware gin.Logger [app; gin.Default()]
+2 internal/panel/server.go:34 engine-middleware gin.Recovery [app; gin.Default()]
+3 internal/panel/server.go:35 engine-middleware middleware.DatabaseWork(service.BeginDatabaseWork) [app; engine.Use; def internal/middleware/middleware.go:10]
+4 internal/panel/server.go:44 engine-middleware locale.LocalizerMiddleware() [app; engine.Use; def internal/locale/locale.go:5]
+handler internal/panel/server.go:29 Server.login
+# partial: output truncated; settings default assumed (internal/panel/server.go:41)

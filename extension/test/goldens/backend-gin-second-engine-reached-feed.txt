@@ -1,0 +1,8 @@
+# ambiguous wrappers GET /feed/abc : 4 results (index <timestamp>, fresh)
+# framework: gin v1.12.0 (lockfile)
+# not shown: Gin router internals, static files, and 404/405 handlers
+route internal/feed/controller.go:90 GET /<?>/:id (app internal/feed/server.go:42)
+route internal/feed/controller.go:95 GET /<?>/:id (app internal/feed/server.go:42)
+route internal/feed/controller.go:90 GET /<?>/:id (app internal/feed/server.go:42)
+route internal/feed/controller.go:95 GET /<?>/:id (app internal/feed/server.go:42)
+# partial: ambiguous target

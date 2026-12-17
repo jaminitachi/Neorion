@@ -1,0 +1,6 @@
+# ambiguous wrappers POST /login : 2 results (index <timestamp>, fresh)
+# framework: gin v1.12.0 (lockfile)
+# not shown: Gin router internals, static files, and 404/405 handlers
+route internal/panel/server.go:46 POST /login (app internal/panel/server.go:34)
+route internal/panel/server.go:46 POST /login (app internal/panel/server.go:34)
+# partial: ambiguous target
