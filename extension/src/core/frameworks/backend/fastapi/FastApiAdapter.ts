@@ -22,6 +22,8 @@ const appConstructor = /^(?:fastapi\.(?:applications\.)?FastAPI|starlette\.(?:ap
 const routerConstructor = /^fastapi\.(?:routing\.)?APIRouter$/;
 const httpMethods = ['get', 'post', 'put', 'patch', 'delete', 'options', 'head', 'trace'];
 const routeOperations = new Set([...httpMethods, 'api_route', 'add_api_route', 'route', 'add_route']);
+// Router methods that add a route, router, middleware or mount when called.
+const registering = new Set([...routeOperations, 'include_router', 'add_middleware', 'middleware', 'mount', 'host']);
 const inert = new Set(['add_event_handler', 'add_exception_handler', 'exception_handler', 'on_event', 'websocket', 'websocket_route', 'add_api_websocket_route', 'add_websocket_route']);
 
 type Route = {
@@ -745,6 +747,7 @@ class Registration {
   // a call that receives a router (at any depth of its arguments) reports it unless the whole callee chain is resolved
   // and registers nothing; another call that registers (e.g. on a module-level app) adds a global partial.
   private nested(scope: Scope, expression: PyNode, served = new Set<number>()) {
+    this.methodValues(scope, expression);
     for (const node of executed(expression)) {
       if (node.type !== 'call') continue;
       const call = ref(scope, node);
@@ -769,6 +772,20 @@ class Registration {
         this.cutoff('FastAPI registration in unexecuted expression unresolved', call);
       }
     }
+  }
+
+  // A registering method of a router read as a value (`add = app.add_middleware`, `partial(app.include_router)`) or
+  // called in a lambda registers whenever that value is called, which is not followed: the router is partial.
+  private methodValues(scope: Scope, expression: PyNode) {
+    const walk = (node: PyNode, deferred: boolean) => {
+      if (['function_definition', 'class_definition', 'decorated_definition'].includes(node.type)) return;
+      const object = node.type === 'attribute' ? field(node, 'object') : undefined, method = field(node, 'attribute')?.text ?? '';
+      const called = node.parent?.type === 'call' && callee(node.parent)?.id === node.id;
+      const router = object && registering.has(method) && (deferred || !called) ? this.router(ref(scope, object)) : undefined;
+      if (router) this.issue(router.issues, `router method ${method} used as a value`, ref(scope, node));
+      for (const child of children(node)) walk(child, deferred || node.type === 'lambda');
+    };
+    walk(expression, false);
   }
 
   // Routers referenced anywhere in a call's arguments, e.g. `proxy(app)` or `proxy(wrap(app))`.
@@ -1391,7 +1408,11 @@ class Registration {
           const left = field(node, 'left');
           this.mutation(ref(scope, node), left);
           const value = field(node, 'right');
+          if (value) this.methodValues(scope, value);
           if (value && node.type === 'assignment') this.assignment(scope, left, value, conditional);
+        } else if (node && node.type !== 'call') {
+          // Any other expression (a comprehension, `flag and app.add_middleware(X)`) may still call into a router.
+          this.nested(scope, node);
         } else if (node?.type === 'call') {
           const binding = ref(scope, node);
           if (main && this.modules.constructorName(binding) === 'uvicorn.run') this.launches.push(binding);
@@ -1674,6 +1695,10 @@ class Registration {
     }
     if (!handler) {
       this.mutation(binding, receiver);
+      // The callee side runs too: `Tracer(app).install()` hands the app to Tracer, `getattr(app, "m")(x)` calls a
+      // method of it.
+      const head = fn?.type === 'attribute' ? receiver : fn;
+      if (head && head.type !== 'identifier') this.nested(binding.scope, head);
       for (const arg of argumentsOf(binding.node)) {
         const value = arg.type === 'keyword_argument' ? field(arg, 'value') : arg;
         if (value) this.nested(binding.scope, value);

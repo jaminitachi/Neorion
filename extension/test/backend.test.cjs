@@ -2868,6 +2868,31 @@ test('FastAPI keeps an assumed early return of a taken branch, and reads None an
   assert.match(query('POST /items'), /^handler app\/main\.py:\d+ items\n# complete/m);
 });
 
+test('FastAPI reports an app handed on through the callee side of a call or a router method used as a value', t => {
+  const { query, write } = bootProject(t, { 'app/users.py': pyRouter('users', '/users'),
+    'app/plugins.py': pyGzip + '\n\nclass Plugins:\n    def __init__(self, app):\n        self.app = app\n\n    def install(self):\n        self.app.add_middleware(GZipMiddleware)\n' });
+  // Checked with stub fastapi/starlette modules: Plugins(app).install() adds GZipMiddleware.
+  for (const [label, line, call] of [['unresolved library', 9, 'Tracer(app).install()'], ['project class', 9, 'Plugins(app).install()'],
+    ['keyword and chained method', 9, 'Tracer(app, service="api").instrument().start()']]) {
+    write('app/main.py', 'from fastapi import FastAPI\nfrom some_tracing_lib import Tracer\nfrom app.plugins import Plugins\nfrom app import users\n\n\ndef create_app():\n' +
+      `    app = FastAPI()\n    ${call}\n    app.include_router(users.router)\n    return app\n\n\napp = create_app()\n`);
+    const out = query('GET /users');
+    assert.match(out, new RegExp(`^# partial: router passed to an unresolved call \\(app/main\\.py:${line}\\)$`, 'm'), `${label}\n${out}`);
+    notComplete(out, label);
+  }
+  for (const [label, body, partial] of [
+    ['comprehension', 'MIDDLEWARE = [GZipMiddleware]\n[app.add_middleware(m) for m in MIDDLEWARE]\n', 'router passed to an unresolved call'],
+    ['functools.partial', 'add = functools.partial(app.add_middleware)\nadd(GZipMiddleware)\n', 'router method add_middleware used as a value'],
+    ['lambda', 'add = lambda m: app.add_middleware(m)\nadd(GZipMiddleware)\n', 'router method add_middleware used as a value'],
+    ['getattr', 'getattr(app, "add_middleware")(GZipMiddleware)\n', 'router passed to an unresolved call'],
+    ['alias', 'register = app.add_middleware\nregister(GZipMiddleware)\n', 'router method add_middleware used as a value']]) {
+    write('app/main.py', 'import functools\nfrom fastapi import FastAPI\n' + pyGzip + '\napp = FastAPI()\n' + body + pyPing);
+    const out = query('GET /ping');
+    assert.match(out, new RegExp(`^# partial: ${partial} \\(app/main\\.py:\\d+\\)$`, 'm'), `${label}\n${out}`);
+    notComplete(out, label);
+  }
+});
+
 test('Starlette constructor and added middleware wrap native routes without FastAPI injection', t => {
   const { query } = wasmProject(t, 'fastapi-starlette');
   const output = query('HEAD /health');
