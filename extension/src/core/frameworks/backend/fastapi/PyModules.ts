@@ -165,7 +165,7 @@ export class PyModules {
           if (assign?.type === 'call') {
             const fn = callee(assign);
             const method = field(fn, 'attribute')?.text;
-            if (method && /^(?:append|clear|extend|insert|pop|remove|reverse|sort|update|setdefault)$/.test(method)) {
+            if (method && /^(?:append|clear|extend|insert|pop|remove|reverse|sort|update|setdefault|add|discard|popitem)$/.test(method)) {
               mutate(field(fn, 'object'));
             }
           }

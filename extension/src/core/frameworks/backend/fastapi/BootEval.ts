@@ -361,6 +361,13 @@ export class BootEval {
     return v === undefined || typeof v === 'object' && v !== null || out.length ? undefined : v;
   }
 
+  /** The exact scalar members of a list, tuple or set value (in order for a sequence), with no assumption behind them. */
+  members(value: Ref): Prim[] | undefined {
+    const out: GuardAssumption[] = [], v = this.fuel.run(() => this.eval(value, new Map(), out, new Set(), 0));
+    const list = isSet(v) ? v.set : sequence(v);
+    return !list || out.length || list.some(entry => typeof entry === 'object' && entry !== null) ? undefined : list as Prim[];
+  }
+
   /** The scalar value of an attribute read (a settings field or dataclass default, a module constant) with the
    * assumptions it rests on; the env files that may override a settings field are added to issues. */
   attrValue(value: Ref, issues: BackendIssue[]): { value: Prim; assumptions: GuardAssumption[] } | undefined {

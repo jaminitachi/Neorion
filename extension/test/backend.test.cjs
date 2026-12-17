@@ -2840,6 +2840,34 @@ test('FastAPI boot evaluator refuses `name or []` over a rebound None and a sect
   assert.match(query('GET /ping'), /^# assumes \[web\] gzip=True \(app\.ini; deployed config may differ\)$/m);
 });
 
+test('FastAPI keeps an assumed early return of a taken branch, and reads None and set options through the boot evaluator', t => {
+  const { query, write } = bootProject(t, {
+    'app/main.py': 'import os\nfrom fastapi import FastAPI\n\nENV = "prod"\n\n\ndef register_admin(app):\n    if ENV == "prod":\n        if os.getenv("DISABLE_ADMIN") == "1":\n' +
+      '            return\n    app.add_api_route("/admin", admin)\n\n\ndef admin():\n    return {}\n\n\ndef create_app():\n    app = FastAPI()\n    register_admin(app)\n    return app\n\n\napp = create_app()\n'
+  });
+  const early = query('GET /admin');
+  assert.match(early, /^# assumes DISABLE_ADMIN unset -> default None \(app\/main\.py:9; env may override\)$/m, early);
+  assert.match(early, /^# partial: env default assumed \(app\/main\.py:9\)$/m, early);
+  const rebind = (name, value) => `${name} = None\n\n\ndef enable():\n    global ${name}\n    ${name} = ${value}\n\n\nenable()\n`;
+  for (const [label, source, target, partial] of [
+    ['middleware=None rebound', 'from fastapi import FastAPI\nfrom starlette.middleware import Middleware\n' + pyGzip + '\n' + rebind('MW', '[Middleware(GZipMiddleware)]') +
+      'app = FastAPI(middleware=MW)\n' + pyPing, 'GET /ping', 'middleware list unresolved'],
+    ['scopes=None rebound', 'from fastapi import FastAPI, Security\n\n' + rebind('SCOPES', '["admin"]') + '\n\ndef check():\n    return 1\n\n\napp = FastAPI()\n\n\n' +
+      '@app.get("/items")\ndef items(x=Security(check, scopes=SCOPES)):\n    return {}\n', 'GET /items', 'security scopes unresolved'],
+    ['methods set rebound', 'from fastapi import FastAPI\n\nMETHODS = {"GET"}\n\n\ndef change():\n    global METHODS\n    METHODS = {"POST"}\n\n\nchange()\napp = FastAPI()\n\n\n' +
+      '@app.api_route("/items", methods=METHODS)\ndef items():\n    return {}\n', 'GET /items', 'route methods unresolved'],
+    ['methods set added to', 'from fastapi import FastAPI\n\nMETHODS = {"GET"}\nMETHODS.add("POST")\napp = FastAPI()\n\n\n' +
+      '@app.api_route("/items", methods=METHODS)\ndef items():\n    return {}\n', 'GET /items', 'route methods unresolved']]) {
+    write('app/main.py', source);
+    const out = query(target);
+    assert.match(out, new RegExp(`^# partial: ${partial} \\(app/main\\.py:\\d+\\)$`, 'm'), `${label}\n${out}`);
+    notComplete(out, label);
+  }
+  // Controls: a None that stays None, and a set literal, stay exact.
+  write('app/main.py', 'from fastapi import FastAPI\n\nMW = None\napp = FastAPI(middleware=MW)\n\n\n@app.api_route("/items", methods={"GET", "POST"})\ndef items():\n    return {}\n');
+  assert.match(query('POST /items'), /^handler app\/main\.py:\d+ items\n# complete/m);
+});
+
 test('Starlette constructor and added middleware wrap native routes without FastAPI injection', t => {
   const { query } = wasmProject(t, 'fastapi-starlette');
   const output = query('HEAD /health');

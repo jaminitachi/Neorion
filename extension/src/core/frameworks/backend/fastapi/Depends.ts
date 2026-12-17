@@ -322,9 +322,9 @@ export class Depends {
     let ownKnown = true;
     const scopeList = keyword(node, 'scopes');
     if (scopeList) {
-      const values = this.module.local(ref(scope, scopeList));
-      const items = values?.node.type !== 'none' ? this.boot.items(ref(scope, scopeList)) : undefined;
-      if (values?.node.type !== 'none') {
+      const none = this.boot.prim(ref(scope, scopeList)) === null;
+      const items = !none ? this.boot.items(ref(scope, scopeList)) : undefined;
+      if (!none) {
         if (!items || items.assumptions.length || items.items.some(item => item.length !== 1)) {
           this.issue('security scopes unresolved', at);
           ownKnown = false;

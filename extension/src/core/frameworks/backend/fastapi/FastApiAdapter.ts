@@ -531,8 +531,7 @@ class Registration {
     const { binding } = router;
     const middleware = keyword(binding.node, 'middleware');
     if (middleware) {
-      const value = this.value(ref(binding.scope, middleware));
-      const list = value?.node.type === 'none' ? { items: [], assumptions: [] } : this.boot.items(ref(binding.scope, middleware), binding.node);
+      const list = this.boot.prim(ref(binding.scope, middleware)) === null ? { items: [], assumptions: [] } : this.boot.items(ref(binding.scope, middleware), binding.node);
       const entries = list?.items.every(item => item.length === 1) ? list.items.map(item => item[0]) : undefined;
       if (entries && list) this.assume(router.notes, router.issues, list.assumptions);
       if (!entries) this.issue(router.issues, 'middleware list unresolved', binding);
@@ -1277,7 +1276,7 @@ class Registration {
     if (!path) this.issue(issues, 'route path unresolved', binding);
     const raw = path ? this.path(ref(scope, path), issues, notes, 'route path') : '/<?>';
     const supplied = keyword(node, 'methods');
-    const none = supplied && this.value(ref(scope, supplied))?.node.type === 'none';
+    const none = supplied && this.boot.prim(ref(scope, supplied)) === null;
     const list = supplied && !none && !httpMethods.includes(operation) ? this.methodList(ref(scope, supplied), node) : undefined;
     const methods = httpMethods.includes(operation) ? [operation.toUpperCase()] : !supplied || none ? ['GET'] : list ?? [undefined];
     if (methods.some(method => !method)) this.issue(issues, 'route methods unresolved', binding);
@@ -1296,8 +1295,10 @@ class Registration {
 
   // The HTTP methods a `methods=` value names: exact strings of a known list, tuple or set (order does not matter).
   private methodList(value: Ref, at: PyNode): (string | undefined)[] | undefined {
-    const node = unwrap(this.value(value)?.node);
-    const list = node?.type === 'set' ? { items: children(node).map(entry => [ref(this.value(value)!.scope, entry)]), assumptions: [] } : this.boot.items(value, at);
+    const list = this.boot.items(value, at);
+    // A set has no element order for items(); its exact members are enough here.
+    const members = list ? undefined : this.boot.members(value);
+    if (members) return members.map(method => typeof method === 'string' ? method.toUpperCase() : undefined);
     if (!list || list.assumptions.length) return;
     return list.items.map(([entry]) => { const method = entry && this.boot.prim(entry); return typeof method === 'string' ? method.toUpperCase() : undefined; });
   }
@@ -1331,6 +1332,7 @@ class Registration {
     const branches = [{ cond: field(entry, 'condition'), block: field(entry, 'consequence') },
       ...children(entry).filter(c => /^(?:elif|else)_clause$/.test(c.type)).map(c => ({ cond: field(c, 'condition'), block: field(c, 'consequence') ?? field(c, 'body') }))];
     let taken = false, decided = true, mayReturn = false, mustReturn = false, hasReturn = false, returnGate: Gate | undefined, offGate: Gate | undefined;
+    const carried: GuardAssumption[] = [];
     for (const branch of branches) {
       if (!branch.block) continue;
       let gate = outerGate, branchCond = conditional, takenGate: Gate | undefined;
@@ -1347,15 +1349,20 @@ class Registration {
         if (acc.length) takenGate = outerGate ?? { at: site(ref(scope, entry)), text: 'branch', env: acc.some(a => a.kind === 'env' || !!a.envFile), detail: '', assumptions: [...outerAssumptions, ...acc] };
       } else branchCond = true;
       this.gate = gate;
-      this.assumptions = gate && gate !== outerGate ? gate.assumptions : [...outerAssumptions, ...acc];
-      const res = (() => { this.branchDepth++; try { return this.scanStatements(scope, branch.block, branchCond, false); } finally { this.branchDepth--; this.gate = outerGate; this.assumptions = outerAssumptions; } })();
+      const start = this.assumptions = gate && gate !== outerGate ? gate.assumptions : [...outerAssumptions, ...acc];
+      let after = start;
+      const res = (() => { this.branchDepth++; try { return this.scanStatements(scope, branch.block, branchCond, false); } finally { after = this.assumptions; this.branchDepth--; this.gate = outerGate; this.assumptions = outerAssumptions; } })();
       hasReturn ||= res.mayReturn;
       if (!gate || gate === outerGate) {
+        // A branch that runs may end early under assumptions of its own (a nested `if <assumed off>: return`): the
+        // statements after this `if` run only under them too.
+        carried.push(...after.filter(item => !start.includes(item)));
         mayReturn ||= res.mayReturn;
         if (decided && taken) { mustReturn = res.mustReturn; returnGate = res.returnGate ?? (res.mustReturn ? takenGate : undefined); }
       }
     }
     if (!mayReturn && hasReturn && acc.length) this.assumptions = [...this.assumptions, ...acc];
+    if (carried.length) this.assumptions = [...this.assumptions, ...carried.filter(item => !this.assumptions.includes(item))];
     return { mayReturn, mustReturn, returnGate };
   }
 
