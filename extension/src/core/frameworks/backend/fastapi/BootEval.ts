@@ -38,8 +38,8 @@ const isSet = (v: EvalVal | undefined): v is SetVal => typeof v === 'object' && 
 const isTuple = (v: EvalVal | undefined): v is TupleVal => typeof v === 'object' && v !== null && 'tuple' in v;
 // The elements of a list or tuple, in order.
 const sequence = (v: EvalVal | undefined): EvalVal[] | undefined => Array.isArray(v) ? v : isTuple(v) ? v.tuple : undefined;
-// A container: some use may change it, or an element of it, in place.
-const isMutable = (v: EvalVal | undefined) => typeof v === 'object' && v !== null;
+// A container some use may change in place: a list, dict or set, or a tuple holding one.
+const isMutable = (v: EvalVal | undefined): boolean => typeof v === 'object' && v !== null && (!isTuple(v) || v.tuple.some(isMutable));
 const truthy = (v: EvalVal): boolean => isDict(v) ? v.dict.size > 0 : isSet(v) ? v.set.length > 0 : isTuple(v) ? v.tuple.length > 0 :
   Array.isArray(v) || typeof v === 'string' ? v.length > 0 : typeof v === 'number' ? v !== 0 : !!v;
 const pyRepr = (v: EvalVal): string => v === null ? 'None' : typeof v === 'boolean' ? (v ? 'True' : 'False') : typeof v === 'string' ? JSON.stringify(v) :
@@ -119,33 +119,87 @@ export function destructure(names: string[], element: Ref[]): Map<string, Ref> |
   return new Map(names.map((name, index) => [name, parts[index]]));
 }
 
-// Whether a use of `name` in `region` may change the object it holds: anything but a read that cannot (a condition,
-// a comparison or membership test, len(), an f-string, a subscript load, a loop or comprehension iterable, a
-// .keys()/.values()/.items()/.get()/.copy()/.count()/.index() call), an attribute or keyword name, or a parameter.
-function mayMutate(region: PyNode, name: string, allowed: Set<number>): boolean {
-  const safe = (node: PyNode) => {
-    const parent = node.parent;
-    if (!parent || allowed.has(node.id)) return true;
-    if (parent.type === 'attribute') {
-      if (field(parent, 'attribute')?.id === node.id) return true;
-      return /^(?:keys|values|items|get|copy|count|index)$/.test(field(parent, 'attribute')?.text ?? '') &&
-        parent.parent?.type === 'call' && callee(parent.parent)?.id === parent.id;
+// Whether a use of a container value (a name or attribute reading it, or an expression holding part of it) can
+// neither change it in place nor hand it to code that may: a condition, a comparison or membership test, len(), an
+// f-string, a bare expression statement, an attribute or keyword name, a parameter name, .count()/.index(); an alias
+// (`y = x`) none of whose own uses may. When its elements are not containers (!deep), any read of an element is safe
+// too (a subscript load, a loop or comprehension iterable, .get()/.keys()/.values()/.items()/.copy(), a spread);
+// with deep, an element read is followed like the value itself. `region` is where an alias's uses are looked for.
+function safeUse(node: PyNode, region: PyNode, deep: boolean, allowed: Set<number>, depth = 0): boolean {
+  const parent = node.parent;
+  if (!parent || allowed.has(node.id)) return true;
+  if (depth > 4) return false;
+  const up = (n: PyNode) => safeUse(n, region, deep, allowed, depth + 1);
+  const element = (n: PyNode) => !deep || up(n);
+  switch (parent.type) {
+    case 'parenthesized_expression': case 'boolean_operator': return up(parent);
+    case 'conditional_expression': return children(parent)[1]?.id === node.id || up(parent);
+    case 'attribute': {
+      if (field(parent, 'object')?.id !== node.id) return true;
+      const method = field(parent, 'attribute')?.text ?? '', call = parent.parent;
+      if (call?.type !== 'call' || callee(call)?.id !== parent.id) return false;
+      if (/^(?:count|index)$/.test(method)) return true;
+      return /^(?:keys|values|items|get|copy)$/.test(method) && element(call);
     }
-    if (parent.type === 'keyword_argument') return field(parent, 'name')?.id === node.id;
-    if (parent.type === 'parameters' || /parameter$/.test(parent.type) && parent.parent?.type === 'parameters') return true;
-    if (parent.type === 'subscript' && field(parent, 'value')?.id === node.id) {
-      const up = parent.parent;
-      return !!up && !(/assignment$/.test(up.type) && field(up, 'left')?.id === parent.id) && up.type !== 'delete_statement';
+    case 'subscript': {
+      if (field(parent, 'value')?.id !== node.id) return true;
+      const target = parent.parent;
+      if (target && (/assignment$/.test(target.type) && field(target, 'left')?.id === parent.id || target.type === 'delete_statement')) return false;
+      return element(parent);
     }
-    if (['comparison_operator', 'not_operator', 'interpolation'].includes(parent.type)) return true;
-    if (/^(?:if_statement|elif_clause|while_statement)$/.test(parent.type)) return field(parent, 'condition')?.id === node.id;
-    if (parent.type === 'argument_list' && parent.parent?.type === 'call' && callee(parent.parent)?.text === 'len') return true;
-    return ['for_in_clause', 'for_statement'].includes(parent.type) && field(parent, 'right')?.id === node.id;
-  };
-  const walk = (node: PyNode): boolean => node.type === 'identifier' ? node.text === name && !safe(node) :
-    node.children.some(child => !!child && walk(child));
-  return walk(region);
+    case 'keyword_argument': return field(parent, 'name')?.id === node.id;
+    case 'parameters': case 'comparison_operator': case 'not_operator': case 'interpolation': case 'expression_statement': return true;
+    // An import names a binding, it does not use the value.
+    case 'dotted_name': case 'aliased_import': case 'import_from_statement': case 'import_statement': return true;
+    case 'if_statement': case 'elif_clause': case 'while_statement': return field(parent, 'condition')?.id === node.id;
+    case 'argument_list': return parent.parent?.type === 'call' && callee(parent.parent)?.text === 'len' && argumentsOf(parent.parent).length === 1;
+    case 'list_splat': return !deep && !!parent.parent && ['list', 'tuple', 'set'].includes(parent.parent.type);
+    case 'assignment': {
+      const left = field(parent, 'left');
+      if (field(parent, 'right')?.id !== node.id || left?.type !== 'identifier') return false;
+      return !mutatingUses(region, isName(left.text), deep, new Set([...allowed, left.id]), depth + 1).length;
+    }
+    case 'for_statement': case 'for_in_clause': {
+      if (field(parent, 'right')?.id !== node.id) return false;
+      if (!deep) return true;
+      const left = field(parent, 'left'), names = targetNames(left);
+      if (!left || !names) return false;
+      const own = new Set([...allowed, ...(left.type === 'identifier' ? [left] : children(left)).map(target => target.id)]);
+      const body = parent.type === 'for_statement' ? parent : parent.parent ?? parent;
+      return names.every(name => !mutatingUses(body, isName(name), deep, own, depth + 1).length);
+    }
+  }
+  // A parameter declaration binds a name; its default value is an alias the function may change.
+  return /parameter$/.test(parent.type) && parent.parent?.type === 'parameters' && field(parent, 'value')?.id !== node.id;
 }
+
+const isName = (name: string) => (node: PyNode) => node.type === 'identifier' && node.text === name;
+
+// The uses in `region` (nodes isUse accepts) that are not safeUse.
+function mutatingUses(region: PyNode, isUse: (node: PyNode) => boolean, deep: boolean, allowed: Set<number>, depth = 0): PyNode[] {
+  const found: PyNode[] = [];
+  const walk = (node: PyNode) => {
+    if (isUse(node)) { if (!safeUse(node, region, deep, allowed, depth)) found.push(node); return; }
+    for (const child of node.children) if (child) walk(child);
+  };
+  walk(region);
+  return found;
+}
+
+// Whether a use may run before `reader` reads the value: a use in another module or in another function (a body runs
+// whenever it is called), one earlier in the same straight-line code, or a later one inside a loop around both.
+function runsBefore(use: PyNode, reader: PyNode | undefined): boolean {
+  if (!reader || use.tree !== reader.tree) return true;
+  const body = (node: PyNode) => { for (let n = node.parent; n; n = n.parent) if (n.type === 'function_definition' || n.type === 'lambda') return n.id; };
+  if (body(use) !== body(reader) || use.startIndex < reader.startIndex) return true;
+  for (let n = use.parent; n; n = n.parent) {
+    if ((n.type === 'for_statement' || n.type === 'while_statement') && n.startIndex <= reader.startIndex && reader.endIndex <= n.endIndex) return true;
+  }
+  return false;
+}
+
+// Whether a value holds a container among its elements (a change to one is a change to the value).
+const nested = (v: EvalVal): boolean => (isDict(v) ? [...v.dict.values()] : isSet(v) ? v.set : sequence(v) ?? []).some(isMutable);
 
 function enclosingFunction(node: PyNode): PyNode | undefined {
   for (let n = node.parent; n; n = n.parent) if (n.type === 'function_definition') return n;
@@ -244,11 +298,10 @@ export class BootEval {
   private readonly exactMembers = new WeakSet<PyNode>();
   private wildcardStores?: boolean;
   private readonly storedNames = new Map<string, boolean>();
-  // Per name, the modules that change it in place (see unchangedElsewhere).
-  private readonly mutated = new Map<string, Set<string>>();
+  // Per module and name, how other modules use it (see elsewhere).
+  private readonly foreign = new Map<string, { stored: boolean; uses: PyNode[] }>();
   private readonly texts = new WeakMap<PyModule['tree'], string>();
-  private readonly changedConstants = new Map<string, boolean>();
-  private readonly moduleStores = new Map<string, boolean>();
+  private readonly containerUses = new Map<string, PyNode[] | undefined>();
   // The env files (base names) the settings class of a field reads.
   private readonly envFiles = new WeakMap<PyNode, string[]>();
   constructor(private readonly modules: PyModules, private readonly root: string, private readonly report: IssueSink) {
@@ -593,14 +646,14 @@ export class BootEval {
         // module run: it reads the whole build-up, which must be done before any statement that may call it.
         const container = fn ? field(fn, 'body')! : s.module.tree.rootNode, region = fn ?? s.module.tree.rootNode;
         const deferred = !fn && !!enclosingFunction(at ?? node);
-        if (!fn && !this.unchangedElsewhere(s, name)) return;
+        if (!fn && this.changedElsewhere(s, name, node)) return;
         return this.replay(name, node, container, region, s, deferred ? undefined : at ?? node, undefined, mode, depth, deferred);
       }
       if (s.imports.has(name)) {
         const resolved = this.modules.resolve(ref(s, node));
         if (!resolved || !('node' in resolved) || resolved.scope.parent) return;
         const module = resolved.scope, member = s.imports.get(name)!.member ?? name;
-        if (!module.locals.has(member) || !this.unchangedElsewhere(module, member)) return;
+        if (!module.locals.has(member) || this.changedElsewhere(module, member, node)) return;
         return this.replay(member, node, module.module.tree.rootNode, module.module.tree.rootNode, module, undefined, undefined, mode, depth,
           !!enclosingFunction(at ?? node));
       }
@@ -673,25 +726,46 @@ export class BootEval {
     return walk(statement);
   }
 
-  // Whether a module-level name is never changed in place from another module (`from m import X; X.append(...)`,
-  // `m.X += [...]`, `m.X[k] = v`) nor stored as an attribute (`m.X = ...`) anywhere. Text-based and by name, so it errs
-  // toward "changed". Per name on first use: only sources that contain the name are matched.
-  private unchangedElsewhere(module: Scope, name: string): boolean {
-    if (this.attributeStored(name)) return false;
-    let files = this.mutated.get(name);
-    if (!files) {
-      files = new Set();
-      const pattern = (alias: string) => new RegExp(`\\b${alias}[ \\t]*(?:\\.[ \\t]*(?:append|extend|insert|remove|pop|clear|sort|reverse|update|setdefault|add|discard|popitem)[ \\t]*\\(|\\+=|\\|=|\\[[^\\]\\n]*\\][ \\t]*=(?!=))`);
-      for (const other of this.modules.modules.values()) {
-        const text = this.text(other);
-        if (!text.includes(name)) continue;
-        // The name, and any alias a module imports it under (`from m import X as Y`).
-        const aliases = [name, ...[...other.imports].filter(([alias, imported]) => imported.member === name && alias !== name).map(([alias]) => alias)];
-        if (aliases.some(alias => text.includes(alias) && pattern(alias).test(text))) files.add(other.module.file);
-      }
-      this.mutated.set(name, files);
+  // Uses of a module-level name from other modules: a name imported from it (under any alias, or by `*`), an
+  // attribute of the module object (`registry.NAME`), getattr(x, "NAME"). stored: another module rebinds it on the
+  // module object (`registry.NAME = x`, `registry.NAME += x`, `del registry.NAME`, setattr(x, "NAME", ...)). By name and
+  // syntax, so it errs toward "used". Per name on first use: only sources that contain the name are walked.
+  private elsewhere(module: Scope, name: string): { stored: boolean; uses: PyNode[] } {
+    const key = `${module.module.file}:${name}`;
+    let found = this.foreign.get(key);
+    if (found) return found;
+    found = { stored: false, uses: [] };
+    for (const other of this.modules.modules.values()) {
+      if (other === module || !this.text(other).includes(name)) continue;
+      const aliases = new Set([...other.imports].filter(([alias, imported]) => imported.member === name || alias === '*' && imported.member === '*')
+        .map(([alias, imported]) => imported.member === '*' ? name : alias));
+      const walk = (node: PyNode) => {
+        if (node.type === 'identifier' && aliases.has(node.text)) { found!.uses.push(node); return; }
+        if (node.type === 'attribute' && field(node, 'attribute')?.text === name) {
+          const object = field(node, 'object'), target = object && this.modules.resolve(ref(other, object));
+          if (target && 'module' in target && target.module === module) {
+            const parent = node.parent;
+            if (parent && (/assignment$/.test(parent.type) && field(parent, 'left')?.id === node.id || parent.type === 'delete_statement')) found!.stored = true;
+            else found!.uses.push(node);
+            return;
+          }
+        }
+        if (node.type === 'call' && /^(?:get|set|del)attr$/.test(callee(node)?.text ?? '') && stringLiteral(positional(node, 1)) === name) {
+          if (callee(node)!.text === 'getattr') found!.uses.push(node);
+          else found!.stored = true;
+        }
+        for (const child of node.children) if (child) walk(child);
+      };
+      walk(other.module.tree.rootNode);
     }
-    return ![...files].some(file => file !== module.module.file);
+    this.foreign.set(key, found);
+    return found;
+  }
+
+  // Whether another module may rebind a module-level name, or change the container it holds before `reader` reads it.
+  private changedElsewhere(module: Scope, name: string, reader: PyNode | undefined, deep = false): boolean {
+    const { stored, uses } = this.elsewhere(module, name);
+    return stored || uses.some(use => use.id !== reader?.id && !safeUse(use, use.tree.rootNode, deep, new Set()) && runsBefore(use, reader));
   }
 
   // A module's source text, read once (crossing into tree-sitter for a big file is not free).
@@ -1178,9 +1252,9 @@ export class BootEval {
   // The value a name's binding holds. A module-level name is read only when nothing else rebinds it: not as an
   // attribute from another module (`config.FLAG = x`). A container value (whatever expression built it) is read only
   // when no use of the name may change it in place.
-  private evalBinding(target: Ref, name: string, out: GuardAssumption[], seen: Set<string>, depth: number): EvalVal | undefined {
+  private evalBinding(target: Ref, name: string, reader: PyNode, out: GuardAssumption[], seen: Set<string>, depth: number): EvalVal | undefined {
     const module = !target.scope.parent;
-    if (module && (this.unsafeGlobal(target.scope.module, name) || this.storedOnModule(target.scope, name))) return;
+    if (module && (this.unsafeGlobal(target.scope.module, name) || this.elsewhere(target.scope, name).stored)) return;
     let found: { value: EvalVal; assumptions: GuardAssumption[] } | undefined;
     if (!module) {
       const own: GuardAssumption[] = [], value = this.eval(target, new Map(), own, seen, depth);
@@ -1194,40 +1268,23 @@ export class BootEval {
         this.constants.set(key, found = { value, assumptions: own });
       }
     }
-    if (!found || isMutable(found.value) && this.changedConstant(target, name)) return;
+    if (!found || isMutable(found.value) && this.changedConstant(target, name, reader, nested(found.value))) return;
     out.push(...found.assumptions); return found.value;
   }
 
-  // A name bound to a container that some use may change in place: what it was built as is not what a later read
-  // sees. Uses are those in the function that binds it (a local), else in its module and, by text, in other modules.
-  private changedConstant(target: Ref, name: string): boolean {
-    const key = identity(target);
-    let changed = this.changedConstants.get(key);
-    if (changed === undefined) {
+  // Whether a name bound to a container may be changed in place before `reader` reads it: a use that is not safeUse
+  // in the function that binds it (a local), else in its module or another one, and that may run before the read.
+  private changedConstant(target: Ref, name: string, reader: PyNode, deep: boolean): boolean {
+    const key = `${identity(target)}:${deep}`;
+    if (!this.containerUses.has(key)) {
       const left = target.node.parent?.type === 'assignment' ? field(target.node.parent, 'left') : undefined;
       const allowed = new Set(left ? [left.id] : []), fn = target.scope.parent ? enclosingFunction(target.node) : undefined;
-      changed = target.scope.parent ? !fn || mayMutate(fn, name, allowed) :
-        mayMutate(target.scope.module.tree.rootNode, name, allowed) || !this.unchangedElsewhere(target.scope, name);
-      this.changedConstants.set(key, changed);
+      this.containerUses.set(key, target.scope.parent && !fn ? undefined :
+        mutatingUses(fn ? field(fn, 'body')! : target.scope.module.tree.rootNode, isName(name), deep, allowed));
     }
-    return changed;
-  }
-
-  // Whether another module stores a module-level name as an attribute of the module (`config.FLAG = x`,
-  // `app.config.FLAG += 1`, `setattr(config, "FLAG", x)`): by text, where the object starts with a name the storing
-  // module imports. Per name on first use.
-  private storedOnModule(module: Scope, name: string): boolean {
-    const key = `${module.module.file}:${name}`;
-    let stored = this.moduleStores.get(key);
-    if (stored === undefined) {
-      const store = new RegExp(String.raw`(?<![\w.])([A-Za-z_]\w*)(?:[ \t]*\.[ \t]*\w+)*[ \t]*\.[ \t]*${name}[ \t]*(?:[-+*/|&%^@]|\/\/|\*\*|<<|>>)?=(?!=)|\bsetattr\s*\(\s*([A-Za-z_]\w*)[\w. \t]*,\s*(["'])${name}\3`, 'g');
-      stored = [...this.modules.modules.values()].filter(other => other !== module).some(other => {
-        const text = this.text(other);
-        return text.includes(name) && [...text.matchAll(store)].some(match => other.imports.has(match[1] ?? match[2]));
-      });
-      this.moduleStores.set(key, stored);
-    }
-    return stored;
+    const uses = this.containerUses.get(key);
+    return !uses || uses.some(use => use.id !== reader.id && runsBefore(use, reader)) ||
+      !target.scope.parent && this.changedElsewhere(target.scope, name, reader, deep);
   }
 
   private evalName(value: Ref, env: Env, out: GuardAssumption[], seen: Set<string>, depth: number): EvalVal | undefined {
@@ -1238,9 +1295,10 @@ export class BootEval {
       const b = scope.args.get(node.text), start = (o = out) => b ? this.eval(b, new Map(), o, new Set(seen).add(key), depth + 1) : undefined;
       const fn = scope.parent ? this.owner(node, node.text) : undefined, rebinds = fn && this.rebinds(fn.fn, node.text);
       // A container argument the body may change in place (passed on, aliased, a method called) is not what it was.
-      if (fn && mayMutate(field(fn.fn, 'body')!, node.text, new Set())) {
+      if (fn) {
         const own: GuardAssumption[] = [], v = start(own);
-        if (v === undefined || isMutable(v)) return;
+        if (v !== undefined && isMutable(v) &&
+            mutatingUses(field(fn.fn, 'body')!, isName(node.text), nested(v), new Set()).some(use => use.id !== node.id && runsBefore(use, node))) return;
       }
       if (!rebinds || !rebinds.unsafe && !rebinds.sites.length) return start();
       // A parameter rebound in the body is not its default/argument: replay the rebinding statements before the read.
@@ -1255,7 +1313,7 @@ export class BootEval {
     const local = scope.locals.has(node.text), resolved = local ? scope.locals.get(node.text) : scope.imports.has(node.text) ? this.modules.resolve(value) : undefined;
     if (local || scope.imports.has(node.text)) {
       if (!resolved || !('node' in resolved) || local && resolved.scope === scope && scope.parent && resolved.node.startIndex > node.startIndex) return;
-      return this.evalBinding(resolved, local ? node.text : scope.imports.get(node.text)!.member ?? node.text, out, new Set(seen).add(key), depth + 1);
+      return this.evalBinding(resolved, local ? node.text : scope.imports.get(node.text)!.member ?? node.text, node, out, new Set(seen).add(key), depth + 1);
     }
     return scope.parent ? this.evalName(ref(scope.parent, node), env, out, seen, depth) : undefined;
   }
@@ -1334,7 +1392,7 @@ export class BootEval {
   private evalAttr(value: Ref, out: GuardAssumption[], seen: Set<string>, depth: number, issues: BackendIssue[] = []): EvalVal | undefined {
     const resolved = this.modules.resolve(value);
     if (resolved && 'node' in resolved && resolved.node.id !== value.node.id) {
-      return this.evalBinding(resolved, field(value.node, 'attribute')?.text ?? '', out, new Set(seen).add(identity(value)), depth + 1);
+      return this.evalBinding(resolved, field(value.node, 'attribute')?.text ?? '', value.node, out, new Set(seen).add(identity(value)), depth + 1);
     }
     const target = resolved && 'node' in resolved && resolved.node.type === 'attribute' ? resolved : value, attr = field(target.node, 'attribute')?.text ?? '';
     const member = this.settingsProperty(target, attr, issues);
