@@ -446,13 +446,13 @@ class Registration {
     if (literal !== undefined) return literal.includes('\\') ? undefined : literal;
     // Inside an f-string a settings default is not assumed: an env override would move the whole path while the
     // override partial stays on the answers indexed under the default.
+    // The evaluator decides it: an exact default (a dataclass field) is used as is; a settings field default the run
+    // environment does not set is assumed, with its note; anything else (an env var, a config file) is not a path.
     if (resolved?.node.type === 'attribute' && !nested) {
-      const member = this.boot.settingsProperty(resolved, field(resolved.node, 'attribute')?.text ?? '', issues);
-      const fallback = stringLiteral(member && this.boot.settingsDefault(member)?.node);
-      if (member && fallback !== undefined && !fallback.includes('\\')) {
-        const at = site(member);
-        notes.push(`# assumes default ${resolved.node.text}=${JSON.stringify(fallback)} (${at.file}:${at.line}; env may override)`);
-        return fallback;
+      const got = this.boot.attrValue(resolved, issues);
+      if (typeof got?.value === 'string' && !got.value.includes('\\') && got.assumptions.every(item => item.kind === 'settings')) {
+        for (const item of got.assumptions) if (!notes.includes(item.note)) notes.push(item.note);
+        return got.value;
       }
     }
     if (resolved?.node.type === 'string' && !nested) return this.formattedPath(resolved, issues, notes, kind);
@@ -1475,7 +1475,8 @@ class Registration {
     }
     // The values each iteration binds.
     const iterable = this.boot.items(ref(scope, right), loop);
-    if (!iterable) return false;
+    // No iteration carries the assumptions an empty iterable rests on: the loop stays not unrolled.
+    if (!iterable || !iterable.items.length && iterable.assumptions.length) return false;
     const iterations: { scope: Scope; gate?: Gate; assumptions: GuardAssumption[] }[] = [];
     for (const [index, element] of iterable.items.entries()) {
       const args = destructure(names, element);

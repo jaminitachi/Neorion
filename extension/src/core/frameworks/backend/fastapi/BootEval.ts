@@ -25,26 +25,42 @@ export type Items = { items: Ref[][]; assumptions: GuardAssumption[] };
 
 // A dict value: string keys only (other keys may compare equal across types), in insertion order.
 type DictVal = { dict: Map<string, EvalVal> };
-type EvalVal = Prim | EvalVal[] | DictVal;
+// A set value: distinct members, with no order (iteration order is not known statically).
+type SetVal = { set: EvalVal[] };
+// A tuple: an ordered sequence that never equals a list.
+type TupleVal = { tuple: EvalVal[] };
+// A list is a JS array.
+type EvalVal = Prim | EvalVal[] | DictVal | SetVal | TupleVal;
 type Env = Map<string, EvalVal | undefined>;
 const NEXT = Symbol('next');
-const isDict = (v: EvalVal | undefined): v is DictVal => typeof v === 'object' && v !== null && !Array.isArray(v);
-const truthy = (v: EvalVal): boolean => isDict(v) ? v.dict.size > 0 : Array.isArray(v) || typeof v === 'string' ? v.length > 0 : typeof v === 'number' ? v !== 0 : !!v;
+const isDict = (v: EvalVal | undefined): v is DictVal => typeof v === 'object' && v !== null && 'dict' in v;
+const isSet = (v: EvalVal | undefined): v is SetVal => typeof v === 'object' && v !== null && 'set' in v;
+const isTuple = (v: EvalVal | undefined): v is TupleVal => typeof v === 'object' && v !== null && 'tuple' in v;
+// The elements of a list or tuple, in order.
+const sequence = (v: EvalVal | undefined): EvalVal[] | undefined => Array.isArray(v) ? v : isTuple(v) ? v.tuple : undefined;
+// A container: some use may change it, or an element of it, in place.
+const isMutable = (v: EvalVal | undefined) => typeof v === 'object' && v !== null;
+const truthy = (v: EvalVal): boolean => isDict(v) ? v.dict.size > 0 : isSet(v) ? v.set.length > 0 : isTuple(v) ? v.tuple.length > 0 :
+  Array.isArray(v) || typeof v === 'string' ? v.length > 0 : typeof v === 'number' ? v !== 0 : !!v;
 const pyRepr = (v: EvalVal): string => v === null ? 'None' : typeof v === 'boolean' ? (v ? 'True' : 'False') : typeof v === 'string' ? JSON.stringify(v) :
-  Array.isArray(v) ? `[${v.map(pyRepr).join(', ')}]` : isDict(v) ? `{${[...v.dict].map(([k, x]) => `${JSON.stringify(k)}: ${pyRepr(x)}`).join(', ')}}` : String(v);
+  Array.isArray(v) ? `[${v.map(pyRepr).join(', ')}]` : isDict(v) ? `{${[...v.dict].map(([k, x]) => `${JSON.stringify(k)}: ${pyRepr(x)}`).join(', ')}}` :
+  isSet(v) ? `{${v.set.map(pyRepr).join(', ')}}` : isTuple(v) ? `(${v.tuple.map(pyRepr).join(', ')}${v.tuple.length === 1 ? ',' : ''})` : String(v);
 // str() of a value inside an f-string: only scalars are formatted.
 const pyStr = (v: EvalVal): string | undefined => typeof v === 'string' ? v : typeof v === 'number' ? (Number.isInteger(v) ? String(v) : undefined) :
   v === null || typeof v === 'boolean' ? pyRepr(v) : undefined;
 const pyEq = (a: EvalVal, b: EvalVal): boolean => (typeof a === 'boolean' || typeof a === 'number') && (typeof b === 'boolean' || typeof b === 'number')
   ? Number(a) === Number(b) : Array.isArray(a) && Array.isArray(b) ? a.length === b.length && a.every((x, i) => pyEq(x, b[i])) :
-  isDict(a) && isDict(b) ? a.dict.size === b.dict.size && [...a.dict].every(([k, x]) => b.dict.has(k) && pyEq(x, b.dict.get(k)!)) : a === b;
+  isDict(a) && isDict(b) ? a.dict.size === b.dict.size && [...a.dict].every(([k, x]) => b.dict.has(k) && pyEq(x, b.dict.get(k)!)) :
+  isSet(a) && isSet(b) ? a.set.length === b.set.length && a.set.every(x => b.set.some(y => pyEq(x, y))) :
+  isTuple(a) && isTuple(b) ? pyEq(a.tuple, b.tuple) : a === b;
 
 function pyCmp(op: string, a: EvalVal, b: EvalVal): boolean | undefined {
   if (op === '==' || op === '!=') return (op === '==') === pyEq(a, b);
   if (op === 'is' || op === 'is not') return a === null || typeof a === 'boolean' || b === null || typeof b === 'boolean' ? (op === 'is') === (a === b) : typeof a !== typeof b ? op === 'is not' : undefined;
   if (op === 'in' || op === 'not in') return isDict(b) ? (typeof a === 'string' ? (op === 'in') === b.dict.has(a) : undefined) :
-    Array.isArray(b) ? (op === 'in') === b.some(x => pyEq(a, x)) : typeof a === 'string' && typeof b === 'string' ? (op === 'in') === b.includes(a) : undefined;
-  if (isDict(a) || isDict(b)) return;
+    Array.isArray(b) || isSet(b) || isTuple(b) ? (op === 'in') === (isSet(b) ? b.set : sequence(b)!).some(x => pyEq(a, x)) :
+    typeof a === 'string' && typeof b === 'string' ? (op === 'in') === b.includes(a) : undefined;
+  if (typeof a === 'object' && a !== null || typeof b === 'object' && b !== null) return;
   const d = (typeof a === 'number' || typeof a === 'boolean') && (typeof b === 'number' || typeof b === 'boolean') ? Number(a) - Number(b) : typeof a === 'string' && typeof b === 'string' ? (a < b ? -1 : a > b ? 1 : 0) : undefined;
   return d === undefined ? undefined : op === '<' ? d < 0 : op === '<=' ? d <= 0 : op === '>' ? d > 0 : op === '>=' ? d >= 0 : undefined;
 }
@@ -232,6 +248,7 @@ export class BootEval {
   private readonly mutated = new Map<string, Set<string>>();
   private readonly texts = new WeakMap<PyModule['tree'], string>();
   private readonly changedConstants = new Map<string, boolean>();
+  private readonly moduleStores = new Map<string, boolean>();
   // The env files (base names) the settings class of a field reads.
   private readonly envFiles = new WeakMap<PyNode, string[]>();
   constructor(private readonly modules: PyModules, private readonly root: string, private readonly report: IssueSink) {
@@ -257,7 +274,17 @@ export class BootEval {
   /** The exact value of an expression: a constant with no assumption behind it, else undefined. */
   prim(value: Ref | undefined): Prim | undefined {
     const out: GuardAssumption[] = [], v = value && this.eval(value, new Map(), out, new Set(), 0);
-    return v === undefined || Array.isArray(v) || isDict(v) || out.length ? undefined : v;
+    return v === undefined || typeof v === 'object' && v !== null || out.length ? undefined : v;
+  }
+
+  /** The scalar value of an attribute read (a settings field or dataclass default, a module constant) with the
+   * assumptions it rests on; the env files that may override a settings field are added to issues. */
+  attrValue(value: Ref, issues: BackendIssue[]): { value: Prim; assumptions: GuardAssumption[] } | undefined {
+    if (unwrap(value.node)?.type !== 'attribute') return;
+    const out: GuardAssumption[] = [], found: BackendIssue[] = [], v = this.evalAttr(value, out, new Set(), 0, found);
+    if (v === undefined || typeof v === 'object' && v !== null) return;
+    issues.push(...found);
+    return { value: v, assumptions: out };
   }
 
   /** The exact truth of a condition, without assumptions. */
@@ -466,8 +493,11 @@ export class BootEval {
         if (mode || field(node, 'operator')?.type !== 'or') return;
         const left = field(node, 'left');
         if (this.modules.local(left && ref(scope, left))?.node.type === 'none') return sub(field(node, 'right'));
+        // An empty left side hands over to the right one, and its assumptions with it.
         const got = sub(left);
-        return got && (got.items.length ? got : sub(field(node, 'right')));
+        if (!got || got.items.length) return got;
+        const right = sub(field(node, 'right'));
+        return right && joinItems([got, right]);
       }
       case 'conditional_expression': {
         const [yes, test, no] = children(node), guard = test && this.guard(scope, test);
@@ -559,34 +589,40 @@ export class BootEval {
       if (s.locals.has(name)) {
         const fn = s.parent ? enclosingFunction(node) : undefined;
         if (s.parent && !fn) return;
-        // A function reads a module-level name after the module ran; module code reads it at its own position.
+        // Module code reads a module-level name at its own position. A function may be called at any point of the
+        // module run: it reads the whole build-up, which must be done before any statement that may call it.
         const container = fn ? field(fn, 'body')! : s.module.tree.rootNode, region = fn ?? s.module.tree.rootNode;
-        const position = fn || !enclosingFunction(at ?? node) ? at ?? node : undefined;
+        const deferred = !fn && !!enclosingFunction(at ?? node);
         if (!fn && !this.unchangedElsewhere(s, name)) return;
-        return this.replay(name, node, container, region, s, position, undefined, mode, depth);
+        return this.replay(name, node, container, region, s, deferred ? undefined : at ?? node, undefined, mode, depth, deferred);
       }
       if (s.imports.has(name)) {
         const resolved = this.modules.resolve(ref(s, node));
         if (!resolved || !('node' in resolved) || resolved.scope.parent) return;
         const module = resolved.scope, member = s.imports.get(name)!.member ?? name;
         if (!module.locals.has(member) || !this.unchangedElsewhere(module, member)) return;
-        return this.replay(member, node, module.module.tree.rootNode, module.module.tree.rootNode, module, undefined, undefined, mode, depth);
+        return this.replay(member, node, module.module.tree.rootNode, module.module.tree.rootNode, module, undefined, undefined, mode, depth,
+          !!enclosingFunction(at ?? node));
       }
     }
   }
 
   // Replays the top-level statements of `container` before `at` (all of them without `at`) that build `name`. `reader`
-  // is the read being answered: it is the one use that may hand the value on.
+  // is the read being answered: it is the one use that may hand the value on. With deferred (a function reads the name
+  // at a call we do not place), a build-up statement after one that may call project code is refused.
   private replay(name: string, reader: PyNode, container: PyNode, region: PyNode, scope: Scope, at: PyNode | undefined, initial: Items | undefined,
-    mode: 'keys' | 'values' | 'items' | undefined, depth: number): Items | undefined {
-    let current = initial, dictionary: PyNode | undefined;
+    mode: 'keys' | 'values' | 'items' | undefined, depth: number, deferred = false): Items | undefined {
+    let current = initial, dictionary: PyNode | undefined, called = false;
     const allowed = new Set<number>([reader.id]);
     const sub = (n: PyNode | undefined, statement: PyNode) => n ? this.items(ref(scope, n), statement, undefined, depth + 1) : undefined;
     for (const statement of statements(container)) {
       if (at && statement.startIndex >= at.startIndex) break;
+      const late = called;
+      if (deferred && !called) called = this.mayCallProject(scope, statement, name);
       const node = statement.type === 'expression_statement' ? children(statement)[0] : undefined;
       const left = node && /assignment$/.test(node.type) ? field(node, 'left') : undefined;
       if (left?.type === 'identifier' && left.text === name) {
+        if (late) return;
         const right = field(node!, 'right');
         const more = right?.type !== 'assignment' ? sub(right, statement) : undefined;
         if (!more) return;
@@ -599,7 +635,7 @@ export class BootEval {
       const fn = node?.type === 'call' ? callee(node) : undefined, object = field(fn, 'object');
       if (object?.type !== 'identifier' || object.text !== name) continue;
       const method = field(fn, 'attribute')?.text, args = argumentsOf(node!);
-      if (!current || args.some(arg => arg.type === 'keyword_argument' || arg.type.endsWith('_splat'))) return;
+      if (!current || late || args.some(arg => arg.type === 'keyword_argument' || arg.type.endsWith('_splat'))) return;
       if (method === 'append' && args.length === 1) current = joinItems([current, { items: [[ref(scope, args[0])]], assumptions: [] }]);
       else if (method === 'extend' && args.length === 1) {
         const more = sub(args[0], statement);
@@ -620,6 +656,23 @@ export class BootEval {
     return !mode ? current : dictionary && this.items(ref(scope, dictionary), undefined, mode, depth + 1);
   }
 
+  // Whether a top-level statement may run project code: a call outside nested function bodies whose callee is not
+  // a library name or a builtin (a decorator or a default value runs at definition). The build-up call of `name`
+  // itself (`name.append(...)`) does not count; calls in its arguments do.
+  private mayCallProject(scope: Scope, statement: PyNode, name: string): boolean {
+    const walk = (node: PyNode): boolean => {
+      if (node.type === 'lambda') return false;
+      if (node.type === 'function_definition') return [field(node, 'parameters'), field(node, 'return_type')].some(part => !!part && walk(part));
+      if (node.type === 'call') {
+        const fn = callee(node), own = fn?.type === 'attribute' && field(fn, 'object')?.type === 'identifier' && field(fn, 'object')!.text === name;
+        const library = fn && (fn.type === 'identifier' && this.builtin(scope, fn.text) || this.modules.external(ref(scope, fn)) !== undefined);
+        if (!own && !library) return true;
+      }
+      return children(node).some(walk);
+    };
+    return walk(statement);
+  }
+
   // Whether a module-level name is never changed in place from another module (`from m import X; X.append(...)`,
   // `m.X += [...]`, `m.X[k] = v`) nor stored as an attribute (`m.X = ...`) anywhere. Text-based and by name, so it errs
   // toward "changed". Per name on first use: only sources that contain the name are matched.
@@ -628,10 +681,13 @@ export class BootEval {
     let files = this.mutated.get(name);
     if (!files) {
       files = new Set();
-      const pattern = new RegExp(`\\b${name}[ \\t]*(?:\\.[ \\t]*(?:append|extend|insert|remove|pop|clear|sort|reverse|update|setdefault|add|discard|popitem)[ \\t]*\\(|\\+=|\\|=|\\[[^\\]\\n]*\\][ \\t]*=(?!=))`);
+      const pattern = (alias: string) => new RegExp(`\\b${alias}[ \\t]*(?:\\.[ \\t]*(?:append|extend|insert|remove|pop|clear|sort|reverse|update|setdefault|add|discard|popitem)[ \\t]*\\(|\\+=|\\|=|\\[[^\\]\\n]*\\][ \\t]*=(?!=))`);
       for (const other of this.modules.modules.values()) {
         const text = this.text(other);
-        if (text.includes(name) && pattern.test(text)) files.add(other.module.file);
+        if (!text.includes(name)) continue;
+        // The name, and any alias a module imports it under (`from m import X as Y`).
+        const aliases = [name, ...[...other.imports].filter(([alias, imported]) => imported.member === name && alias !== name).map(([alias]) => alias)];
+        if (aliases.some(alias => text.includes(alias) && pattern(alias).test(text))) files.add(other.module.file);
       }
       this.mutated.set(name, files);
     }
@@ -719,7 +775,7 @@ export class BootEval {
       });
       if (!plain) return;
       // Every return contributes its class; a lone direct construction keeps the plain default.
-      if (candidates.every(candidate => candidate.node === cls.node)) return this.settingsMember(cls, receiver, name, issues);
+      if (candidates.every(candidate => candidate.node === cls.node)) return this.settingsTouched(cls, name) ? undefined : this.settingsMember(cls, receiver, name, issues);
       const found = new Map<string, BackendIssue>();
       const members = candidates.map(candidate => {
         const own: BackendIssue[] = [];
@@ -756,15 +812,21 @@ export class BootEval {
     return classes.length && classes.every(cls => cls?.node.type === 'class_definition' && this.settingsClass(cls)) ? classes as Ref[] : undefined;
   }
 
-  // A local settings class (or base) that may set a field at construction: an __init__, a root/model validator, or a
-  // field validator naming it.
+  // A local settings class (or base) that may set field `name` at construction: an __init__ (or post-init hook); a
+  // root/model validator whose body may write that field; a field validator naming it (or "*"). BaseSettings
+  // validates defaults (pydantic v1 Config.validate_all = True, pydantic-settings validate_default=True), so a field
+  // validator runs on the default too, unless the class turns that off.
   private settingsTouched(cls: Ref, name: string, seen = new Set<string>()): boolean {
     if (seen.has(identity(cls)) || seen.size >= 12) return seen.size >= 12;
     seen.add(identity(cls));
-    const sets = (decorator: PyNode) => decorator.type === 'decorator' && (/(?:root|model)_validator\b/.test(decorator.text) ||
-      /validator\b/.test(decorator.text) && [...descendants(decorator)].some(arg => ['*', name].includes(stringLiteral(arg) ?? '')));
+    const skipsDefaults = /\b(?:validate_default|validate_all)\s*[=:]\s*False\b|["'](?:validate_default|validate_all)["']\s*:\s*False\b/.test(cls.node.text);
+    const sets = (statement: PyNode) => children(statement).filter(node => node.type === 'decorator').some(decorator => {
+      if (/(?:root|model)_validator\b/.test(decorator.text)) return this.writesField(definition(statement), name);
+      if (!/validator\b/.test(decorator.text) || ![...descendants(decorator)].some(arg => ['*', name].includes(stringLiteral(arg) ?? ''))) return false;
+      return !skipsDefaults || /\b(?:always|validate_default)\s*=\s*True\b/.test(decorator.text);
+    });
     const touches = statements(cls.node).some(statement => /^(?:__init__|__post_init__|__attrs_post_init__|model_post_init)$/.test(nameOf(definition(statement))) ||
-      children(statement).some(sets));
+      statement.type === 'decorated_definition' && sets(statement));
     return touches || children(field(cls.node, 'superclasses')).some(base => {
       if (base.type === 'keyword_argument') return false;
       const parent = this.modules.resolve(ref(cls.scope, base));
@@ -772,6 +834,18 @@ export class BootEval {
       if (parent && 'external' in parent) return !/^pydantic(?:_settings|\.env_settings|\.main)?\.(?:BaseSettings|BaseModel)$/.test(parent.external);
       return !parent || !('node' in parent) || parent.node.type !== 'class_definition' || this.settingsTouched(parent, name, seen);
     });
+  }
+
+  // Whether a validator body may write field `name`: an attribute store of it (`self.name = `), its name as a string
+  // anywhere (`values["name"] = `, `data.update(name=...)` is matched below), or a write whose field is not literal
+  // (setattr with a computed name, a subscript store with a computed key, update(), __dict__), or a return of anything
+  // but one of its parameters (`return values`, `return self`): a new object may hold any field value.
+  private writesField(fn: PyNode, name: string): boolean {
+    const text = fn.text, params = children(field(fn, 'parameters')).map(parameterName);
+    if ([...descendants(field(fn, 'body') ?? fn)].some(node => node.type === 'return_statement' &&
+        (value => !value || value.type !== 'identifier' || !params.includes(value.text))(unwrap(children(node)[0])))) return true;
+    return new RegExp(String.raw`\.\s*${name}\s*(?:[-+*/|&%^@]|\/\/|\*\*|<<|>>)?=(?!=)|["']${name}["']|\b${name}\s*=(?!=)`).test(text) ||
+      /\bsetattr\s*\([^,]*,\s*(?!["'])|\[\s*(?!["'])[^\]\n]*\]\s*=(?!=)|\.\s*(?:update|setdefault|__setitem__)\s*\(|__dict__/.test(text);
   }
 
   private settingsMember(cls: Ref, receiver: Ref, name: string, issues?: BackendIssue[]) {
@@ -887,7 +961,7 @@ export class BootEval {
     const method = fnNode.type === 'attribute' ? field(fnNode, 'attribute')?.text ?? '' : '';
     const object = field(fnNode, 'object');
     if (!/^(?:get|getboolean|getint|getfloat)$/.test(method) || !object) return NEXT;
-    const parser = this.configParser(ref(call.scope, object));
+    const parser = this.configParser(ref(call.scope, object), call.node);
     if (parser === undefined) return NEXT;
     const section = sub(positional(call.node) ?? keyword(call.node, 'section')), option = sub(positional(call.node, 1) ?? keyword(call.node, 'option'));
     const fallbackNode = keyword(call.node, 'fallback');
@@ -914,7 +988,10 @@ export class BootEval {
   }
 
   // The configparser.ConfigParser a receiver is: undefined when it is not one, null when its contents are not known.
-  private configParser(receiver: Ref): { files: string[]; lookup(section: string, option: string): { value: string; file: string } | 'absent' | undefined } | null | undefined {
+  // Its contents are known when it is built at module level and every use of it is a read, except `read(<literal
+  // paths>)` statements at module top level. Module code at `reader` sees the reads before it; a function sees them
+  // all, so none may come after a statement that may call project code. Other modules may only read it.
+  private configParser(receiver: Ref, reader: PyNode): { files: string[]; lookup(section: string, option: string): { value: string; file: string } | 'absent' | undefined } | null | undefined {
     const resolved = this.modules.local(receiver);
     if (resolved?.node.type !== 'call') return;
     const name = this.modules.constructorName(resolved) ?? '';
@@ -927,44 +1004,73 @@ export class BootEval {
     }
     if (argumentsOf(resolved.node).some(arg => arg.type !== 'keyword_argument' || !['interpolation', 'strict', 'allow_no_value'].includes(nameOf(arg)))) return null;
     const assignment = resolved.node.parent, left = assignment?.type === 'assignment' ? field(assignment, 'left') : undefined;
-    if (left?.type !== 'identifier') return null;
-    const binding = left.text, module = resolved.scope.module;
-    // Every use of the parser in its module: reads of literal paths; anything that writes it makes it unknown.
-    const paths: string[] = [];
-    for (const use of module.tree.rootNode.descendantsOfType('identifier')) {
+    if (left?.type !== 'identifier' || resolved.scope.parent || assignment?.parent?.type !== 'expression_statement' ||
+        assignment.parent.parent?.id !== resolved.scope.module.tree.rootNode.id) return null;
+    const binding = left.text, module = resolved.scope.module, root = module.tree.rootNode;
+    const readers = /^(?:get|getboolean|getint|getfloat|has_section|has_option|sections|options|items|defaults)$/;
+    // Every use of the parser in its module.
+    const reads: { at: PyNode; paths: string[] }[] = [];
+    for (const use of root.descendantsOfType('identifier')) {
       if (use?.text !== binding || use.id === left.id) continue;
       const parent = use.parent, member = parent?.type === 'attribute' && field(parent, 'object')?.id === use.id ? field(parent, 'attribute')?.text : undefined;
-      if (parent?.type === 'subscript' && parent.parent?.type === 'assignment' && field(parent.parent, 'left')?.id === parent.id) return null;
-      if (!member || !/^(?:read|read_file|read_string|read_dict|readfp|set|remove_option|remove_section|add_section|optionxform|clear|update)$/.test(member)) continue;
-      const call = parent!.parent;
-      if (member !== 'read' || call?.type !== 'call' || argumentsOf(call).length !== 1 && !keyword(call, 'encoding')) return null;
+      const call = member && parent!.parent?.type === 'call' && callee(parent!.parent)?.id === parent!.id ? parent!.parent : undefined;
+      if (parent?.type === 'attribute' && field(parent, 'attribute')?.id === use.id) continue;
+      if (parent?.type === 'subscript' && field(parent, 'value')?.id === use.id && !(/assignment$/.test(parent.parent?.type ?? '') && field(parent.parent!, 'left')?.id === parent.id) &&
+          parent.parent?.type !== 'delete_statement') continue;
+      if (call && readers.test(member!)) continue;
+      // A read of literal files, as its own top-level statement of the module.
+      if (!call || member !== 'read' || call.parent?.type !== 'expression_statement' || call.parent.parent?.id !== root.id ||
+          argumentsOf(call).length !== 1 && !keyword(call, 'encoding')) return null;
       const arg = positional(call), value = arg && this.prim(ref(resolved.scope, arg)), list = arg && ['list', 'tuple'].includes(arg.type) ? children(arg).map(entry => this.prim(ref(resolved.scope, entry))) : undefined;
-      const read = typeof value === 'string' ? [value] : list?.every(entry => typeof entry === 'string') ? list as string[] : undefined;
-      if (!read) return null;
-      paths.push(...read);
+      const paths = typeof value === 'string' ? [value] : list?.every(entry => typeof entry === 'string') ? list as string[] : undefined;
+      if (!paths) return null;
+      reads.push({ at: call.parent, paths });
     }
-    // Another module that imports the parser and writes it.
+    let seen = reads;
+    if (enclosingFunction(reader) || reader.tree !== module.tree) {
+      let called = false;
+      for (const statement of statements(root)) {
+        if (called && reads.some(entry => entry.at.id === statement.id)) return null;
+        called ||= this.mayCallProject(resolved.scope, statement, binding);
+      }
+    } else seen = reads.filter(entry => entry.at.startIndex < reader.startIndex);
+    // Another module that uses the parser (imported under any alias, or reached as `pkg.module.config`) other than
+    // to read it.
+    const use = new RegExp(String.raw`^\s*\.\s*(?:get|getboolean|getint|getfloat|has_section|has_option|sections|options|items|defaults)\s*\(`);
     for (const other of this.modules.modules.values()) {
       if (other.module === module) continue;
-      for (const [alias, imported] of other.imports) {
-        if (imported.member === binding && new RegExp(`\\b${alias}\\s*(?:\\.\\s*(?:read\\w*|set|remove_\\w+|add_section|clear|update)\\s*\\(|\\[[^\\]\\n]*\\]\\s*=(?!=))`).test(this.text(other))) return null;
+      const text = this.text(other);
+      if (!text.includes(binding)) continue;
+      const aliases = [...other.imports].filter(([, imported]) => imported.member === binding).map(([alias]) => alias);
+      for (const alias of aliases) {
+        for (const match of text.matchAll(new RegExp(String.raw`(?<![\w.])${alias}\b`, 'g'))) {
+          const line = text.slice(text.lastIndexOf('\n', match.index) + 1, text.indexOf('\n', match.index) >>> 0);
+          if (/^\s*(?:from|import)\b/.test(line) || /^\s*\w+\s*,?$/.test(line)) continue;
+          if (!use.test(text.slice(match.index + alias.length))) return null;
+        }
+      }
+      for (const match of text.matchAll(new RegExp(String.raw`\.\s*${binding}\b`, 'g'))) {
+        if (!use.test(text.slice(match.index + match[0].length))) return null;
       }
     }
     const files: { file: string; sections: Map<string, Map<string, string>> }[] = [];
-    for (const path of paths) {
+    for (const path of seen.flatMap(entry => entry.paths)) {
       const candidates = [...new Set([join(this.root, path), join(this.root, posix.dirname(module.file), path)])].filter(file => statSync(file, { throwIfNoEntry: false })?.isFile());
       if (candidates.length > 1) return null;
       if (candidates.length === 1) files.push({ file: relative(this.root, candidates[0]).split(sep).join('/'), sections: parseIni(readFileSync(candidates[0], 'utf8')) });
     }
     return {
       files: files.map(entry => entry.file),
+      // configparser merges every file first: a section option is the last one any file set; only when no file sets it
+      // in the section does [DEFAULT] (again the last one set) apply, and only to a section some file has (a missing
+      // section takes the fallback).
       lookup: (section, option) => {
-        let found: { value: string; file: string } | 'absent' = 'absent';
-        for (const { file, sections } of files) {
-          const value = sections.get(section)?.get(option.toLowerCase()) ?? sections.get('DEFAULT')?.get(option.toLowerCase());
-          if (value !== undefined) found = { value, file };
-        }
-        return found;
+        const key = option.toLowerCase();
+        const last = (name: string) => files.reduce<{ value: string; file: string } | undefined>((found, { file, sections }) => {
+          const value = sections.get(name)?.get(key);
+          return value !== undefined ? { value, file } : found;
+        }, undefined);
+        return last(section) ?? (files.some(entry => entry.sections.has(section)) ? last('DEFAULT') : undefined) ?? 'absent';
       }
     };
   }
@@ -1000,11 +1106,11 @@ export class BootEval {
       case 'list': case 'tuple': case 'set': {
         const items: EvalVal[] = [];
         for (const c of children(node)) {
-          if (c.type === 'list_splat') { const v = sub(children(c)[0]); if (!Array.isArray(v)) return; items.push(...v); continue; }
+          if (c.type === 'list_splat') { const v = sequence(sub(children(c)[0])); if (!v) return; items.push(...v); continue; }
           const v = !c.type.endsWith('_splat') ? sub(c) : undefined; if (v === undefined) return; items.push(v);
         }
-        // A set is read for membership and size only: duplicates collapse, order is not kept.
-        return node.type === 'set' ? items.filter((v, i) => items.findIndex(x => pyEq(x, v)) === i) : items;
+        // A set is read for equality, membership and size only: duplicates collapse, order is not kept.
+        return node.type === 'set' ? { set: items.filter((v, i) => items.findIndex(x => pyEq(x, v)) === i) } : node.type === 'tuple' ? { tuple: items } : items;
       }
       case 'dictionary': {
         const dict = new Map<string, EvalVal>();
@@ -1025,6 +1131,7 @@ export class BootEval {
         if (l === undefined || r === undefined) return;
         if (op === '+' && typeof l === 'string' && typeof r === 'string') return l + r;
         if (op === '+' && Array.isArray(l) && Array.isArray(r)) return [...l, ...r];
+        if (op === '+' && isTuple(l) && isTuple(r)) return { tuple: [...l.tuple, ...r.tuple] };
         if (typeof l !== 'number' || typeof r !== 'number' || !Number.isInteger(l) || !Number.isInteger(r)) return;
         return op === '+' ? l + r : op === '-' ? l - r : op === '*' ? l * r : op === '//' && r ? Math.floor(l / r) : op === '%' && r ? ((l % r) + r) % r : undefined;
       }
@@ -1032,9 +1139,10 @@ export class BootEval {
         const container = sub(field(node, 'value')), indices = node.childrenForFieldName('subscript').filter(Boolean);
         const index = indices.length === 1 && container !== undefined ? sub(indices[0]!) : undefined;
         if (isDict(container)) return typeof index === 'string' ? container.dict.get(index) : undefined;
-        if ((Array.isArray(container) || typeof container === 'string') && typeof index === 'number' && Number.isInteger(index)) {
-          const at = index < 0 ? container.length + index : index;
-          return at >= 0 && at < container.length ? container[at] : undefined;
+        const indexed = typeof container === 'string' ? container : sequence(container);
+        if (indexed !== undefined && typeof index === 'number' && Number.isInteger(index)) {
+          const at = index < 0 ? indexed.length + index : index;
+          return at >= 0 && at < indexed.length ? indexed[at] : undefined;
         }
         return;
       }
@@ -1067,28 +1175,59 @@ export class BootEval {
     }
   }
 
+  // The value a name's binding holds. A module-level name is read only when nothing else rebinds it: not as an
+  // attribute from another module (`config.FLAG = x`). A container value (whatever expression built it) is read only
+  // when no use of the name may change it in place.
   private evalBinding(target: Ref, name: string, out: GuardAssumption[], seen: Set<string>, depth: number): EvalVal | undefined {
-    if (!target.scope.parent && this.unsafeGlobal(target.scope.module, name)) return;
-    if (!target.scope.parent && this.changedConstant(target, name)) return;
-    if (target.scope.parent) return this.eval(target, new Map(), out, seen, depth);
-    const key = identity(target); let cached = this.constants.get(key);
-    if (!cached) { const own: GuardAssumption[] = [], v = this.eval(target, new Map(), own, seen, depth); if (v === undefined) return; this.constants.set(key, cached = { value: v, assumptions: own }); }
-    out.push(...cached.assumptions); return cached.value;
+    const module = !target.scope.parent;
+    if (module && (this.unsafeGlobal(target.scope.module, name) || this.storedOnModule(target.scope, name))) return;
+    let found: { value: EvalVal; assumptions: GuardAssumption[] } | undefined;
+    if (!module) {
+      const own: GuardAssumption[] = [], value = this.eval(target, new Map(), own, seen, depth);
+      found = value === undefined ? undefined : { value, assumptions: own };
+    } else {
+      const key = identity(target);
+      found = this.constants.get(key);
+      if (!found) {
+        const own: GuardAssumption[] = [], value = this.eval(target, new Map(), own, seen, depth);
+        if (value === undefined) return;
+        this.constants.set(key, found = { value, assumptions: own });
+      }
+    }
+    if (!found || isMutable(found.value) && this.changedConstant(target, name)) return;
+    out.push(...found.assumptions); return found.value;
   }
 
-  // A module-level name bound to a mutable literal (list, dict, set, comprehension) that some use may change: its
-  // literal is not what a later read sees. Memoised with the constant itself (see evalBinding).
+  // A name bound to a container that some use may change in place: what it was built as is not what a later read
+  // sees. Uses are those in the function that binds it (a local), else in its module and, by text, in other modules.
   private changedConstant(target: Ref, name: string): boolean {
-    const node = unwrap(target.node);
-    if (!node || !/^(?:list|dictionary|set|(?:list|dictionary|set)_comprehension)$/.test(node.type)) return false;
     const key = identity(target);
     let changed = this.changedConstants.get(key);
     if (changed === undefined) {
       const left = target.node.parent?.type === 'assignment' ? field(target.node.parent, 'left') : undefined;
-      changed = mayMutate(target.scope.module.tree.rootNode, name, new Set(left ? [left.id] : [])) || !this.unchangedElsewhere(target.scope, name);
+      const allowed = new Set(left ? [left.id] : []), fn = target.scope.parent ? enclosingFunction(target.node) : undefined;
+      changed = target.scope.parent ? !fn || mayMutate(fn, name, allowed) :
+        mayMutate(target.scope.module.tree.rootNode, name, allowed) || !this.unchangedElsewhere(target.scope, name);
       this.changedConstants.set(key, changed);
     }
     return changed;
+  }
+
+  // Whether another module stores a module-level name as an attribute of the module (`config.FLAG = x`,
+  // `app.config.FLAG += 1`, `setattr(config, "FLAG", x)`): by text, where the object starts with a name the storing
+  // module imports. Per name on first use.
+  private storedOnModule(module: Scope, name: string): boolean {
+    const key = `${module.module.file}:${name}`;
+    let stored = this.moduleStores.get(key);
+    if (stored === undefined) {
+      const store = new RegExp(String.raw`(?<![\w.])([A-Za-z_]\w*)(?:[ \t]*\.[ \t]*\w+)*[ \t]*\.[ \t]*${name}[ \t]*(?:[-+*/|&%^@]|\/\/|\*\*|<<|>>)?=(?!=)|\bsetattr\s*\(\s*([A-Za-z_]\w*)[\w. \t]*,\s*(["'])${name}\3`, 'g');
+      stored = [...this.modules.modules.values()].filter(other => other !== module).some(other => {
+        const text = this.text(other);
+        return text.includes(name) && [...text.matchAll(store)].some(match => other.imports.has(match[1] ?? match[2]));
+      });
+      this.moduleStores.set(key, stored);
+    }
+    return stored;
   }
 
   private evalName(value: Ref, env: Env, out: GuardAssumption[], seen: Set<string>, depth: number): EvalVal | undefined {
@@ -1098,6 +1237,11 @@ export class BootEval {
     if (scope.args?.has(node.text)) {
       const b = scope.args.get(node.text), start = (o = out) => b ? this.eval(b, new Map(), o, new Set(seen).add(key), depth + 1) : undefined;
       const fn = scope.parent ? this.owner(node, node.text) : undefined, rebinds = fn && this.rebinds(fn.fn, node.text);
+      // A container argument the body may change in place (passed on, aliased, a method called) is not what it was.
+      if (fn && mayMutate(field(fn.fn, 'body')!, node.text, new Set())) {
+        const own: GuardAssumption[] = [], v = start(own);
+        if (v === undefined || isMutable(v)) return;
+      }
       if (!rebinds || !rebinds.unsafe && !rebinds.sites.length) return start();
       // A parameter rebound in the body is not its default/argument: replay the rebinding statements before the read.
       if (rebinds.unsafe || fn!.closure) return;
@@ -1187,12 +1331,12 @@ export class BootEval {
     return cur;
   }
 
-  private evalAttr(value: Ref, out: GuardAssumption[], seen: Set<string>, depth: number): EvalVal | undefined {
+  private evalAttr(value: Ref, out: GuardAssumption[], seen: Set<string>, depth: number, issues: BackendIssue[] = []): EvalVal | undefined {
     const resolved = this.modules.resolve(value);
     if (resolved && 'node' in resolved && resolved.node.id !== value.node.id) {
       return this.evalBinding(resolved, field(value.node, 'attribute')?.text ?? '', out, new Set(seen).add(identity(value)), depth + 1);
     }
-    const target = resolved && 'node' in resolved && resolved.node.type === 'attribute' ? resolved : value, attr = field(target.node, 'attribute')?.text ?? '', issues: BackendIssue[] = [];
+    const target = resolved && 'node' in resolved && resolved.node.type === 'attribute' ? resolved : value, attr = field(target.node, 'attribute')?.text ?? '';
     const member = this.settingsProperty(target, attr, issues);
     if (!member) return;
     // A variable the run environment sets (a Dockerfile ENV, a start script, or an env file the settings class reads)
@@ -1234,11 +1378,11 @@ export class BootEval {
     if (fnNode.type === 'identifier' && !env.has(fnNode.text) && !call.scope.locals.has(fnNode.text) && !call.scope.args?.has(fnNode.text) && !call.scope.imports.has(fnNode.text)) {
       if (args.some(a => a.type === 'keyword_argument') || args.length > 1) return;
       const v = args.length ? sub(args[0]) : undefined; if (args.length && v === undefined) return;
-      return fnNode.text === 'len' ? (typeof v === 'string' || Array.isArray(v) ? v.length : isDict(v) ? v.dict.size : undefined)
+      return fnNode.text === 'len' ? (typeof v === 'string' ? v.length : sequence(v)?.length ?? (isDict(v) ? v.dict.size : isSet(v) ? v.set.length : undefined))
         : fnNode.text === 'str' ? (v === undefined ? '' : pyStr(v))
         : fnNode.text === 'int' ? (typeof v === 'string' && /^\s*[-+]?\d+\s*$/.test(v) ? Number(v) : typeof v === 'boolean' ? Number(v) : typeof v === 'number' && Number.isInteger(v) ? v : undefined)
         : fnNode.text === 'bool' ? (v !== undefined ? truthy(v) : false)
-        : fnNode.text === 'list' ? (!args.length ? [] : typeof v === 'string' ? [...v] : Array.isArray(v) ? [...v] : undefined) : undefined;
+        : fnNode.text === 'list' ? (!args.length ? [] : typeof v === 'string' ? [...v] : sequence(v) ? [...sequence(v)!] : undefined) : undefined;
     }
     if (fnNode.type === 'attribute') {
       const recvNode = field(fnNode, 'object'), method = field(fnNode, 'attribute')?.text, mod = recvNode?.type === 'identifier' ? this.modules.resolve(ref(call.scope, recvNode)) : undefined;
@@ -1276,7 +1420,7 @@ export class BootEval {
     const [head, ...tail] = clauses;
     if (head.type === 'if_clause') { const c = this.eval(ref(scope, children(head)[0]), env, out, seen, depth + 1); return c === undefined ? undefined : truthy(c) ? this.comp(tail, body, scope, env, out, seen, depth) : []; }
     if (head.type !== 'for_in_clause' || head.text.startsWith('async')) return;
-    const left = field(head, 'left'), iter = field(head, 'right') && this.eval(ref(scope, field(head, 'right')!), env, out, seen, depth + 1), items = typeof iter === 'string' ? [...iter] : Array.isArray(iter) ? iter : isDict(iter) ? [...iter.dict.keys()] : undefined;
+    const left = field(head, 'left'), iter = field(head, 'right') && this.eval(ref(scope, field(head, 'right')!), env, out, seen, depth + 1), items = typeof iter === 'string' ? [...iter] : sequence(iter) ?? (isDict(iter) ? [...iter.dict.keys()] : undefined);
     if (!items || left?.type !== 'identifier') return;
     const acc: EvalVal[] = [];
     for (const item of items) { const got = this.comp(tail, body, scope, new Map(env).set(left.text, item), out, seen, depth); if (!got) return; acc.push(...got); }

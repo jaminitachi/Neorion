@@ -266,6 +266,8 @@ export class PyModules {
     if (seen.has(key) || seen.size >= 24) return;
     const path = new Set(seen).add(key);
     if (scope.args?.has(name) || scope.locals.has(name)) {
+      // A parameter the body also assigns holds its argument only until then: no single value.
+      if (scope.args?.has(name) && scope.locals.has(name)) return;
       const value = scope.args?.has(name) ? scope.args.get(name) : scope.locals.get(name);
       return value ? this.resolve(value, path) : undefined;
     }
