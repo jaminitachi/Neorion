@@ -243,7 +243,9 @@ export class ConfigGuards {
       const dNode = positional(call.node, 1) ?? keyword(call.node, 'default'), defVal = dNode ? sub(dNode) : null;
       return defVal === undefined && !this.runEnv.get(k, call.scope.module.file) ? undefined : this.envValue(k, call, out, defVal ?? null);
     }
-    if (fnNode.type === 'identifier' && !env.has(fnNode.text) && !call.scope.locals.has(fnNode.text) && !call.scope.args?.has(fnNode.text) && !call.scope.imports.has(fnNode.text)) {
+    // A builtin: a name no enclosing scope binds (a module function called from a function body is not one).
+    if (fnNode.type === 'identifier' && !env.has(fnNode.text) && !call.scope.locals.has(fnNode.text) && !call.scope.args?.has(fnNode.text) && !call.scope.imports.has(fnNode.text) &&
+        this.modules.local(ref(call.scope, fnNode))?.node.type !== 'function_definition') {
       if (args.some(a => a.type === 'keyword_argument') || args.length > 1) return;
       const v = args.length ? sub(args[0]) : undefined; if (args.length && v === undefined) return;
       return fnNode.text === 'len' ? (typeof v === 'string' || Array.isArray(v) ? v.length : undefined)

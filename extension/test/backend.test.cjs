@@ -6842,3 +6842,63 @@ test('FastAPI follows a lazy feature registry: entries register after eager rout
   assert.match(dynamic, /^# partial: lazy feature registry of LazyFeatureMiddleware unresolved \(app\/_lazy_features\.py:\d+\)$/m, dynamic);
   assert.doesNotMatch(dynamic, /^# complete|get_users/m, dynamic);
 });
+
+test('FastAPI follows a lazy feature registry behind idempotent bookkeeping guards and reserved slots', t => {
+  const { query, edit } = wasmProject(t, 'fastapi-lazy-registry-guards');
+  const users = query('GET /directory/v2/Users');
+  assert.match(users, /^# wrappers GET \/directory\/v2\/Users : 12 layers/m, users);
+  assert.match(users, /^# route: app\/features\/directory\/v2\.py:\d+ GET \/directory\/v2\/Users$/m, users);
+  assert.match(users, /^# registered lazily via app\/_lazy_features\.py:\d+ LazyFeature "directory" \(first request under \/directory\)$/m, users);
+  // The hasattr state init, the loaded-set checks, the lock, the try/except and the root-path strip are bookkeeping.
+  assert.doesNotMatch(users, /unmodeled condition|docs_page|^# complete/m, users);
+  assert.match(users, /^# assumes SERVER_ROOT_PATH unset -> default "" \(app\/utils\.py:\d+; env may override\)$/m, users);
+  assert.match(users, /^# assumes APP_DISABLE_LAZY_ROUTES unset -> default "" /m, users);
+  // Route-table rewrites keep the modeled order, with one partial per site.
+  assert.match(users, /^# partial: route table reordered by _route_table \(app\/_lazy_features\.py:\d+\)$/m, users);
+  assert.match(users, /^# partial: route table reordered by hot_routes_first \(app\/server\.py:\d+\)$/m, users);
+  assert.doesNotMatch(users, /router mutation unresolved|reserved slot unresolved|registration unresolved/, users);
+  assert.match(users, /^# partial: a route with an unresolved path may also answer \(app\/docs_reference\.py:\d+\)$/m, users);
+  const layers = users.split('\n').filter(line => /^\d+ /.test(line)).map(line => line.replace(/^\d+ \S+ /, ''));
+  assert.deepEqual(layers.map(line => /^(?:\S+ \S+?)(?=[\s(]|$)/.exec(line)[0]), [
+    'middleware HeadersMiddleware', 'middleware SizeLimitMiddleware', 'middleware LazyFeatureMiddleware', 'middleware TracingMiddleware',
+    'middleware CompressionMiddleware', 'middleware TimingMiddleware', 'middleware RequestIdMiddleware',
+    'route-middleware ErrorShapingRoute', 'dependency premium_check', 'dependency HTTPBearer', 'dependency require_auth', 'dependency set_content_type'
+  ], users);
+  assert.match(users, /route-middleware ErrorShapingRoute \[router; route_class=ErrorShapingRoute; get_route_handler; def app\/features\/directory\/errors\.py:\d+\]/, users);
+  assert.match(users, /dependency HTTPBearer\(\) \[param; via route dependencies > require_auth\.credentials; /, users);
+  assert.match(users, /^handler app\/features\/directory\/v2\.py:\d+ get_users$/m, users);
+  // The default register_fn includes the module's `router` at the slot reserved after the routes registered so far.
+  const report = query('GET /reports/x');
+  assert.match(report, /^# registered lazily via app\/_lazy_features\.py:\d+ LazyFeature "reports" /m, report);
+  assert.match(report, /^handler app\/features\/reports\/endpoints\.py:\d+ get_report$/m, report);
+  // An eager route registered before reserve_lazy_slot at the same path answers; one registered after it does not.
+  const pinned = query('GET /reports/pinned');
+  assert.match(pinned, /^handler app\/eager\.py:\d+ pinned_report$/m, pinned);
+  assert.doesNotMatch(pinned, /registered lazily|lazy_pinned_report/, pinned);
+  const archive = query('GET /reports/archive');
+  assert.match(archive, /^handler app\/features\/reports\/endpoints\.py:\d+ lazy_archived_reports$/m, archive);
+  // A plain register function that calls a factory in place and includes a router it imports.
+  const hub = query('GET /hub/items');
+  assert.match(hub, /^# registered lazily via app\/_lazy_features\.py:\d+ LazyFeature "hub" /m, hub);
+  assert.match(hub, /^handler app\/features\/hub\/__init__\.py:\d+ list_hub_items$/m, hub);
+  assert.match(query('GET /hub/extra'), /^handler app\/features\/hub_extra\.py:\d+ hub_extra$/m);
+  // No entry matches: no lazy route (the reports module's `/{section}/here` would match).
+  const other = query('GET /nothing/here');
+  assert.doesNotMatch(other, /section_here|registered lazily/, other);
+  // An entry filter on another field, a missing module and a non-literal attribute stay partial.
+  const skip = '                if _eager_route_wins(self._fastapi_app, feat, scope):\n';
+  edit('app/_lazy_features.py', content => content.replace(skip, '                if not feat.persistent_stub:\n                    continue\n' + skip));
+  const filtered = query('GET /directory/v2/Users');
+  assert.match(filtered, /^# partial: lazy feature registry LazyFeature loads under an unmodeled condition \(not feat\.persistent_stub\) \(app\/_lazy_features\.py:\d+\)$/m, filtered);
+  assert.doesNotMatch(filtered, /^# complete|get_users|registered lazily/m, filtered);
+  edit('app/_lazy_features.py', content => content.replace('                if not feat.persistent_stub:\n                    continue\n', ''));
+  edit('app/_lazy_features.py', content => content.replace('module_path="app.features.directory.v2"', 'module_path="app.features.directory.v9"'));
+  const missing = query('GET /directory/v2/Users');
+  assert.match(missing, /^# partial: lazy feature LazyFeature "directory" module app\.features\.directory\.v9 not found in the project \(app\/_lazy_features\.py:\d+\)$/m, missing);
+  assert.doesNotMatch(missing, /^# complete|get_users/m, missing);
+  edit('app/_lazy_features.py', content => content.replace('directory.v9', 'directory.v2')
+    .replace('app.include_router(getattr(module, attr_name))', 'app.include_router(getattr(module, attr_name.strip()))'));
+  const attribute = query('GET /directory/v2/Users');
+  assert.match(attribute, /^# partial: lazy feature LazyFeature "directory" registration unresolved \(app\/_lazy_features\.py:\d+\)$/m, attribute);
+  assert.doesNotMatch(attribute, /^# complete|get_users/m, attribute);
+});
