@@ -3287,7 +3287,8 @@ test('FastAPI treats code after a helper early return as conditional and follows
   // Early returns guarded by unset os.getenv evaluate at default without [cond] and record the assumption.
   write(header + 'def setup(app_):\n    if not os.getenv("X"):\n        return\n    app_.add_middleware(Added)\n\nsetup(app)\n');
   const offMw = query('GET /y');
-  assert.doesNotMatch(offMw, /middleware Added/m);
+  assert.doesNotMatch(offMw, /^\d+ .*middleware Added/m);
+  assert.match(offMw, /^# assumes os\.getenv\("X"\) is false at defaults: middleware Added not registered \(main\.py:\d+; env may override\)$/m);
   assert.match(offMw, /^# assumes X unset -> default None \(main\.py:\d+; env may override\)$/m);
   assert.doesNotMatch(offMw, /^# complete:/m);
   write(header + 'def routes():\n    if os.getenv("X"):\n        return\n    app.include_router(r)\n\nroutes()\n');
@@ -6149,7 +6150,9 @@ test('FastAPI evaluates env, RunEnv, helper and BaseSettings configuration guard
         '@app.get("/ping")\ndef ping():\n    return {}\n'
     });
     const out = p.query('GET /ping');
-    assert.doesNotMatch(out, /AuditMiddleware/, out);
+    // Dropped: no layer row, only the note that names it.
+    assert.doesNotMatch(out, /^\d+ .*AuditMiddleware/m, out);
+    assert.match(out, /^# assumes settings\.enable_audit is false at defaults: middleware AuditMiddleware not registered \(main\.py:\d+; env may override\)$/m, out);
     assert.match(out, /^# assumes default settings\.enable_audit=False \(main\.py:\d+; env may override\)$/m, out);
     assert.match(out, /^# partial: settings default assumed /m, out);
     assert.doesNotMatch(out, /^# complete/m, out);
@@ -6187,7 +6190,8 @@ test('FastAPI evaluates env, RunEnv, helper and BaseSettings configuration guard
     '@app.get("/ping")\ndef ping():\n    return {}\n';
 
   const unsetOut = mkApp({ 'main.py': helperCode }).query('GET /ping');
-  assert.doesNotMatch(unsetOut, /RootPathMiddleware|AuditMiddleware/, unsetOut);
+  assert.doesNotMatch(unsetOut, /^\d+ .*(?:RootPathMiddleware|AuditMiddleware)/m, unsetOut);
+  assert.match(unsetOut, /^# assumes root_paths\(\) is false at defaults: middleware RootPathMiddleware not registered \(main\.py:\d+; env may override\)$/m, unsetOut);
   assert.match(unsetOut, /^# assumes ROOT_PATHS unset -> default "" /m, unsetOut);
   assert.match(unsetOut, /^# assumes FLAG unset -> default "false" /m, unsetOut);
   assert.doesNotMatch(unsetOut, /^# complete/m, unsetOut);
@@ -6200,7 +6204,8 @@ test('FastAPI evaluates env, RunEnv, helper and BaseSettings configuration guard
 
   const dockerOut = mkApp({ 'main.py': helperCode, 'Dockerfile': 'FROM python:3.11\nENV ROOT_PATHS=x\n' }).query('GET /ping');
   assert.match(dockerOut, /^1 main\.py:\d+ middleware RootPathMiddleware \[app; add_middleware; def main\.py:\d+\]$/m, dockerOut);
-  assert.doesNotMatch(dockerOut, /AuditMiddleware|\[cond\]/, dockerOut);
+  assert.doesNotMatch(dockerOut, /^\d+ .*AuditMiddleware|\[cond\]/m, dockerOut);
+  assert.match(dockerOut, /middleware AuditMiddleware not registered/, dockerOut);
 
   const scriptOut = mkApp({
     'main.py': helperCode,
@@ -6230,7 +6235,8 @@ test('FastAPI evaluates env, RunEnv, helper and BaseSettings configuration guard
   });
   const combo = comboProj.query('GET /items/42');
   assert.match(combo, /^1 main\.py:\d+ middleware ProdMw \[app; add_middleware; def main\.py:\d+\]$/m, combo);
-  assert.doesNotMatch(combo, /DebugMw|disabled_handler|\[cond\]/, combo);
+  assert.doesNotMatch(combo, /^\d+ .*DebugMw|disabled_handler|\[cond\]/m, combo);
+  assert.match(combo, /^# assumes USE_AUDIT is false at defaults: middleware DebugMw not registered \(main\.py:\d+; env may override\)$/m, combo);
   assert.match(combo, /^handler main\.py:\d+ fallback_handler$/m, combo);
   assert.match(combo, /^# partial: route GET \/items\/:id \(main\.py:\d+\) behind config\.is_beta\(\) \(ENABLE_BETA unset -> ""\), off at the default config; env may override \(main\.py:\d+\)$/m, combo);
 });
@@ -6654,4 +6660,72 @@ test('Nest keeps an outer route partial when parameters face literals on both si
   assert.doesNotMatch(output, /^# complete/m);
   // Different segment counts never meet.
   assert.doesNotMatch(query('GET /api/v1/health'), /outer server route depends on request/);
+});
+
+// Middleware that depends on configuration reads at their shipped template defaults, with the reader's getters
+// inherited from a shared library vendored into the package through a directory symlink, and a loop over the
+// middleware of a configuration-selected singleton manager (reset to None by a cache purge).
+test('FastAPI decides config-read middleware at template defaults through a symlinked shared parser and a configured manager loop', t => {
+  const { build } = require('./fastapi-symlinked-config.cjs');
+  const base = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'neorion-fastapi-symlinked-config-')));
+  t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+  let count = 0;
+  const query = (options = {}, edit) => {
+    const dir = path.join(base, String(count++));
+    const root = build(dir, options);
+    const run = () => execFileSync(process.execPath, [cli, 'query', 'wrappers', 'GET /api/v2/version'],
+      { cwd: root, encoding: 'utf8', env: { ...process.env, XDG_CACHE_HOME: path.join(dir, 'cache') } });
+    const output = run();
+    if (!edit) return output;
+    edit(path.join(dir, 'repo'));
+    return [output, run()];
+  };
+  const layers = output => output.match(/^\d+ \S+ middleware \w+/gm)?.map(row => row.split(' ').pop()) ?? [];
+  const unresolved = /^# partial: (?:conditional registration|middleware callable unresolved|FastAPI loop registration unresolved)/m;
+
+  const output = query();
+  assert.deepEqual(layers(output), ['HttpAccessLogMiddleware', 'GZipMiddleware', 'TokenRefreshMiddleware'], output);
+  assert.match(output, /^3 src\/pkg\/api\/core_api\/app\.py:\d+ middleware TokenRefreshMiddleware\(skip_path_prefixes=\(f"\{_STATIC_URL_PATH\}\/",\)\) \[app; add_middleware; def src\/pkg\/api\/auth\/middlewares\/refresh_token\.py:\d+\]\nhandler src\/pkg\/api\/core_api\/routes\/public\/version\.py:\d+ get_version$/m);
+  assert.doesNotMatch(output, /CORSMiddleware \[|HttpMetricsMiddleware \[|AllAdminMiddleware|\[cond\]/);
+  assert.doesNotMatch(output, unresolved);
+  assert.doesNotMatch(output, /^# complete/m);
+  assert.match(output, /^# assumes core\.auth_manager unset -> default "pkg\.api\.auth\.managers\.simple\.simple_manager\.DefaultAuthManager" \(src\/pkg\/config_templates\/config\.yml:\d+; env may override\)$/m);
+  assert.match(output, /^# assumes api\.access_control_allow_origins unset -> default \[\] \(src\/pkg\/config_templates\/config\.yml:\d+; env may override\)$/m);
+  assert.match(output, /^# assumes .*allow_origins or allow_methods or allow_headers or allow_origin_regex is false at defaults: middleware CORSMiddleware not registered \(src\/pkg\/api\/core_api\/app\.py:\d+; env may override\)$/m);
+  assert.match(output, /^# assumes metrics\.statsd_on unset -> default False \(src\/pkg\/config_templates\/config\.yml:\d+; env may override\)$/m);
+  assert.match(output, /^# assumes metrics_utils\.is_metrics_enabled\(\) is false at defaults: middleware HttpMetricsMiddleware not registered \(src\/pkg\/api\/app\.py:\d+; env may override\)$/m);
+
+  // The symlink target leaves the checkout (the only .git marker is inside the analysed root, or there is none): the
+  // shared parser is not indexed, `conf` is no configuration reader and every guard stays undecided.
+  for (const options of [{ gitInCore: true }, { noGit: true }]) {
+    const out = query(options);
+    assert.match(out, /^1 src\/pkg\/api\/core_api\/app\.py:\d+ middleware CORSMiddleware\(.*\[cond\]$/m, out);
+    assert.match(out, /^# partial: conditional registration \(src\/pkg\/api\/core_api\/app\.py:34\)$/m);
+    assert.match(out, /^# partial: FastAPI loop registration unresolved/m);
+  }
+  // Template defaults decide: metrics on keeps the middleware without [cond]; all_admins adds the manager's middleware,
+  // registered after the token refresh middleware and so right outside it.
+  const metrics = query({ statsdOn: true });
+  assert.deepEqual(layers(metrics), ['HttpAccessLogMiddleware', 'HttpMetricsMiddleware', 'GZipMiddleware', 'TokenRefreshMiddleware'], metrics);
+  assert.doesNotMatch(metrics, /\[cond\]/);
+  const admins = query({ allAdmins: true });
+  assert.deepEqual(layers(admins), ['HttpAccessLogMiddleware', 'GZipMiddleware', 'AllAdminMiddleware', 'TokenRefreshMiddleware'], admins);
+  assert.match(admins, /^# assumes core\.all_admins unset -> default True /m);
+  assert.doesNotMatch(admins, unresolved);
+  // A write of another class to the singleton keeps the loop partial.
+  const other = query({ purge: '_ManagerState.instance = OtherManager()' });
+  assert.match(other, /^# partial: FastAPI loop registration unresolved: _ManagerState\.instance is assigned OtherManager\(\), not one configured class \(src\/pkg\/api\/core_api\/app\.py:\d+\)$/m);
+  assert.doesNotMatch(other, /TokenRefreshMiddleware/);
+  // The app writes the CORS option itself: the guard stays undecided.
+  const written = query({ confSet: true });
+  assert.match(written, /^1 src\/pkg\/api\/core_api\/app\.py:\d+ middleware CORSMiddleware\(.*\[cond\]$/m, written);
+  assert.match(written, /^# partial: conditional registration \(src\/pkg\/api\/core_api\/app\.py:\d+\)$/m);
+  // Editing the linked shared parser refreshes the index: without its getters `conf` is no configuration reader.
+  const [before, after] = query({}, repo => {
+    const file = path.join(repo, 'shared/configuration/src/pkg_shared/configuration/parser.py');
+    fs.writeFileSync(file, fs.readFileSync(file, 'utf8').replace('class SharedConfigParser(ConfigParser):', 'class SharedConfigParser:')
+      .replace(/def get(boolean|list|import)?\(/g, 'def fetch$1('));
+  });
+  assert.doesNotMatch(before, /\[cond\]/);
+  assert.match(after, /^1 src\/pkg\/api\/core_api\/app\.py:\d+ middleware CORSMiddleware\(.*\[cond\]$/m, after);
 });
