@@ -70,7 +70,7 @@ export class GoPackages {
           tree.delete();
           continue;
         }
-        this.dependencyInputs.push(absolute);
+        if (!this.dependencyInputs.includes(absolute)) this.dependencyInputs.push(absolute);
         for (const spec of children(tree.rootNode).filter(node => node.type === 'import_declaration')
           .flatMap(node => children(node)).flatMap(node => node.type === 'import_spec_list' ? children(node) : [node])) {
           const path = goString(field(spec, 'path')?.text ?? '');
@@ -81,6 +81,76 @@ export class GoPackages {
       if (files.length) found = { files, source };
     }
     this.dependencies.set(importPath, found);
+    return found;
+  }
+
+  // Whether a non-test Go file of a package of a required module contains a text, read without parsing (to skip
+  // parsing packages that cannot matter). False when its source is not on disk.
+  private readonly mentioned = new Map<string, boolean>();
+  dependencyMentions(importPath: string, needle: string) {
+    const key = `${importPath}\0${needle}`;
+    if (this.mentioned.has(key)) return this.mentioned.get(key)!;
+    const source = this.parser && !this.sourcePackages(importPath).length ?
+      (this.modules ??= new GoModules(this.root, this.manifest)).locate(importPath) : undefined;
+    let found = false;
+    try {
+      for (const name of source ? readdirSync(source.dir) : []) {
+        if (!name.endsWith('.go') || name.endsWith('_test.go') || /^[._]/.test(name)) continue;
+        const absolute = join(source!.dir, name);
+        if (statSync(absolute).isFile() && statSync(absolute).size <= 1024 * 1024 && readFileSync(absolute, 'utf8').includes(needle)) {
+          found = true;
+          break;
+        }
+      }
+    } catch {
+      found = false;
+    }
+    this.mentioned.set(key, found);
+    return found;
+  }
+
+  // Every package of the required module holding a package (see dependency), with the text of its non-test Go files, to
+  // find which of them name something before parsing any: the module's directories, without testdata, vendor, hidden or
+  // `_` directories and nested modules. Undefined when the module's source is not on disk or is larger than the limits
+  // (then not every package is known). The files read are dependency inputs (see dependencyPaths).
+  modulePackages(importPath: string): { path: string; text: string }[] | undefined {
+    const source = this.parser && !this.sourcePackages(importPath).length ?
+      (this.modules ??= new GoModules(this.root, this.manifest)).locate(importPath) : undefined;
+    if (!source) return;
+    const found: { path: string; text: string }[] = [];
+    const read: string[] = [];
+    let directories = 0, bytes = 0;
+    const visit = (dir: string, sub: string): boolean => {
+      if (++directories > 4096) return false;
+      let entries;
+      try {
+        entries = readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0);
+      } catch {
+        return false;
+      }
+      if (sub && entries.some(entry => entry.name === 'go.mod' && entry.isFile())) return true;
+      const texts: string[] = [];
+      for (const entry of entries) {
+        if (!entry.isFile() || !entry.name.endsWith('.go') || entry.name.endsWith('_test.go') || /^[._]/.test(entry.name)) continue;
+        try {
+          const text = readFileSync(join(dir, entry.name), 'utf8');
+          read.push(join(dir, entry.name));
+          bytes += text.length;
+          texts.push(text);
+        } catch {
+          return false;
+        }
+        if (bytes > 64 * 1024 * 1024) return false;
+      }
+      if (texts.length) found.push({ path: sub ? `${source.module}/${sub}` : source.module, text: texts.join('\n') });
+      for (const entry of entries) {
+        if (!entry.isDirectory() || /^[._]/.test(entry.name) || entry.name === 'testdata' || entry.name === 'vendor') continue;
+        if (!visit(join(dir, entry.name), sub ? `${sub}/${entry.name}` : entry.name)) return false;
+      }
+      return true;
+    };
+    if (!visit(source.root, '')) return;
+    for (const file of read) if (!this.dependencyInputs.includes(file)) this.dependencyInputs.push(file);
     return found;
   }
 

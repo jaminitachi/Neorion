@@ -847,8 +847,8 @@ export class GroupFlow {
       // A router a library hands out (`r := lib.Engine(); r.GET(...)`, in a file importing Gin): its routes are indexed on
       // an engine of unresolved origin. A call handed one of the analyzed engines (`p.Use(r)`) is not such a router.
       if (typeof receiver === 'object' && receiver.kind === 'reference' && receiver.external && !receiver.def &&
-        registration.test(method) && !args.some(arg => isGroup(arg.value)) &&
-        [...frame.file.imports.values()].some(path => path.startsWith(ginModule))) {
+        registration.test(method) && !args.some(arg => isGroup(arg.value) || this.seededValue(arg.value, frame)) &&
+        ([...frame.file.imports.values()].some(path => path.startsWith(ginModule)) || this.seededValue(receiver, frame))) {
         return this.groupCall(this.anchor(`${receiver.external}${receiver.call ?? ''}`, true, field(callee, 'operand')!, frame), method, args, node, frame);
       }
       if (typeof receiver === 'object' && receiver.kind === 'package' && receiver.path === cobraModule &&
@@ -953,16 +953,37 @@ export class GroupFlow {
   private anchor(key: string | undefined, engine: boolean, node: Node, frame: Frame, detached = false): Group {
     const known = key === undefined ? undefined : this.anchors.get(key);
     if (known) return known;
-    const origin: Origin = detached ? { guards: new Set(), calls: new Set() } :
-      { guards: new Set(frame.guards.map(guard => guard.id)), calls: new Set(frame.invocations) };
     const library = engine && key !== undefined ? this.libraryEngine(key) : undefined;
+    // An engine a library built exists before the app touches it: guards where it is first met do not guard it. Every
+    // getter of the same variable hands out the same engine.
+    const shared = library && this.anchors.get(library.holder);
+    if (shared) {
+      this.anchors.set(key!, shared);
+      return shared;
+    }
+    const origin: Origin = detached || library ? { guards: new Set(), calls: new Set() } :
+      { guards: new Set(frame.guards.map(guard => guard.id)), calls: new Set(frame.invocations) };
     const group: Group = library ? this.seededEngine(library, origin, frame) :
       { kind: 'group', path: engine ? '/' : '/<?>', engine, layers: [], issues: [], routes: [], prefix: [], origin };
     if (key !== undefined) this.anchors.set(key, group);
+    if (library) this.anchors.set(library.holder, group);
     this.registries.push(group.routes);
     this.engines.push(group);
     if (!library) this.issue(frame, node, 'engine origin unresolved', group);
     return group;
+  }
+
+  // The engine a getter's result is (`lib.GetEngine()`), when a required module builds it (see libraryEngine). `node`:
+  // where it is first met, to anchor it there; without it, only an engine already anchored or one that would be.
+  private seededValue(value: Value, frame: Frame, node?: Node): Group | undefined {
+    if (typeof value !== 'object' || value.kind !== 'reference' || !value.external || value.def) return;
+    const key = `${value.external}${value.call ?? ''}`;
+    if (!/^[^#]+#\w+\(\)$/.test(key)) return;
+    const known = this.anchors.get(key);
+    if (known) return known;
+    if (!this.libraryEngine(key)) return;
+    return node ? this.anchor(key, true, node, frame, true) : { kind: 'group', path: '/', engine: true, layers: [], issues: [], routes: [],
+      origin: { guards: new Set(), calls: new Set() } };
   }
 
   // The engine a required module builds and the app gets from its getter (`lib.GetEngine()`, the anchor key
@@ -1412,9 +1433,11 @@ export class GroupFlow {
 
   private escapeArguments(args: Argument[], frame: Frame, node: Node, callee: string) {
     const seen = new Set<object>();
-    const escape = (value: Value) => {
-      if (typeof value !== 'object' || seen.has(value)) return;
-      seen.add(value);
+    const escape = (given: Value) => {
+      if (typeof given !== 'object' || seen.has(given)) return;
+      seen.add(given);
+      // A library's engine handed on (`p.Use(lib.GetEngine())`), as one the app built.
+      const value = this.seededValue(given, frame, node) ?? given;
       if (isGroup(value)) {
         // The literal prefix the call can add routes under: the group's, joined with a literal path argument.
         const path = args.map(arg => /^(?:interpreted|raw)_string_literal$/.test(arg.node.type) ? literal(arg.node) : undefined)
@@ -2317,7 +2340,7 @@ export class GroupFlow {
     const receiver = this.dereference(this.evaluate(operand, frame));
     if (isGroup(receiver)) return receiver;
     if (typeof receiver === 'object' && receiver.kind === 'reference' && receiver.external && !receiver.def &&
-      [...frame.file.imports.values()].some(path => path.startsWith(ginModule))) {
+      ([...frame.file.imports.values()].some(path => path.startsWith(ginModule)) || this.seededValue(receiver, frame))) {
       return this.anchor(`${receiver.external}${receiver.call ?? ''}`, true, operand, frame, true);
     }
   }
@@ -2445,7 +2468,6 @@ export class GroupFlow {
     // Only a seeded engine is looked up here: any other list keeps the generic walk, which meets it first where written.
     const receiver = this.dereference(this.evaluate(operand, frame));
     const library = typeof receiver === 'object' && receiver.kind === 'reference' && receiver.external && !receiver.def &&
-      [...frame.file.imports.values()].some(path => path.startsWith(ginModule)) &&
       this.libraryEngine(`${receiver.external}${receiver.call ?? ''}`);
     const group = isGroup(receiver) ? receiver : library ? this.handlersOf(list, frame) : undefined;
     if (!group?.seeded || group.inexact || group.byValue) return;

@@ -7,18 +7,22 @@ import { constrained, type GoFile, type GoPackages } from './GoPackages';
 // A Gin engine a required module builds and hands out through a getter (`lib.GetEngine()` returning a package-level
 // `var r *gin.Engine`, possibly through one-line forwarders), read from that module's source (GoPackages.dependency).
 // `entries`: the handlers the library's constructor adds, in order: gin.Default()'s Logger and Recovery, then each
-// argument of each `r.Use(...)` after `r = gin.New()` / `r = gin.Default()` (`cond` when the Use call is in a branch).
-// Nothing else of the library is read: its routes, NoRoute/NoMethod handlers and other calls add no layer; anything
-// else touching the engine (passing it on, writing its handler list, another package function using it) is an issue.
+// argument of each `r.Use(...)` (or `r.Use(a).Use(b)`) after `r = gin.New()` / `r = gin.Default()` (`cond` when the
+// Use call is in a branch or after a return the constructor may take). Nothing else of the library is read: its
+// NoRoute/NoMethod handlers and other calls add no layer; anything else touching the engine (routes the library
+// registers on it, passing it on, writing its handler list, another function of the module using the variable or
+// calling a getter of it) is an issue.
 // `runtime`: the name runtime.FuncForPC gives the handler, when known (see runtimeName).
+// `holder`: `<package>#<variable>`, the same engine whichever getter handed it out.
 export type SeedEntry = Site & { name: string; call?: string; via: string; runtime?: string; cond: boolean };
-export type LibraryEngine = { entries: SeedEntry[]; server: Site; note: string; issues: BackendIssue[]; module: string };
+export type LibraryEngine = { entries: SeedEntry[]; server: Site; note: string; issues: BackendIssue[]; module: string; holder: string };
 
 type Found = { file: GoFile; node: Node };
 const maxHops = 4;
-// Engine methods that add no handler to the chain of the routes the app registers: serving, settings, the library's own
-// routes and its 404/405 handlers (never a layer).
-const passive = /^(?:NoRoute|NoMethod|Static\w*|SetTrustedProxies|SetHTMLTemplate|LoadHTML\w+|SetFuncMap|Delims|Group|Handle|Any|Match|GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS|Routes|Run\w*|Handler|ServeHTTP|HandleContext)$/;
+// Engine methods that add no handler to the chain of the routes the app registers: serving, settings and its 404/405
+// handlers (never a layer). Routes the library registers are not read: they are an issue (an app route may answer
+// instead, or be shadowed).
+const passive = /^(?:NoRoute|NoMethod|SetTrustedProxies|SetHTMLTemplate|LoadHTML\w+|SetFuncMap|Delims|Routes|Run\w*|Handler|ServeHTTP|HandleContext)$/;
 const statementsOf = (block?: Node | null) => {
   const inner = children(block);
   return inner.length === 1 && inner[0].type === 'statement_list' ? children(inner[0]) : inner;
@@ -28,15 +32,19 @@ const statementsOf = (block?: Node | null) => {
 export function libraryEngine(packages: GoPackages, pkg: string, getter: string,
   called: (pkg: string, name: string) => boolean): LibraryEngine | undefined {
   const chain: string[] = [];
+  const getters: { pkg: string; name: string }[] = [];
   let target: { pkg: string; name: string } | undefined = { pkg, name: getter };
   let holder: { pkg: string; name: string } | undefined;
   for (let hop = 0; target && hop < maxHops && !holder; hop++) {
+    // A function returning *gin.Engine is in a file importing Gin: other packages are not parsed.
+    if (!packages.dependencyMentions(target.pkg, `"${ginModule}"`)) return;
     const fn = packageFunction(packages, target.pkg, target.name);
     const statements = fn && statementsOf(field(fn.node, 'body'));
     if (!fn || statements?.length !== 1 || statements[0].type !== 'return_statement') return;
     const values = children(children(statements[0])[0]);
     if (values.length !== 1) return;
     chain.push(`${fn.file.packageName}.${target.name}()`);
+    getters.push(target);
     const value = values[0];
     if (value.type === 'identifier') holder = { pkg: target.pkg, name: value.text };
     else if (value.type === 'call_expression' && !children(field(value, 'arguments')).length) {
@@ -94,27 +102,49 @@ export function libraryEngine(packages: GoPackages, pkg: string, getter: string,
       entries.push({ ...display(chosen.file, right), name: `gin.${name}`, call: '()', via: 'gin.Default()', runtime: ginRuntime(name), cond: false });
     }
   }
+  // Returns of the constructor after the construction (outside function literals): a Use after one may not run.
+  const returns: Node[] = [];
+  for (const stack = [body!]; stack.length;) {
+    const node = stack.pop()!;
+    if (node.type === 'func_literal') continue;
+    if (node.type === 'return_statement' && node.startIndex > assignment.endIndex) returns.push(node);
+    stack.push(...children(node));
+  }
   // Every other mention of the variable after the construction, in source order.
   for (const node of chosen.nodes.filter(node => node.startIndex > assignment.endIndex)) {
-    const selector = node.parent;
-    const call = selector?.parent;
-    const method = selector?.type === 'selector_expression' && field(selector, 'operand')?.equals(node) ? field(selector, 'field')?.text : undefined;
-    if (method && call?.type === 'call_expression' && field(call, 'function')?.equals(selector!) && !insideLiteral(call, chosen.fn)) {
-      if (method === 'Use') {
-        for (const arg of children(field(call, 'arguments'))) {
-          if (arg.type === 'variadic_argument') {
-            unresolved(chosen.file, arg, `${text(arg)} spread into ${text(selector!)}`);
-            continue;
-          }
-          const callee = arg.type === 'call_expression' ? field(arg, 'function') : undefined;
-          entries.push({ ...display(chosen.file, call), name: text(callee ?? arg), call: callee ? text(field(arg, 'arguments')!) : undefined,
-            via: text(selector!), runtime: runtimeName(packages, chosen.file, arg), cond: branched(call, chosen.fn) });
-        }
-        continue;
-      }
-      if (passive.test(method)) continue;
+    let selector = node.parent;
+    let call = selector?.parent;
+    let method = selector?.type === 'selector_expression' && field(selector, 'operand')?.equals(node) ? field(selector, 'field')?.text : undefined;
+    if (!method || call?.type !== 'call_expression' || !field(call, 'function')?.equals(selector!) || insideLiteral(call, chosen.fn)) {
+      unresolved(chosen.file, node.parent ?? node, text(node.parent ?? node));
+      continue;
     }
-    unresolved(chosen.file, node.parent ?? node, text(node.parent ?? node));
+    // `r.Use(a).Use(b)`: Use returns the engine's router.
+    while (method === 'Use') {
+      const cond = branched(call!, chosen.fn) || returns.some(ret => ret.startIndex < call!.startIndex);
+      for (const arg of children(field(call!, 'arguments'))) {
+        if (arg.type === 'variadic_argument') {
+          unresolved(chosen.file, arg, `${text(arg)} spread into ${text(selector!)}`);
+          continue;
+        }
+        const callee = arg.type === 'call_expression' ? field(arg, 'function') : undefined;
+        entries.push({ ...display(chosen.file, call!), name: text(callee ?? arg), call: callee ? text(field(arg, 'arguments')!) : undefined,
+          via: text(selector!), runtime: runtimeName(packages, chosen.file, arg), cond });
+      }
+      const outer: Node | null = call!.parent;
+      if (outer?.type !== 'selector_expression') {
+        method = undefined;
+        break;
+      }
+      selector = outer;
+      call = outer.parent;
+      method = field(outer, 'field')?.text;
+      if (call?.type !== 'call_expression' || !field(call, 'function')?.equals(outer)) {
+        unresolved(chosen.file, outer, text(outer));
+        method = undefined;
+      }
+    }
+    if (method && !passive.test(method)) unresolved(chosen.file, call!, text(call!));
   }
   // Other functions of the package that may change the engine; `return r` getters only hand it out.
   for (const use of uses) {
@@ -127,12 +157,96 @@ export function libraryEngine(packages: GoPackages, pkg: string, getter: string,
       break;
     }
   }
+  moduleUses(packages, holder, getters, unresolved);
   const server = display(chosen.file, right);
   const source = packages.dependency(holder.pkg)!.source;
   const packageName = chosen.file.packageName;
   const note = `# engine: ${chain.join(' > ')} > gin.${constructorName}() in ${packageName}.${field(chosen.fn, 'name')!.text} ` +
     `(${server.file}:${server.line}; dependency source)`;
-  return { entries, server, note, issues, module: source.module };
+  return { entries, server, note, issues, module: source.module, holder: `${holder.pkg}#${holder.name}` };
+}
+
+// Other code of the library's module reaching the engine: a call of a getter of it (those of the chain, and any one-line
+// forwarder `func F() *gin.Engine { return G() }` to one of those, found in turn) or, when exported, a use of the
+// variable from another package. Such code may add handlers or routes the analysis does not read: each is an issue.
+// The forwarders themselves only hand the engine out. Every package of the module is looked at, but only those naming
+// a getter or the variable are parsed. A module too large to look at is an issue.
+function moduleUses(packages: GoPackages, holder: { pkg: string; name: string }, getters: { pkg: string; name: string }[],
+  unresolved: (file: GoFile, node: Node, what: string) => void) {
+  const all = packages.modulePackages(holder.pkg);
+  if (!all) {
+    const file = packages.dependency(holder.pkg)!.files[0];
+    unresolved(file, file.tree.rootNode, `module of ${holder.pkg} not fully read`);
+    return;
+  }
+  const exported = /^[A-Z]/.test(holder.name);
+  const engine = new Set(getters.map(({ pkg, name }) => `${pkg}#${name}`));
+  const forwarders = new Set<string>();
+  const reported = new Set<string>();
+  for (let size = -1; size !== engine.size;) {
+    size = engine.size;
+    const names = new Set([...engine].map(key => key.slice(key.indexOf('#') + 1)));
+    if (exported) names.add(holder.name);
+    const pattern = new RegExp(`\\b(?:${[...names].join('|')})\\b`);
+    for (const { path, text: source } of all) {
+      if (!pattern.test(source)) continue;
+      for (const file of packages.dependency(path)?.files ?? []) {
+        for (const fn of children(file.tree.rootNode).filter(node => node.type === 'function_declaration' || node.type === 'method_declaration')) {
+          const key = `${path}#${field(fn, 'name')?.text}`;
+          for (const node of mentions(fn, names)) {
+            const { target, call } = resolveMention(file, node);
+            const isVariable = target === `${holder.pkg}#${holder.name}` && target.slice(0, target.indexOf('#')) !== path;
+            if (!isVariable && (!target || !engine.has(target))) continue;
+            if (!isVariable && call && forwarder(fn, call) && fn.type === 'function_declaration') {
+              if (!engine.has(key)) forwarders.add(key);
+              continue;
+            }
+            if (reported.has(key)) continue;
+            reported.add(key);
+            unresolved(file, node, `${field(fn, 'name')?.text} uses the engine`);
+          }
+        }
+      }
+    }
+    for (const key of forwarders) engine.add(key);
+  }
+}
+
+// Identifiers with one of the names in a function body (a call's function or a selector's field).
+function mentions(fn: Node, names: Set<string>) {
+  const found: Node[] = [];
+  const stack = [field(fn, 'body')];
+  while (stack.length) {
+    const node = stack.pop();
+    if (!node) continue;
+    if ((node.type === 'identifier' || node.type === 'field_identifier') && names.has(node.text)) found.push(node);
+    stack.push(...children(node));
+  }
+  return found;
+}
+
+// The package symbol an identifier names (`<import path>#<name>`): a bare identifier of the file's package, or the
+// field of `alias.Name` for an imported package; `call` is the call it is the function of, if any.
+function resolveMention(file: GoFile, node: Node): { target?: string; call?: Node } {
+  let target: string | undefined;
+  let callee = node;
+  if (node.type === 'identifier' && !(node.parent?.type === 'selector_expression' && field(node.parent, 'operand')?.equals(node))) {
+    target = `${file.pkg}#${node.text}`;
+  } else if (node.type === 'field_identifier' && node.parent?.type === 'selector_expression' && field(node.parent, 'field')?.equals(node)) {
+    const operand = field(node.parent, 'operand');
+    const path = operand?.type === 'identifier' ? file.imports.get(operand.text) : undefined;
+    if (path) target = `${path}#${node.text}`;
+    callee = node.parent;
+  }
+  const call = callee.parent?.type === 'call_expression' && field(callee.parent, 'function')?.equals(callee) ? callee.parent : undefined;
+  return { target, call };
+}
+
+// `func F() <result> { return <call>() }`: the function only hands out what the call returns.
+function forwarder(fn: Node, call: Node) {
+  const statements = statementsOf(field(fn, 'body'));
+  const values = statements.length === 1 && statements[0].type === 'return_statement' ? children(children(statements[0])[0]) : [];
+  return !children(field(fn, 'parameters')).length && !children(field(call, 'arguments')).length && values.length === 1 && values[0].equals(call);
 }
 
 function packageFunction(packages: GoPackages, pkg: string, name: string): Found | undefined {

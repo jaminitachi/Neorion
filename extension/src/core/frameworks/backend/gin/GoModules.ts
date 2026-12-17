@@ -6,7 +6,8 @@ import { delimiter, isAbsolute, join, posix, relative, resolve } from 'node:path
 // Only modules the go.mod requires are looked up. A replace directive is honoured: a local path is read in place, a
 // module replacement at its own path and version. `display` names files in answers: the cache path from the module
 // (`example.com/lib@v1.2.0/sub/file.go`), or the path relative to the module root for vendored and local sources.
-export type DependencyPackage = { dir: string; display: string; module: string; label: string };
+// `root`: the directory of the module's root package (vendor/<module path> for a vendored module).
+export type DependencyPackage = { dir: string; display: string; module: string; label: string; root: string };
 
 type Requirement = { path: string; version: string };
 type Replacement = { from: string; fromVersion?: string; to: string; toVersion?: string };
@@ -51,7 +52,8 @@ export class GoModules {
     const sub = importPath.slice(required.path.length).replace(/^\//, '');
     const vendored = join(this.root, 'vendor', ...importPath.split('/'));
     if (isDirectory(vendored)) {
-      return { dir: vendored, display: posix.join('vendor', importPath), module: required.path, label: `${required.path} (vendor)` };
+      return { dir: vendored, display: posix.join('vendor', importPath), module: required.path, label: `${required.path} (vendor)`,
+        root: join(this.root, 'vendor', ...required.path.split('/')) };
     }
     const replacement = this.replaces.find(({ from, fromVersion }) => from === required.path && (!fromVersion || fromVersion === required.version));
     if (replacement && /^(?:\.{1,2}(?:\/|$)|\/)/.test(replacement.to) || replacement && isAbsolute(replacement.to)) {
@@ -59,7 +61,7 @@ export class GoModules {
       if (!isDirectory(dir)) return;
       const inside = relative(this.root, dir).split('\\').join('/');
       const display = inside && !inside.startsWith('..') ? inside : posix.join(replacement.to, sub);
-      return { dir, display, module: required.path, label: `${required.path} => ${replacement.to}` };
+      return { dir, display, module: required.path, label: `${required.path} => ${replacement.to}`, root: resolve(this.root, replacement.to) };
     }
     if (replacement && !replacement.toVersion) return;
     const path = replacement ? replacement.to : required.path;
@@ -68,7 +70,8 @@ export class GoModules {
     for (const cache of this.caches()) {
       const dir = join(cache, ...versioned.split('/'), ...sub ? sub.split('/') : []);
       if (isDirectory(dir)) {
-        return { dir, display: posix.join(`${path}@${version}`, sub), module: required.path, label: `${path}@${version}` };
+        return { dir, display: posix.join(`${path}@${version}`, sub), module: required.path, label: `${path}@${version}`,
+          root: join(cache, ...versioned.split('/')) };
       }
     }
   }

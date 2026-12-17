@@ -6883,3 +6883,77 @@ test('Gin keeps the library engine unresolved without its source, a decided cons
   own.edit('app', 'router/routers.go', source => source.replace('r := webkit.GetEngine()', 'r := gin.Default()\n\t_ = webkit.GetEngine'));
   golden('gin-library-engine-own-default', own.query('POST /api/login'));
 });
+
+// The library engine seeded only when nothing else may change it, and the same engine however the app reaches it. A main
+// that builds the library engine and registers the app's routes directly answers `# complete` (the base of each case).
+test('Gin treats a seeded library engine as the engine everywhere and stays partial where the library may change it', t => {
+  const directMain = (imports, body) => 'package main\n\nimport (\n\tkitRouter "example.com/webkit/router"\n' +
+    imports.map(line => `\t${line}\n`).join('') + '\n\t"example.com/app/router"\n)\n\nfunc main() {\n\tkitRouter.Init()\n' +
+    body + '\trouter.InitRouter()\n\t_ = kitRouter.GetEngine().Run(":8080")\n}\n';
+  const project = (imports = [], body = '') => {
+    const made = libraryEngineProject(t);
+    made.edit('app', 'main.go', () => directMain(imports, body));
+    return made;
+  };
+  const seededRows = ['example.com/webkit@v1.4.2/router/router.go:14 recovery()', 'example.com/webkit@v1.4.2/router/router.go:16 limitRequestBody()',
+    'router/access_log.go:20 audit.AccessLogger(nil)', 'handler public.Healthz'];
+  const base = project().query('GET /healthz');
+  assert.deepEqual(libraryRows(base), seededRows, base);
+  assert.match(base, /^# complete: indexed backend chains$/m, base);
+
+  // Another package of the library's module adds middleware through a getter (directly, through a forwarder, or from a
+  // local): it is not read, so the answer is partial.
+  for (const [getter, setup] of [['example.com/webkit/router', 'router.GetEngine().Use(tracing())'],
+    ['example.com/webkit', 'webkit.GetEngine().Use(tracing())'],
+    ['example.com/webkit/router', 'e := router.GetEngine()\n\te.Use(tracing())']]) {
+    const sibling = project(['"example.com/webkit/observability"'], '\tobservability.Setup()\n');
+    fs.mkdirSync(path.join(sibling.modcache, 'example.com/webkit@v1.4.2/observability'));
+    fs.writeFileSync(path.join(sibling.modcache, 'example.com/webkit@v1.4.2/observability/obs.go'), 'package observability\n\nimport (\n' +
+      `\t"github.com/gin-gonic/gin"\n\n\t"${getter}"\n)\n\nfunc tracing() gin.HandlerFunc { return func(c *gin.Context) { c.Next() } }\n\n` +
+      `func Setup() {\n\t${setup}\n}\n`);
+    const output = sibling.query('GET /healthz');
+    assert.match(output, /^# partial: library engine setup unresolved: Setup uses the engine \(example\.com\/webkit@v1\.4\.2\/observability\/obs\.go:12\)$/m, output);
+    assert.doesNotMatch(output, /# complete/, output);
+  }
+
+  // The engine handed to a library (`p.Use(r)`): that call may add handlers.
+  const handed = project(['"example.com/metrics"'], '\tp := metrics.New()\n\tp.Use(kitRouter.GetEngine())\n');
+  handed.edit('app', 'go.mod', source => source + '\nrequire example.com/metrics v0.1.0\n');
+  const escaped = handed.query('GET /healthz');
+  assert.match(escaped, /^# partial: unresolved registration call p\.Use \(main\.go:\d+\)$/m, escaped);
+  assert.doesNotMatch(escaped, /# complete/, escaped);
+
+  // The engine exists before the app first touches it: a guard there or an early return before a Use guards only that Use.
+  const guarded = project(['"os"', '"example.com/app/middleware"'], '');
+  guarded.edit('app', 'main.go', source => source.replace('func main() {', 'func setupMiddleware(enable bool) {\n\tif !enable {\n\t\treturn\n\t}\n' +
+    '\tr := kitRouter.GetEngine()\n\tr.Use(middleware.CORS())\n}\n\nfunc main() {')
+    .replace('\trouter.InitRouter()', '\tsetupMiddleware(os.Getenv("ENABLE_CORS") == "1")\n\trouter.InitRouter()'));
+  const early = guarded.query('GET /healthz');
+  assert.match(early, /^\d+ main\.go:\d+ engine-middleware middleware\.CORS\(\) .*\[cond\]/m, early);
+  assert.doesNotMatch(early, /# complete/, early);
+
+  // Two getters of the same variable (the forwarder in main, the subpackage's in the app's router) hand out one engine.
+  const getters = project(['"example.com/app/middleware"'], '\tkitRouter.GetEngine().Use(middleware.CORS())\n');
+  const shared = getters.query('GET /healthz');
+  assert.match(shared, /^\d+ main\.go:\d+ engine-middleware middleware\.CORS\(\)/m, shared);
+  assert.doesNotMatch(shared, /# complete/, shared);
+
+  // The library's constructor: `r.Use(a).Use(b)` adds both, a Use after a return it may take is conditional, and routes
+  // it registers are not read (the app's routes may answer instead).
+  const chained = project();
+  chained.edit('cache', 'router/router.go', source => source.replace('\tr.Use(recovery())\n\n\tr.Use(limitRequestBody())', '\tr.Use(recovery()).Use(limitRequestBody())'));
+  const both = chained.query('GET /healthz');
+  assert.deepEqual(libraryRows(both), ['example.com/webkit@v1.4.2/router/router.go:14 recovery()', 'example.com/webkit@v1.4.2/router/router.go:14 limitRequestBody()',
+    'router/access_log.go:20 audit.AccessLogger(nil)', 'handler public.Healthz'], both);
+  const returning = project();
+  returning.edit('cache', 'router/router.go', source => source.replace('var r *gin.Engine', 'var r *gin.Engine\n\nvar quiet bool')
+    .replace('\tr.Use(gin.Logger())', '\tif quiet {\n\t\treturn\n\t}\n\tr.Use(gin.Logger())'));
+  const skipped = returning.query('GET /healthz');
+  assert.match(skipped, /^\d+ \S+router\.go:\d+ engine-middleware gin\.Logger\(\) .*\[cond\]/m, skipped);
+  assert.doesNotMatch(skipped, /# complete/, skipped);
+  const routes = project();
+  routes.edit('cache', 'router/router.go', source => source.replace('\tr.NoRoute', '\tr.GET("/api/healthz", func(c *gin.Context) {})\n\tr.NoRoute'));
+  const routed = routes.query('GET /healthz');
+  assert.match(routed, /^# partial: library engine setup unresolved: r\.GET\("\/api\/healthz", func\(c \*gin\.Context\) \{\}\) \(example\.com\/webkit@v1\.4\.2\/router\/router\.go:19\)$/m, routed);
+  assert.doesNotMatch(routed, /# complete/, routed);
+});
