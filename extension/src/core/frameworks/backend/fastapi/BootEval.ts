@@ -1,5 +1,5 @@
-import { statSync } from 'node:fs';
-import { join } from 'node:path';
+import { readFileSync, statSync } from 'node:fs';
+import { join, posix, relative, sep } from 'node:path';
 import type { BackendIssue, Site } from '../BackendTypes';
 import { RunEnv } from '../RunEnv';
 import {
@@ -10,24 +10,41 @@ import { identity, ref, site, type PyModules, type Ref, type Scope } from './PyM
 
 // One assumption a value rests on: an env var or settings field read at its default, rendered as a `# assumes` note.
 // An empty list means the value is exact.
-export type GuardAssumption = { note: string; at: Site; kind: 'settings' | 'env'; summary: string; envFile?: boolean };
+export type GuardAssumption = { note: string; at: Site; kind: 'settings' | 'env' | 'config'; summary: string; envFile?: boolean };
 export type GuardResult = { value: boolean; text: string; negatedText: string; at: Site; assumptions: GuardAssumption[]; env: boolean; detail: string };
 export type Prim = string | number | boolean | null;
 // Reports a partial on a list of issues at a site (Registration keeps the module each issue was added from).
 export type IssueSink = (issues: BackendIssue[], reason: string, at: Ref) => void;
+// Arguments of a call as Python binds them to parameters: positional values in order and keyword values by name.
+export type CallArguments = { positional: Ref[]; keywords: Map<string, Ref> };
+// A function body scope with its parameters bound, and the arguments its `*args`/`**kwargs` parameters collected.
+export type Bound = { scope: Scope; extra: CallArguments; self?: string; star?: string; doubleStar?: string };
+// The elements an iterable yields at boot, in order; each element is one ref, or a (key, value) pair for dict.items().
+// Each ref is an expression in a bound scope, so names in it resolve as they would when that element is used.
+export type Items = { items: Ref[][]; assumptions: GuardAssumption[] };
 
-type EvalVal = Prim | EvalVal[];
+// A dict value: string keys only (other keys may compare equal across types), in insertion order.
+type DictVal = { dict: Map<string, EvalVal> };
+type EvalVal = Prim | EvalVal[] | DictVal;
 type Env = Map<string, EvalVal | undefined>;
 const NEXT = Symbol('next');
-const truthy = (v: EvalVal): boolean => Array.isArray(v) || typeof v === 'string' ? v.length > 0 : typeof v === 'number' ? v !== 0 : !!v;
-const pyRepr = (v: EvalVal): string => v === null ? 'None' : typeof v === 'boolean' ? (v ? 'True' : 'False') : typeof v === 'string' ? JSON.stringify(v) : Array.isArray(v) ? `[${v.map(pyRepr).join(', ')}]` : String(v);
+const isDict = (v: EvalVal | undefined): v is DictVal => typeof v === 'object' && v !== null && !Array.isArray(v);
+const truthy = (v: EvalVal): boolean => isDict(v) ? v.dict.size > 0 : Array.isArray(v) || typeof v === 'string' ? v.length > 0 : typeof v === 'number' ? v !== 0 : !!v;
+const pyRepr = (v: EvalVal): string => v === null ? 'None' : typeof v === 'boolean' ? (v ? 'True' : 'False') : typeof v === 'string' ? JSON.stringify(v) :
+  Array.isArray(v) ? `[${v.map(pyRepr).join(', ')}]` : isDict(v) ? `{${[...v.dict].map(([k, x]) => `${JSON.stringify(k)}: ${pyRepr(x)}`).join(', ')}}` : String(v);
+// str() of a value inside an f-string: only scalars are formatted.
+const pyStr = (v: EvalVal): string | undefined => typeof v === 'string' ? v : typeof v === 'number' ? (Number.isInteger(v) ? String(v) : undefined) :
+  v === null || typeof v === 'boolean' ? pyRepr(v) : undefined;
 const pyEq = (a: EvalVal, b: EvalVal): boolean => (typeof a === 'boolean' || typeof a === 'number') && (typeof b === 'boolean' || typeof b === 'number')
-  ? Number(a) === Number(b) : Array.isArray(a) && Array.isArray(b) ? a.length === b.length && a.every((x, i) => pyEq(x, b[i])) : a === b;
+  ? Number(a) === Number(b) : Array.isArray(a) && Array.isArray(b) ? a.length === b.length && a.every((x, i) => pyEq(x, b[i])) :
+  isDict(a) && isDict(b) ? a.dict.size === b.dict.size && [...a.dict].every(([k, x]) => b.dict.has(k) && pyEq(x, b.dict.get(k)!)) : a === b;
 
 function pyCmp(op: string, a: EvalVal, b: EvalVal): boolean | undefined {
   if (op === '==' || op === '!=') return (op === '==') === pyEq(a, b);
   if (op === 'is' || op === 'is not') return a === null || typeof a === 'boolean' || b === null || typeof b === 'boolean' ? (op === 'is') === (a === b) : typeof a !== typeof b ? op === 'is not' : undefined;
-  if (op === 'in' || op === 'not in') return Array.isArray(b) ? (op === 'in') === b.some(x => pyEq(a, x)) : typeof a === 'string' && typeof b === 'string' ? (op === 'in') === b.includes(a) : undefined;
+  if (op === 'in' || op === 'not in') return isDict(b) ? (typeof a === 'string' ? (op === 'in') === b.dict.has(a) : undefined) :
+    Array.isArray(b) ? (op === 'in') === b.some(x => pyEq(a, x)) : typeof a === 'string' && typeof b === 'string' ? (op === 'in') === b.includes(a) : undefined;
+  if (isDict(a) || isDict(b)) return;
   const d = (typeof a === 'number' || typeof a === 'boolean') && (typeof b === 'number' || typeof b === 'boolean') ? Number(a) - Number(b) : typeof a === 'string' && typeof b === 'string' ? (a < b ? -1 : a > b ? 1 : 0) : undefined;
   return d === undefined ? undefined : op === '<' ? d < 0 : op === '<=' ? d <= 0 : op === '>' ? d > 0 : op === '>=' ? d >= 0 : undefined;
 }
@@ -41,6 +58,142 @@ function parameterName(node: PyNode) {
 // class defaults; underscore options such as `_env_file` do not.
 export function overridesSettings(call: PyNode) {
   return argumentsOf(call).some(arg => arg.type !== 'keyword_argument' || !(field(arg, 'name')?.text ?? '').startsWith('_'));
+}
+
+// The sections of an INI file as configparser reads it: option names lowercased, `key = value` / `key: value`,
+// continuation lines appended, comments (# ;) on their own line skipped.
+function parseIni(text: string): Map<string, Map<string, string>> {
+  const sections = new Map<string, Map<string, string>>();
+  let current: Map<string, string> | undefined, last: string | undefined;
+  for (const line of text.split(/\r?\n/)) {
+    if (/^\s*(?:[#;].*)?$/.test(line)) continue;
+    const header = /^\[([^\]]+)\]\s*$/.exec(line);
+    if (header) { current = sections.get(header[1]) ?? new Map(); sections.set(header[1], current); last = undefined; continue; }
+    if (/^\s/.test(line) && current && last !== undefined) { current.set(last, `${current.get(last)}\n${line.trim()}`); continue; }
+    const pair = /^([^=:]+?)\s*[=:]\s*(.*)$/.exec(line);
+    if (current && pair) { last = pair[1].trim().toLowerCase(); current.set(last, pair[2]); }
+  }
+  return sections;
+}
+
+const joinItems = (parts: Items[]): Items => ({ items: parts.flatMap(part => part.items), assumptions: parts.flatMap(part => part.assumptions) });
+
+// Whether a statement holds a return of its own function (not of a nested definition).
+function holdsReturn(node: PyNode): boolean {
+  return node.type === 'return_statement' ||
+    !['function_definition', 'class_definition', 'decorated_definition', 'lambda'].includes(node.type) && children(node).some(holdsReturn);
+}
+
+/** The plain names a `for` target binds (`x`, `a, b`, `(a, b)`), undefined for any other target. */
+export function targetNames(left: PyNode | undefined): string[] | undefined {
+  const targets = left?.type === 'identifier' ? [left] : left && ['pattern_list', 'tuple_pattern', 'list_pattern'].includes(left.type) ? children(left) : [];
+  return targets.length && targets.every(target => target.type === 'identifier') ? targets.map(target => target.text) : undefined;
+}
+
+/** Binds loop target names to one element: the element itself, or the parts of a (key, value) pair or of a tuple/list
+ * literal element. Undefined when the shapes do not match. */
+export function destructure(names: string[], element: Ref[]): Map<string, Ref> | undefined {
+  let parts = element;
+  if (names.length > 1 && element.length === 1) {
+    const node = unwrap(element[0].node);
+    if (!node || !['tuple', 'list'].includes(node.type) || children(node).some(part => part.type.endsWith('splat'))) return;
+    parts = children(node).map(part => ref(element[0].scope, part));
+  }
+  if (parts.length !== names.length) return;
+  return new Map(names.map((name, index) => [name, parts[index]]));
+}
+
+// Whether a use of `name` in `region` may change the object it holds: anything but a read that cannot (a condition,
+// a comparison or membership test, len(), an f-string, a subscript load, a loop or comprehension iterable, a
+// .keys()/.values()/.items()/.get()/.copy()/.count()/.index() call), an attribute or keyword name, or a parameter.
+function mayMutate(region: PyNode, name: string, allowed: Set<number>): boolean {
+  const safe = (node: PyNode) => {
+    const parent = node.parent;
+    if (!parent || allowed.has(node.id)) return true;
+    if (parent.type === 'attribute') {
+      if (field(parent, 'attribute')?.id === node.id) return true;
+      return /^(?:keys|values|items|get|copy|count|index)$/.test(field(parent, 'attribute')?.text ?? '') &&
+        parent.parent?.type === 'call' && callee(parent.parent)?.id === parent.id;
+    }
+    if (parent.type === 'keyword_argument') return field(parent, 'name')?.id === node.id;
+    if (parent.type === 'parameters' || /parameter$/.test(parent.type) && parent.parent?.type === 'parameters') return true;
+    if (parent.type === 'subscript' && field(parent, 'value')?.id === node.id) {
+      const up = parent.parent;
+      return !!up && !(/assignment$/.test(up.type) && field(up, 'left')?.id === parent.id) && up.type !== 'delete_statement';
+    }
+    if (['comparison_operator', 'not_operator', 'interpolation'].includes(parent.type)) return true;
+    if (/^(?:if_statement|elif_clause|while_statement)$/.test(parent.type)) return field(parent, 'condition')?.id === node.id;
+    if (parent.type === 'argument_list' && parent.parent?.type === 'call' && callee(parent.parent)?.text === 'len') return true;
+    return ['for_in_clause', 'for_statement'].includes(parent.type) && field(parent, 'right')?.id === node.id;
+  };
+  const walk = (node: PyNode): boolean => node.type === 'identifier' ? node.text === name && !safe(node) :
+    node.children.some(child => !!child && walk(child));
+  return walk(region);
+}
+
+function enclosingFunction(node: PyNode): PyNode | undefined {
+  for (let n = node.parent; n; n = n.parent) if (n.type === 'function_definition') return n;
+}
+
+// Whether `name` is used in `region` other than by a read that cannot change what it holds: an attribute name or a
+// keyword name, len(), `in`, an f-string, an iterable of a loop or comprehension, .keys()/.values()/.items(). The
+// `allowed` identifiers are the statements replay() already accounted for.
+function escapes(region: PyNode, name: string, allowed: Set<number>): boolean {
+  const read = (node: PyNode) => {
+    const parent = node.parent;
+    if (!parent || allowed.has(node.id)) return true;
+    if (parent.type === 'attribute' && field(parent, 'attribute')?.id === node.id) return true;
+    if (parent.type === 'keyword_argument' && field(parent, 'name')?.id === node.id) return true;
+    // A parameter declaration binds, it does not use.
+    if (parent.type === 'parameters' || /^(?:default_parameter|typed_default_parameter)$/.test(parent.type) && field(parent, 'name')?.id === node.id ||
+        /^(?:typed_parameter|list_splat_pattern|dictionary_splat_pattern)$/.test(parent.type) && parent.parent?.type === 'parameters') return true;
+    if (parent.type === 'attribute' && /^(?:keys|values|items)$/.test(field(parent, 'attribute')?.text ?? '') &&
+        parent.parent?.type === 'call' && !argumentsOf(parent.parent).length) return true;
+    if (parent.type === 'argument_list' && parent.parent?.type === 'call' && callee(parent.parent)?.text === 'len' &&
+        argumentsOf(parent.parent).length === 1) return true;
+    if (parent.type === 'comparison_operator' && parent.children.some(child => child && /^(?:in|not in)$/.test(child.type))) return true;
+    if (parent.type === 'interpolation') return true;
+    // A spread copies the items: `[*name]`, `[*(name or [])]`.
+    let up: PyNode | null = parent;
+    while (up && ['parenthesized_expression', 'boolean_operator'].includes(up.type)) up = up.parent;
+    if (up?.type === 'list_splat' && up.parent && ['list', 'tuple'].includes(up.parent.type)) return true;
+    return ['for_in_clause', 'for_statement'].includes(parent.type) && field(parent, 'right')?.id === node.id;
+  };
+  const walk = (node: PyNode): boolean => node.type === 'identifier' ? node.text === name && !read(node) :
+    node.children.some(child => !!child && walk(child));
+  return walk(region);
+}
+
+/**
+ * Bounded evaluation work: a step budget per analysis root (Registration resets it for each module it scans and each
+ * launch command), and the factory/helper call stack Registration runs bodies on, with its depth limit. Steps count
+ * AST nodes evaluated, so output does not depend on timing. NEORION_PY_FUEL overrides the step budget.
+ */
+export class Fuel {
+  readonly factories = new Set<string>();
+  readonly helpers = new Set<string>();
+  readonly depth = 8;
+  calls = 0;
+  private left: number;
+  private stopped?: Site;
+  constructor(private readonly budget = fuelBudget()) { this.left = budget; }
+  reset() { this.left = this.budget; this.stopped = undefined; }
+  spend(at: Ref): boolean {
+    if (this.left-- > 0) return true;
+    this.stopped ??= site(at);
+    return false;
+  }
+  /** The site where the budget ran out since the last call, once. */
+  exhausted(): Site | undefined {
+    const at = this.stopped;
+    this.stopped = undefined;
+    return at;
+  }
+}
+
+function fuelBudget() {
+  const value = Number(process.env.NEORION_PY_FUEL);
+  return Number.isFinite(value) && value > 0 ? Math.floor(value) : 20000;
 }
 
 export function classMember(modules: PyModules, cls: Ref, name: string, seen = new Set<string>()): Ref | undefined {
@@ -68,6 +221,18 @@ export class BootEval {
   private readonly constants = new Map<string, { value: EvalVal; assumptions: GuardAssumption[] }>();
   private readonly rebindCache = new WeakMap<PyModule['tree'], Map<string, { sites: PyNode[]; unsafe: boolean }>>();
   private readonly runEnv: RunEnv;
+  // Arguments each bound `*args` parameter collected, by the scope that binds it.
+  private readonly starItems = new WeakMap<Scope, Map<string, Ref[]>>();
+  readonly fuel = new Fuel();
+  // Dataclass field declarations read as exact defaults (see dataField).
+  private readonly exactMembers = new WeakSet<PyNode>();
+  private stores?: Set<string>;
+  // Names changed in place by some module, with those modules (see unchangedElsewhere), and module source texts.
+  private mutated?: Map<string, Set<string>>;
+  private readonly texts = new WeakMap<PyModule['tree'], string>();
+  private readonly changedConstants = new Map<string, boolean>();
+  // The env files (base names) the settings class of a field reads.
+  private readonly envFiles = new WeakMap<PyNode, string[]>();
   constructor(private readonly modules: PyModules, private readonly root: string, private readonly report: IssueSink) {
     this.runEnv = new RunEnv(root);
   }
@@ -91,7 +256,7 @@ export class BootEval {
   /** The exact value of an expression: a constant with no assumption behind it, else undefined. */
   prim(value: Ref | undefined): Prim | undefined {
     const out: GuardAssumption[] = [], v = value && this.eval(value, new Map(), out, new Set(), 0);
-    return v === undefined || Array.isArray(v) || out.length ? undefined : v;
+    return v === undefined || Array.isArray(v) || isDict(v) || out.length ? undefined : v;
   }
 
   /** The exact truth of a condition, without assumptions. */
@@ -103,82 +268,406 @@ export class BootEval {
   // ---- call binding -------------------------------------------------------------------------------------------------
 
   /** Binds a call's arguments to a function's parameters, as a scope for its body. With unknown set, every parameter is
-   * left unbound (for calls whose *args/**kwargs cannot be matched). */
+   * left unbound (for calls whose *args/**kwargs cannot be matched). A `*name` argument whose items are known is
+   * spread into positional arguments; any other splat leaves the call unbound. */
   bind(fn: Ref, call: Ref, unknown = false): Scope | undefined {
-    if (!unknown && argumentsOf(call.node).some(arg => arg.type.endsWith('_splat'))) return;
-    const args = new Map<string, Ref | null>();
-    let index = 0;
-    let keywordOnly = false;
-    for (const param of children(field(fn.node, 'parameters'))) {
-      if (param.type === 'keyword_separator') keywordOnly = true;
-      const name = parameterName(param);
-      if (!name) continue;
-      const actual = unknown ? undefined : keyword(call.node, name) ?? (!keywordOnly ? positional(call.node, index++) : undefined);
-      const fallback = field(param, 'value');
-      args.set(name, actual ? ref(call.scope, actual) : fallback && !unknown ? ref(fn.scope, fallback) : null);
-    }
-    return this.modules.scope(fn.scope.module, fn.node, identity(call) + '>' + identity(fn), fn.scope, args);
+    if (unknown) return this.bindArgs({ fn, args: { positional: [], keywords: new Map() }, key: identity(call), unknown: true })?.scope;
+    const args = this.callArguments(call);
+    return args && this.bindArgs({ fn, args, key: identity(call) })?.scope;
   }
 
-  /** The expression a dependency factory returns: its single return, or the branch of a leading `if`/`else` (or a
-   * conditional expression) whose condition is decided exactly. */
-  returned(fn: Ref, scope: Scope): Ref | undefined {
-    const body = statements(fn.node).filter(node => node.type !== 'function_definition' &&
-      !(node.type === 'expression_statement' && children(node)[0]?.type === 'string'));
-    let result: PyNode | undefined;
-    if (body.length === 1 && body[0].type === 'return_statement') result = children(body[0])[0];
-    if (body[0]?.type === 'if_statement' && body.length <= 2) {
-      const test = field(body[0], 'condition');
-      const yes = statements(field(body[0], 'consequence') ?? body[0]);
-      const alternative = field(body[0], 'alternative');
-      const otherwise = field(alternative, 'body');
-      const no = alternative ? body.length === 1 && alternative.type === 'else_clause' && statements(otherwise ?? alternative) : body.slice(1);
-      if (!test || yes.length !== 1 || yes[0].type !== 'return_statement' || !no || no.length !== 1 || no[0].type !== 'return_statement') return;
-      const value = this.condition(test, scope);
-      if (value !== undefined) result = children(value ? yes[0] : no[0])[0];
+  /** The arguments of a call as Python passes them: positional values in order (`*items` spread when its items are
+   * known) and keyword values by name. Undefined for a `**` splat or a spread whose items are not known. */
+  callArguments(call: Ref): CallArguments | undefined {
+    const result: CallArguments = { positional: [], keywords: new Map() };
+    for (const arg of argumentsOf(call.node)) {
+      if (arg.type === 'keyword_argument') {
+        const value = field(arg, 'value');
+        if (value) result.keywords.set(nameOf(arg), ref(call.scope, value));
+      } else if (arg.type === 'list_splat') {
+        const inner = children(arg)[0], spread = inner && this.items(ref(call.scope, inner));
+        if (!spread || spread.assumptions.length || spread.items.some(item => item.length !== 1)) return;
+        result.positional.push(...spread.items.map(item => item[0]));
+      } else if (arg.type.endsWith('_splat')) return;
+      else result.positional.push(ref(call.scope, arg));
     }
+    return result;
+  }
+
+  /**
+   * The one parameter binder: binds arguments to a function's parameters as Python does, for its body scope.
+   * Positional-only (`/`) and keyword-only (`*`) markers are honoured; `*args`/`**kwargs` parameters collect the extra
+   * arguments (their items are kept for items()); `self`/`cls` is skipped for a method. strict refuses what Python
+   * would reject (a missing argument, an unknown keyword, a duplicate); otherwise such arguments are ignored and a
+   * missing parameter is unbound. unknown leaves every parameter unbound.
+   */
+  bindArgs({ fn, args, key, method = false, strict = false, unknown = false }:
+    { fn: Ref; args: CallArguments; key: string; method?: boolean; strict?: boolean; unknown?: boolean }): Bound | undefined {
+    const matched = this.match(fn, args, { method, strict, unknown });
+    if (!matched) return;
+    const { bound, extra, self, star, doubleStar } = matched;
+    const scope = this.modules.scope(fn.scope.module, fn.node, key + '>' + identity(fn), fn.scope, bound);
+    if (star && !unknown) this.starItems.set(scope, new Map([[star, extra.positional]]));
+    return { scope, extra, self, star, doubleStar };
+  }
+
+  // Python's parameter matching for one call: each parameter's argument (or its default; null when unbound) and the
+  // extras `*args`/`**kwargs` collect. bindArgs builds a body scope from it; evalCall binds evaluated values with it.
+  private match(fn: Ref, args: CallArguments, { method, strict, unknown }: { method: boolean; strict: boolean; unknown: boolean }) {
+    const bound = new Map<string, Ref | null>(), extra: CallArguments = { positional: [], keywords: new Map() };
+    const params = children(field(fn.node, 'parameters'));
+    let self: string | undefined;
+    if (method) {
+      const first = params.shift();
+      self = first && !first.type.endsWith('_pattern') ? parameterName(first) : undefined;
+      if (!self) return;
+      bound.set(self, null);
+    }
+    const named: { name: string; positional: boolean; keyword: boolean; fallback?: PyNode }[] = [];
+    let star: string | undefined, doubleStar: string | undefined, keywordOnly = false;
+    for (const param of params) {
+      // An annotated splat (`*names: str`, `**options: Any`) is a typed_parameter around the splat pattern.
+      const splat = param.type === 'typed_parameter' && children(param).find(child => child.type.endsWith('splat_pattern'));
+      const kind = splat ? splat.type : param.type;
+      if (kind === 'keyword_separator') keywordOnly = true;
+      else if (kind === 'positional_separator') for (const entry of named) entry.keyword = false;
+      else if (kind === 'list_splat_pattern') { star = parameterName(splat || param); keywordOnly = true; }
+      else if (kind === 'dictionary_splat_pattern') doubleStar = parameterName(splat || param);
+      else {
+        const name = parameterName(param);
+        if (!name) return;
+        named.push({ name, positional: !keywordOnly, keyword: true, fallback: field(param, 'value') });
+      }
+    }
+    if (!unknown) {
+      const positionalParams = named.filter(param => param.positional);
+      args.positional.forEach((value, index) => {
+        if (index < positionalParams.length) bound.set(positionalParams[index].name, value);
+        else extra.positional.push(value);
+      });
+      if (extra.positional.length && !star && strict) return;
+      for (const [name, value] of args.keywords) {
+        const param = named.find(entry => entry.name === name && entry.keyword);
+        if (param && bound.has(name)) { if (strict) return; continue; }
+        if (param) bound.set(name, value);
+        else if (doubleStar) extra.keywords.set(name, value);
+        else if (strict) return;
+      }
+    }
+    for (const param of named) {
+      if (bound.has(param.name)) continue;
+      if (strict && !param.fallback) return;
+      bound.set(param.name, param.fallback && !unknown ? ref(fn.scope, param.fallback) : null);
+    }
+    if (star) bound.set(star, null);
+    if (doubleStar) bound.set(doubleStar, null);
+    return { bound, extra, self, star, doubleStar };
+  }
+
+  /** The expression a dependency factory returns: the return its body reaches with every guard on the way decided
+   * exactly (no assumption), and the branch of a returned conditional expression decided the same way. */
+  returned(fn: Ref, scope: Scope): Ref | undefined {
+    const exit = this.exits(fn, scope, true);
+    let result = exit && unwrap(exit.value);
     if (result?.type === 'conditional_expression') {
       const [yes, test, no] = children(result);
-      const value = test && this.condition(test, scope);
+      const value = test && this.decided(scope, test);
       result = value === undefined ? undefined : value ? yes : no;
     }
     return result && ref(scope, result);
   }
 
-  private terminal(node: PyNode | undefined, scope: Scope): Prim | undefined {
-    const value = this.modules.local(node && ref(scope, node));
-    if (!value) return;
-    switch (value.node.type) {
-      case 'true': return true;
-      case 'false': return false;
-      case 'none': return null;
-      case 'integer': return Number(value.node.text.replace(/_/g, ''));
-      default: return stringLiteral(value.node);
+  /**
+   * The return statement a function body reaches at the default config: statements run in order, an `if` holding a
+   * return takes the clause its guards pick (with their assumptions; exact refuses any), nested definitions are
+   * skipped. Undefined when a guard is undecided, a return sits in a loop/with/try/match, or the body falls off its
+   * end. Only the choice is made here: the body's effects are left to Registration.
+   */
+  exits(fn: Ref, scope: Scope, exact = false): { value?: PyNode; statement: PyNode; assumptions: GuardAssumption[] } | undefined {
+    if (fn.node.type !== 'function_definition') return;
+    const out: GuardAssumption[] = [];
+    const walk = (block: PyNode): { value?: PyNode; statement: PyNode } | 'fall' | undefined => {
+      for (const stmt of statements(block)) {
+        if (stmt.type === 'return_statement') return { value: children(stmt)[0], statement: stmt };
+        if (!holdsReturn(stmt)) continue;
+        if (stmt.type !== 'if_statement') return;
+        let taken: PyNode | undefined;
+        for (const clause of [stmt, ...children(stmt).filter(node => /^(?:elif|else)_clause$/.test(node.type))]) {
+          const cond = field(clause, 'condition'), body = field(clause, 'consequence') ?? field(clause, 'body');
+          if (!cond) { taken = body; break; }
+          const guard = this.guard(scope, cond);
+          if (!guard || exact && guard.assumptions.length) return;
+          out.push(...guard.assumptions);
+          if (guard.value) { taken = body; break; }
+        }
+        const reached = taken ? walk(taken) : 'fall';
+        if (reached !== 'fall') return reached;
+      }
+      return 'fall';
+    };
+    const body = field(fn.node, 'body'), reached = body && walk(body);
+    return reached && reached !== 'fall' ? { ...reached, assumptions: out } : undefined;
+  }
+
+  // ---- iterables ----------------------------------------------------------------------------------------------------
+
+  /**
+   * The elements an iterable yields when a boot statement (`at`: a `for` loop, a return, a call) reads it:
+   * - list/tuple literals (with `*spread` of known iterables), dict literals with distinct string keys and their
+   *   .keys()/.values()/.items() views, `a + b`, list(x)/tuple(x), a conditional expression decided at the defaults;
+   * - a name: its straight-line build-up before `at` in the block that binds it (`= [...]`, `.append(x)`,
+   *   `.extend(xs)`, `+= xs`, `.insert(0|len(name), x)`), when every other use of the name there is a read;
+   *   a `*args` parameter's collected arguments; a parameter bound to a known iterable;
+   * - a call of a local function or of a method of a project class instance, through the return it reaches;
+   * - a list comprehension / generator over a known iterable, its `if` clauses decided per element.
+   * Anything else (sets, unknown calls, a name changed elsewhere, more than 64 elements, out of fuel) is undefined.
+   */
+  items(value: Ref, at?: PyNode, mode?: 'keys' | 'values' | 'items', depth = 0): Items | undefined {
+    const node = unwrap(value.node);
+    if (!node || depth > 12 || !this.fuel.spend(value)) return;
+    const { scope } = value, got = this.itemsOf(node, scope, value, at, mode, depth);
+    return got && got.items.length <= 64 ? got : undefined;
+  }
+
+  private itemsOf(node: PyNode, scope: Scope, value: Ref, at: PyNode | undefined, mode: 'keys' | 'values' | 'items' | undefined, depth: number): Items | undefined {
+    const sub = (n: PyNode | undefined, m?: 'keys' | 'values' | 'items') => n ? this.items(ref(scope, n), at, m, depth + 1) : undefined;
+    switch (node.type) {
+      case 'list': case 'tuple': {
+        if (mode) return;
+        const parts: Items[] = [];
+        for (const child of children(node)) {
+          if (child.type === 'list_splat') {
+            const got = sub(children(child)[0]);
+            if (!got || got.items.some(item => item.length !== 1)) return;
+            parts.push(got);
+          } else if (child.type.endsWith('_splat')) return;
+          else parts.push({ items: [[ref(scope, child)]], assumptions: [] });
+        }
+        return joinItems(parts);
+      }
+      case 'dictionary': {
+        // Keys that may compare equal collapse into one entry: only distinct string literal keys are read.
+        const entries = children(node);
+        const keys = entries.map(entry => entry.type === 'pair' ? stringLiteral(field(entry, 'key')) : undefined);
+        if (keys.some(key => key === undefined || key.includes('\\')) || new Set(keys).size !== keys.length) return;
+        return { items: entries.map(pair => {
+          const key = ref(scope, field(pair, 'key')!), item = ref(scope, field(pair, 'value')!);
+          return mode === 'items' ? [key, item] : mode === 'values' ? [item] : [key];
+        }), assumptions: [] };
+      }
+      case 'binary_operator': {
+        if (mode || field(node, 'operator')?.type !== '+') return;
+        const left = sub(field(node, 'left')), right = left && sub(field(node, 'right'));
+        return right && joinItems([left!, right]);
+      }
+      case 'boolean_operator': {
+        // `name or []`: the right side when the left is None or empty.
+        if (mode || field(node, 'operator')?.type !== 'or') return;
+        const left = field(node, 'left');
+        if (this.modules.local(left && ref(scope, left))?.node.type === 'none') return sub(field(node, 'right'));
+        const got = sub(left);
+        return got && (got.items.length ? got : sub(field(node, 'right')));
+      }
+      case 'conditional_expression': {
+        const [yes, test, no] = children(node), guard = test && this.guard(scope, test);
+        const got = guard && sub(guard.value ? yes : no, mode);
+        return got && { items: got.items, assumptions: [...guard!.assumptions, ...got.assumptions] };
+      }
+      case 'list_comprehension': case 'generator_expression': return mode ? undefined : this.comprehension(node, scope, value, at, depth);
+      case 'call': return this.callItems(node, scope, value, at, mode, depth);
+      case 'identifier': return this.nameItems(node, scope, at, mode, depth);
     }
   }
 
-  /** A literal option value (`use_cache=False`, a scope name), read through the name it is bound to. */
-  literal(node: PyNode | undefined, scope: Scope): Prim | undefined {
-    return this.terminal(node, scope);
+  private comprehension(node: PyNode, scope: Scope, value: Ref, at: PyNode | undefined, depth: number): Items | undefined {
+    const body = field(node, 'body'), [head, ...rest] = children(node).slice(1);
+    if (!body || head?.type !== 'for_in_clause' || head.text.startsWith('async') || rest.some(clause => clause.type !== 'if_clause')) return;
+    const names = targetNames(field(head, 'left')), source = field(head, 'right');
+    const elements = names && source && this.items(ref(scope, source), at, undefined, depth + 1);
+    if (!elements) return;
+    const result: Items = { items: [], assumptions: [...elements.assumptions] };
+    for (const [index, element] of elements.items.entries()) {
+      const bound = destructure(names!, element);
+      if (!bound) return;
+      const inner = this.modules.scope(scope.module, node, `${identity(value)}#comp[${index}]`, scope, bound);
+      let kept = true;
+      for (const clause of rest) {
+        const guard = this.guard(inner, children(clause)[0]);
+        if (!guard) return;
+        result.assumptions.push(...guard.assumptions);
+        if (!guard.value) { kept = false; break; }
+      }
+      if (kept) result.items.push([ref(inner, body)]);
+    }
+    return result;
   }
 
-  private condition(node: PyNode, scope: Scope): boolean | undefined {
-    if (node.type === 'comparison_operator') {
-      const [left, right] = children(node);
-      if (!left || !right || children(node).length !== 2) return;
-      const a = this.terminal(left, scope);
-      const b = this.terminal(right, scope);
-      const operator = node.children.find(child => ['==', '!=', 'is', 'is not'].includes(child.type))?.type;
-      if (a !== undefined && b !== undefined && operator) return ['==', 'is'].includes(operator) ? a === b : a !== b;
-      return;
+  private callItems(node: PyNode, scope: Scope, value: Ref, at: PyNode | undefined, mode: 'keys' | 'values' | 'items' | undefined, depth: number): Items | undefined {
+    const fn = callee(node), args = argumentsOf(node);
+    if (!fn) return;
+    if (fn.type === 'attribute') {
+      const method = field(fn, 'attribute')?.text ?? '', object = field(fn, 'object');
+      if (!object) return;
+      if (/^(?:keys|values|items)$/.test(method)) {
+        return !args.length && !mode ? this.items(ref(scope, object), at, method as 'keys' | 'values' | 'items', depth + 1) : undefined;
+      }
+      // A method of a project class instance (`Manager().middleware()`, `mgr = Manager(); mgr.middleware()`), found on
+      // a class chain that is fully resolved and has no dynamic attribute hook.
+      const receiver = this.modules.local(ref(scope, object)), cls = receiver?.node.type === 'call' && callee(receiver.node) &&
+        this.modules.local(ref(receiver.scope, callee(receiver.node)!));
+      if (!cls || cls.node.type !== 'class_definition' || !this.plainClass(cls)) return;
+      const member = classMember(this.modules, cls, method);
+      return member?.node.type === 'function_definition' ? this.returnItems(member, value, true, mode, depth) : undefined;
     }
-    if (node.type === 'not_operator') {
-      const operand = children(node)[0];
-      const value = operand && this.condition(operand, scope);
-      return value === undefined ? undefined : !value;
+    if (fn.type === 'identifier' && /^(?:list|tuple)$/.test(fn.text) && this.builtin(scope, fn.text)) {
+      return args.length === 1 && args[0].type !== 'keyword_argument' && !args[0].type.endsWith('_splat') && !mode ?
+        this.items(ref(scope, args[0]), at, undefined, depth + 1) : undefined;
     }
-    const value = this.terminal(node, scope);
-    return value === undefined ? undefined : Boolean(value);
+    const target = this.modules.local(ref(scope, fn));
+    return target?.node.type === 'function_definition' ? this.returnItems(target, value, false, mode, depth) : undefined;
+  }
+
+  // The items a call of a local function or method returns: through the return its body reaches for these arguments.
+  private returnItems(fn: Ref, call: Ref, method: boolean, mode: 'keys' | 'values' | 'items' | undefined, depth: number): Items | undefined {
+    const body = field(fn.node, 'body');
+    if (!body || fn.node.children[0]?.type === 'async' || [...descendants(body)].some(node => node.type === 'yield') ||
+        !this.plainDecorators(fn.node) || this.fuel.calls >= 8) return;
+    const args = this.callArguments(call), bound = args && this.bindArgs({ fn, args, key: identity(call), method });
+    const exit = bound && this.exits(fn, bound.scope);
+    if (!exit?.value) return;
+    this.fuel.calls++;
+    try {
+      const got = this.items(ref(bound!.scope, exit.value), exit.statement, mode, depth + 1);
+      return got && { items: got.items, assumptions: [...exit.assumptions, ...got.assumptions] };
+    } finally { this.fuel.calls--; }
+  }
+
+  // A name's items at `at`: a `*args` parameter, a parameter bound to a known iterable, or the straight-line build-up of
+  // the block that binds it (the enclosing function, else the module), when every other use of it there is a read.
+  private nameItems(node: PyNode, scope: Scope, at: PyNode | undefined, mode: 'keys' | 'values' | 'items' | undefined, depth: number): Items | undefined {
+    const name = node.text;
+    for (let s: Scope | undefined = scope; s; s = s.parent) {
+      if (s.args?.has(name)) {
+        const fn = this.owner(node, name);
+        // An iteration or comprehension scope binds its target to one element.
+        if (!fn) { const bound = s.args.get(name); return bound ? this.items(bound, undefined, mode, depth + 1) : undefined; }
+        const star = this.starItems.get(s)?.get(name), bound = s.args.get(name);
+        const initial = star ? { items: star.map(item => [item]), assumptions: [] } : bound ? this.items(bound, undefined, undefined, depth + 1) : undefined;
+        return initial && this.replay(name, node, field(fn.fn, 'body')!, fn.fn, s, at ?? node, initial, mode, depth);
+      }
+      if (s.locals.has(name)) {
+        const fn = s.parent ? enclosingFunction(node) : undefined;
+        if (s.parent && !fn) return;
+        // A function reads a module-level name after the module ran; module code reads it at its own position.
+        const container = fn ? field(fn, 'body')! : s.module.tree.rootNode, region = fn ?? s.module.tree.rootNode;
+        const position = fn || !enclosingFunction(at ?? node) ? at ?? node : undefined;
+        if (!fn && !this.unchangedElsewhere(s, name)) return;
+        return this.replay(name, node, container, region, s, position, undefined, mode, depth);
+      }
+      if (s.imports.has(name)) {
+        const resolved = this.modules.resolve(ref(s, node));
+        if (!resolved || !('node' in resolved) || resolved.scope.parent) return;
+        const module = resolved.scope, member = s.imports.get(name)!.member ?? name;
+        if (!module.locals.has(member) || !this.unchangedElsewhere(module, member)) return;
+        return this.replay(member, node, module.module.tree.rootNode, module.module.tree.rootNode, module, undefined, undefined, mode, depth);
+      }
+    }
+  }
+
+  // Replays the top-level statements of `container` before `at` (all of them without `at`) that build `name`. `reader`
+  // is the read being answered: it is the one use that may hand the value on.
+  private replay(name: string, reader: PyNode, container: PyNode, region: PyNode, scope: Scope, at: PyNode | undefined, initial: Items | undefined,
+    mode: 'keys' | 'values' | 'items' | undefined, depth: number): Items | undefined {
+    let current = initial, dictionary: PyNode | undefined;
+    const allowed = new Set<number>([reader.id]);
+    const sub = (n: PyNode | undefined, statement: PyNode) => n ? this.items(ref(scope, n), statement, undefined, depth + 1) : undefined;
+    for (const statement of statements(container)) {
+      if (at && statement.startIndex >= at.startIndex) break;
+      const node = statement.type === 'expression_statement' ? children(statement)[0] : undefined;
+      const left = node && /assignment$/.test(node.type) ? field(node, 'left') : undefined;
+      if (left?.type === 'identifier' && left.text === name) {
+        const right = field(node!, 'right');
+        const more = right?.type !== 'assignment' ? sub(right, statement) : undefined;
+        if (!more) return;
+        if (node!.type === 'assignment') { current = more; dictionary = unwrap(right)?.type === 'dictionary' ? right : undefined; }
+        else if (field(node!, 'operator')?.type === '+=' && current) current = joinItems([current, more]);
+        else return;
+        allowed.add(left.id);
+        continue;
+      }
+      const fn = node?.type === 'call' ? callee(node) : undefined, object = field(fn, 'object');
+      if (object?.type !== 'identifier' || object.text !== name) continue;
+      const method = field(fn, 'attribute')?.text, args = argumentsOf(node!);
+      if (!current || args.some(arg => arg.type === 'keyword_argument' || arg.type.endsWith('_splat'))) return;
+      if (method === 'append' && args.length === 1) current = joinItems([current, { items: [[ref(scope, args[0])]], assumptions: [] }]);
+      else if (method === 'extend' && args.length === 1) {
+        const more = sub(args[0], statement);
+        if (!more) return;
+        current = joinItems([current, more]);
+      } else if (method === 'insert' && args.length === 2) {
+        const index = unwrap(args[0]), entry = { items: [[ref(scope, args[1])]], assumptions: [] };
+        const end = index?.type === 'call' && callee(index)?.text === 'len' && argumentsOf(index).length === 1 && argumentsOf(index)[0].text === name;
+        if (index?.text === '0') current = joinItems([entry, current]);
+        else if (end) current = joinItems([current, entry]);
+        else return;
+      } else return;
+      allowed.add(object.id);
+      dictionary = undefined;
+    }
+    if (!current || escapes(region, name, allowed)) return;
+    // A dict view of a name bound to a dict literal is read from that literal (a built-up dict is not replayed).
+    return !mode ? current : dictionary && this.items(ref(scope, dictionary), undefined, mode, depth + 1);
+  }
+
+  // Whether a module-level name is never changed in place by another module that imports it.
+  // Whether a module-level name is never changed in place from another module (`from m import X; X.append(...)`,
+  // `m.X += [...]`, `m.X[k] = v`) nor stored as an attribute (`m.X = ...`) anywhere. Text-based and by name, so it errs
+  // toward "changed"; one pass over the sources on first use.
+  private unchangedElsewhere(module: Scope, name: string): boolean {
+    if (!this.mutated) {
+      this.mutated = new Map();
+      const pattern = /(?:^|[^\w.])(?:[A-Za-z_]\w*[ \t]*\.[ \t]*)*([A-Za-z_]\w*)[ \t]*(?:\.[ \t]*(?:append|extend|insert|remove|pop|clear|sort|reverse|update|setdefault|add|discard|popitem)[ \t]*\(|\+=|\|=|\[[^\]\n]*\][ \t]*=(?!=))/gm;
+      for (const other of this.modules.modules.values()) {
+        for (const match of this.text(other).matchAll(pattern)) {
+          const files = this.mutated.get(match[1]) ?? new Set<string>();
+          files.add(other.module.file);
+          this.mutated.set(match[1], files);
+        }
+      }
+    }
+    return ![...this.mutated.get(name) ?? []].some(file => file !== module.module.file) && !this.storedAttributes().has(name) &&
+      !this.storedAttributes().has('*');
+  }
+
+  // A module's source text, read once (crossing into tree-sitter for a big file is not free).
+  private text(scope: Scope): string {
+    let text = this.texts.get(scope.module.tree);
+    if (text === undefined) this.texts.set(scope.module.tree, text = scope.module.tree.rootNode.text);
+    return text;
+  }
+
+  private builtin(scope: Scope, name: string) {
+    for (let s: Scope | undefined = scope; s; s = s.parent) if (s.locals.has(name) || s.imports.has(name) || s.args?.has(name)) return false;
+    return true;
+  }
+
+  // A class whose own chain is fully resolved project classes (or `object`) and defines no dynamic attribute hook.
+  private plainClass(cls: Ref, depth = 0): boolean {
+    if (depth > 8 || ['__getattr__', '__getattribute__'].some(name => this.modules.scope(cls.scope.module, cls.node, identity(cls), cls.scope).locals.has(name))) return false;
+    return children(field(cls.node, 'superclasses')).every(base => {
+      if (base.type === 'keyword_argument') return false;
+      if (base.type === 'identifier' && base.text === 'object' && this.builtin(cls.scope, 'object')) return true;
+      const parent = this.modules.local(ref(cls.scope, base));
+      return parent?.node.type === 'class_definition' && this.plainClass(parent, depth + 1);
+    });
+  }
+
+  // A function either undecorated or only cached with functools (`@lru_cache`, `@cache`): its body is what a call runs.
+  private plainDecorators(fn: PyNode) {
+    return fn.parent?.type !== 'decorated_definition' || children(fn.parent).filter(node => node.type === 'decorator').every(decorator => {
+      const expression = unwrap(children(decorator)[0]), target = expression?.type === 'call' ? callee(expression) : expression;
+      return /^(?:(?:functools\.)?(?:lru_cache|cache))$/.test(target?.text ?? '');
+    });
   }
 
   // ---- settings (pydantic BaseSettings) -----------------------------------------------------------------------------
@@ -202,9 +691,10 @@ export class BootEval {
     const fn = callee(receiver.node);
     const target = this.modules.local(fn && ref(receiver.scope, fn));
     if (target?.node.type === 'class_definition' && this.settingsClass(target)) {
-      if (overridesSettings(receiver.node)) return;
+      if (overridesSettings(receiver.node) || this.settingsTouched(target, name)) return;
       return this.settingsMember(target, receiver, name, issues);
     }
+    if (target?.node.type === 'class_definition' && this.dataClass(target)) return this.dataField(target, receiver, name);
     if (target?.node.type === 'function_definition') {
       const annotation = field(target.node, 'return_type');
       // The class default holds only when every return builds the class without field values (e.g. an lru_cache'd
@@ -274,10 +764,14 @@ export class BootEval {
     seen.add(identity(cls));
     const sets = (decorator: PyNode) => decorator.type === 'decorator' && (/(?:root|model)_validator\b/.test(decorator.text) ||
       /validator\b/.test(decorator.text) && [...descendants(decorator)].some(arg => ['*', name].includes(stringLiteral(arg) ?? '')));
-    const touches = statements(cls.node).some(statement => nameOf(definition(statement)) === '__init__' || children(statement).some(sets));
+    const touches = statements(cls.node).some(statement => /^(?:__init__|__post_init__|__attrs_post_init__|model_post_init)$/.test(nameOf(definition(statement))) ||
+      children(statement).some(sets));
     return touches || children(field(cls.node, 'superclasses')).some(base => {
-      const parent = this.modules.local(ref(cls.scope, base));
-      return parent?.node.type === 'class_definition' && this.settingsTouched(parent, name, seen);
+      if (base.type === 'keyword_argument') return false;
+      const parent = this.modules.resolve(ref(cls.scope, base));
+      // A base outside the project other than pydantic's own may set fields at construction.
+      if (parent && 'external' in parent) return !/^pydantic(?:_settings|\.env_settings|\.main)?\.(?:BaseSettings|BaseModel)$/.test(parent.external);
+      return !parent || !('node' in parent) || parent.node.type !== 'class_definition' || this.settingsTouched(parent, name, seen);
     });
   }
 
@@ -293,6 +787,8 @@ export class BootEval {
         (envEntry ? field(envEntry, 'value') : undefined) ?? (envFile || undefined)?.node;
       const files = configured?.type === 'tuple' || configured?.type === 'list' ? children(configured) :
         configured && configured.type !== 'none' ? [configured] : [];
+      const member = classMember(this.modules, cls, name);
+      if (member) this.envFiles.set(member.node, files.map(file => posix.basename(stringLiteral(file) ?? '*')));
       if (statSync(join(this.root, '.env'), { throwIfNoEntry: false })?.isFile()) {
         issues.push({ file: '.env', line: 1, reason: 'settings prefix may be overridden by env file' });
       }
@@ -311,10 +807,160 @@ export class BootEval {
    * (pydantic). `Field(...)` (required) and `default_factory=` have no literal default. */
   settingsDefault(member: Ref): Ref | undefined {
     if (member.node.type !== 'call') return member;
+    if (/^(?:dataclasses\.field|attr\.ib|attr\.attrib|attrs\.field)$/.test(this.modules.constructorName(member) ?? '')) {
+      const value = keyword(member.node, 'default');
+      return value && !keyword(member.node, 'default_factory') && !keyword(member.node, 'factory') ? ref(member.scope, value) : undefined;
+    }
     if (!/^pydantic(?:\.fields)?\.Field$/.test(this.modules.constructorName(member) ?? '') || keyword(member.node, 'default_factory') ||
         argumentsOf(member.node).some(arg => arg.type.endsWith('_splat'))) return;
     const value = positional(member.node) ?? keyword(member.node, 'default');
     return value && value.type !== 'ellipsis' ? ref(member.scope, value) : undefined;
+  }
+
+  // A @dataclass / attrs class: its fields default to the values the class body declares.
+  private dataClass(cls: Ref): boolean {
+    const marks = cls.node.parent?.type === 'decorated_definition' ? children(cls.node.parent).filter(node => node.type === 'decorator') : [];
+    return marks.some(mark => {
+      const expression = unwrap(children(mark)[0]), target = expression?.type === 'call' ? callee(expression) : expression;
+      return /^(?:dataclasses\.dataclass|attr\.s|attr\.attrs|attr\.define|attrs\.define|attrs\.frozen|attr\.frozen)$/.test(this.modules.external(target && ref(cls.scope, target)) ?? '');
+    });
+  }
+
+  // The declared default of a dataclass field read on an instance built without arguments, when nothing can have set
+  // it since: no __init__/__post_init__ (or attrs hook) in the class or a base, every base a plain dataclass, and no
+  // attribute store or setattr of that name anywhere in the project. The default is then exact, not assumed.
+  private dataField(cls: Ref, receiver: Ref, name: string): Ref | undefined {
+    if (argumentsOf(receiver.node).length || this.settingsTouched(cls, name) || this.storedAttributes().has(name) || this.storedAttributes().has('*')) return;
+    const bases = children(field(cls.node, 'superclasses'));
+    if (bases.some(base => { const parent = this.modules.local(ref(cls.scope, base)); return parent?.node.type !== 'class_definition' || !this.dataClass(parent); })) return;
+    const member = classMember(this.modules, cls, name);
+    if (!member || member.node.type === 'function_definition' || member.node.type === 'class_definition') return;
+    this.exactMembers.add(member.node);
+    return member;
+  }
+
+  // Attribute names stored anywhere in the indexed project (`x.name = `, `x.name += `, setattr(x, "name", ...); '*'
+  // for a setattr whose name is not a literal), from one pass over the sources on first use.
+  private storedAttributes(): Set<string> {
+    if (this.stores) return this.stores;
+    const stores = new Set<string>();
+    for (const scope of this.modules.modules.values()) {
+      const text = this.text(scope);
+      for (const match of text.matchAll(/[\w)\]][ \t]*\.[ \t]*([A-Za-z_]\w*)[ \t]*(?:[-+*/|&%^@]|\/\/|\*\*|<<|>>)?=(?!=)/g)) stores.add(match[1]);
+      for (const match of text.matchAll(/\bsetattr\s*\([^,]*,\s*(?:(["'])([A-Za-z_]\w*)\1)?/g)) stores.add(match[2] ?? '*');
+      // Writes that can set any attribute: object.__setattr__, the instance __dict__, vars(x).update / vars(x)[k] =.
+      if (/__setattr__\s*\(|__dict__|\bvars\s*\([^)]*\)\s*(?:\.\s*update|\[)/.test(text)) stores.add('*');
+    }
+    return this.stores = stores;
+  }
+
+  // An f-string of literal parts and interpolations without conversion or format spec.
+  private formatted(node: PyNode, sub: (n?: PyNode) => EvalVal | undefined): string | undefined {
+    const parts = children(node);
+    if (!/^[fF]['"]{1,3}$/.test(parts[0]?.text ?? '') || parts.at(-1)?.type !== 'string_end') return;
+    let text = '';
+    for (const part of parts.slice(1, -1)) {
+      if (part.type === 'string_content' && !part.namedChildCount) {
+        if (part.text.includes('\\') || /[{}]/.test(part.text)) return;
+        text += part.text;
+        continue;
+      }
+      if (part.type !== 'interpolation' || part.childCount !== 3 || part.namedChildCount !== 1) return;
+      const value = sub(children(part)[0]), shown = value === undefined ? undefined : pyStr(value);
+      if (shown === undefined) return;
+      text += shown;
+    }
+    return text;
+  }
+
+  // configparser reads (`config.getboolean("app", "debug", fallback=False)`): NEXT when the call is not one. The value
+  // comes from the config files the parser reads, when every one is a literal path; a key in none of them takes the
+  // fallback. Undefined when the parser may hold anything else (defaults=, read_dict/read_string/set, a subscript
+  // store, a project subclass, a path that is not literal or not in the project), or there is no fallback.
+  private configRead(call: Ref, fnNode: PyNode, out: GuardAssumption[], sub: (n?: PyNode) => EvalVal | undefined): EvalVal | undefined | typeof NEXT {
+    const method = fnNode.type === 'attribute' ? field(fnNode, 'attribute')?.text ?? '' : '';
+    const object = field(fnNode, 'object');
+    if (!/^(?:get|getboolean|getint|getfloat)$/.test(method) || !object) return NEXT;
+    const parser = this.configParser(ref(call.scope, object));
+    if (parser === undefined) return NEXT;
+    const section = sub(positional(call.node) ?? keyword(call.node, 'section')), option = sub(positional(call.node, 1) ?? keyword(call.node, 'option'));
+    const fallbackNode = keyword(call.node, 'fallback');
+    if (!parser || typeof section !== 'string' || typeof option !== 'string' || !fallbackNode || positional(call.node, 2) ||
+        argumentsOf(call.node).some(arg => arg.type === 'keyword_argument' && !['section', 'option', 'fallback'].includes(nameOf(arg)))) return;
+    const found = parser.lookup(section, option);
+    if (found === undefined) return;
+    const at = site(call);
+    if (found === 'absent') {
+      const fallback = sub(fallbackNode);
+      if (fallback === undefined) return;
+      const files = parser.files.length ? parser.files.join(', ') : 'no file read';
+      out.push({ note: `# assumes [${section}] ${option} absent from config files (${files}) -> fallback ${pyRepr(fallback)} (${at.file}:${at.line})`,
+        at, kind: 'config', summary: `[${section}] ${option} -> ${pyRepr(fallback)}` });
+      return fallback;
+    }
+    const raw = found.value.trim();
+    const value: EvalVal | undefined = method === 'getboolean' ? (/^(?:1|yes|true|on)$/i.test(raw) ? true : /^(?:0|no|false|off)$/i.test(raw) ? false : undefined) :
+      method === 'getint' ? (/^[-+]?\d+$/.test(raw) ? Number(raw) : undefined) : method === 'getfloat' ? (/^[-+]?(?:\d+\.?\d*|\.\d+)$/.test(raw) ? Number(raw) : undefined) :
+      raw.includes('%') ? undefined : raw;
+    if (value === undefined) return;
+    out.push({ note: `# assumes [${section}] ${option}=${pyRepr(value)} (${found.file}; deployed config may differ)`, at, kind: 'config', summary: `[${section}] ${option}=${pyRepr(value)}` });
+    return value;
+  }
+
+  // The configparser.ConfigParser a receiver is: undefined when it is not one, null when its contents are not known.
+  private configParser(receiver: Ref): { files: string[]; lookup(section: string, option: string): { value: string; file: string } | 'absent' | undefined } | null | undefined {
+    const resolved = this.modules.local(receiver);
+    if (resolved?.node.type !== 'call') return;
+    const name = this.modules.constructorName(resolved) ?? '';
+    const target = callee(resolved.node) && this.modules.local(ref(resolved.scope, callee(resolved.node)!));
+    if (!/^configparser\.(?:Raw|Safe)?ConfigParser$/.test(name)) {
+      // A project subclass may override the readers.
+      const derives = target?.node.type === 'class_definition' && children(field(target.node, 'superclasses')).some(base =>
+        /^configparser\./.test(this.modules.external(ref(target.scope, base)) ?? ''));
+      return derives ? null : undefined;
+    }
+    if (argumentsOf(resolved.node).some(arg => arg.type !== 'keyword_argument' || !['interpolation', 'strict', 'allow_no_value'].includes(nameOf(arg)))) return null;
+    const assignment = resolved.node.parent, left = assignment?.type === 'assignment' ? field(assignment, 'left') : undefined;
+    if (left?.type !== 'identifier') return null;
+    const binding = left.text, module = resolved.scope.module;
+    // Every use of the parser in its module: reads of literal paths; anything that writes it makes it unknown.
+    const paths: string[] = [];
+    for (const use of module.tree.rootNode.descendantsOfType('identifier')) {
+      if (use?.text !== binding || use.id === left.id) continue;
+      const parent = use.parent, member = parent?.type === 'attribute' && field(parent, 'object')?.id === use.id ? field(parent, 'attribute')?.text : undefined;
+      if (parent?.type === 'subscript' && parent.parent?.type === 'assignment' && field(parent.parent, 'left')?.id === parent.id) return null;
+      if (!member || !/^(?:read|read_file|read_string|read_dict|readfp|set|remove_option|remove_section|add_section|optionxform|clear|update)$/.test(member)) continue;
+      const call = parent!.parent;
+      if (member !== 'read' || call?.type !== 'call' || argumentsOf(call).length !== 1 && !keyword(call, 'encoding')) return null;
+      const arg = positional(call), value = arg && this.prim(ref(resolved.scope, arg)), list = arg && ['list', 'tuple'].includes(arg.type) ? children(arg).map(entry => this.prim(ref(resolved.scope, entry))) : undefined;
+      const read = typeof value === 'string' ? [value] : list?.every(entry => typeof entry === 'string') ? list as string[] : undefined;
+      if (!read) return null;
+      paths.push(...read);
+    }
+    // Another module that imports the parser and writes it.
+    for (const other of this.modules.modules.values()) {
+      if (other.module === module) continue;
+      for (const [alias, imported] of other.imports) {
+        if (imported.member === binding && new RegExp(`\\b${alias}\\s*(?:\\.\\s*(?:read\\w*|set|remove_\\w+|add_section|clear|update)\\s*\\(|\\[[^\\]\\n]*\\]\\s*=(?!=))`).test(this.text(other))) return null;
+      }
+    }
+    const files: { file: string; sections: Map<string, Map<string, string>> }[] = [];
+    for (const path of paths) {
+      const candidates = [...new Set([join(this.root, path), join(this.root, posix.dirname(module.file), path)])].filter(file => statSync(file, { throwIfNoEntry: false })?.isFile());
+      if (candidates.length > 1) return null;
+      if (candidates.length === 1) files.push({ file: relative(this.root, candidates[0]).split(sep).join('/'), sections: parseIni(readFileSync(candidates[0], 'utf8')) });
+    }
+    return {
+      files: files.map(entry => entry.file),
+      lookup: (section, option) => {
+        let found: { value: string; file: string } | 'absent' = 'absent';
+        for (const { file, sections } of files) {
+          const value = sections.get(section)?.get(option.toLowerCase()) ?? sections.get('DEFAULT')?.get(option.toLowerCase());
+          if (value !== undefined) found = { value, file };
+        }
+        return found;
+      }
+    };
   }
 
   // ---- the evaluator -------------------------------------------------------------------------------------------------
@@ -335,15 +981,57 @@ export class BootEval {
   }
 
   private eval(value: Ref, env: Env, out: GuardAssumption[], seen: Set<string>, depth: number): EvalVal | undefined {
-    const node = depth <= 16 ? unwrap(value.node) : undefined;
+    const node = depth <= 16 && this.fuel.spend(value) ? unwrap(value.node) : undefined;
     if (!node) return;
     const { scope } = value, sub = (n?: PyNode, o = out) => n ? this.eval(ref(scope, n), env, o, seen, depth + 1) : undefined;
     switch (node.type) {
       case 'true': case 'false': return node.type === 'true';
       case 'none': return null;
       case 'integer': return /^\d[\d_]*$/.test(node.text) ? Number(node.text.replace(/_/g, '')) : undefined;
-      case 'string': { const s = stringLiteral(node); return s !== undefined && !s.includes('\\') ? s : undefined; }
-      case 'list': case 'tuple': { const items: EvalVal[] = []; for (const c of children(node)) { const v = !c.type.endsWith('_splat') ? sub(c) : undefined; if (v === undefined) return; items.push(v); } return items; }
+      case 'float': return /^(?:\d[\d_]*\.[\d_]*|\.\d[\d_]*)$/.test(node.text) ? Number(node.text.replace(/_/g, '')) : undefined;
+      case 'string': { const s = stringLiteral(node); return s !== undefined ? (!s.includes('\\') ? s : undefined) : this.formatted(node, sub); }
+      case 'concatenated_string': { let text = ''; for (const part of children(node)) { const v = sub(part); if (typeof v !== 'string') return; text += v; } return text; }
+      case 'list': case 'tuple': case 'set': {
+        const items: EvalVal[] = [];
+        for (const c of children(node)) {
+          if (c.type === 'list_splat') { const v = sub(children(c)[0]); if (!Array.isArray(v)) return; items.push(...v); continue; }
+          const v = !c.type.endsWith('_splat') ? sub(c) : undefined; if (v === undefined) return; items.push(v);
+        }
+        // A set is read for membership and size only: duplicates collapse, order is not kept.
+        return node.type === 'set' ? items.filter((v, i) => items.findIndex(x => pyEq(x, v)) === i) : items;
+      }
+      case 'dictionary': {
+        const dict = new Map<string, EvalVal>();
+        for (const entry of children(node)) {
+          if (entry.type === 'dictionary_splat') { const v = sub(children(entry)[0]); if (!isDict(v)) return; for (const [k, x] of v.dict) dict.set(k, x); continue; }
+          if (entry.type !== 'pair') return;
+          const k = sub(field(entry, 'key')), v = sub(field(entry, 'value'));
+          if (typeof k !== 'string' || v === undefined) return; dict.set(k, v);
+        }
+        return { dict };
+      }
+      case 'unary_operator': {
+        const op = field(node, 'operator')?.type, v = sub(field(node, 'argument'));
+        return typeof v === 'number' && (op === '-' || op === '+') ? (op === '-' ? -v : v) : undefined;
+      }
+      case 'binary_operator': {
+        const op = field(node, 'operator')?.type, l = sub(field(node, 'left')), r = l === undefined ? undefined : sub(field(node, 'right'));
+        if (l === undefined || r === undefined) return;
+        if (op === '+' && typeof l === 'string' && typeof r === 'string') return l + r;
+        if (op === '+' && Array.isArray(l) && Array.isArray(r)) return [...l, ...r];
+        if (typeof l !== 'number' || typeof r !== 'number' || !Number.isInteger(l) || !Number.isInteger(r)) return;
+        return op === '+' ? l + r : op === '-' ? l - r : op === '*' ? l * r : op === '//' && r ? Math.floor(l / r) : op === '%' && r ? ((l % r) + r) % r : undefined;
+      }
+      case 'subscript': {
+        const container = sub(field(node, 'value')), indices = node.childrenForFieldName('subscript').filter(Boolean);
+        const index = indices.length === 1 && container !== undefined ? sub(indices[0]!) : undefined;
+        if (isDict(container)) return typeof index === 'string' ? container.dict.get(index) : undefined;
+        if ((Array.isArray(container) || typeof container === 'string') && typeof index === 'number' && Number.isInteger(index)) {
+          const at = index < 0 ? container.length + index : index;
+          return at >= 0 && at < container.length ? container[at] : undefined;
+        }
+        return;
+      }
       case 'not_operator': { const v = sub(field(node, 'argument')); return v === undefined ? undefined : !truthy(v); }
       case 'boolean_operator': {
         const op = field(node, 'operator')?.text, ln: GuardAssumption[] = [], rn: GuardAssumption[] = [], l = sub(field(node, 'left'), ln);
@@ -375,10 +1063,26 @@ export class BootEval {
 
   private evalBinding(target: Ref, name: string, out: GuardAssumption[], seen: Set<string>, depth: number): EvalVal | undefined {
     if (!target.scope.parent && this.unsafeGlobal(target.scope.module, name)) return;
+    if (!target.scope.parent && this.changedConstant(target, name)) return;
     if (target.scope.parent) return this.eval(target, new Map(), out, seen, depth);
     const key = identity(target); let cached = this.constants.get(key);
     if (!cached) { const own: GuardAssumption[] = [], v = this.eval(target, new Map(), own, seen, depth); if (v === undefined) return; this.constants.set(key, cached = { value: v, assumptions: own }); }
     out.push(...cached.assumptions); return cached.value;
+  }
+
+  // A module-level name bound to a mutable literal (list, dict, set, comprehension) that some use may change: its
+  // literal is not what a later read sees. Memoised with the constant itself (see evalBinding).
+  private changedConstant(target: Ref, name: string): boolean {
+    const node = unwrap(target.node);
+    if (!node || !/^(?:list|dictionary|set|(?:list|dictionary|set)_comprehension)$/.test(node.type)) return false;
+    const key = identity(target);
+    let changed = this.changedConstants.get(key);
+    if (changed === undefined) {
+      const left = target.node.parent?.type === 'assignment' ? field(target.node.parent, 'left') : undefined;
+      changed = mayMutate(target.scope.module.tree.rootNode, name, new Set(left ? [left.id] : [])) || !this.unchangedElsewhere(target.scope, name);
+      this.changedConstants.set(key, changed);
+    }
+    return changed;
   }
 
   private evalName(value: Ref, env: Env, out: GuardAssumption[], seen: Set<string>, depth: number): EvalVal | undefined {
@@ -485,10 +1189,18 @@ export class BootEval {
     const target = resolved && 'node' in resolved && resolved.node.type === 'attribute' ? resolved : value, attr = field(target.node, 'attribute')?.text ?? '', issues: BackendIssue[] = [];
     const member = this.settingsProperty(target, attr, issues);
     if (!member) return;
-    for (const k of new Set([attr, attr.toUpperCase(), attr.toLowerCase()])) if (this.runEnv.get(k, target.scope.module.file) === null || this.runEnv.get(k, member.scope.module.file) === null) return;
+    // A variable the run environment sets (a Dockerfile ENV, a start script, or an env file the settings class reads)
+    // decides the field, not the class default; so does one set differently in places. An env file the class does not
+    // read leaves the default, with the env-file partial settingsMember added.
+    const exact = this.exactMembers.has(member.node), configured = this.envFiles.get(member.node) ?? [];
+    if (!exact) for (const k of new Set([attr, attr.toUpperCase(), attr.toLowerCase()])) {
+      for (const hit of [this.runEnv.get(k, target.scope.module.file), this.runEnv.get(k, member.scope.module.file)]) {
+        if (hit === null || hit && (!/(?:^|\/)\.env[^/]*$/.test(hit.source) || configured.includes(posix.basename(hit.source)) || configured.includes("*"))) return;
+      }
+    }
     const fallback = this.settingsDefault(member), before = out.length, val = fallback && this.eval(fallback, new Map(), out, new Set(seen).add(identity(value)), depth + 1);
     if (val === undefined) return;
-    if (out.length === before) {
+    if (out.length === before && !exact) {
       const at = site(member), lhs = value.node.text.replace(/\s*\r?\n\s*/g, ' ');
       out.push({ note: `# assumes default ${lhs}=${pyRepr(val)} (${at.file}:${at.line}; env may override)`, at, kind: 'settings', summary: `${lhs}=${pyRepr(val)}`, envFile: issues.length > 0 });
     }
@@ -516,7 +1228,9 @@ export class BootEval {
     if (fnNode.type === 'identifier' && !env.has(fnNode.text) && !call.scope.locals.has(fnNode.text) && !call.scope.args?.has(fnNode.text) && !call.scope.imports.has(fnNode.text)) {
       if (args.some(a => a.type === 'keyword_argument') || args.length > 1) return;
       const v = args.length ? sub(args[0]) : undefined; if (args.length && v === undefined) return;
-      return fnNode.text === 'len' ? (typeof v === 'string' || Array.isArray(v) ? v.length : undefined)
+      return fnNode.text === 'len' ? (typeof v === 'string' || Array.isArray(v) ? v.length : isDict(v) ? v.dict.size : undefined)
+        : fnNode.text === 'str' ? (v === undefined ? '' : pyStr(v))
+        : fnNode.text === 'int' ? (typeof v === 'string' && /^\s*[-+]?\d+\s*$/.test(v) ? Number(v) : typeof v === 'boolean' ? Number(v) : typeof v === 'number' && Number.isInteger(v) ? v : undefined)
         : fnNode.text === 'bool' ? (v !== undefined ? truthy(v) : false)
         : fnNode.text === 'list' ? (!args.length ? [] : typeof v === 'string' ? [...v] : Array.isArray(v) ? [...v] : undefined) : undefined;
     }
@@ -532,13 +1246,21 @@ export class BootEval {
             const sep = pos[0] ?? null;
             return sep === null ? (recv.trim() ? recv.trim().split(/\s+/) : []) : typeof sep === 'string' && sep !== '' ? recv.split(sep) : undefined;
           }
+          if ((method === 'startswith' || method === 'endswith') && pos.length === 1 && typeof pos[0] === 'string') return method === 'startswith' ? recv.startsWith(pos[0]) : recv.endsWith(pos[0]);
           return;
+        }
+        if (isDict(recv) && method === 'get' && !args.some(a => a.type === 'keyword_argument') && args.length >= 1 && args.length <= 2) {
+          const k = sub(args[0]), d = args[1] ? sub(args[1]) : null;
+          return typeof k !== 'string' || d === undefined ? undefined : recv.dict.has(k) ? recv.dict.get(k) : d;
         }
       }
     }
     if (fnNode.type === 'identifier' && env.has(fnNode.text)) return;
+    const config = this.configRead(call, fnNode, out, sub);
+    if (config !== NEXT) return config;
     const target = this.modules.local(ref(call.scope, fnNode)), fnKey = target && identity(target), body = target?.node.type === 'function_definition' ? field(target.node, 'body') : undefined;
-    if (!target || !body || target.node.children[0]?.type === 'async' || seen.has(fnKey!) || depth > 8 || [...descendants(body)].some(n => n.type === 'yield')) return;
+    if (!target || !body || target.node.children[0]?.type === 'async' || seen.has(fnKey!) || depth > 8 || !this.plainDecorators(target.node) ||
+      [...descendants(body)].some(n => n.type === 'yield')) return;
     const fnEnv = this.bindParams(target, call, env, out, seen, depth), res = fnEnv && this.execBlock(body, target.scope, fnEnv, out, new Set(seen).add(fnKey!), depth + 1);
     return res === NEXT ? null : res;
   }
@@ -548,24 +1270,30 @@ export class BootEval {
     const [head, ...tail] = clauses;
     if (head.type === 'if_clause') { const c = this.eval(ref(scope, children(head)[0]), env, out, seen, depth + 1); return c === undefined ? undefined : truthy(c) ? this.comp(tail, body, scope, env, out, seen, depth) : []; }
     if (head.type !== 'for_in_clause' || head.text.startsWith('async')) return;
-    const left = field(head, 'left'), iter = field(head, 'right') && this.eval(ref(scope, field(head, 'right')!), env, out, seen, depth + 1), items = typeof iter === 'string' ? [...iter] : Array.isArray(iter) ? iter : undefined;
+    const left = field(head, 'left'), iter = field(head, 'right') && this.eval(ref(scope, field(head, 'right')!), env, out, seen, depth + 1), items = typeof iter === 'string' ? [...iter] : Array.isArray(iter) ? iter : isDict(iter) ? [...iter.dict.keys()] : undefined;
     if (!items || left?.type !== 'identifier') return;
     const acc: EvalVal[] = [];
     for (const item of items) { const got = this.comp(tail, body, scope, new Map(env).set(left.text, item), out, seen, depth); if (!got) return; acc.push(...got); }
     return acc;
   }
 
+  // Binds a call of a local function to evaluated values, with match()'s rules (a call Python rejects binds nothing).
+  // Arguments are read in the caller's env, defaults in the function's module; `*args`/`**kwargs` hold unknown values.
   private bindParams(fn: Ref, call: Ref, callerEnv: Env, out: GuardAssumption[], seen: Set<string>, depth: number): Env | undefined {
-    const fnEnv: Env = new Map(), rawParams = children(field(fn.node, 'parameters')), args = argumentsOf(call.node);
-    if (rawParams.some(p => /^(?:keyword|positional)_separator$|_splat_pattern$/.test(p.type))) return;
-    const params = rawParams.map(p => ({ name: p.type === 'identifier' ? p.text : nameOf(p) || children(p).find(c => c.type === 'identifier')?.text, fallback: field(p, 'value') }));
-    const posCount = args.filter(a => a.type !== 'keyword_argument').length;
-    if (params.some(p => !p.name) || posCount > params.length || args.some(a => a.type === 'keyword_argument' && !params.some(p => p.name === nameOf(a)))) return;
-    for (const [i, p] of params.entries()) {
-      const kwNode = keyword(call.node, p.name!), actual = i < posCount ? positional(call.node, i) : kwNode;
-      if (i < posCount && kwNode) return;
-      const val = actual ? this.eval(ref(call.scope, actual), callerEnv, out, seen, depth + 1) : p.fallback ? this.eval(ref(fn.scope, p.fallback), new Map(), out, seen, depth + 1) : undefined;
-      if (val === undefined) return; fnEnv.set(p.name!, val);
+    if (argumentsOf(call.node).some(a => a.type.endsWith('_splat'))) return;
+    const args: CallArguments = { positional: [], keywords: new Map() };
+    for (const a of argumentsOf(call.node)) {
+      if (a.type !== 'keyword_argument') args.positional.push(ref(call.scope, a));
+      else { const v = field(a, 'value'); if (v) args.keywords.set(nameOf(a), ref(call.scope, v)); }
+    }
+    const matched = this.match(fn, args, { method: false, strict: true, unknown: false });
+    if (!matched) return;
+    const fnEnv: Env = new Map();
+    for (const [name, actual] of matched.bound) {
+      if (!actual) { fnEnv.set(name, undefined); continue; }
+      const fromCall = actual.scope === call.scope && actual.node.startIndex >= call.node.startIndex && actual.node.endIndex <= call.node.endIndex;
+      const val = this.eval(actual, fromCall ? callerEnv : new Map(), out, seen, depth + 1);
+      if (val === undefined) return; fnEnv.set(name, val);
     }
     return fnEnv;
   }

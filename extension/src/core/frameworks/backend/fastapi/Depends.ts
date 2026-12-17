@@ -30,25 +30,24 @@ const literalDefault = new Set(['true', 'false', 'none', 'integer', 'float', 'st
 export const parameterName = (node: PyNode) => nameOf(node) || (node.type === 'identifier' ? node.text :
   children(node).find(child => child.type === 'identifier')?.text);
 
-// With `spreads`, a `*name` or `*(name or [])` entry whose name is bound to a list literal or None adds that list's
-// entries in place (an APIRouter subclass concatenating its own dependencies with the ones its caller passes).
-export function dependencyList(module: PyModules, value: Ref | undefined, scope: Dependency['scope'], issue: Diagnostic, spreads = false, depth = 0): Dependency[] {
+// The entries of a `dependencies=` list: a list or tuple whose `*spread` entries expand to their items when known (an
+// APIRouter subclass concatenating its own dependencies with the ones its caller passes, `*(deps or [])`), or any
+// other iterable BootEval knows the items of.
+export function dependencyList(boot: BootEval, module: PyModules, value: Ref | undefined, scope: Dependency['scope'], issue: Diagnostic): Dependency[] {
   if (!value) return [];
   const list = module.local(value);
   if (list?.node.type === 'none') return [];
   if (!list || !['list', 'tuple'].includes(list.node.type)) {
+    const known = boot.items(value);
+    if (known && !known.assumptions.length && known.items.every(item => item.length === 1)) return known.items.map(([binding]) => ({ binding, scope }));
     issue('dependencies list unresolved', site(value));
     return [];
   }
   return children(list.node).flatMap(node => {
     if (node.type.endsWith('_splat')) {
-      let inner = unwrap(children(node)[0]);
-      const empty = (part: PyNode | undefined) => !!part && ['list', 'tuple'].includes(part.type) && !children(part).length;
-      if (inner?.type === 'boolean_operator' && field(inner, 'operator')?.type === 'or' && empty(unwrap(field(inner, 'right')))) {
-        inner = unwrap(field(inner, 'left'));
-      }
-      const spread = spreads && depth < 4 && node.type === 'list_splat' && inner?.type === 'identifier' ? module.local(ref(list.scope, inner)) : undefined;
-      if (spread && ['none', 'list', 'tuple'].includes(spread.node.type)) return dependencyList(module, spread, scope, issue, true, depth + 1);
+      const inner = children(node)[0];
+      const spread = node.type === 'list_splat' && inner ? boot.items(ref(list.scope, inner)) : undefined;
+      if (spread && !spread.assumptions.length && spread.items.every(item => item.length === 1)) return spread.items.map(([binding]) => ({ binding, scope }));
       issue('dependencies spread unresolved', site(ref(list.scope, node)));
       return [];
     }
@@ -322,12 +321,13 @@ export class Depends {
     const scopeList = keyword(node, 'scopes');
     if (scopeList) {
       const values = this.module.local(ref(scope, scopeList));
+      const items = values?.node.type !== 'none' ? this.boot.items(ref(scope, scopeList)) : undefined;
       if (values?.node.type !== 'none') {
-        if (!values || !['tuple', 'list'].includes(values.node.type)) {
+        if (!items || items.assumptions.length || items.items.some(item => item.length !== 1)) {
           this.issue('security scopes unresolved', at);
           ownKnown = false;
-        } else for (const item of children(values.node)) {
-          const value = this.boot.literal(item, values.scope);
+        } else for (const [item] of items.items) {
+          const value = this.boot.prim(item);
           if (typeof value === 'string') own.push(value);
           else {
             this.issue('security scopes unresolved', at);
@@ -347,10 +347,10 @@ export class Depends {
     // 0.80 to 0.120 key a dependant when it is built, before its sub-dependencies extend the shared list.
     const snapshots = lists.map(list => [...new Set(list)].sort());
     const cacheOption = keyword(node, 'use_cache');
-    const useCache = cacheOption ? this.boot.literal(cacheOption, scope) : true;
+    const useCache = cacheOption ? this.boot.prim(ref(scope, cacheOption)) : true;
     if (typeof useCache !== 'boolean') this.issue('dependency use_cache unresolved', at);
     const scopeOption = keyword(node, 'scope');
-    const declared = scopeOption ? this.boot.literal(scopeOption, scope) : null;
+    const declared = scopeOption ? this.boot.prim(ref(scope, scopeOption)) : null;
     if (declared !== null && typeof declared !== 'string' && this.eras.some(era => era.computed)) this.issue('dependency scope unresolved', at);
 
     let name = raw.node.text.trim();

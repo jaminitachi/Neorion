@@ -2181,23 +2181,41 @@ test('FastAPI unrolls include_router loops over literal collections in registrat
 });
 
 test('FastAPI keeps loops over mutated collections, branching bodies and unknown elements partial', t => {
-  const { query } = wasmProject(t, 'fastapi-loops/partial');
+  const { cwd, run, query } = wasmProject(t, 'fastapi-loops/partial');
   const partials = ['# partial: included router unresolved (app/main.py:58)',
     '# partial: included router unresolved (app/main.py:62)',
-    '# partial: FastAPI loop registration unresolved (app/main.py:52)',
-    '# partial: FastAPI loop registration unresolved (app/main.py:56)',
-    '# partial: included router unresolved (app/main.py:53)'];
+    '# partial: FastAPI loop registration unresolved (app/main.py:56)'];
   // Routes the unrolled loops resolve keep their chain, but no answer is complete.
   const me = query('GET /api/me');
   assert.match(me, /^handler app\/routers\/auth.py:7 me$/m);
   assert.doesNotMatch(me, /^# complete/m);
   for (const line of partials) assert.ok(me.split('\n').includes(line), line);
-  // Routes behind the loops that are not unrolled are missing: the catch-all answers, partial.
-  for (const target of ['GET /late/items/', 'GET /gated/reports', 'GET /plugins/x']) {
+  // A list appended to in straight-line code before the loop is unrolled with the appended element, in order (the
+  // catch-all registered before it still answers its requests first).
+  const lateRoutes = () => run('query', 'search', 'late', '--kind', 'route');
+  assert.match(lateRoutes(), /^route app\/routers\/items\.py:6 GET \/late\/\nroute app\/routers\/orders\.py:6 POST \/late\/:order_id$/m);
+  assert.doesNotMatch(query('GET /late/'), /loop registration unresolved \(app\/main\.py:52\)/);
+  // Routes behind the loops that are not unrolled are missing: the catch-all is only a fallback candidate, partial
+  // (the router appended to LATE at app/main.py:51 is also passed to a call, so the handler is left unresolved).
+  for (const target of ['GET /gated/reports', 'GET /plugins/x']) {
     const output = query(target);
-    assert.match(output, /^handler app\/main.py:45 catch_all$/m);
+    assert.match(output, /^# fallback candidate: app\/main.py:45 catch_all /m, output);
+    assert.match(output, /^# partial: handler unresolved: only a catch-all route matched while routes are unresolved \(app\/main.py:51\)$/m, output);
     assert.doesNotMatch(output, /^# complete/m);
     for (const line of partials) assert.ok(output.split('\n').includes(line), `${target}: ${line}`);
+  }
+  // A list changed after the loop, in a function, or by a call it is passed to is not unrolled.
+  const main = path.join(cwd, 'app/main.py');
+  const original = fs.readFileSync(main, 'utf8');
+  for (const change of ['LATE.append(orders.router)\nfor late in LATE:\n    app.include_router(late, prefix="/late")\nLATE.append(items.router)\n',
+    'def grow():\n    LATE.append(orders.router)\n\n\nfor late in LATE:\n    app.include_router(late, prefix="/late")\n',
+    'register_all(LATE)\nfor late in LATE:\n    app.include_router(late, prefix="/late")\n']) {
+    fs.writeFileSync(main, original.replace('LATE.append(orders.router)\nfor late in LATE:\n    app.include_router(late, prefix="/late")\n', change));
+    const output = query('GET /late/');
+    assert.match(output, /^handler app\/main.py:\d+ catch_all$/m, change);
+    assert.match(output, /^# partial: FastAPI loop registration unresolved \(app\/main.py:5\d\)$/m, change);
+    assert.doesNotMatch(output, /^# complete/m, change);
+    assert.doesNotMatch(lateRoutes(), /GET \/late\//, change);
   }
 });
 
@@ -2795,10 +2813,13 @@ test('FastAPI follows router factories, APIRouter subclasses and route classes',
   edit('app/main.py', text => text.replace(/^app\.include_router\(build_crud_router\("a".*\n/m, ''));
   assert.match(query('GET /api/v1/items/7'), /# complete: indexed backend chains/);
 
-  // A factory whose body returns on some paths only is not followed.
+  // A factory whose body returns early under a guard its arguments decide is followed to the return it reaches.
   edit('app/routers/crud.py', text => text.replace('    return router\n', '    if resource == "none":\n        return None\n    return router\n'));
+  assert.match(query('GET /api/v1/items/7'), /^handler app\/routers\/crud\.py:\d+ read_item$/m);
+  // One whose guard is not decided at boot returns on some paths only: it is not followed.
+  edit('app/routers/crud.py', text => text.replace('    if resource == "none":\n', '    if resource == input():\n'));
   assert.match(query('GET /api/v1/items/7'), /^# partial: included router unresolved \(app\/main\.py:12\)$/m);
-  edit('app/routers/crud.py', text => text.replace('    if resource == "none":\n        return None\n', ''));
+  edit('app/routers/crud.py', text => text.replace('    if resource == input():\n        return None\n', ''));
 
   // A caller keyword the subclass already passes to APIRouter.__init__ is a TypeError: nothing about the router is assumed.
   edit('app/routers/staff.py', text => text.replace('tags=["staff"])', 'tags=["staff"], dependencies=[])'));
@@ -3235,7 +3256,10 @@ test('FastAPI resolves a middleware list factory only for a list built in the fa
   unresolved(write('import os\n\nmiddleware = [Middleware(GZipMiddleware)]\n\ndef configure_cors():\n' +
     '    middleware.insert(0, Middleware(CORSMiddleware, allow_origins=["*"]))\n\n' +
     'if os.getenv("ENABLE_CORS") == "1":\n    configure_cors()\n\ndef mk():\n    return middleware\n', true));
-  unresolved(write('MW = [Middleware(GZipMiddleware)]\n\ndef mk():\n    return MW\n'));
+  // A module-level list nothing changes in place is read like a local one.
+  const global = write('MW = [Middleware(GZipMiddleware)]\n\ndef mk():\n    return MW\n');
+  assert.match(global, /^1 main.py:\d+ middleware GZipMiddleware \[app; middleware=\]$/m, global);
+  unresolved(write('MW = [Middleware(GZipMiddleware)]\n\ndef grow():\n    MW.append(Middleware(CORSMiddleware))\n\ndef mk():\n    return MW\n'));
   // A local list that is aliased or used anywhere besides its literal, appends and return.
   unresolved(write('def mk():\n    mw = [Middleware(GZipMiddleware)]\n    other = mw\n    other.append(Middleware(CORSMiddleware))\n    return mw\n'));
   unresolved(write('import os\n\ndef mk():\n    mw = [Middleware(GZipMiddleware)]\n    if os.getenv("X"):\n' +

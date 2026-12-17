@@ -7,7 +7,7 @@ import { pythonManifestPaths, readPythonManifest } from '../../BackendProbe';
 import type { BackendEndpoint, BackendIndex, BackendIssue, BackendLayer, Site } from '../BackendTypes';
 import { loadParser } from '../treesitter/Load';
 import { argumentsOf, callee, callText, children, definition, descendants, field, keyword, nameOf, positional, statements, stringLiteral, unwrap, type PyModule, type PyNode } from '../treesitter/PySyntax';
-import { BootEval, type GuardAssumption, type GuardResult } from './BootEval';
+import { BootEval, destructure, targetNames, type CallArguments, type GuardAssumption, type GuardResult } from './BootEval';
 import { dependencyList, Depends, parameterName, type Dependency } from './Depends';
 import { launchCommands, pyprojectEntrypoint, type Launch, type ScriptTarget } from './Launchers';
 import { identity, importDependencies, moduleFileAt, PyModules, ref, site, statementImports, treeImports, type Ref, type Scope, type Value } from './PyModules';
@@ -78,8 +78,6 @@ type Router = {
   // Handler wrappers of the router's route_class, given to every APIRoute it registers (see routeClass).
   routeClass?: BackendLayer[];
 };
-// Arguments of a call as Python binds them to parameters: positional values in order and keyword values by name.
-type CallArguments = { positional: Ref[]; keywords: Map<string, Ref> };
 
 // Attributes APIRouter.__init__ (and starlette Router.__init__) always assigns on the instance, so a class attribute of
 // that name on an APIRouter subclass is never read (fastapi 0.79.1 routing.py APIRouter.__init__ `self.route_class =
@@ -87,32 +85,6 @@ type CallArguments = { positional: Ref[]; keywords: Map<string, Ref> };
 const routerInstanceAttributes = new Set(['prefix', 'tags', 'dependencies', 'deprecated', 'include_in_schema', 'responses',
   'callbacks', 'dependency_overrides_provider', 'route_class', 'default_response_class', 'generate_unique_id_function',
   'routes', 'redirect_slashes', 'default', 'on_startup', 'on_shutdown']);
-
-// Python parameters of a function definition, without the leading `self`.
-function parameters(fn: PyNode) {
-  const named: { name: string; keywordOnly: boolean; fallback?: PyNode }[] = [];
-  let star: string | undefined;
-  let doubleStar: string | undefined;
-  let keywordOnly = false;
-  let supported = true;
-  const all = children(field(fn, 'parameters'));
-  for (const param of all.slice(1)) {
-    if (param.type === 'keyword_separator') keywordOnly = true;
-    else if (param.type === 'positional_separator') supported = false;
-    else if (param.type === 'list_splat_pattern') {
-      star = children(param).find(child => child.type === 'identifier')?.text;
-      keywordOnly = true;
-    } else if (param.type === 'dictionary_splat_pattern') doubleStar = children(param).find(child => child.type === 'identifier')?.text;
-    else {
-      const name = param.type === 'identifier' ? param.text : nameOf(param) || children(param).find(child => child.type === 'identifier')?.text;
-      if (!name) supported = false;
-      else named.push({ name, keywordOnly, fallback: field(param, 'value') });
-    }
-  }
-  const self = all[0];
-  const selfName = self?.type === 'identifier' ? self.text : self?.type === 'typed_parameter' ? children(self)[0]?.text : undefined;
-  return { named, star, doubleStar, self: selfName, supported: supported && !!selfName };
-}
 
 function* pythonFiles(root: string, directory = ''): Generator<string> {
   for (const entry of readdirSync(join(root, directory), { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
@@ -299,6 +271,16 @@ function* executed(node: PyNode): Generator<PyNode> {
   }
 }
 
+// The partial an assumed value adds: which kind of default the answer rests on.
+const assumedReason = (item: GuardAssumption) => item.kind === 'env' ? 'env default assumed' : item.kind === 'config' ? 'config default assumed' : 'settings default assumed';
+
+// `if <condition>: continue` with no other clause or statement.
+function isContinue(statement: PyNode) {
+  const body = field(statement, 'consequence');
+  return statement.type === 'if_statement' && !field(statement, 'alternative') && !!body && statements(body).length === 1 &&
+    statements(body)[0].type === 'continue_statement';
+}
+
 // Calls a factory's returned value is built from as an app wrapper (`Outer(Inner(app))`, either branch of a
 // conditional) that are not local functions. servedApp reports them as ASGI wrappers when the app is served, so the
 // return statement does not report them again.
@@ -336,8 +318,6 @@ function* returns(node: PyNode): Generator<PyNode> {
 class Registration {
   readonly routers = new Map<string, Router>();
   private readonly visited = new Set<Scope>();
-  private readonly activeFactories = new Set<string>();
-  private readonly activeHelpers = new Set<string>();
   // Call sites whose function body has already run, as a helper or as an app factory, so each adds its layers once.
   private readonly evaluatedCalls = new Set<string>();
   // Scopes of app factory bodies: their returned value is reported when it is served (see servedApp).
@@ -400,6 +380,14 @@ class Registration {
     this.pushIssues(issues, [{ ...site(binding), reason }], this.activeModule ?? binding.scope.module.file);
   }
 
+  // Evaluation that ran out of fuel left something unresolved: every app keeps a partial at the site it stopped at.
+  outOfFuel() {
+    const at = this.boot.fuel.exhausted();
+    if (at && !this.cutoffs.some(issue => issue.file === at.file && issue.line === at.line && issue.reason === 'Python boot evaluation fuel exhausted')) {
+      this.cutoffs.push({ ...at, reason: 'Python boot evaluation fuel exhausted' });
+    }
+  }
+
   private cutoff(reason: string, binding: Ref) {
     const at = site(binding);
     if (!this.cutoffs.some(issue => issue.file === at.file && issue.line === at.line && issue.reason === reason)) {
@@ -418,13 +406,22 @@ class Registration {
     const items = off ? off.assumptions : this.assumptions;
     for (const item of items) {
       if (!notes.includes(item.note)) notes.push(item.note);
-      const reason = item.kind === 'env' ? 'env default assumed' : 'settings default assumed';
+      const reason = assumedReason(item);
       if (recordIssues && !issues.some(o => o.file === item.at.file && o.line === item.at.line && o.reason === reason)) {
         issues.push({ ...item.at, reason });
       }
     }
     if (off && !items.length && !notes.includes(`# assumes ${off.text} is false (${off.at.file}:${off.at.line})`)) {
       notes.push(`# assumes ${off.text} is false (${off.at.file}:${off.at.line})`);
+    }
+  }
+
+  // Records assumptions a value rests on (outside any guard): their notes, and a partial for each.
+  private assume(notes: string[], issues: BackendIssue[], assumptions: GuardAssumption[]) {
+    for (const item of assumptions) {
+      if (!notes.includes(item.note)) notes.push(item.note);
+      const reason = assumedReason(item);
+      if (!issues.some(o => o.file === item.at.file && o.line === item.at.line && o.reason === reason)) issues.push({ ...item.at, reason });
     }
   }
 
@@ -459,6 +456,9 @@ class Registration {
       }
     }
     if (resolved?.node.type === 'string' && !nested) return this.formattedPath(resolved, issues, notes, kind);
+    // Any other expression whose value is exact (`"/" + name`, a constant built from constants): never an assumed one.
+    const exact = this.boot.prim(value);
+    return typeof exact === 'string' && !exact.includes('\\') ? exact : undefined;
   }
 
   // f"/api/{VERSION}", f"{settings.api_prefix}/static": literal parts and interpolations in order. An interpolation that cannot be
@@ -495,7 +495,7 @@ class Registration {
 
   private dependencies(call: Ref, scope: Dependency['scope'], issues: BackendIssue[]) {
     const node = keyword(call.node, 'dependencies');
-    return dependencyList(this.modules, node && ref(call.scope, node), scope, (reason, at) => issues.push({ ...at, reason }));
+    return dependencyList(this.boot, this.modules, node && ref(call.scope, node), scope, (reason, at) => issues.push({ ...at, reason }));
   }
 
   private middleware(binding: Ref, name: PyNode | undefined, args: PyNode[], via: string, conditional: boolean, router: Router) {
@@ -519,8 +519,9 @@ class Registration {
     const middleware = keyword(binding.node, 'middleware');
     if (middleware) {
       const value = this.value(ref(binding.scope, middleware));
-      const entries = value?.node.type === 'call' ? this.returnedList(value) :
-        value && ['list', 'tuple', 'none'].includes(value.node.type) ? children(value.node).map(node => ref(value.scope, node)) : undefined;
+      const list = value?.node.type === 'none' ? { items: [], assumptions: [] } : this.boot.items(ref(binding.scope, middleware), binding.node);
+      const entries = list?.items.every(item => item.length === 1) ? list.items.map(item => item[0]) : undefined;
+      if (entries && list) this.assume(router.notes, router.issues, list.assumptions);
       if (!entries) this.issue(router.issues, 'middleware list unresolved', binding);
       else for (const entry of entries) {
         const { node } = entry;
@@ -589,27 +590,14 @@ class Registration {
   // nothing else reads or changes. Starlette and FastAPI keep these routes first, in list order (starlette
   // applications.py Starlette.__init__ -> Router(routes=routes); fastapi applications.py -> APIRouter(routes=routes)).
   private constructorRoutes(router: Router, value: Ref) {
-    let list: Ref | undefined = value;
-    if (value.node.type === 'identifier') {
-      const bound = this.value(value);
-      const assignment = bound?.node.parent;
-      const left = assignment?.type === 'assignment' ? field(assignment, 'left') : undefined;
-      let container: PyNode | null = value.node;
-      while (container?.parent && container.type !== 'function_definition') container = container.parent;
-      // Reads of the name; keyword names (`routes=`) and attribute names (`app.routes`) are not.
-      const label = (node: PyNode) => node.parent && ['keyword_argument', 'attribute'].includes(node.parent.type) &&
-        field(node.parent, node.parent.type === 'attribute' ? 'attribute' : 'name')?.id === node.id;
-      const uses = (node: PyNode): number => node.type === 'identifier' ? Number(node.text === value.node.text && !label(node)) :
-        node.children.reduce((total, child) => total + (child ? uses(child) : 0), 0);
-      list = bound && bound.scope === value.scope && left?.type === 'identifier' && left.text === value.node.text &&
-        container && uses(container) === 2 ? bound : undefined;
-    }
-    if (!list || !['list', 'tuple'].includes(list.node.type)) {
+    const list = this.boot.items(value, router.binding.node);
+    if (!list || list.items.some(item => item.length !== 1)) {
       this.issue(router.issues, 'constructor routes unresolved', router.binding);
       return;
     }
-    for (const node of children(list.node)) {
-      const entry = ref(list.scope, node);
+    this.assume(router.notes, router.issues, list.assumptions);
+    for (const [entry] of list.items) {
+      const { node } = entry;
       const name = node.type === 'call' ? this.modules.constructorName(entry) ?? '' : '';
       if (/^(?:starlette|fastapi)\.routing\.Mount$/.test(name) && !keyword(node, 'routes')) {
         this.mount(router, entry, positional(node) ?? keyword(node, 'path'), positional(node, 1) ?? keyword(node, 'app'), false, []);
@@ -659,61 +647,6 @@ class Registration {
     router.steps.push({ kind: 'mount', mount: entry });
   }
 
-  // A function whose only exit returns a list literal built in its own body: `return [Middleware(...)]`, or a local
-  // assigned once from a literal at the top of the body and returned, optionally extended by top-level
-  // `name.append(Middleware(...))`. Any other use of that local (a call argument, alias, closure, other mutation)
-  // and any list bound outside the function, e.g. a module-level or imported list another helper may change, is
-  // unresolved.
-  private returnedList(call: Ref): Ref[] | undefined {
-    const fn = callee(call.node);
-    const target = this.value(fn && ref(call.scope, fn));
-    if (target?.node.type !== 'function_definition' || this.activeFactories.has(identity(target))) return;
-    const local = this.boot.bind(target, call);
-    const body = field(target.node, 'body');
-    const top = body ? statements(body) : [];
-    const last = top.at(-1);
-    if (!local || !body || last?.type !== 'return_statement' || [...returns(body)].length !== 1) return;
-    const value = unwrap(children(last)[0]);
-    if (!value) return;
-    if (['list', 'tuple'].includes(value.type)) return children(value).map(node => ref(local, node));
-    if (value.type !== 'identifier' || local.args?.has(value.text)) return;
-    const name = value.text;
-    let literal: PyNode | undefined;
-    const allowed = new Set([value.id]);
-    const appended: PyNode[] = [];
-    for (const statement of top.slice(0, -1)) {
-      const node = statement.type === 'expression_statement' ? children(statement)[0] : undefined;
-      const left = node?.type === 'assignment' ? field(node, 'left') : undefined;
-      if (left?.type === 'identifier' && left.text === name) {
-        const right = field(node!, 'right');
-        if (literal || right?.type !== 'list') return;
-        literal = right;
-        allowed.add(left.id);
-        continue;
-      }
-      const method = node?.type === 'call' ? callee(node) : undefined;
-      const object = field(method, 'object');
-      if (literal && object?.type === 'identifier' && object.text === name && field(method, 'attribute')?.text === 'append') {
-        const args = argumentsOf(node!);
-        const entry = args[0];
-        if (args.length !== 1 || entry.type !== 'call' ||
-            !/^(?:starlette|fastapi)\.middleware\.Middleware$/.test(this.modules.constructorName(ref(local, entry)) ?? '')) return;
-        appended.push(entry);
-        allowed.add(object.id);
-      }
-    }
-    if (!literal) return;
-    const used = (node: PyNode): boolean => children(node).some(child => {
-      if (child.type === 'identifier' && child.text === name && !allowed.has(child.id)) {
-        if (['keyword_argument', 'attribute'].includes(node.type) && field(node, node.type === 'attribute' ? 'attribute' : 'name')?.id === child.id) return false;
-        return true;
-      }
-      return used(child);
-    });
-    if (used(target.node)) return;
-    return [...children(literal), ...appended].map(node => ref(local, node));
-  }
-
   // Runs a local helper such as `def init_routers(app_): app_.include_router(r)` or a parameterless helper that
   // registers on a module-level app. Returns false when the call is not such a helper or cannot be bound.
   private helper(binding: Ref, targets: Router[], conditional: boolean, main: boolean) {
@@ -735,7 +668,7 @@ class Registration {
     }
     const cut = { hit: false };
     const registers = targets.length > 0 || this.registers(local, body, new Set(), cut, new Set([key]), true);
-    if (this.activeHelpers.has(key) || this.activeFactories.has(key) || this.activeHelpers.size >= 8) {
+    if (this.boot.fuel.helpers.has(key) || this.boot.fuel.factories.has(key) || this.boot.fuel.helpers.size >= this.boot.fuel.depth) {
       // Callers report routers passed as arguments. A helper reaching a module-level app is reported here.
       if (!targets.length && (registers || cut.hit)) this.cutoff('FastAPI registration helper depth exceeded', binding);
       return false;
@@ -747,11 +680,11 @@ class Registration {
     const callSite = identity(binding);
     if (this.evaluatedCalls.has(callSite)) return true;
     this.evaluatedCalls.add(callSite);
-    this.activeHelpers.add(key);
+    this.boot.fuel.helpers.add(key);
     try {
       this.scan(local, body, conditional, main);
     } finally {
-      this.activeHelpers.delete(key);
+      this.boot.fuel.helpers.delete(key);
     }
     return true;
   }
@@ -759,7 +692,7 @@ class Registration {
   // Whether a helper body calls a method on a known router, directly or through other local helpers it calls.
   // Each call site binds its own arguments, so a helper called twice is searched once per call; a helper already on
   // the search path (recursion) is not searched again. Searches at most 64 calls. Sets cut.hit when the search stops
-  // at that limit without an answer.
+  // at that limit, or at a helper it cannot bind, without an answer.
   private registers(scope: Scope, body: PyNode, seen: Set<string>, cut: { hit: boolean }, path: Set<string>, allowImports = false): boolean {
     return [...executed(body)].some(node => {
       if (allowImports && (node.type === 'import_statement' || node.type === 'import_from_statement') &&
@@ -781,6 +714,8 @@ class Registration {
       // Arguments that cannot be bound (*args/**kwargs) leave every parameter unknown.
       const local = this.boot.bind(target, call) ?? this.boot.bind(target, call, true);
       const inner = field(target.node, 'body');
+      // A helper whose parameters cannot be read is not searched: that is no answer, not "registers nothing".
+      if (!local) cut.hit = true;
       return !!local && !!inner && this.registers(local, inner, seen, cut, new Set(path).add(identity(target)), allowImports);
     });
   }
@@ -865,7 +800,7 @@ class Registration {
     const target = this.value(fn && ref(resolved.scope, fn));
     if (target && ['function_definition', 'lambda'].includes(target.node.type)) {
       const factory = identity(target);
-      if (this.activeFactories.has(factory) || this.activeFactories.size >= 8) {
+      if (this.boot.fuel.factories.has(factory) || this.boot.fuel.factories.size >= this.boot.fuel.depth) {
         this.cutoff('FastAPI app factory depth exceeded', resolved);
         return;
       }
@@ -874,11 +809,19 @@ class Registration {
       const bodyNode = field(target.node, 'body') ?? target.node;
       const body = statements(bodyNode);
       const last = body.at(-1);
-      const returned = target.node.type === 'lambda' ? bodyNode :
+      let returned = target.node.type === 'lambda' ? bodyNode :
         last?.type === 'return_statement' ? children(last)[0] : undefined;
-      const branches = target.node.type === 'lambda' ? [] : [...returns(bodyNode)].filter(node => node.id !== last?.id || !returned);
+      let branches = target.node.type === 'lambda' ? [] : [...returns(bodyNode)].filter(node => node.id !== last?.id || !returned);
+      // Several returns: the one the body reaches at the default config, when its guards decide it, under their assumptions.
+      let assumed: GuardAssumption[] = [];
+      const exit = branches.length && target.node.type === 'function_definition' ? this.boot.exits(target, local) : undefined;
+      if (exit?.value) {
+        returned = exit.value;
+        branches = [];
+        assumed = exit.assumptions;
+      }
       if (!returned && !branches.length) return;
-      this.activeFactories.add(factory);
+      this.boot.fuel.factories.add(factory);
       this.calledFactories.add(factory);
       try {
         if (target.node.type === 'function_definition' && !target.scope.parent) this.module(target.scope);
@@ -905,6 +848,7 @@ class Registration {
           return;
         }
         if (app) {
+          this.assume(app.notes, app.issues, assumed);
           if (returnedValue && this.wrapped(returnedValue)) this.wrappedCalls.set(key, app);
           this.routers.set(key, app);
           if (app.app && target.node.type === 'function_definition' && !argumentsOf(resolved.node).length) {
@@ -914,7 +858,7 @@ class Registration {
         }
         return app;
       } finally {
-        this.activeFactories.delete(factory);
+        this.boot.fuel.factories.delete(factory);
       }
     }
     // An APIRouter subclass: the keyword arguments its __init__ chain passes to APIRouter.__init__.
@@ -931,7 +875,7 @@ class Registration {
     };
     // A subclass whose __init__ is not followed may pass any prefix.
     const prefix = subclass && !subclass.options ? '/<?>' : this.path(option('prefix'), issues, notes, 'prefix');
-    const dependencies = subclass ? dependencyList(this.modules, option('dependencies'), 'router', (reason, at) => issues.push({ ...at, reason }), true) :
+    const dependencies = subclass ? dependencyList(this.boot, this.modules, option('dependencies'), 'router', (reason, at) => issues.push({ ...at, reason })) :
       this.dependencies(resolved, app ? 'app' : 'router', issues);
     const router: Router = { app, starlette: name.startsWith('starlette.'), binding: resolved, prefix,
       override: this.settingsPrefix(notes, 0, resolved),
@@ -1033,37 +977,16 @@ class Registration {
     const node = body.length === 1 && body[0].type === 'expression_statement' ? children(body[0])[0] : undefined;
     const fn = node?.type === 'call' ? callee(node) : undefined;
     const object = field(fn, 'object');
-    const { named, star, doubleStar, self, supported } = parameters(init.node);
-    if (!node || fn?.type !== 'attribute' || field(fn, 'attribute')?.text !== '__init__' || !object || !supported) return;
+    if (!node || fn?.type !== 'attribute' || field(fn, 'attribute')?.text !== '__init__' || !object) return;
+    // Bind the call to the parameters, as Python would (a TypeError binds nothing).
+    const bound = this.boot.bindArgs({ fn: init, args, key: identity(call), method: true, strict: true });
+    if (!bound) return;
+    const { scope: local, extra, self, star, doubleStar } = bound;
     const parent = object.type === 'call' && callee(object)?.text === 'super' && this.modules.resolve(ref(init.scope, callee(object)!)) === undefined;
     const explicit = object.type !== 'call' && this.modules.resolve(ref(init.scope, object));
     const direct = explicit && ('node' in explicit ? base && explicit.node.id === base.node.id : 'external' in explicit && routerConstructor.test(explicit.external));
     const passed = argumentsOf(node);
     if (!parent && !(direct && passed[0]?.type === 'identifier' && passed[0].text === self)) return;
-    // Bind the call to the parameters.
-    const bound = new Map<string, Ref | null>([[self!, null]]);
-    const extraPositional: Ref[] = [];
-    const extraKeywords = new Map<string, Ref>();
-    const positional = named.filter(param => !param.keywordOnly);
-    args.positional.forEach((value, index) => {
-      if (index < positional.length) bound.set(positional[index].name, value);
-      else extraPositional.push(value);
-    });
-    if (extraPositional.length && !star) return;
-    for (const [key, value] of args.keywords) {
-      if (bound.has(key)) return;
-      if (named.some(param => param.name === key)) bound.set(key, value);
-      else if (doubleStar) extraKeywords.set(key, value);
-      else return;
-    }
-    for (const param of named) {
-      if (bound.has(param.name)) continue;
-      if (!param.fallback) return;
-      bound.set(param.name, ref(init.scope, param.fallback));
-    }
-    if (star) bound.set(star, null);
-    if (doubleStar) bound.set(doubleStar, null);
-    const local = this.modules.scope(init.scope.module, init.node, identity(call) + '>' + identity(init), init.scope, bound);
     const next: CallArguments = { positional: [], keywords: new Map() };
     const put = (key: string, value: Ref) => {
       if (next.keywords.has(key)) return false;
@@ -1077,10 +1000,10 @@ class Registration {
         if (!value || !put(nameOf(arg), ref(local, value))) return;
       } else if (arg.type === 'dictionary_splat') {
         if (!doubleStar || inner?.text !== doubleStar || children(arg).length !== 1) return;
-        for (const [key, value] of extraKeywords) if (!put(key, value)) return;
+        for (const [key, value] of extra.keywords) if (!put(key, value)) return;
       } else if (arg.type === 'list_splat') {
         if (!star || inner?.text !== star || children(arg).length !== 1) return;
-        next.positional.push(...extraPositional);
+        next.positional.push(...extra.positional);
       } else next.positional.push(ref(local, arg));
     }
     // A parameter read anywhere else in the body (reassigned, mutated) is not followed: the body is the one call.
@@ -1138,14 +1061,11 @@ class Registration {
   // helper (`return helper(fn, ...)`, possibly in another module) is followed to the wrapper the helper returns.
   private decoratorWrapper(expression: Ref): { wrapper: Ref; label: string } | string | undefined {
     const plain = (fn: Ref | undefined): fn is Ref => fn?.node.type === 'function_definition' && fn.node.parent?.type !== 'decorated_definition';
-    // The value of a single return, as the last statement: an earlier (conditional) return may hand back something else.
+    // The value of the return the body reaches, every guard on the way decided exactly.
     const returned = (fn: Ref) => {
-      const returns = (node: PyNode): boolean => node.type === 'return_statement' ||
-        !['function_definition', 'decorated_definition', 'class_definition', 'lambda'].includes(node.type) && children(node).some(returns);
-      const body = statements(fn.node);
-      const last = body.filter(node => node.type !== 'function_definition' && node.type !== 'decorated_definition').pop();
-      const value = last?.type === 'return_statement' && body.filter(returns).length === 1 ? children(last)[0] : undefined;
-      return value && ref(this.modules.scope(fn.scope.module, fn.node, identity(fn), fn.scope), value);
+      const scope = this.modules.scope(fn.scope.module, fn.node, identity(fn), fn.scope);
+      const exit = this.boot.exits(fn, scope, true);
+      return exit?.value && ref(scope, exit.value);
     };
     const returnedFunction = (fn: Ref | undefined) => {
       const value = plain(fn) ? returned(fn) : undefined;
@@ -1319,9 +1239,9 @@ class Registration {
     if (!path) this.issue(issues, 'route path unresolved', binding);
     const raw = path ? this.path(ref(scope, path), issues, notes, 'route path') : '/<?>';
     const supplied = keyword(node, 'methods');
-    const list = supplied && this.value(ref(scope, supplied));
-    const methods = httpMethods.includes(operation) ? [operation.toUpperCase()] : !supplied || list?.node.type === 'none' ? ['GET'] :
-      list && ['list', 'tuple', 'set'].includes(list.node.type) ? children(list.node).map(entry => stringLiteral(this.value(ref(list.scope, entry))?.node)?.toUpperCase()) : [undefined];
+    const none = supplied && this.value(ref(scope, supplied))?.node.type === 'none';
+    const list = supplied && !none && !httpMethods.includes(operation) ? this.methodList(ref(scope, supplied), node) : undefined;
+    const methods = httpMethods.includes(operation) ? [operation.toUpperCase()] : !supplied || none ? ['GET'] : list ?? [undefined];
     if (methods.some(method => !method)) this.issue(issues, 'route methods unresolved', binding);
     const inject = !router.starlette && !['route', 'add_route'].includes(operation);
     if (!inject && methods.includes('GET') && !methods.includes('HEAD')) methods.push('HEAD');
@@ -1336,6 +1256,14 @@ class Registration {
     router.steps.push({ kind: 'route', route, module: this.activeModule ?? scope.module.file });
   }
 
+  // The HTTP methods a `methods=` value names: exact strings of a known list, tuple or set (order does not matter).
+  private methodList(value: Ref, at: PyNode): (string | undefined)[] | undefined {
+    const node = unwrap(this.value(value)?.node);
+    const list = node?.type === 'set' ? { items: children(node).map(entry => [ref(this.value(value)!.scope, entry)]), assumptions: [] } : this.boot.items(value, at);
+    if (!list || list.assumptions.length) return;
+    return list.items.map(([entry]) => { const method = entry && this.boot.prim(entry); return typeof method === 'string' ? method.toUpperCase() : undefined; });
+  }
+
   private mutation(binding: Ref, target: PyNode | undefined) {
     while (target && ['attribute', 'subscript'].includes(target.type)) {
       const receiver = field(target, 'object') ?? field(target, 'value');
@@ -1347,11 +1275,11 @@ class Registration {
     }
   }
 
-  private scan(scope: Scope, container: PyNode, conditional: boolean, main = false) {
+  private scan(scope: Scope, container: PyNode, conditional: boolean, main = false, from = 0) {
     const outer = this.gate, outerAssumptions = this.assumptions, outerDepth = this.branchDepth;
     this.branchDepth = 0;
     try {
-      return this.scanStatements(scope, container, conditional, main);
+      return this.scanStatements(scope, container, conditional, main, from);
     } finally {
       this.gate = outer;
       this.assumptions = outerAssumptions;
@@ -1393,9 +1321,9 @@ class Registration {
     return { mayReturn, mustReturn, returnGate };
   }
 
-  private scanStatements(scope: Scope, container: PyNode, conditional: boolean, main: boolean): { mayReturn: boolean; mustReturn: boolean; returnGate?: Gate } {
+  private scanStatements(scope: Scope, container: PyNode, conditional: boolean, main: boolean, from = 0): { mayReturn: boolean; mustReturn: boolean; returnGate?: Gate } {
     let returned = false, mustReturn = false, returnGate: Gate | undefined;
-    for (const entry of statements(container)) {
+    for (const entry of statements(container).slice(from)) {
       // Statements after one that may return (an early return in a helper or factory) run only on some paths.
       if (returned) conditional = true;
       if (entry.type === 'import_statement' || entry.type === 'import_from_statement') {
@@ -1486,53 +1414,27 @@ class Registration {
     return scope;
   }
 
-  // A list, tuple or dictionary literal a loop iterates: written inline, or a name bound once to it earlier in the same
-  // scope whose every other use reads it (len(), `in`, f-strings, comprehension or loop iterables, .keys()/.values()/
-  // .items()). Any other use (mutation, alias, call argument, attribute store, del, global) may change the elements.
-  private literal(scope: Scope, loop: PyNode, source: PyNode): Ref | undefined {
-    if (source.type !== 'identifier') return ref(scope, source);
-    const name = source.text;
-    const bound = !scope.args?.has(name) ? scope.locals.get(name) : undefined;
-    const assignment = bound?.node.parent;
-    const left = assignment?.type === 'assignment' ? field(assignment, 'left') : undefined;
-    if (!bound || bound.scope !== scope || left?.type !== 'identifier' || bound.node.startIndex > loop.startIndex) return;
-    let container: PyNode = loop;
-    while (container.parent && container.type !== 'function_definition') container = container.parent;
-    const read = (node: PyNode) => {
-      const parent = node.parent;
-      if (!parent || node.id === left.id || node.id === source.id) return true;
-      if (parent.type === 'attribute' && field(parent, 'attribute')?.id === node.id) return true;
-      if (parent.type === 'keyword_argument' && field(parent, 'name')?.id === node.id) return true;
-      if (parent.type === 'attribute' && /^(?:keys|values|items)$/.test(field(parent, 'attribute')?.text ?? '') &&
-          parent.parent?.type === 'call' && !argumentsOf(parent.parent).length) return true;
-      if (parent.type === 'argument_list' && parent.parent?.type === 'call' && callee(parent.parent)?.text === 'len' &&
-          argumentsOf(parent.parent).length === 1) return true;
-      if (parent.type === 'comparison_operator' && parent.children.some(child => child && /^(?:in|not in)$/.test(child.type))) return true;
-      if (parent.type === 'interpolation') return true;
-      return ['for_in_clause', 'for_statement'].includes(parent.type) && field(parent, 'right')?.id === node.id;
-    };
-    const escapes = (node: PyNode): boolean => node.type === 'identifier' ? node.text === name && !read(node) :
-      node.children.some(child => !!child && escapes(child));
-    return escapes(container) ? undefined : bound;
-  }
-
-  // Runs a `for` loop over a literal collection once per element (at most 64) in source order, with the loop targets
-  // bound to the element, its key or value, or the parts of a tuple element, so its registrations are ordered like
-  // straight-line code. Only straight-line bodies are unrolled: expression statements, assignments to new plain names
-  // read after they are assigned, assert and pass. Returns false (the caller keeps the loop partial) otherwise.
+  // Runs a `for` loop once per element its iterable yields at boot (BootEval.items: literals, names built up by
+  // straight-line appends, spreads, comprehensions, local function returns), at most 64, in source order, with the loop
+  // targets bound to the element, its key or value, or the parts of a tuple element, so its registrations are ordered
+  // like straight-line code. Only straight-line bodies are unrolled: expression statements, assignments to new plain
+  // names read after they are assigned, assert and pass, after leading `if <guard>: continue` statements decided per
+  // element. Returns false (the caller keeps the loop partial) otherwise.
   private unroll(scope: Scope, loop: PyNode, conditional: boolean, main: boolean) {
-    const left = field(loop, 'left');
     const right = unwrap(field(loop, 'right'));
     const body = field(loop, 'body');
-    if (!left || !right || !body || loop.text.startsWith('async') || children(loop).some(child => child.type === 'else_clause')) return false;
-    const targets = left.type === 'identifier' ? [left] :
-      ['pattern_list', 'tuple_pattern', 'list_pattern'].includes(left.type) ? children(left) : [];
-    if (!targets.length || targets.some(target => target.type !== 'identifier')) return false;
-    const names = targets.map(target => target.text);
-    // The body: straight-line statements; names it assigns are new and assigned before they are read (a read before
+    const names = targetNames(field(loop, 'left'));
+    if (!names || !right || !body || loop.text.startsWith('async') || children(loop).some(child => child.type === 'else_clause')) return false;
+    // A loop whose body calls nothing registers nothing: its iterable is not evaluated.
+    if (![...executed(body)].some(node => node.type === 'call')) return false;
+    // Leading `if <guard>: continue` statements skip an element when their guard holds at the default config.
+    const all = statements(body);
+    let skips = 0;
+    while (skips < all.length && isContinue(all[skips])) skips++;
+    // The rest: straight-line statements; names it assigns are new and assigned before they are read (a read before
     // the assignment would see the previous iteration's value).
     const pending = new Set<string>();
-    for (const statement of statements(body)) {
+    for (const statement of all.slice(skips)) {
       if (['pass_statement', 'assert_statement'].includes(statement.type)) continue;
       if (statement.type !== 'expression_statement' || children(statement).length !== 1) return false;
       const node = children(statement)[0];
@@ -1549,7 +1451,7 @@ class Registration {
     // call in an assert runs too: only read-only checks are accepted.
     const local = new Set([...names, ...pending]);
     const readOnly = /^(?:isinstance|issubclass|len|hasattr|callable|startswith|endswith|lower|upper|strip)$/;
-    for (const statement of statements(body)) {
+    for (const statement of all) {
       for (const inner of executed(statement)) {
         if (inner.type === 'identifier' && local.has(inner.text) && inner.parent?.type === 'attribute' &&
             field(inner.parent, 'object')?.id === inner.id && inner.parent.parent?.type === 'call' &&
@@ -1564,57 +1466,44 @@ class Registration {
     const assigned = new Set<string>();
     const early = (node: PyNode): boolean => node.type === 'identifier' ? pending.has(node.text) && !assigned.has(node.text) :
       node.children.some(child => !!child && early(child));
-    for (const statement of statements(body)) {
+    for (const statement of all.slice(skips)) {
       const node = children(statement)[0];
       const target = node?.type === 'assignment' ? field(node, 'left') : undefined;
       const read = target ? field(node!, 'right') : statement;
       if (read && early(read)) return false;
       if (target) assigned.add(target.text);
     }
-    // The iterable and the values each iteration binds.
-    let mode: string | undefined;
-    let source = right;
-    if (right.type === 'call') {
-      const fn = callee(right);
-      mode = field(fn, 'attribute')?.text;
-      const object = unwrap(field(fn, 'object'));
-      if (fn?.type !== 'attribute' || !/^(?:keys|values|items)$/.test(mode ?? '') || argumentsOf(right).length || !object) return false;
-      source = object;
-    }
-    const literal = this.literal(scope, loop, source);
-    if (!literal) return false;
-    const elements = children(literal.node);
-    let items: Ref[][];
-    if (['list', 'tuple'].includes(literal.node.type) && !mode) {
-      if (elements.some(element => element.type.endsWith('splat'))) return false;
-      items = elements.map(element => [ref(literal.scope, element)]);
-    } else if (literal.node.type === 'dictionary') {
-      // Keys that may compare equal collapse into one entry: only distinct string literal keys are unrolled.
-      const keys = elements.map(element => element.type === 'pair' ? stringLiteral(field(element, 'key')) : undefined);
-      if (keys.some(key => key === undefined || key.includes('\\')) || new Set(keys).size !== keys.length) return false;
-      items = elements.map(pair => {
-        const [key, value] = [field(pair, 'key'), field(pair, 'value')].map(node => node && ref(literal.scope, node));
-        return !key || !value ? [] : mode === 'items' ? [key, value] : mode === 'values' ? [value] : [key];
-      });
-      if (items.some(item => !item.length)) return false;
-    } else return false;
-    if (items.length > 64) return false;
-    const bindings: Map<string, Ref>[] = [];
-    for (const item of items) {
-      let parts = item;
-      if (names.length > 1 && item.length === 1) {
-        const node = unwrap(item[0].node);
-        if (!node || !['tuple', 'list'].includes(node.type) || children(node).some(part => part.type.endsWith('splat'))) return false;
-        parts = children(node).map(part => ref(item[0].scope, part));
-      }
-      if (parts.length !== names.length) return false;
-      bindings.push(new Map(names.map((name, index) => [name, parts[index]])));
-    }
-    bindings.forEach((args, index) => {
+    // The values each iteration binds.
+    const iterable = this.boot.items(ref(scope, right), loop);
+    if (!iterable) return false;
+    const iterations: { scope: Scope; gate?: Gate; assumptions: GuardAssumption[] }[] = [];
+    for (const [index, element] of iterable.items.entries()) {
+      const args = destructure(names, element);
+      if (!args) return false;
       const iteration = this.modules.scope(scope.module, body, `${scope.key}#for${loop.startIndex}[${index}]`, scope, args);
+      // Each skip guard decided in this iteration: taken, the rest of the body runs only when it does not hold.
+      const assumptions = [...this.assumptions, ...iterable.assumptions];
+      let gate: Gate | undefined;
+      for (const skip of all.slice(0, skips)) {
+        const guard = this.boot.guard(iteration, field(skip, 'condition'));
+        if (!guard) return false;
+        assumptions.push(...guard.assumptions);
+        if (guard.value && !gate) gate = { at: guard.at, text: guard.negatedText, env: guard.env, detail: guard.detail, assumptions: [...assumptions] };
+      }
+      iterations.push({ scope: iteration, gate, assumptions });
+    }
+    for (const { scope: iteration, gate, assumptions } of iterations) {
       this.loops.add(iteration);
-      this.scan(iteration, body, conditional, main);
-    });
+      const outerGate = this.gate, outerAssumptions = this.assumptions;
+      this.gate = outerGate ?? gate;
+      this.assumptions = this.gate && this.gate !== outerGate ? this.gate.assumptions : assumptions;
+      try {
+        this.scan(iteration, body, conditional, main, skips);
+      } finally {
+        this.gate = outerGate;
+        this.assumptions = outerAssumptions;
+      }
+    }
     // After the loop the targets and body names hold the last iteration's values: later reads stay unresolved.
     if (!this.bindings.has(scope)) this.bindings.set(scope, new Map());
     for (const name of [...names, ...pending]) {
@@ -1830,15 +1719,19 @@ class Registration {
   }
 
   applications(external: { site: Site; app?: Router }[] = []) {
+    this.boot.fuel.reset();
     const inCode = this.launches.map(binding => {
       const node = positional(binding.node) ?? keyword(binding.node, 'app');
       if (!node) return;
-      const literal = stringLiteral(node);
-      const target = literal === undefined ? ref(binding.scope, node) : this.modules.launchTarget(binding.scope, literal);
+      // A "module:attr" string, written out or built from constants.
+      const text = stringLiteral(node) ?? (unwrap(node)?.type === 'identifier' || unwrap(node)?.type === 'string' || unwrap(node)?.type === 'binary_operator' ?
+        this.boot.prim(ref(binding.scope, node)) : undefined);
+      const target = typeof text !== 'string' ? ref(binding.scope, node) : this.modules.launchTarget(binding.scope, text);
       if (!target) return;
       const app = this.servedApp(target);
       return app?.app ? app : undefined;
     });
+    this.outOfFuel();
     const all = [...new Set(this.routers.values())].filter(router => router.app);
     // Which app a guarded `uvicorn.run` serves (or whether it runs) holds only under its guard's assumptions.
     if (all.length > 1) {
@@ -1883,10 +1776,12 @@ class Registration {
     this.visited.add(scope);
     const prevModule = this.activeModule;
     this.activeModule = scope.module.file;
+    this.boot.fuel.reset();
     try {
       this.withoutGuard(() => this.scan(scope, scope.module.tree.rootNode, false));
     } finally {
       this.activeModule = prevModule;
+      this.outOfFuel();
     }
   }
 
@@ -2300,6 +2195,7 @@ export async function analyzeFastApi(root: string) {
         const layers: BackendLayer[] = [];
         if (route) {
           if (/\{[^}]+:(?:path|(?!(?:int|float|str|uuid)\})\w+)\}/.test(entry.path)) issues.push({ ...site(route.binding), reason: 'path match uncertain' });
+          registration.boot.fuel.reset();
           const depends = new Depends(modules, registration.boot, (reason, at) => issues.push({ ...at, reason }),
             { legacy: backend.version.verified, atLeast: target => versionAtLeast(backend.version, target) });
           for (const dependency of route.dependencies) {
