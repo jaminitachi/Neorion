@@ -8,7 +8,7 @@ import type { Binding, Declaration, GoFile, GoPackages } from './GoPackages';
 // string-literal key up in a package-level map literal of defaults through at most two typed wrappers (getString,
 // getBool/getInt parsing it with strconv). Combined with literals, `!`, `&&`, `||` and comparisons. Every default read
 // leaves a note: a store, flag or environment variable may override it, so the answer stays partial.
-type Scalar = string | boolean | number;
+export type Scalar = string | boolean | number;
 type Env = Map<string, Scalar>;
 const functionTypes = new Set(['function_declaration', 'method_declaration', 'func_literal']);
 const unwrap = (node: Node | undefined): Node | undefined =>
@@ -70,6 +70,7 @@ type FieldSite = { file: GoFile; lhs: Node[]; rhs: Node[]; target: string };
 // (`f(m[k])`) reads it.
 type Index = { own: Set<string>; imported: Set<string>; writes: Map<string, Site[]>; keys: Set<string> };
 type Result = { value: boolean; notes: string[] } | undefined;
+export type Assumption = { value: Scalar; notes: string[] } | undefined;
 type Local = { sites: { lhs: Node[]; rhs: Node[] }[]; other: boolean };
 
 const shared = new WeakMap<GoPackages, SettingsDefaults>();
@@ -84,7 +85,7 @@ export class SettingsDefaults {
   private named?: { functions: Map<string, Declaration[]>; methods: Map<string, Declaration[]>; globals: Map<string, Binding[]> };
   private maps?: boolean;
   private readonly fieldWrites = new Map<string, string[]>();
-  private readonly results = new Map<string, Result>();
+  private readonly results = new Map<string, Assumption>();
   private readonly locals = new Map<string, Map<string, Local>>();
   private readonly reaching = new Map<string, boolean>();
   private readonly checking = new Set<string>();
@@ -346,19 +347,26 @@ export class SettingsDefaults {
   }
 
   evaluate(condition: Node, file: GoFile): Result {
-    const key = `${file.path}:${condition.startIndex}:${condition.endIndex}`;
+    const result = this.scalar(condition, file);
+    return result && typeof result.value === 'boolean' ? { value: result.value, notes: result.notes } : undefined;
+  }
+
+  // The value at the defaults of any expression (a string, boolean or number), such as a local a settings getter
+  // assigned, with the notes naming each default it assumed. Undefined when it reaches no default.
+  scalar(expression: Node, file: GoFile): Assumption {
+    const key = `${file.path}:${expression.startIndex}:${expression.endIndex}`;
     if (this.results.has(key)) return this.results.get(key);
-    let result: Result;
-    // Only a condition whose names may reach a default is evaluated.
-    let fn = condition.parent;
+    let result: Assumption;
+    // Only an expression whose names may reach a default is evaluated.
+    let fn = expression.parent;
     while (fn && !functionTypes.has(fn.type)) fn = fn.parent;
     this.cutShort = new Map();
-    if (!this.reaches(condition.text, 0, fn ?? undefined, file)) {
+    if (!this.reaches(expression.text, 0, fn ?? undefined, file)) {
       this.results.set(key, result);
       return result;
     }
     // A probe first, with every package-level variable assumed read-only: it reaches every default the real evaluation
-    // could, so a condition on locals, literals and plain globals that reaches none bails before any project-wide work.
+    // could, so an expression on locals, literals and plain globals that reaches none bails before any project-wide work.
     // Without a package-level variable read, the probe is the evaluation.
     this.probing = true;
     this.assumed = false;
@@ -366,12 +374,12 @@ export class SettingsDefaults {
     let notes: string[] = [];
     let value: Scalar | undefined;
     try {
-      value = this.expr(condition, file, notes, new Map(), 0);
+      value = this.expr(expression, file, notes, new Map(), 0);
     } finally {
       this.probing = false;
     }
-    if (this.reached && this.assumed) value = this.expr(condition, file, notes = [], new Map(), 0);
-    if (this.reached && typeof value === 'boolean' && notes.length) result = { value, notes: [...new Set(notes)] };
+    if (this.reached && this.assumed) value = this.expr(expression, file, notes = [], new Map(), 0);
+    if (this.reached && value !== undefined && notes.length) result = { value, notes: [...new Set(notes)] };
     this.results.set(key, result);
     return result;
   }

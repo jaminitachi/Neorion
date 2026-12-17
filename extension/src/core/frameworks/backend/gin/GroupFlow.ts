@@ -6,6 +6,7 @@ import { children, field, fields, goString } from '../treesitter/GoSyntax';
 import { ConfigGates } from './ConfigGates';
 import { ConfigPrefix, type ConfigField } from './ConfigPrefix';
 import { GinReach } from './GinReach';
+import type { Scalar } from './SettingsDefaults';
 import { constrained, constraintOf, declarationName, type Binding, type Declaration, type GoFile, type GoPackages } from './GoPackages';
 
 // A guard marks code that may not run: a branch body, or the rest of an invocation after a possible early return.
@@ -17,7 +18,15 @@ import { constrained, constraintOf, declarationName, type Binding, type Declarat
 // under a gate on settings defaults (`notes` set): a route it skips is kept only as an absent shadow.
 // A library guard marks code a library may call (a function value handed to an unresolved call): it never runs on its own
 // path of the caller, so whatever it registers stays conditional even on an engine it creates itself.
-type Guard = { id: number; kind: 'branch' | 'return'; call: number; leaks?: Set<Origin>; served?: boolean; gate?: Gate; library?: boolean };
+// In the walk from an engine's static callers (see anchorUnreached), a return guard also records how many engines existed
+// at the last call that may serve one (`engines`): an engine created after it was not served by it. A return guard whose
+// condition is a gate on settings defaults carries it: `runs` then says whether the code after the early return runs, and
+// it decides the routes and layers after it even in the engine's creating call chain. One whose condition reads a settings
+// default it cannot decide (`undecided`) keeps them conditional there and names it.
+type Guard = {
+  id: number; kind: 'branch' | 'return'; call: number; leaks?: Set<Origin>; served?: boolean; gate?: Gate; library?: boolean;
+  engines?: number; undecided?: BackendIssue;
+};
 type Gate = { runs: boolean; issue: BackendIssue; notes?: string[] };
 // Guards active where an engine was created, and the invocations enclosing it. They cannot separate its routes.
 type Origin = { guards: Set<number>; calls: Set<number> };
@@ -34,12 +43,19 @@ type Group = {
   unordered?: number[];
   // Where its engine was created (gin.New() or gin.Default()): routes of different engines never compete for a request.
   server?: Site;
+  // Set on an engine created in the walk from its static callers (see anchorUnreached), with how many engines existed
+  // before it, and on the groups of that engine.
+  anchored?: { order: number };
+  // Notes of the settings defaults its path assumed (see Assumed). Replaced, never mutated.
+  assumed?: string[];
 };
 // A cobra.Command literal keeps its hook fields as members, the commands added to it, and whether anything outside the
 // analysis could change them (an unresolved AddCommand argument, or the command escaping to an unknown call).
+// `guards`: for a struct literal built in the walk from an engine's static callers (see anchorUnreached), the guards
+// active where it was built. A field write under no other guard happens whenever the value exists.
 type ObjectValue = {
   kind: 'object'; type: string; members: Map<string, Value>; pointer?: boolean;
-  commands?: ObjectValue[]; opaque?: boolean;
+  commands?: ObjectValue[]; opaque?: boolean; guards?: Set<number>;
 };
 // `external` names a package member of a module outside the analyzed source, such as a library registry variable.
 type Reference = {
@@ -52,7 +68,11 @@ type Cell = { value?: Group; poisoned?: boolean; reads: Unset[] };
 type Package = { kind: 'package'; path: string; name: string };
 type Sequence = { kind: 'sequence'; values: Value[] };
 type Address = { kind: 'address'; target: Node; frame: Frame };
-type Value = string | Group | ObjectValue | Reference | Package | Sequence | Address | Unset | undefined;
+// In the walk from an engine's static callers (see anchorUnreached): a local a settings getter assigned, at its default
+// (see SettingsDefaults.scalar), with the notes naming each default assumed and where it was read. Code that needs a
+// plain string sees an unknown value.
+type Assumed = { kind: 'assumed'; value: Scalar; notes: string[]; site: Site };
+type Value = string | Group | ObjectValue | Reference | Package | Sequence | Address | Unset | Assumed | undefined;
 type GroupState = Pick<Group, 'layers' | 'issues' | 'prefix'> & { front?: number[] };
 type Frame = {
   file: GoFile; locals: Map<string, Value>; declared: Set<string>; calls: Declaration[];
@@ -70,6 +90,8 @@ type Frame = {
   // Set inside a call followed only for its result (it cannot reach Gin): calls it makes that cannot reach Gin either are
   // not followed.
   idle?: boolean;
+  // Set while a functional option is applied (see unrollLocal): the option, named by the function that returned it.
+  option?: string;
 };
 type Result = { value: Value; leaks?: Set<Origin> };
 // A runnable CLI command: its hooks in run order, and whether it runs without arguments (the root).
@@ -129,6 +151,9 @@ const exits = new Set(['break_statement', 'continue_statement', 'goto_statement'
 
 // Query rows are capped at 400 bytes. A long call chain (cobra hooks, slice elements) first elides call arguments,
 // then directories of call sites, then folds middle hops, so the note keeps its first and last hops intact.
+// Whether every default noted was read from a settings map (see SettingsDefaults), not from the environment or a flag
+// default: only those decide early returns and give values (see Assumed).
+const settingsOnly = (notes: string[]) => notes.every(note => note.endsWith('; config may override)'));
 const endpointLabel = (method: unknown, path: string) => `${typeof method === 'string' && /^[A-Z]+$/.test(method) ? method : '*'} ${path}`;
 
 function viaNote(via: string[]) {
@@ -173,8 +198,10 @@ export class GroupFlow {
   private methodsByName?: Map<string, Declaration[]>;
   // Returning early from main ends the program, so it never separates a served route from its layers.
   private readonly entryCalls = new Set<number>();
-  // Set once any call named like a server start (Run*, Serve*, ListenAndServe*) has been evaluated.
+  // Set once any call named like a server start (Run*, Serve*, ListenAndServe*) has been evaluated, with how many engines
+  // existed at the last one.
   private served = false;
+  private servedEngines = 0;
   // Library getter/setter pairs that hold an engine, keyed by receiver and property (`pkg#Runtime.Engine`).
   private readonly cells = new Map<string, Cell>();
   // Functions registered with cobra.OnInitialize and cobra.OnFinalize, in registration order.
@@ -190,6 +217,13 @@ export class GroupFlow {
   private readonly maybeNil = new Set<Group>();
   // Router issues that reached at least one endpoint.
   private readonly reported = new Set<BackendIssue>();
+  // Unknown call results a functional option stored in a field, with the option (see unrollLocal).
+  private readonly optionOf = new WeakMap<object, string>();
+  // Engine construction sites (gin.New, gin.Default) the walk evaluated, by file and offset.
+  private readonly created = new Set<string>();
+  // While the walk from main runs: each function (or function literal) it entered, with the frame of its first entry.
+  private readonly entered = new Map<string, Frame>();
+  private fromEntry = false;
   private readonly gates: ConfigGates;
   private readonly prefixes: ConfigPrefix;
   private readonly reach: GinReach;
@@ -225,10 +259,16 @@ export class GroupFlow {
     };
     const entries = [...this.packages.functions].filter(([key, def]) =>
       def.file.packageName === 'main' && key === `${def.file.pkg}#main`);
+    this.fromEntry = true;
     for (const [, entry] of entries) {
       initialize(entry.file.pkg);
       this.entryCalls.add(this.invocationCount + 1);
       this.invoke(entry, [], undefined, this.frame(entry.file));
+    }
+    this.fromEntry = false;
+    if (entries.length) {
+      this.anchorUnreached();
+      this.sources.clear();
     }
     if (!entries.length) {
       for (const file of this.packages.files) initialize(file.pkg);
@@ -318,6 +358,186 @@ export class GroupFlow {
     }
   }
 
+  // Engine construction sites (gin.New(), gin.Default()) the walk from main never evaluated, because it stopped at its
+  // budget or depth or could not resolve a call on the way, are walked from their static callers. The callers of the
+  // function holding the site are found as the call graph resolves calls (GinReach.callees), and so on upward, until a
+  // caller the walk from main entered. The call statement in that caller is then evaluated with a fresh budget of its own,
+  // as the walk from main would have evaluated it: the statements before it are not walked again. Its receiver is the value
+  // of its one binding (`x := pkg.NewServer()`), else an unknown value of its static type; the caller's other locals are
+  // unknown. Each site is walked once, from the shortest chain; calls inside function literals (a restart callback handed
+  // to a helper) are not taken as callers. A site no such chain reaches (dead code) adds nothing.
+  // Its routes stay partial, naming the call: the walk from main did not reach them. The partials that walk left untied
+  // to any route before (calls it cut off) are not about an engine created later on another path, and do not apply to
+  // them (`except`).
+  private anchoring = false;
+  private anchorUnreached() {
+    const sites = this.constructionSites().filter(found => !this.created.has(nodeKey(found.file, found.node)));
+    if (!sites.length) return;
+    const earlier = this.unmatched.filter(issue => !issue.endpoints);
+    for (const construction of sites) {
+      if (this.created.has(nodeKey(construction.file, construction.node))) continue;
+      let fn: Node | undefined = construction.node;
+      while (fn && fn.type !== 'function_declaration' && fn.type !== 'method_declaration') fn = fn.parent ?? undefined;
+      if (!fn || this.entered.has(nodeKey(construction.file, fn))) continue;
+      const start = this.callerChain({ file: construction.file, node: fn });
+      if (!start) continue;
+      const { entry, call, file } = start;
+      const caller = enclosingFunction(call)!;
+      const locals = new Map<string, Value>();
+      for (const name of declaredNames(caller)) locals.set(name, undefined);
+      const frame: Frame = { ...entry, file, locals, declared: new Set(locals.keys()), guards: [...entry.guards], mutations: undefined,
+        idle: false, roots: [], captured: [], returns: { other: false } };
+      // A call in a branch, a loop, a go or defer statement or a short-circuit operand of its caller may not run.
+      if (branched(call, caller)) [frame.conditional, frame.guards] = [true, [...frame.guards, this.guard('branch', frame)]];
+      const saved = [this.steps, this.exhausted] as const;
+      [this.steps, this.exhausted, this.anchoring] = [0, false, true];
+      const first = this.index.endpoints.length;
+      try {
+        const callee = field(call, 'function');
+        const operand = callee?.type === 'selector_expression' ? field(callee, 'operand') : undefined;
+        if (operand?.type === 'identifier' && locals.has(operand.text)) {
+          locals.set(operand.text, this.bindingValue(caller, operand.text, call, frame) ?? this.typedValue(file, operand));
+        }
+        this.evaluate(call, frame);
+      } finally {
+        this.anchoring = false;
+        this.steps = saved[0];
+        this.exhausted ||= saved[1];
+      }
+      const ids = this.index.endpoints.slice(first).map(endpoint => endpoint.id);
+      if (!ids.length) continue;
+      this.index.issues.push({ ...site(frame, call), endpoints: ids,
+        reason: `Gin engine not reached by the walk from main: followed from ${text(call)} through its static callers` });
+      for (const issue of earlier) issue.except = [...issue.except ?? [], ...ids];
+    }
+  }
+
+  // gin.New() and gin.Default() calls in files that import Gin and every build includes, found from the source text.
+  private constructionSites(): Declaration[] {
+    const sites: Declaration[] = [];
+    for (const file of this.packages.files) {
+      if (constrained(file)) continue;
+      const aliases = [...file.imports].filter(([alias, path]) => path === ginModule && /^\w+$/.test(alias)).map(([alias]) => alias);
+      if (!aliases.length) continue;
+      const source = this.source(file);
+      for (const alias of aliases) {
+        for (const match of source.matchAll(new RegExp(`(?<![\\w.])${alias}\\s*\\.\\s*(?:New|Default)\\s*\\(`, 'g'))) {
+          const name = file.tree.rootNode.descendantForIndex(match.index!);
+          const selector = name?.parent;
+          const call = selector?.parent;
+          if (name?.type !== 'identifier' || selector?.type !== 'selector_expression' || !field(selector, 'operand')?.equals(name) ||
+            call?.type !== 'call_expression' || !field(call, 'function')?.equals(selector)) continue;
+          sites.push({ file, node: call });
+        }
+      }
+    }
+    return sites;
+  }
+
+  // The nearest call statement, in a function the walk from main entered, of a chain of statically resolved calls that
+  // leads to the target function. Breadth first, so the shortest chain; among callers at the same distance, the first
+  // in source order. Callers inside function literals are not followed.
+  private callerChain(target: Declaration): { entry: Frame; call: Node; file: GoFile } | undefined {
+    let queue = [target];
+    const seen = new Set([nodeKey(target.file, target.node)]);
+    for (let depth = 0; depth < maxDepth && queue.length; depth++) {
+      const next: Declaration[] = [];
+      for (const callee of queue) {
+        for (const { file, call } of this.callSites(callee)) {
+          const caller = enclosingFunction(call);
+          if (!caller || caller.type === 'func_literal') continue;
+          const key = nodeKey(file, caller);
+          const entry = this.entered.get(key);
+          if (entry) return { entry, call, file };
+          if (seen.has(key) || seen.size >= 256) continue;
+          seen.add(key);
+          next.push({ file, node: caller });
+        }
+      }
+      queue = next;
+    }
+  }
+
+  // Calls in the analyzed source that resolve to a declared function or method, found by its name in the source text.
+  private callSites(callee: Declaration): { file: GoFile; call: Node }[] {
+    const name = field(callee.node, 'name')?.text;
+    // Each lookup reads the whole source text: a module with many unreached sites gets a bounded number of them.
+    if (!name || ++this.lookups > 256) return [];
+    const method = callee.node.type === 'method_declaration';
+    const pattern = new RegExp(`${method ? '\\.\\s*' : '(?<![\\w])'}${name}\\s*\\(`, 'g');
+    const sites: { file: GoFile; call: Node }[] = [];
+    for (const file of this.packages.files) {
+      const source = this.source(file);
+      if (!source.includes(name)) continue;
+      for (const match of source.matchAll(pattern)) {
+        let node: Node | null | undefined = file.tree.rootNode.descendantForIndex(match.index! + match[0].indexOf(name, method ? 1 : 0));
+        if (node?.type !== 'identifier' && node?.type !== 'field_identifier' || node.text !== name) continue;
+        if (node.parent?.type === 'selector_expression' && field(node.parent, 'field')?.equals(node)) node = node.parent;
+        const call = node.parent;
+        if (call?.type !== 'call_expression' || !field(call, 'function')?.equals(node)) continue;
+        const targets = this.reach.callees(file, call);
+        if (targets?.some(target => target.file === callee.file && target.node.equals(callee.node))) sites.push({ file, call });
+      }
+    }
+    return sites;
+  }
+
+  // The value a local of a function holds at a call, when exactly one statement may have written it by then: a
+  // declaration or assignment from a single value, evaluated now. Writes after the call count only when a loop or a
+  // function literal holds them (they may run first). Undefined otherwise.
+  private bindingValue(fn: Node, name: string, call: Node, frame: Frame): Value {
+    const writes: { statement: Node; left: Node[]; right: Node[] }[] = [];
+    let other = false;
+    const stack = [fn];
+    while (stack.length) {
+      const node = stack.pop()!;
+      append(stack, children(node));
+      let left: Node[] = [];
+      let right: Node[] = [];
+      if (node.type === 'short_var_declaration' || node.type === 'assignment_statement') {
+        [left, right] = [children(field(node, 'left')), children(field(node, 'right'))];
+      } else if (node.type === 'var_spec') [left, right] = [fields(node, 'name'), children(field(node, 'value'))];
+      else if (node.type === 'range_clause' || node.type === 'inc_statement' || node.type === 'dec_statement' ||
+        node.type === 'unary_expression' && goOperator(node) === '&') {
+        const targets = node.type === 'range_clause' ? children(field(node, 'left')) :
+          node.type === 'unary_expression' ? [field(node, 'operand')] : children(node).slice(0, 1);
+        if (targets.some(target => target?.type === 'identifier' && target.text === name)) other = true;
+        continue;
+      } else continue;
+      if (!left.some(target => target.type === 'identifier' && target.text === name)) continue;
+      let looped = false;
+      let literal = false;
+      for (let current = node.parent; current && !current.equals(fn); current = current.parent) {
+        if (current.type === 'func_literal') literal = true;
+        if (current.type === 'for_statement' && current.startIndex <= call.startIndex && call.endIndex <= current.endIndex) looped = true;
+      }
+      if (node.startIndex > call.endIndex && !looped && !literal) continue;
+      writes.push({ statement: node, left, right });
+    }
+    if (other || writes.length !== 1) return;
+    const [{ statement, left, right }] = writes;
+    if (statement.startIndex > call.startIndex || enclosingFunction(statement) !== undefined && !enclosingFunction(statement)!.equals(fn)) return;
+    const index = left.findIndex(target => target.type === 'identifier' && target.text === name);
+    const value = right.length === left.length ? right[index] : right.length === 1 && index === 0 ? right[0] : undefined;
+    return value && this.assignmentValue(value, frame);
+  }
+
+  private lookups = 0;
+  private readonly sources = new Map<GoFile, string>();
+  private source(file: GoFile) {
+    let text = this.sources.get(file);
+    if (text === undefined) this.sources.set(file, text = file.tree.rootNode.text);
+    return text;
+  }
+
+  // An unknown value of an expression's static type, when that is a struct declared in the module (see declaredResult).
+  private typedValue(file: GoFile, node: Node): Value {
+    const type = this.reach.typeOfExpression(file, node);
+    const object = type ? this.object(type) : undefined;
+    if (object) object.pointer = true;
+    return object;
+  }
+
   private frame(file: GoFile): Frame {
     return { file, locals: new Map(), declared: new Set(), calls: [], via: [], conditional: false, guards: [], invocations: [],
       roots: [], captured: [] };
@@ -329,8 +549,12 @@ export class GroupFlow {
 
   // An early return in main ends the program. One in the engine's creating call chain separates nothing only when the
   // engine stays unreachable to the caller on that path: otherwise the caller may serve it without the skipped layers.
+  // In the walk from an engine's static callers, a serve call before the engine existed did not serve it, and an early
+  // return decided or left undecided at the settings defaults is relevant wherever it is (see Guard).
   private relevant(guards: Guard[], group: Group) {
-    return guards.filter(guard => guard.library || !group.origin.guards.has(guard.id) && !(guard.kind === 'return' && !guard.served &&
+    return guards.filter(guard => guard.library || guard.kind === 'return' && (!!guard.gate?.notes || !!guard.undecided) ||
+      !group.origin.guards.has(guard.id) && !(guard.kind === 'return' &&
+      (!guard.served || !!group.anchored && guard.engines !== undefined && group.anchored.order >= guard.engines) &&
       (this.entryCalls.has(guard.call) || group.origin.calls.has(guard.call) && !guard.leaks?.has(group.origin))));
   }
 
@@ -562,6 +786,7 @@ export class GroupFlow {
     }
     const object = this.object(typeKey);
     if (!object) return;
+    if (this.anchoring) object.guards = new Set(frame.guards.map(guard => guard.id));
     const keys = [...this.packages.types.get(object.type)!.fields.keys()];
     members.forEach((member, index) => {
       const key = children(field(member, 'key'))[0]?.text ?? keys[index];
@@ -593,7 +818,7 @@ export class GroupFlow {
   private call(node: Node, frame: Frame): Value {
     const callee = field(node, 'function')!;
     const name = callee.type === 'selector_expression' ? field(callee, 'field')?.text : callee.text;
-    if (name && /^(?:Run|Serve|ListenAndServe)/.test(name)) this.served = true;
+    if (name && /^(?:Run|Serve|ListenAndServe)/.test(name)) [this.served, this.servedEngines] = [true, this.engines.length];
     const receiver = callee.type === 'selector_expression' ?
       this.dereference(this.evaluate(field(callee, 'operand')!, frame)) : undefined;
     const args = children(field(node, 'arguments')).map(arg => {
@@ -646,8 +871,10 @@ export class GroupFlow {
       }
       if (typeof receiver === 'object' && receiver.kind === 'package' && receiver.path === ginModule) {
         if (method === 'New' || method === 'Default') {
+          this.created.add(nodeKey(frame.file, node));
           const group: Group = { kind: 'group', path: '/', engine: true, layers: [], issues: [], routes: [], server: site(frame, node),
-            origin: { guards: new Set(frame.guards.map(guard => guard.id)), calls: new Set(frame.invocations) } };
+            origin: { guards: new Set(frame.guards.map(guard => guard.id)), calls: new Set(frame.invocations) },
+            ...this.anchoring ? { anchored: { order: this.engines.length } } : {} };
           this.registries.push(group.routes);
           this.engines.push(group);
           if (method === 'Default') {
@@ -893,9 +1120,9 @@ export class GroupFlow {
     // Engines and package-level values that exist before the commands run; each command starts from them.
     const globals = new Map(this.global);
     const engines = this.engines.map(group => ({ group, layers: [...group.layers], issues: [...group.issues] }));
-    const served = this.served;
+    const [served, servedEngines] = [this.served, this.servedEngines];
     for (const command of selected) {
-      this.served = served;
+      [this.served, this.servedEngines] = [served, servedEngines];
       this.global.clear();
       for (const [key, value] of globals) this.global.set(key, value);
       for (const { group, layers, issues } of engines) Object.assign(group, { layers: [...layers], issues: [...issues] });
@@ -1261,6 +1488,9 @@ export class GroupFlow {
   // prefix) whose value matters to registration.
   private follows(def: Declaration, target: Reference, args: Argument[]) {
     if (this.reach.invokes(def) || this.carriesRelevant([target.receiver, ...args.map(arg => arg.value)])) return true;
+    // A closure handed the address of a value, such as a functional option applied to a configuration struct, may set the
+    // fields registration reads.
+    if (this.anchoring && def.node.type === 'func_literal' && args.some(arg => typeof arg.value === 'object' && arg.value.kind === 'address')) return true;
     if (def.node.type === 'func_literal') return this.mayRegister(target);
     const result = field(def.node, 'result');
     const types = result?.type === 'parameter_list' ? children(result).map(param => field(param, 'type')) : [result];
@@ -1389,6 +1619,8 @@ export class GroupFlow {
       invocations: [...caller.invocations, ++this.invocationCount], roots: [receiver, ...args.map(arg => arg.value)],
       captured: [...closure?.keys() ?? []], returns: { other: false } };
     this.visited.add(def);
+    const key = nodeKey(def.file, def.node);
+    if (this.fromEntry && !this.entered.has(key)) this.entered.set(key, { ...frame, guards: [...frame.guards] });
     const recv = children(field(def.node, 'receiver'))[0];
     if (recv) for (const name of fields(recv, 'name')) {
       const byValue = !this.packages.isPointer(def.file, field(recv, 'type'));
@@ -1456,6 +1688,15 @@ export class GroupFlow {
       case 'assignment_statement': {
         if (node.type === 'assignment_statement' && this.handlersWrite(node, frame)) return;
         const values = children(field(node, 'right')).map(value => this.assignmentValue(value, frame));
+        // `v, err := s.settings.GetX()`: a value the walk does not know may be a settings default (see Assumed).
+        const first = children(field(node, 'left'))[0];
+        const value = values[0];
+        if (this.anchoring && values.length === 1 && children(field(node, 'right'))[0]?.type === 'call_expression' &&
+          first?.type === 'identifier' && first.text !== '_' &&
+          (value === undefined || typeof value === 'object' && value.kind === 'reference' && value.call !== undefined)) {
+          const assumed = this.gates.assumed(first, frame.file);
+          if (assumed && settingsOnly(assumed.notes)) values[0] = { kind: 'assumed', value: assumed.value, notes: assumed.notes, site: site(frame, node) };
+        }
         children(field(node, 'left')).forEach((left, index) => {
           const right = children(field(node, 'right'))[index];
           if (left.type !== 'selector_expression' || !right) return;
@@ -1520,6 +1761,7 @@ export class GroupFlow {
     const clause = children(node).find(child => child.type === 'range_clause');
     const right = clause && field(clause, 'right');
     if (!clause || !right) return;
+    if (this.anchoring && right.type === 'identifier' && frame.locals.has(right.text)) return this.unrollLocal(node, clause, right, frame);
     let key: string | undefined;
     if (right.type === 'identifier' && !frame.locals.has(right.text)) key = `${frame.file.pkg}#${right.text}`;
     else if (right.type === 'selector_expression' && field(right, 'operand')?.type === 'identifier' &&
@@ -1576,6 +1818,107 @@ export class GroupFlow {
       if (result) break;
     }
     return { result };
+  }
+
+  // In the walk from an engine's static callers: `for _, option := range options { option(&config) }` over a local slice
+  // of function values (variadic functional options, a literal list of steps) runs its body once per element, in order,
+  // when the body cannot exit early. Any other loop over a local is a branch.
+  private unrollLocal(node: Node, clause: Node, right: Node, frame: Frame): { result: Result | undefined } | undefined {
+    const value = frame.locals.get(right.text);
+    const elements = typeof value === 'object' && value.kind === 'sequence' ? value.values : undefined;
+    const body = field(node, 'body');
+    const left = children(field(clause, 'left'));
+    const leftList = field(clause, 'left');
+    const declared = !leftList || clause.text.slice(leftList.endIndex - clause.startIndex).trimStart().startsWith(':=');
+    if (!elements?.length || !body || left.length > 2 || !declared || !elements.every(element => typeof element === 'object' &&
+      element.kind === 'reference' && element.def && element.call === undefined && field(element.def.node, 'body'))) return;
+    const stack = [body];
+    while (stack.length) {
+      const current = stack.pop()!;
+      if (exits.has(current.type)) return;
+      if (current.type !== 'func_literal') stack.push(...children(current));
+    }
+    let result: Result | undefined;
+    for (const element of elements) {
+      const { def } = element as Reference;
+      let enclosing = def!.node.parent;
+      while (enclosing && enclosing.type !== 'function_declaration' && enclosing.type !== 'method_declaration') enclosing = enclosing.parent;
+      const option = `option ${enclosing ? declarationName({ file: def!.file, node: enclosing }) : (element as Reference).name} ` +
+        `(${def!.file.path}:${def!.node.startPosition.row + 1})`;
+      const inner: Frame = { ...frame, locals: new Map(frame.locals), declared: new Set(), option };
+      left.forEach((name, index) => {
+        if (name.text === '_') return;
+        inner.declared.add(name.text);
+        inner.locals.set(name.text, index === 1 ? element : undefined);
+      });
+      result = this.statements(body, inner);
+      frame.conditional ||= inner.conditional;
+      frame.guards = inner.guards;
+      for (const name of frame.locals.keys()) {
+        if (!inner.declared.has(name)) frame.locals.set(name, inner.locals.get(name));
+      }
+      if (result) break;
+    }
+    return { result };
+  }
+
+  // A condition on values held at settings defaults (see Assumed), such as a field a functional option set from one,
+  // combined with literals and constants by `!`, `&&`, `||`, `==` and `!=`: a gate on settings defaults. 'undecided' when
+  // it reads such a value but some other piece leaves it undecided; undefined when it reads none.
+  private assumedGate(condition: Node, frame: Frame): { value: boolean; taken: boolean; reason: string; notes: string[] } | 'undecided' | undefined {
+    let read = false;
+    const scalar = (node: Node, notes: string[]): Scalar | undefined => {
+      switch (node.type) {
+        case 'parenthesized_expression': {
+          const inner = children(node)[0];
+          return inner && scalar(inner, notes);
+        }
+        case 'true':
+        case 'false': return this.truth(node, frame);
+        case 'interpreted_string_literal':
+        case 'raw_string_literal': return this.constant(node, frame);
+        case 'unary_expression': {
+          const operand = field(node, 'operand');
+          const value = goOperator(node) === '!' && operand ? scalar(operand, notes) : undefined;
+          return typeof value === 'boolean' ? !value : undefined;
+        }
+        case 'identifier':
+        case 'selector_expression': {
+          const constant = this.constant(node, frame);
+          if (constant !== undefined) return constant;
+          const value = this.evaluate(node, frame);
+          if (typeof value !== 'object' || value.kind !== 'assumed') return;
+          read = true;
+          append(notes, value.notes);
+          return value.value;
+        }
+        case 'binary_expression': {
+          const operator = field(node, 'operator')?.text;
+          const left = field(node, 'left');
+          const right = field(node, 'right');
+          if (!left || !right) return;
+          const leftNotes: string[] = [], rightNotes: string[] = [];
+          const a = scalar(left, leftNotes);
+          const b = scalar(right, rightNotes);
+          if (operator === '&&' || operator === '||') {
+            // A side that decides the result alone is enough; its notes are the only ones kept.
+            const stop = operator === '||';
+            if (a === stop) return append(notes, leftNotes), stop;
+            if (b === stop) return append(notes, rightNotes), stop;
+            if (typeof a !== 'boolean' || typeof b !== 'boolean') return;
+            append(notes, [...leftNotes, ...rightNotes]);
+            return !stop;
+          }
+          if ((operator !== '==' && operator !== '!=') || a === undefined || typeof a !== typeof b) return;
+          append(notes, [...leftNotes, ...rightNotes]);
+          return operator === '==' ? a === b : a !== b;
+        }
+      }
+    };
+    const notes: string[] = [];
+    const value = scalar(condition, notes);
+    if (typeof value !== 'boolean' || !notes.length) return read ? 'undecided' : undefined;
+    return { value, taken: value, reason: 'settings default assumed', notes: [...new Set(notes)] };
   }
 
   // Only the keywords true and false, and constants with one literal declaration in a file without build constraints,
@@ -1730,9 +2073,14 @@ export class GroupFlow {
     }
     const alternatives = new Map<Group, GroupState[]>();
     let mayReturn = false;
+    // Which sides of the if statement may return (true: its consequence).
+    const returning = new Set<boolean>();
     const leaks = new Set<Origin>();
-    // A boolean configuration field this if statement reads, at the app's default configuration file.
-    const gate = node.type === 'if_statement' && condition ? this.gates.evaluate(condition, frame.file) : undefined;
+    // A boolean configuration field this if statement reads, at the app's default configuration file. In the walk from an
+    // engine's static callers, also a condition on values held at settings defaults (see assumedGate).
+    const configured = node.type === 'if_statement' && condition ? this.gates.evaluate(condition, frame.file) : undefined;
+    const assumed = this.anchoring && node.type === 'if_statement' && condition && !configured ? this.assumedGate(condition, outer) : undefined;
+    const gate = configured ?? (assumed === 'undecided' ? undefined : assumed);
     const gateIssue: BackendIssue | undefined = gate && { ...site(frame, condition!), reason: gate.reason };
     const consequence = field(node, 'consequence');
     for (const child of children(node)) {
@@ -1745,7 +2093,10 @@ export class GroupFlow {
       const result = this.statements(child, branch);
       // A nested conditional that may return leaves its return guard on the branch.
       const nested = branch.guards.filter(guard => guard.kind === 'return' && !outer.guards.includes(guard));
-      if (result || nested.length) mayReturn = true;
+      if (result || nested.length) {
+        mayReturn = true;
+        returning.add(!!consequence?.equals(child));
+      }
       for (const origin of [result?.leaks ?? [], ...nested.map(guard => guard.leaks ?? [])].flatMap(set => [...set])) leaks.add(origin);
       for (const [group, previous] of branch.mutations!) {
         const changes = alternatives.get(group) ?? [];
@@ -1764,7 +2115,16 @@ export class GroupFlow {
       }
     }
     frame.conditional ||= mayReturn;
-    if (mayReturn) frame.guards = [...frame.guards, { ...this.guard('return', frame), leaks, served: this.served }];
+    if (mayReturn && this.anchoring) {
+      // An early return on one side of a gate on settings defaults is decided there: the code after it runs at the
+      // defaults exactly when that side is not taken (see Guard). Writes past it stay unknown all the same.
+      const side = gate?.notes && settingsOnly(gate.notes) && returning.size === 1 ? [...returning][0] : undefined;
+      const after: Gate | undefined = side === undefined ? undefined :
+        { runs: side ? !gate!.taken : gate!.taken, issue: gateIssue!, notes: gate!.notes };
+      const undecided = assumed === 'undecided' ? { ...site(frame, condition!), reason: 'early return undecided at settings defaults' } : undefined;
+      frame.guards = [...frame.guards, { ...this.guard('return', frame), leaks, served: this.served, engines: this.servedEngines,
+        ...after ? { gate: after } : {}, ...undecided ? { undecided } : {} }];
+    } else if (mayReturn) frame.guards = [...frame.guards, { ...this.guard('return', frame), leaks, served: this.served }];
     for (const [group, changes] of alternatives) {
       this.mutable(group, frame);
       for (const change of changes) {
@@ -1820,9 +2180,12 @@ export class GroupFlow {
       }
       if (typeof base === 'object' && base.kind === 'object') {
         const previous = this.member(base, name);
-        if (frame.conditional && (isGroup(previous) || isGroup(value))) {
+        const created = base.guards;
+        const conditional = frame.conditional && (!created || frame.guards.some(guard => !created.has(guard.id)));
+        if (conditional && (isGroup(previous) || isGroup(value))) {
           this.issue(frame, left, 'conditional assignment of Gin router field', isGroup(previous) ? previous : undefined);
-        } else base.members.set(name, frame.conditional ? undefined : value);
+        } else base.members.set(name, conditional ? undefined : value);
+        if (frame.option && typeof value === 'object' && value.kind === 'reference' && value.call !== undefined) this.optionOf.set(value, frame.option);
       }
       if (isGroup(base) && name === 'Handlers') {
         this.issue(frame, left, 'Gin handler slice mutation unresolved', base);
@@ -2037,6 +2400,18 @@ export class GroupFlow {
     const current: Group = { ...group, layers: [...group.layers], issues: [...group.issues] };
     const pathIndex = method === 'Handle' || method === 'Match' ? 1 : 0;
     let relative = args[pathIndex]?.value;
+    // A path read from a settings default (see Assumed) is that default. Settings can change it: the routes under it stay
+    // partial and name it.
+    if (typeof relative === 'object' && relative.kind === 'assumed') {
+      const { value, notes, site: read } = relative;
+      relative = typeof value === 'string' ? value : undefined;
+      if (typeof value === 'string') {
+        const issue: BackendIssue = { ...read, reason: 'settings default assumed' };
+        this.routerIssues.push(issue);
+        current.issues.push(issue);
+        current.assumed = [...current.assumed ?? [], ...notes];
+      }
+    }
     // Inside a hook of a CLI with flags, any variable may have been written by flag parsing (a Destination pointer, a
     // flag.StringVar) before the hook ran: only string literals and constants keep their value; other pieces are unknown.
     if (frame.flagged && args[pathIndex]) {
@@ -2047,6 +2422,9 @@ export class GroupFlow {
     // the configuration can change it, so the route stays partial and names the value.
     const configured = args[pathIndex] && (typeof relative !== 'string' || relative.includes('<?>')) ?
       this.configPath(args[pathIndex].node, frame) : undefined;
+    // A value a functional option set from a call the analysis does not know names that option.
+    const option = typeof relative === 'object' ? this.optionOf.get(relative) : undefined;
+    const by = option ? ` set by ${option}` : '';
     if (configured?.fields.length) relative = configured.path;
     // An unknown piece inside a segment makes the whole segment unknown, never a literal no request matches.
     const known = typeof relative === 'string' ? relative.split('/').map(segment => segment.includes('<?>') ? '<?>' : segment).join('/') : '<?>';
@@ -2055,12 +2433,12 @@ export class GroupFlow {
     const what = method === 'Group' ? 'prefix' : 'route path';
     for (const config of configured?.fields ?? []) {
       this.issue(frame, node, config.empty ? `config prefix ${config.display} matched at its default "" (flags or environment can set it)` :
-        `${what} unresolved: ${config.global ? 'config field ' : ''}${config.display}; matched as an optional prefix`, current);
+        `${what} unresolved: ${config.global ? 'config field ' : ''}${config.display}${by}; matched as an optional prefix`, current);
     }
     if (configured?.fields.length) {
       // Named above.
     } else if (typeof relative !== 'string' || relative.includes('<?>')) {
-      this.issue(frame, node, `${what} unresolved`, current);
+      this.issue(frame, node, `${what} unresolved${by}`, current);
       // Shown when no route matches: the request may be one of this unresolved path.
       if (args[pathIndex]) this.hint(frame, node, `${what} ${text(args[pathIndex].node)} unresolved`);
     }
@@ -2092,7 +2470,8 @@ export class GroupFlow {
     const open = guards.length > settled.length;
     const conditions: BackendIssue[] = open ? [{ ...binding, reason: 'conditional registration' }] : [];
     append(conditions, settled.map(guard => guard.gate!.issue));
-    const assumed = settled.flatMap(guard => guard.gate!.notes!);
+    append(conditions, guards.flatMap(guard => guard.undecided ? [guard.undecided] : []));
+    const assumed = [...settled.flatMap(guard => guard.gate!.notes!), ...current.assumed ?? []];
     const absent = settled.find(guard => !guard.gate!.runs)?.gate;
     const chain = current.layers.flatMap(id => {
       const { layer, guards } = this.raw[id];
@@ -2331,4 +2710,40 @@ function declares(root: Node, name: string) {
     stack.push(...children(node));
   }
   return false;
+}
+
+const nodeKey = (file: GoFile, node: Node) => `${file.path}:${node.startIndex}`;
+const functionTypes = new Set(['function_declaration', 'method_declaration', 'func_literal']);
+
+// The names a function binds: its receiver, parameters and results, and every local it declares, nested scopes included.
+function declaredNames(fn: Node): Set<string> {
+  const names = new Set<string>();
+  const stack = [fn];
+  while (stack.length) {
+    const node = stack.pop()!;
+    stack.push(...children(node));
+    if (declaring.has(node.type) && node.type !== 'function_declaration' && node.type !== 'method_declaration' &&
+      node.type !== 'import_spec' && node.type !== 'type_spec' && node.type !== 'type_alias') {
+      for (const bound of [...fields(node, 'name'), ...children(field(node, 'left'))]) if (bound.type === 'identifier') names.add(bound.text);
+    }
+  }
+  return names;
+}
+
+// Whether code between a function and a node inside it may skip the node: a branch of an if or switch statement, a loop,
+// a select, a go or defer statement, or the right operand of && or ||.
+function branched(node: Node, fn: Node) {
+  for (let child = node, current = node.parent; current && !current.equals(fn); child = current, current = current.parent) {
+    if (current.type === 'if_statement' && !field(current, 'condition')?.equals(child) && !field(current, 'initializer')?.equals(child)) return true;
+    if (['expression_case', 'default_case', 'type_case', 'communication_case', 'for_statement', 'select_statement', 'go_statement',
+      'defer_statement'].includes(current.type)) return true;
+    if (current.type === 'binary_expression' && /^(?:&&|\|\|)$/.test(field(current, 'operator')?.text ?? '') &&
+      field(current, 'right')?.equals(child)) return true;
+  }
+  return false;
+}
+
+// The innermost function (declared or literal) around a node.
+function enclosingFunction(node: Node): Node | undefined {
+  for (let current = node.parent; current; current = current.parent) if (functionTypes.has(current.type)) return current;
 }

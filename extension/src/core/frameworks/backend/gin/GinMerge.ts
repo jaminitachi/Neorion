@@ -121,6 +121,9 @@ export function merge(anchored: BackendIndex, forward: BackendIndex, before: Bac
     seen.add(key);
     merged.issues.push(issue);
   };
+  // A route a partial not tied to any route does not apply to (see BackendIssue `except`) is named by its site and path:
+  // the merged copy of such a route, from either search, is excepted too.
+  const routeKey = (endpoint: BackendEndpoint) => `${siteKey(endpoint)} ${endpoint.rawPath}`;
   for (const source of [forward, anchored]) {
     const mapping = ids.get(source)!;
     for (const issue of own(source)) {
@@ -129,6 +132,12 @@ export function merge(anchored: BackendIndex, forward: BackendIndex, before: Bac
       if (!issue.endpoints || !issue.endpoints.length) {
         if (/^no Gin route registration reached/.test(issue.reason) && merged.endpoints.length) continue;
         // Partials not tied to a route (command selection, a callback not followed) apply to the whole answer.
+        if (!issue.endpoints && issue.except) {
+          const excepted = new Set(issue.except.map(id => routeKey(source.endpoints[id])));
+          const except = merged.endpoints.filter(endpoint => excepted.has(routeKey(endpoint))).map(endpoint => endpoint.id);
+          add({ ...issue, except: except.length ? except : undefined });
+          continue;
+        }
         add(issue);
         continue;
       }

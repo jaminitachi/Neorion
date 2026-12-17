@@ -37,7 +37,8 @@ export type BackendEndpoint = {
   head?: { id: number; chain: number[] };
 };
 // `prefix`: the literal path prefix under which an unresolved registration can add routes, when known.
-export type BackendIssue = Site & { reason: string; endpoints?: number[]; prefix?: string };
+// `except`: for an issue without `endpoints` (it applies to every route), the routes it does not apply to.
+export type BackendIssue = Site & { reason: string; endpoints?: number[]; prefix?: string; except?: number[] };
 export type BackendIndex = {
   framework: BackendFramework;
   revision: number;

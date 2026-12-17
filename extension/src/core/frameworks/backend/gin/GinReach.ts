@@ -94,6 +94,38 @@ export class GinReach {
     return this.exhausted || result;
   }
 
+  // The declarations a call expression in the analyzed source calls, resolved as the call graph resolves its edges: a
+  // function of its own package or of an imported one, or a method through the static type of its receiver. Undefined
+  // when the callee is a local function value or the receiver's type is not statically known (an interface, a value of
+  // unknown origin): such a call is never taken as a caller.
+  callees(file: GoFile, call: Node): Declaration[] | undefined {
+    const callee = field(call, 'function');
+    if (callee?.type === 'identifier') {
+      if (this.local(file, callee, callee.text)) return;
+      const own = this.packages.functions.get(`${file.pkg}#${callee.text}`);
+      const dot = file.imports.get('.');
+      const found = own ?? (dot ? this.packages.functions.get(`${dot}#${callee.text}`) : undefined);
+      return found ? [found] : undefined;
+    }
+    if (callee?.type !== 'selector_expression') return;
+    const operand = field(callee, 'operand');
+    const name = field(callee, 'field')?.text ?? '';
+    if (!operand) return;
+    const imported = operand.type === 'identifier' && !this.local(file, operand, operand.text) ? file.imports.get(operand.text) : undefined;
+    if (imported) {
+      const found = this.packages.functions.get(`${imported}#${name}`);
+      return found ? [found] : undefined;
+    }
+    const type = this.typeOf(file, operand, 0, new Set());
+    const methods = type ? this.method(type, name, new Set()) : 'unknown';
+    return Array.isArray(methods) ? methods : undefined;
+  }
+
+  // The statically known type of an expression (see typeOf).
+  typeOfExpression(file: GoFile, node: Node): string | undefined {
+    return this.typeOf(file, node, 0, new Set());
+  }
+
   // Whether a call should be followed: it reaches Gin, runs a CLI command tree, or may write a package-level variable that
   // code reaching Gin (or a function such code calls) reads, such as a configuration value read when routes are registered.
   invokes(start: Declaration): boolean {

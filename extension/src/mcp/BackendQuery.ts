@@ -100,8 +100,8 @@ export function backendWrappers(index: BackendIndex, target: string, expired: ()
   const head = index.framework === 'nestjs' && method === 'HEAD' && endpoint?.method === 'GET' ? endpoint.head : undefined;
   const chain = head?.chain ?? endpoint?.chain ?? [];
   // An issue with an empty endpoint list explains why a target may be missing; it is shown only when nothing matched.
-  const issues = index.issues.filter(issue => !issue.endpoints || (endpoint ? issue.endpoints.includes(endpoint.id) ||
-    !!head && issue.endpoints.includes(head.id) : !issue.endpoints.length));
+  const issues = index.issues.filter(issue => !issue.endpoints ? !endpoint || !issue.except?.includes(endpoint.id) :
+    endpoint ? issue.endpoints.includes(endpoint.id) || !!head && issue.endpoints.includes(head.id) : !issue.endpoints.length);
   // A shadow that matches and comes earlier in the answering app's route order may take the request instead. When
   // nothing answers, a matching mount that is off at the default config explains why.
   const before = shadows.filter(other => !endpoints.includes(other) && (!endpoint ? !!other.shadow!.absent :

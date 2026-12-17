@@ -4580,6 +4580,113 @@ func normalize(key, stored string) string {
   }
 });
 
+// Maintenance steps in a package that never imports Gin: each calls the next few directly, runs a transaction callback and
+// writes a package-level counter the settings code reads, so both Gin searches follow them until their budget runs out.
+function denseStore(count, fanout, perMigration) {
+  const call = (target, db) => `\tif err := ${target}(${db}); err != nil {\n\t\treturn err\n\t}\n`;
+  const lines = ['// Maintenance steps that call each other directly and inside transactions.\n\npackage store\n\nimport (\n' +
+    '\t"example.org/twoengines/internal/database"\n\t"gorm.io/gorm"\n)\n', 'type history struct {\n\tID    int\n\tValue string\n}\n',
+    '// tracker reports backfill progress while a maintenance step runs.\ntype tracker struct{ step, done int }\n',
+    'func newTracker(step int) *tracker { return &tracker{step: step} }\n',
+    'func (t *tracker) Start()    { t.done = 0 }\nfunc (t *tracker) Stop()     { database.Generation++ }\nfunc (t *tracker) Add(n int) { t.done += n }\n'];
+  for (let i = 0; i < count; i++) {
+    const next = Array.from({ length: fanout }, (_, k) => i + 1 + k).filter(j => j < count);
+    lines.push(`func backfill${i}(db *gorm.DB) error {\n` + next.map(j => call(`backfill${j}`, 'db')).join('') +
+      `\treturn db.Transaction(func(tx *gorm.DB) error {\n\t\ttrack := newTracker(${i})\n` +
+      '\t\ttrack.Start()\n\t\tdefer track.Stop()\n\t\tvar rows []history\n' +
+      `\t\tif err := tx.Where("id > ?", ${i}).Find(&rows).Error; err != nil {\n\t\t\treturn err\n\t\t}\n` +
+      '\t\tfor _, h := range rows {\n\t\t\ttx.Model(&h).Update("value", h.Value)\n\t\t\ttrack.Add(1)\n\t\t}\n\t\treturn nil\n\t})\n}\n');
+  }
+  for (let m = 0; m < 4; m++) {
+    lines.push(`func migration${m}(db *gorm.DB) error {\n` +
+      Array.from({ length: perMigration }, (_, k) => call(`backfill${(m * perMigration + k) % count}`, 'db')).join('') + '\treturn nil\n}\n');
+  }
+  lines.push(`func ensureSchema(db *gorm.DB) error {\n\treturn backfill${Math.max(count - 3, 0)}(db)\n}\n`);
+  return lines.join('\n');
+}
+
+test('Gin walks a second engine the walk from main never reached from its static callers', t => {
+  const { run, query, edit, cwd } = wasmProject(t, 'gin-second-engine');
+  const original = file => fs.readFileSync(path.join(__dirname, 'fixtures/gin-second-engine', file), 'utf8');
+  const restore = file => fs.writeFileSync(path.join(cwd, file), original(file));
+  const all = target => run('query', 'wrappers', target, '--all').replace(/^Project: .*\n/m, '');
+  // The panel engine registers its routes, then its task startup runs the store's maintenance steps, where the walk from
+  // main runs out of depth and budget: the feed engine the entry starts next is never reached that way (0 results on the
+  // walk from main alone). It is walked from its construction site's static callers, from `feedServer.Start()` on.
+  fs.writeFileSync(path.join(cwd, 'internal/store/maintenance.go'), denseStore(300, 6, 6));
+  const rows = output => output.split('\n').filter(line => /^\d+ /.test(line)).map(line => line.split(' ').slice(1, 4).join(' '));
+  const feedRows = [
+    'internal/feed/server.go:42 engine-middleware gin.Logger', 'internal/feed/server.go:42 engine-middleware gin.Recovery',
+    'internal/feed/server.go:43 engine-middleware middleware.DatabaseWork(service.BeginDatabaseWork)',
+    'internal/feed/server.go:80 engine-middleware func', 'internal/feed/server.go:94 engine-middleware locale.LocalizerMiddleware()',
+    'internal/feed/server.go:117 engine-middleware func',
+    'internal/feed/controller.go:88 group-middleware feed.feedRateLimitGuard(a.rateLimiter,',
+    'internal/feed/controller.go:89 group-middleware feed.setNoCacheHeaders'];
+  const feed = query('GET /feed/abc');
+  golden('gin-second-engine-feed', feed);
+  assert.deepEqual(rows(feed), feedRows, feed);
+  assert.match(feed, /^# route: internal\/feed\/controller\.go:90 GET \/feed\/:id$/m, feed);
+  // Only the assets middleware, under `assetsFS != nil` (filesystem state), is conditional.
+  assert.equal(feed.split('\n').filter(line => /\[cond\]$/.test(line)).length, 1, feed);
+  assert.match(feed, /^6 .* \[cond\]$/m, feed);
+  assert.match(feed, /^handler internal\/feed\/controller\.go:\d+ FeedController\.links$/m, feed);
+  assert.match(feed, /^# registered via: runServer\(\) at main\.go:\d+ > feedServer\.Start\(\) at main\.go:\d+ > s\.initRouter\(\) at internal\/feed\/server\.go:\d+ > NewFeedController\(.*\) at internal\/feed\/server\.go:\d+ > a\.initRouter\(g\) at internal\/feed\/controller\.go:\d+$/m, feed);
+  for (const note of ['feedEnable="true"', 'feedPath="/feed/"', 'feedDomain=""']) {
+    assert.match(feed, new RegExp(`^# assumes default ${note} \\(internal/panel/service/setting\\.go:\\d+; config may override\\)$`, 'm'), feed);
+  }
+  assert.match(feed, /^# partial: Gin engine not reached by the walk from main: followed from feedServer\.Start\(\) through its static callers \(main\.go:\d+\)$/m, feed);
+  // The walk from main's cut-off calls in the store are not about this engine; nothing is folded or hidden.
+  assert.doesNotMatch(feed, /internal\/store|depth exceeded|budget|DomainValidator|newRateLimiter|showing|^# more:|output truncated|^# complete|^# ambiguous/m, feed);
+  // The JSON route exists only with its option on; at the default it is off.
+  const json = all('GET /json/abc');
+  assert.doesNotMatch(json, /jsons/, json);
+  assert.match(json, /^# partial: GET \/json\/:id not registered at default feedJsonEnable="false": settings default assumed \(internal\/feed\/controller\.go:\d+\)$/m, json);
+  // The panel engine, which the walk from main reached, is answered exactly as before (the golden is master's output).
+  golden('gin-second-engine-login', query('POST /login'));
+
+  // A construction site no caller chain reaches from main (a dead helper) adds nothing.
+  fs.writeFileSync(path.join(cwd, 'internal/feed/legacy.go'), 'package feed\n\nimport "github.com/gin-gonic/gin"\n\n' +
+    '// newLegacyRouter is kept for reference; nothing calls it.\nfunc newLegacyRouter() *gin.Engine {\n\tengine := gin.Default()\n' +
+    '\tengine.GET("/feed/:id", func(c *gin.Context) {})\n\treturn engine\n}\n');
+  assert.equal(query('GET /feed/abc'), feed);
+  fs.rmSync(path.join(cwd, 'internal/feed/legacy.go'));
+
+  // At a default that takes the early return, nothing after it registers, and the answer names it.
+  edit('internal/panel/service/setting.go', source => source.replace(/"feedEnable": +"true"/, '"feedEnable": "false"'));
+  const off = all('GET /feed/abc');
+  assert.match(off, /^# wrappers GET \/feed\/abc : 0 results/m, off);
+  assert.match(off, /^# partial: GET \/feed\/:id not registered at default feedEnable="false": settings default assumed \(internal\/feed\/server\.go:\d+\)$/m, off);
+  restore('internal/panel/service/setting.go');
+  // An early return the defaults cannot decide keeps the routes after it conditional and names it.
+  edit('internal/feed/server.go', source => source.replace('\tif !enable {', '\tif !enable || len(os.Args) > 3 {'));
+  const open = query('GET /feed/abc');
+  assert.match(open, /^handler internal\/feed\/controller\.go:\d+ FeedController\.links \[cond\]$/m, open);
+  assert.match(open, /^# partial: early return undecided at settings defaults \(internal\/feed\/server\.go:\d+\)$/m, open);
+  assert.doesNotMatch(open, /^# complete/m, open);
+  restore('internal/feed/server.go');
+  // An option value the analysis cannot resolve keeps the path segment unknown and names the option.
+  edit('internal/feed/server.go', source => source.replace('WithFeedPath(LinksPath)', 'WithFeedPath(strings.ToLower(LinksPath))'));
+  const unknown = query('GET /feed/abc');
+  assert.match(unknown, /^# route: internal\/feed\/controller\.go:90 GET \/<\?>\/:id$/m, unknown);
+  assert.match(unknown, /^# partial: prefix unresolved: a\.feedPath set by option feed\.WithFeedPath \(internal\/feed\/controller\.go:\d+\); matched as an optional prefix/m, unknown);
+  assert.doesNotMatch(unknown, /^# complete/m, unknown);
+  restore('internal/feed/server.go');
+  // An option that is not passed keeps the default literal's value.
+  edit('internal/feed/server.go', source => source.replace('\t\tWithFeedPath(LinksPath),\n', ''));
+  const fallback = query('GET /feed/abc');
+  assert.match(fallback, /^# route: internal\/feed\/controller\.go:90 GET \/feed\/:id$/m, fallback);
+  assert.deepEqual(rows(fallback), feedRows, fallback);
+  restore('internal/feed/server.go');
+});
+
+test('Gin answers both engines as before when the walk from main reaches them', t => {
+  // The same app with a small store: the walk from main reaches both engines, and nothing changes (the goldens are
+  // master's output).
+  const { query } = wasmProject(t, 'gin-second-engine');
+  golden('gin-second-engine-reached-feed', query('GET /feed/abc'));
+  golden('gin-second-engine-reached-login', query('POST /login'));
+});
+
 test('Gin keeps a route gated on an unset environment variable partial when its path is unresolved or env comes from a file', t => {
   // At the default (ENABLE_METRICS unset) the metrics route is absent; its prefix is unresolved, so it may shadow any route.
   const plain = wasmProject(t, 'gin-env-prefix');
