@@ -1796,8 +1796,8 @@ class Registration {
     return true;
   }
 
-  // `*m.method()` in a loop iterable, `m = get()` returning a class-level singleton (`State.instance`) that one function
-  // assigns `cls()`, `cls` read from a configuration import path (`conf.getimport(...)`) at its default: the list literal
+  // `*m.method()` in a loop iterable, `m = get()` returning a class-level singleton (`State.instance`) assigned `cls()`,
+  // `cls` read from a configuration import path (`conf.getimport(...)`) at its default: the list literal
   // the method returns on that class (subclass first), its early `if <guard>: return ...` decided at the defaults.
   private managerList(scope: Scope, splat: PyNode, out: GuardAssumption[]): Ref[] | undefined {
     const miss = (why: string) => { this.loopMiss ??= why; return undefined; };
@@ -1810,13 +1810,14 @@ class Registration {
     const attr = returns[0], holder = attr?.type === 'attribute' ? this.value(ref(fnScope(getter), field(attr, 'object')!)) : undefined;
     if (holder?.node.type !== 'class_definition' || returns.some(r => r?.text !== attr!.text)) return miss(`${callee(bound!.node)!.text}() does not return a class attribute`);
     const name = field(attr!, 'attribute')!.text, holderName = nameOf(holder.node);
-    // Every write of `Holder.attr` in the project: resets to None (cache purges) do not select a class; each other write
-    // must construct the class a configuration import path names, and all must name the same one.
+    // Every write of `Holder.attr` in the project's runtime sources (tests may install stand-ins): resets to None (cache
+    // purges) do not select a class; each other write must construct the class a configuration import path names, and
+    // all must name the same one.
     const owner = (n: PyNode | undefined) => { while (n && n.type !== 'function_definition') n = n.parent ?? undefined; return n; };
     const writes: Ref[] = [];
     for (const top of this.modules.modules.values()) {
       const { module } = top;
-      if (!module.tree.rootNode.text.includes(holderName)) continue;
+      if (nonRuntimePath.test(module.file) || !module.tree.rootNode.text.includes(holderName)) continue;
       for (const n of module.tree.rootNode.descendantsOfType(['assignment', 'augmented_assignment', 'call'])) {
         if (n?.type === 'call') {
           if (callee(n)?.text === 'setattr' && unwrap(positional(n))?.text.split('.').pop() === holderName) return miss(`${holderName}.${name} is set with setattr`);
@@ -1845,9 +1846,9 @@ class Registration {
       path ??= found;
     }
     if (!path) return miss(`${holderName}.${name} is never assigned a configured class`);
-    const dot = path ? path.value.lastIndexOf('.') : -1, module = dot > 0 ? this.modules.commandModule(path!.value.slice(0, dot), []) : undefined;
-    const cls = module?.locals.get(path!.value.slice(dot + 1));
-    if (!path || cls?.node.type !== 'class_definition') return miss(path ? `configured class ${path.value} not found` : `${holderName}.${name} class is not read from configuration`);
+    const dot = path.value.lastIndexOf('.'), module = dot > 0 ? this.modules.commandModule(path.value.slice(0, dot), []) : undefined;
+    const cls = module?.locals.get(path.value.slice(dot + 1));
+    if (cls?.node.type !== 'class_definition') return miss(`configured class ${path.value} not found`);
     out.push(...path.assumptions);
     return this.methodList(cls, method!, out, miss, 0);
   }

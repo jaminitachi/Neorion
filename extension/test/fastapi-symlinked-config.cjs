@@ -85,7 +85,13 @@ dependencies = ["fastapi==0.79.1", "starlette==0.19.1"]
     // Settings that only docs, CI and tests write: not the runtime defaults.
     'core/docs/howto/docker-compose.yaml': 'services:\n  api:\n    environment:\n      PKG__API__ACCESS_CONTROL_ALLOW_ORIGINS: "*"\n      PKG__METRICS__STATSD_ON: "True"\n',
     'core/ci/Dockerfile': 'FROM python:3.12\nENV PKG__METRICS__STATSD_ON=True\nENV PKG__CORE__ALL_ADMINS=True\n',
-    'core/tests/test_cors.py': `from pkg.configuration import conf
+    'core/tests/test_cors.py': `from pkg.api.app import _ManagerState
+from pkg.api.auth.managers.simple.simple_manager import OtherManager
+from pkg.configuration import conf
+
+
+def test_manager():
+    _ManagerState.instance = OtherManager()
 
 
 def test_cors():
