@@ -28,9 +28,9 @@ const statementsOf = (block?: Node | null) => {
   return inner.length === 1 && inner[0].type === 'statement_list' ? children(inner[0]) : inner;
 };
 
-// `called(pkg, name)`: whether the app's entry path calls that package function (the constructor it must run).
-export function libraryEngine(packages: GoPackages, pkg: string, getter: string,
-  called: (pkg: string, name: string) => boolean): LibraryEngine | undefined {
+// The package-level `var r *gin.Engine` a getter of a required module hands out (through one-line forwarders), with the
+// getters met on the way and their display chain. Undefined when the getter is not of that shape or its source is absent.
+export function engineHolder(packages: GoPackages, pkg: string, getter: string) {
   const chain: string[] = [];
   const getters: { pkg: string; name: string }[] = [];
   let target: { pkg: string; name: string } | undefined = { pkg, name: getter };
@@ -63,13 +63,21 @@ export function libraryEngine(packages: GoPackages, pkg: string, getter: string,
     .flatMap(node => children(node)).flatMap(node => node.type === 'var_spec_list' ? children(node) : [node])
     .filter(spec => children(spec).some(name => name.type === 'identifier' && name.text === holder!.name)).map(spec => ({ file, spec })));
   if (specs.length !== 1 || field(specs[0].spec, 'value') || !enginePointer(specs[0].file, field(specs[0].spec, 'type'))) return;
+  return { chain, getters, holder, dependency };
+}
+
+// `called(pkg, name)`: whether the app's entry path calls that package function (the constructor it must run).
+export function libraryEngine(packages: GoPackages, pkg: string, getter: string,
+  called: (pkg: string, name: string) => boolean): LibraryEngine | undefined {
+  const found = engineHolder(packages, pkg, getter);
+  if (!found) return;
+  const { chain, getters, holder, dependency } = found;
   const variable = holder.name;
   // Every function of the package that names the variable: constructors assign it from gin.New()/gin.Default().
   type Use = { file: GoFile; fn: Node; nodes: Node[] };
   const uses: Use[] = [];
   for (const file of dependency.files) {
     for (const fn of children(file.tree.rootNode).filter(node => node.type === 'function_declaration' || node.type === 'method_declaration')) {
-      if (binds(fn, variable)) continue;
       const nodes = identifiers(fn, variable);
       if (nodes.length) uses.push({ file, fn, nodes });
     }
@@ -146,12 +154,18 @@ export function libraryEngine(packages: GoPackages, pkg: string, getter: string,
     }
     if (method && !passive.test(method)) unresolved(chosen.file, call!, text(call!));
   }
-  // Other functions of the package that may change the engine; `return r` getters only hand it out.
+  // Other functions of the package that may change the engine; `return r` getters only hand it out, and each of them is
+  // a getter whose callers elsewhere in the module are looked at (see moduleUses).
   for (const use of uses) {
     if (use === chosen) continue;
     for (const node of use.nodes) {
       const statement = node.parent?.parent;
-      if (node.parent?.type === 'expression_list' && statement?.type === 'return_statement') continue;
+      if (node.parent?.type === 'expression_list' && statement?.type === 'return_statement' && use.fn.type === 'function_declaration' &&
+        !insideLiteral(statement, use.fn)) {
+        const name = field(use.fn, 'name')!.text;
+        if (!getters.some(getter => getter.pkg === holder!.pkg && getter.name === name)) getters.push({ pkg: holder!.pkg, name });
+        continue;
+      }
       if (constructions(use).includes(node)) continue;
       unresolved(use.file, node.parent ?? node, `${field(use.fn, 'name')?.text} uses the engine`);
       break;
@@ -270,13 +284,16 @@ function constructor(file: GoFile, node: Node) {
     /^(?:New|Default)$/.test(field(callee, 'field')?.text ?? '') && !children(field(node, 'arguments')).length;
 }
 
-// Identifiers naming a package-level variable inside a function (field names and selectors excluded).
+// Identifiers naming a package-level variable inside a function (field names and selectors excluded): not those a
+// declaration of the same name in an enclosing scope shadows (`if r := recover(); r != nil` in a closure), nor the
+// names such declarations bind.
 function identifiers(fn: Node, name: string) {
   const found: Node[] = [];
   const stack = [fn];
   while (stack.length) {
     const node = stack.pop()!;
-    if (node.type === 'identifier' && node.text === name && !(node.parent?.type === 'selector_expression' && field(node.parent, 'field')?.equals(node))) {
+    if (node.type === 'identifier' && node.text === name && !(node.parent?.type === 'selector_expression' && field(node.parent, 'field')?.equals(node)) &&
+      !local(node, fn)) {
       found.push(node);
     }
     stack.push(...children(node));
@@ -284,17 +301,39 @@ function identifiers(fn: Node, name: string) {
   return found.sort((a, b) => a.startIndex - b.startIndex);
 }
 
-// Whether a function declares a parameter, receiver or local of that name anywhere (the package variable is then
-// shadowed in some scope; not modelled).
-function binds(fn: Node, name: string) {
-  const stack = [fn];
-  while (stack.length) {
-    const node = stack.pop()!;
-    if (['parameter_declaration', 'variadic_parameter_declaration', 'var_spec', 'const_spec', 'short_var_declaration', 'range_clause']
-      .includes(node.type) && [...node.childrenForFieldName('name'), ...children(field(node, 'left'))].some(bound => bound.text === name)) return true;
-    stack.push(...children(node));
+// Whether an identifier inside a function names a local: it is bound by a declaration (a parameter, receiver, result,
+// `:=`, var, const, range or receive with `:=`, type switch alias), or one of an enclosing scope declares the name
+// ahead of it (Go scopes: a declaration is visible from the end of its statement to the end of its block; parameters,
+// if/for/switch initializers and type switch aliases in the whole statement).
+function local(node: Node, fn: Node) {
+  const name = node.text;
+  for (let ancestor = node.parent, depth = 0; ancestor && depth < 3; ancestor = ancestor.parent, depth++) {
+    if (bound(ancestor).some(binding => binding.equals(node))) return true;
+  }
+  for (let child = node, current = node.parent; current; child = current, current = current.parent) {
+    if (current.type === 'type_switch_statement' && !field(current, 'alias')?.equals(child) && !field(current, 'value')?.equals(child) &&
+      children(field(current, 'alias')).some(alias => alias.text === name)) return true;
+    for (const sibling of children(current)) {
+      if (sibling.startIndex >= child.startIndex) break;
+      if (bound(sibling).some(binding => binding.text === name)) return true;
+    }
+    if (current.equals(fn)) break;
   }
   return false;
+}
+
+// The identifiers a declaration binds.
+function bound(node: Node): Node[] {
+  const defines = () => node.children.some(token => token.type === ':=');
+  switch (node.type) {
+    case 'short_var_declaration': return children(field(node, 'left'));
+    case 'range_clause': case 'receive_statement': return defines() ? children(field(node, 'left')) : [];
+    case 'var_spec': case 'const_spec': return node.childrenForFieldName('name').filter(name => !!name);
+    case 'var_declaration': case 'const_declaration': case 'var_spec_list': return children(node).flatMap(bound);
+    case 'parameter_list': return children(node).flatMap(param => param.childrenForFieldName('name').filter(name => !!name));
+    case 'for_clause': return field(node, 'initializer') ? bound(field(node, 'initializer')!) : [];
+    default: return [];
+  }
 }
 
 function insideLiteral(node: Node, fn: Node) {

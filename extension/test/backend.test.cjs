@@ -6957,3 +6957,86 @@ test('Gin treats a seeded library engine as the engine everywhere and stays part
   assert.match(routed, /^# partial: library engine setup unresolved: r\.GET\("\/api\/healthz", func\(c \*gin\.Context\) \{\}\) \(example\.com\/webkit@v1\.4\.2\/router\/router\.go:19\)$/m, routed);
   assert.doesNotMatch(routed, /# complete/, routed);
 });
+
+// Shapes the seeded library engine must not answer `# complete` for: anything that may change the engine is either
+// modelled or partial.
+test('Gin stays partial when a seeded library engine is changed where the model does not follow', t => {
+  const directMain = (imports, body) => 'package main\n\nimport (\n\tkitRouter "example.com/webkit/router"\n' +
+    imports.map(line => `\t${line}\n`).join('') + '\n\t"example.com/app/router"\n)\n\nfunc main() {\n\tkitRouter.Init()\n' +
+    body + '\trouter.InitRouter()\n\t_ = kitRouter.GetEngine().Run(":8080")\n}\n';
+  const project = (imports = [], body = '') => {
+    const made = libraryEngineProject(t);
+    made.edit('app', 'main.go', () => directMain(imports, body));
+    return made;
+  };
+  const sibling = (made, version, imports, setup) => {
+    const dir = path.join(made.modcache, version, 'observability');
+    fs.mkdirSync(dir);
+    fs.writeFileSync(path.join(dir, 'obs.go'), 'package observability\n\nimport (\n\t"github.com/gin-gonic/gin"\n\n' +
+      imports.map(line => `\t${line}\n`).join('') + ')\n\nfunc tracing() gin.HandlerFunc { return func(c *gin.Context) { c.Next() } }\n\n' +
+      `func Setup() {\n\t${setup}\n}\n`);
+  };
+  const partial = (output, reason) => {
+    assert.match(output, reason, output);
+    assert.doesNotMatch(output, /# complete/, output);
+  };
+
+  // A handler list rewrite through the getter's result that is not a modelled write (a filter, a re-slice).
+  for (const write of ['r.Handlers = slices.DeleteFunc(r.Handlers, isGinLogger)', 'r.Handlers = r.Handlers[1:]']) {
+    const rewritten = project();
+    rewritten.edit('app', 'router/routers.go', source => source.replace('\t"log"\n', '\t"log"\n\t"slices"\n')
+      .replace('\tr.GET("/healthz"', `\t${write}\n\tr.GET("/healthz"`));
+    partial(rewritten.query('GET /healthz'), /^# partial: Gin handler slice mutation unresolved \(router\/routers\.go:\d+\)$/m);
+  }
+
+  // A helper of the library's package using the engine, with a local of the same name in a closure (`r := recover()`).
+  const helper = project();
+  helper.edit('cache', 'router/router.go', source => source.replace('\tr.Use(recovery())\n', '\tinstallRecovery()\n') +
+    '\nfunc installRecovery() {\n\tr.Use(func(c *gin.Context) {\n\t\tdefer func() {\n\t\t\tif r := recover(); r != nil {\n' +
+    '\t\t\t\tc.AbortWithStatus(http.StatusInternalServerError)\n\t\t\t}\n\t\t}()\n\t\tc.Next()\n\t})\n}\n');
+  partial(helper.query('GET /healthz'), /^# partial: library engine setup unresolved: installRecovery uses the engine \(\S+router\.go:\d+\)$/m);
+  // A function of that package that only declares such a local does not use the engine.
+  const shadowing = project();
+  shadowing.edit('cache', 'router/router.go', source => source + '\nfunc safe() gin.HandlerFunc {\n\treturn func(c *gin.Context) {\n' +
+    '\t\tdefer func() {\n\t\t\tif r := recover(); r != nil {\n\t\t\t\tc.AbortWithStatus(http.StatusInternalServerError)\n\t\t\t}\n' +
+    '\t\t}()\n\t\tr := c.Request\n\t\t_ = r\n\t\tc.Next()\n\t}\n}\n');
+  const unchanged = shadowing.query('GET /healthz');
+  assert.match(unchanged, /^# complete: indexed backend chains$/m, unchanged);
+
+  // A module whose path element is not its package name (`example.com/go-webkit` is package webkit): a sibling package
+  // importing it without an alias names it by its package clause.
+  const hyphen = project();
+  const cached = path.join(hyphen.modcache, 'example.com/go-webkit@v1.4.2');
+  fs.renameSync(path.join(hyphen.modcache, 'example.com/webkit@v1.4.2'), cached);
+  const rename = directory => {
+    for (const entry of fs.readdirSync(directory, { withFileTypes: true })) {
+      const file = path.join(directory, entry.name);
+      if (entry.isDirectory()) rename(file);
+      else fs.writeFileSync(file, fs.readFileSync(file, 'utf8').replace(/^\t"example\.com\/webkit"$/m, '\twebkit "example.com/go-webkit"')
+        .replaceAll('example.com/webkit', 'example.com/go-webkit'));
+    }
+  };
+  rename(hyphen.cwd);
+  rename(cached);
+  hyphen.edit('app', 'main.go', source => source.replace('\tkitRouter.Init()\n', '\tkitRouter.Init()\n\tobservability.Setup()\n')
+    .replace('\n\t"example.com/app/router"', '\t"example.com/go-webkit/observability"\n\n\t"example.com/app/router"'));
+  sibling(hyphen, 'example.com/go-webkit@v1.4.2', ['"example.com/go-webkit"'], 'webkit.GetEngine().Use(tracing())');
+  partial(hyphen.query('GET /healthz'), /^# partial: library engine setup unresolved: Setup uses the engine \(example\.com\/go-webkit@v1\.4\.2\/observability\/obs\.go:\d+\)$/m);
+
+  // A callback handed to code outside the analysis (`once.Do`), in a file not importing Gin, using the library's getter
+  // directly or through a declared function.
+  for (const [body, extra] of [['\tonce.Do(func() {\n\t\twebkit.GetEngine().Use(middleware.CORS())\n\t})\n', ''],
+    ['\tonce.Do(setup)\n', '\nfunc setup() {\n\tr := webkit.GetEngine()\n\tr.Use(middleware.CORS())\n}\n']]) {
+    const callback = project(['"sync"', '"example.com/webkit"', '"example.com/app/middleware"'], body);
+    callback.edit('app', 'main.go', source => source.replace('func main() {', 'var once sync.Once\n\nfunc main() {') + extra);
+    const output = callback.query('GET /healthz');
+    partial(output, /^# partial: Gin registration function .* passed to once\.Do unresolved/m);
+    if (!extra) assert.match(output, /^\d+ main\.go:\d+ engine-middleware middleware\.CORS\(\) .*\[cond\]/m, output);
+  }
+
+  // Another getter of the variable in the library's package, called from a sibling package.
+  const alias = project(['"example.com/webkit/observability"'], '\tobservability.Setup()\n');
+  alias.edit('cache', 'router/router.go', source => source + '\nfunc Engine() *gin.Engine { return r }\n');
+  sibling(alias, 'example.com/webkit@v1.4.2', ['"example.com/webkit/router"'], 'router.Engine().Use(tracing())');
+  partial(alias.query('GET /healthz'), /^# partial: library engine setup unresolved: Setup uses the engine \(example\.com\/webkit@v1\.4\.2\/observability\/obs\.go:\d+\)$/m);
+});

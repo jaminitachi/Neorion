@@ -65,7 +65,8 @@ export class GinReach {
   private work = 0;
   exhausted = false;
 
-  constructor(private readonly packages: GoPackages) {
+  // `engineGetter`: whether a node is a call of a library's engine getter (`lib.GetEngine()`, see GroupFlow libraryGetter).
+  constructor(private readonly packages: GoPackages, private readonly engineGetter?: (file: GoFile, node: Node) => boolean) {
     for (const [key, declaration] of packages.functions) {
       this.nodes.set(keyOf(declaration), declaration);
       const member = key.slice(key.indexOf('#') + 1);
@@ -298,7 +299,8 @@ export class GinReach {
             const methods = this.method(type, name, new Set());
             for (const method of methods === 'unknown' ? this.methodsByName.get(name) ?? [] : methods === 'none' ? [] : methods) edge(method);
           } else {
-            if (this.routerField(name) || (registration.test(name) || name === 'Handlers') && ginFile && this.libraryResult(file, operand, true)) facts.seed = true;
+            if (this.routerField(name) || (registration.test(name) || name === 'Handlers') &&
+              (ginFile ? this.libraryResult(file, operand, true) : this.engineResult(file, operand))) facts.seed = true;
             for (const method of this.methodsByName.get(name) ?? []) edge(method);
           }
         }
@@ -346,6 +348,15 @@ export class GinReach {
     if (node.type !== 'identifier') return call(node);
     const bindings = this.bindings(file, node, node.text);
     return bindings.length > 0 && bindings.every(binding => binding.kind === 'value' && binding.index <= 1 && call(binding.node));
+  }
+
+  // In a file not importing Gin: a library's engine (`lib.GetEngine()`, or a local holding only that), which code there
+  // may add routes or middleware to.
+  private engineResult(file: GoFile, node: Node): boolean {
+    if (!this.engineGetter) return false;
+    if (node.type !== 'identifier') return this.engineGetter(file, node);
+    const bindings = this.bindings(file, node, node.text);
+    return bindings.length > 0 && bindings.every(binding => binding.kind === 'value' && binding.index === 0 && this.engineGetter!(file, binding.node));
   }
 
   // The package-level variable an assignment target, increment or address-of operand writes, if any.

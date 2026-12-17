@@ -74,7 +74,7 @@ export class GoPackages {
         for (const spec of children(tree.rootNode).filter(node => node.type === 'import_declaration')
           .flatMap(node => children(node)).flatMap(node => node.type === 'import_spec_list' ? children(node) : [node])) {
           const path = goString(field(spec, 'path')?.text ?? '');
-          if (path) file.imports.set(field(spec, 'name')?.text ?? importName(path), path);
+          if (path) file.imports.set(field(spec, 'name')?.text ?? this.packageName(path) ?? importName(path), path);
         }
         files.push(file);
       }
@@ -82,6 +82,33 @@ export class GoPackages {
     }
     this.dependencies.set(importPath, found);
     return found;
+  }
+
+  // The name an unaliased import of a package binds, from its package clause (`example.com/go-kit` may be package kit):
+  // an analyzed package, or one of a required module whose source is on disk, read without parsing. Undefined otherwise.
+  private readonly packageNames = new Map<string, string | undefined>();
+  private packageName(importPath: string) {
+    const analyzed = this.sourcePackages(importPath).find(file => !file.packageName.endsWith('_test'));
+    if (analyzed) return analyzed.packageName;
+    if (this.packageNames.has(importPath)) return this.packageNames.get(importPath);
+    const source = this.parser ? (this.modules ??= new GoModules(this.root, this.manifest)).locate(importPath) : undefined;
+    let name: string | undefined;
+    try {
+      for (const entry of source ? readdirSync(source.dir).sort() : []) {
+        if (!entry.endsWith('.go') || entry.endsWith('_test.go') || /^[._]/.test(entry)) continue;
+        const absolute = join(source!.dir, entry);
+        if (!statSync(absolute).isFile() || statSync(absolute).size > 1024 * 1024) continue;
+        const text = readFileSync(absolute, 'utf8').replace(/\/\*[\s\S]*?\*\//g, '');
+        const header = /^\s*package\s+(\w+)/m.exec(text);
+        if (!header || header[1].endsWith('_test') || /^\s*\/\/\s*(?:go:build\s+ignore|\+build\s+ignore)\s*$/m.test(text.slice(0, header.index))) continue;
+        name = header[1];
+        break;
+      }
+    } catch {
+      name = undefined;
+    }
+    this.packageNames.set(importPath, name);
+    return name;
   }
 
   // Whether a non-test Go file of a package of a required module contains a text, read without parsing (to skip

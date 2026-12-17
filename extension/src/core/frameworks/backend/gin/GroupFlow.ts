@@ -6,7 +6,7 @@ import { children, field, fields, goString } from '../treesitter/GoSyntax';
 import { ConfigGates } from './ConfigGates';
 import { ConfigPrefix, type ConfigField } from './ConfigPrefix';
 import { GinReach } from './GinReach';
-import { libraryEngine, nameTest, type LibraryEngine } from './LibraryEngine';
+import { engineHolder, libraryEngine, nameTest, type LibraryEngine } from './LibraryEngine';
 import type { Scalar } from './SettingsDefaults';
 import { constrained, constraintOf, declarationName, type Binding, type Declaration, type GoFile, type GoPackages } from './GoPackages';
 
@@ -239,7 +239,7 @@ export class GroupFlow {
   constructor(private readonly packages: GoPackages, private readonly index: BackendIndex, private readonly legacy = false) {
     this.gates = new ConfigGates(packages);
     this.prefixes = new ConfigPrefix(packages);
-    this.reach = new GinReach(packages);
+    this.reach = new GinReach(packages, (file, node) => this.libraryGetter(file, node));
   }
 
   run() {
@@ -997,6 +997,19 @@ export class GroupFlow {
     this.libraryEngines.set(key, found);
     return found;
   }
+
+  // Whether a node is `<alias>.<name>()`, a call of a getter of an engine a required module builds (see libraryEngine):
+  // code naming it may add routes or middleware to that engine, in a file importing Gin or not.
+  private libraryGetter(file: GoFile, node: Node) {
+    const callee = node.type === 'call_expression' && !children(field(node, 'arguments')).length ? field(node, 'function') : undefined;
+    const operand = callee?.type === 'selector_expression' ? field(callee, 'operand') : undefined;
+    const pkg = operand?.type === 'identifier' ? file.imports.get(operand.text) : undefined;
+    if (!pkg || pkg.startsWith(ginModule) || this.packages.sourcePackages(pkg).length) return false;
+    const key = `${pkg}#${field(callee!, 'field')!.text}`;
+    if (!this.engineGetters.has(key)) this.engineGetters.set(key, !!engineHolder(this.packages, pkg, field(callee!, 'field')!.text));
+    return this.engineGetters.get(key)!;
+  }
+  private readonly engineGetters = new Map<string, boolean>();
 
   // Whether a function the walk from main entered calls `<alias>.<name>(...)` of that package (found from the source
   // text of the files importing it), wherever in it.
@@ -2268,9 +2281,11 @@ export class GroupFlow {
         } else base.members.set(name, conditional ? undefined : value);
         if (frame.option && typeof value === 'object' && value.kind === 'reference' && value.call !== undefined) this.optionOf.set(value, frame.option);
       }
-      if (isGroup(base) && name === 'Handlers') {
-        this.issue(frame, left, 'Gin handler slice mutation unresolved', base);
-        base.inexact = true;
+      // A library's engine is written through its getter's result (`r := lib.GetEngine(); r.Handlers = f(r.Handlers)`).
+      const router = name === 'Handlers' ? isGroup(base) ? base : this.seededValue(base, frame, left) : undefined;
+      if (router) {
+        this.issue(frame, left, 'Gin handler slice mutation unresolved', router);
+        router.inexact = true;
       }
     } else if (left.type === 'unary_expression' && goOperator(left) === '*') {
       const address = this.evaluate(field(left, 'operand')!, frame);
@@ -2282,8 +2297,9 @@ export class GroupFlow {
       if (typeof sequence === 'object' && sequence.kind === 'sequence') {
         sequence.values.fill(undefined);
       } else if (operand.type === 'selector_expression' && field(operand, 'field')?.text === 'Handlers') {
-        const receiver = this.evaluate(field(operand, 'operand')!, frame);
-        if (isGroup(receiver)) {
+        const value = this.evaluate(field(operand, 'operand')!, frame);
+        const receiver = isGroup(value) ? value : this.seededValue(this.dereference(value), frame, left);
+        if (receiver) {
           this.issue(frame, left, 'Gin handler slice mutation unresolved', receiver);
           receiver.inexact = true;
         }
@@ -2781,7 +2797,8 @@ export class GroupFlow {
             visit(this.packages.globals.get(`${imported}#${name}`));
           } else {
             // A router a library hands out (see anchor).
-            if (registration.test(name) && [...file.imports.values()].some(path => path.startsWith(ginModule))) reaches = true;
+            if (registration.test(name) && ([...file.imports.values()].some(path => path.startsWith(ginModule)) ||
+              operand && this.libraryGetter(file, operand))) reaches = true;
             for (const method of this.methods(name)) visit(method);
           }
         } else if (current.type === 'identifier') {
