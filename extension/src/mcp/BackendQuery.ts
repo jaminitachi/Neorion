@@ -42,10 +42,18 @@ export function backendWrappers(index: BackendIndex, target: string, expired: ()
   const endpoints: BackendIndex['endpoints'] = [];
   const redirects = [];
   let wrongMethod = false;
+  // Lazy routes (FastAPI) of entries this request does not match: they exist only after an earlier request loaded them.
+  const dormant: BackendIndex['endpoints'] = [];
   for (const endpoint of index.endpoints) {
     if (expired()) break;
     const eligible = !method || endpoint.method === method || endpoint.method === '*' ||
       index.framework === 'nestjs' && method === 'HEAD' && endpoint.method === 'GET';
+    // A route a lazy registry entry adds exists only once a request the entry matches arrived (FastAPI).
+    if (endpoint.lazy && !patternQuery && !endpoint.lazy.prefixes.some(prefix => path.startsWith(prefix)) &&
+        !endpoint.lazy.suffixes.some(suffix => path.endsWith(suffix))) {
+      if (starlette && eligible && matchStarlettePath(endpoint.rawPath, path)) dormant.push(endpoint);
+      continue;
+    }
     if (starlette) {
       if (matchStarlettePath(endpoint.rawPath, path)) {
         if (eligible) endpoints.push(endpoint);
@@ -140,8 +148,18 @@ export function backendWrappers(index: BackendIndex, target: string, expired: ()
     routerGap.test(issue.reason) && (issue.endpoints?.length === 0 || issue.endpoints?.includes(endpoint!.id))) &&
     !registered.has(`${issue.file}:${issue.line}`) && overlaps(issue));
   // A ranking that set aside routes matched through an unresolved path piece never makes the answer complete.
-  if (endpoint && ranked.length) issueRows.push([`chosen over ${ranked.length} route${ranked.length > 1 ? 's' : ''} matched ` +
-    `through an unresolved path (${ranked.slice(0, 3).map(other => `${other.site.file}:${other.site.line}`).join(', ')})`, ranked[0].site.file]);
+  // A route whose whole path is unresolved may be registered at any path, this one included.
+  const sites = `(${ranked.slice(0, 3).map(other => `${other.site.file}:${other.site.line}`).join(', ')})`;
+  const wholly = ranked.every(other => other.path.split('/').filter(Boolean).every(segment => segment === '<?>'));
+  if (endpoint && ranked.length) issueRows.push([wholly ? `a route with an unresolved path may also answer ${sites}` :
+    `chosen over ${ranked.length} route${ranked.length > 1 ? 's' : ''} matched through an unresolved path ${sites}`, ranked[0].site.file]);
+  // Lazy entries register in the order of the first request each matches, not in registry order: a route of another
+  // entry that matches this path (one this request loads too, or one an earlier request loaded) may come first.
+  const entryOf = (other: BackendIndex['endpoints'][number]) => JSON.stringify([other.lazy!.prefixes, other.lazy!.suffixes]);
+  const reordered = endpoint?.lazy ? [...endpoints, ...dormant].filter(other => other.lazy && entryOf(other) !== entryOf(endpoint) &&
+    appOf(other) === appOf(endpoint)) : [];
+  if (reordered.length) issueRows.push([`lazy registration order depends on request history (${reordered.slice(0, 3)
+    .map(other => `${other.site.file}:${other.site.line}`).join(', ')})`, reordered[0].site.file]);
   // The footer names a tied issue first: it is what makes this answer partial.
   const first = Math.max(0, issueRows.findIndex(([reason]) => !untied.has(reason)));
   const partial = gap ? `handler unresolved: only a catch-all route matched while routes are unresolved (${gap.file}:${gap.line})` :

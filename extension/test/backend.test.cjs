@@ -6644,6 +6644,144 @@ test('Nest keeps third-party routers, registered-on consts and unresolved alias 
   assert.doesNotMatch(alias, /^# complete/m);
 });
 
+// A minimal app with a two-entry lazy feature registry (models under /v1/models/, gateway under /v1/).
+function lazyRegistryProject(t) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'neorion-lazy-registry-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const cwd = path.join(root, 'app');
+  const files = {
+    'pyproject.toml': '[project]\nname = "demo"\nversion = "0.1.0"\ndependencies = ["fastapi==0.79.1"]\n',
+    'app/__init__.py': '', 'app/features/__init__.py': '',
+    'app/_lazy_features.py': 'import importlib\nfrom dataclasses import dataclass, field\nfrom typing import Callable\n\nfrom fastapi import FastAPI\n\n\n' +
+      'def _include_router(attr_name: str = "router") -> Callable[[FastAPI, object], None]:\n' +
+      '    def _register(app: FastAPI, module: object) -> None:\n        app.include_router(getattr(module, attr_name))\n    return _register\n\n\n' +
+      '@dataclass(frozen=True)\nclass LazyFeature:\n    name: str\n    module_path: str\n    path_prefixes: tuple[str, ...]\n' +
+      '    register_fn: Callable[[FastAPI, object], None] = field(default_factory=lambda: _include_router("router"))\n' +
+      '    exact_paths: tuple[str, ...] = ()\n\n    def matches(self, path: str) -> bool:\n' +
+      '        return any(path.startswith(p) for p in self.path_prefixes)\n\n\n' +
+      'LAZY_FEATURES = (\n' +
+      '    LazyFeature(name="models", module_path="app.features.models", exact_paths=("/v1/models",), path_prefixes=("/v1/models/",)),\n' +
+      '    LazyFeature(name="gateway", module_path="app.features.gateway", path_prefixes=("/v1/",)),\n)\n\n\n' +
+      'class LazyFeatureMiddleware:\n    def __init__(self, app, fastapi_app, features=LAZY_FEATURES):\n' +
+      '        self.app, self._fastapi_app, self._features = app, fastapi_app, features\n\n' +
+      '    async def __call__(self, scope, receive, send):\n        if scope["type"] == "http":\n' +
+      '            for feat in self._features:\n                if feat.matches(scope["path"]):\n' +
+      '                    feat.register_fn(self._fastapi_app, importlib.import_module(feat.module_path))\n' +
+      '        await self.app(scope, receive, send)\n',
+    'app/features/models.py': 'from fastapi import APIRouter, Depends\n\n\ndef require_models_scope():\n    return True\n\n\n' +
+      'router = APIRouter(dependencies=[Depends(require_models_scope)])\n\n\n@router.get("/v1/models")\nasync def list_models():\n    return []\n',
+    'app/features/gateway.py': 'from fastapi import APIRouter, Depends\n\n\ndef require_proxy_key():\n    return True\n\n\n' +
+      'router = APIRouter(dependencies=[Depends(require_proxy_key)])\n\n\n@router.get("/v1/{resource}")\nasync def get_v1_resource(resource: str):\n    return {}\n',
+    'app/main.py': 'from fastapi import FastAPI\n\nfrom app._lazy_features import LazyFeatureMiddleware\n\napp = FastAPI()\n\n\n' +
+      '@app.get("/health")\nasync def health():\n    return {"ok": True}\n\n\napp.add_middleware(LazyFeatureMiddleware, fastapi_app=app)\n'
+  };
+  for (const [file, content] of Object.entries(files)) {
+    fs.mkdirSync(path.dirname(path.join(cwd, file)), { recursive: true });
+    fs.writeFileSync(path.join(cwd, file), content);
+  }
+  const env = { ...process.env, XDG_CACHE_HOME: path.join(root, 'cache') };
+  const query = target => execFileSync(process.execPath, [cli, 'query', 'wrappers', target], { cwd, env, encoding: 'utf8' });
+  const edit = (file, change) => fs.writeFileSync(path.join(cwd, file), change(fs.readFileSync(path.join(cwd, file), 'utf8')));
+  return { cwd, query, edit };
+}
+
+test('FastAPI keeps a lazy registry partial when a test module registers on the app, matches() tests more than prefixes, or the loader checks a flag', t => {
+  const { cwd, query, edit } = lazyRegistryProject(t);
+  // Without other registering modules the eager and the lazy chains are complete.
+  assert.match(query('GET /health'), /^# complete/m);
+  const gateway = query('GET /v1/things');
+  assert.match(gateway, /^# registered lazily via app\/_lazy_features\.py:\d+ LazyFeature "gateway" /m, gateway);
+  assert.match(gateway, /^# complete/m, gateway);
+  // The lazy registration (from the registry module) does not use up the cross-module check: a test module adding
+  // middleware to the app afterwards still leaves the registration order unresolved.
+  fs.mkdirSync(path.join(cwd, 'tests'));
+  fs.writeFileSync(path.join(cwd, 'tests/conftest.py'), 'from app.main import app\n\n\nclass TraceMiddleware:\n' +
+    '    def __init__(self, app):\n        self.app = app\n\n    async def __call__(self, scope, receive, send):\n' +
+    '        await self.app(scope, receive, send)\n\n\napp.add_middleware(TraceMiddleware)\n');
+  for (const target of ['GET /health', 'GET /v1/things']) {
+    const output = query(target);
+    assert.match(output, /^# partial: registration order across modules unresolved \(tests\/conftest\.py:\d+\)$/m, output);
+    assert.doesNotMatch(output, /^# complete/m, output);
+  }
+  fs.rmSync(path.join(cwd, 'tests'), { recursive: true });
+  // A matches() with another test (an exact-path `in`, a negation, an `and`) is not modeled: the registry stays partial
+  // instead of answering GET /v1/models with the gateway entry.
+  const plain = 'return any(path.startswith(p) for p in self.path_prefixes)';
+  for (const variant of [
+    'return path in self.exact_paths or any(path.startswith(p) for p in self.path_prefixes)',
+    'return not any(path.startswith(p) for p in self.path_prefixes)',
+    'return any(path.startswith(p) for p in self.path_prefixes) and not path.endswith("/")'
+  ]) {
+    edit('app/_lazy_features.py', content => content.replace(plain, variant));
+    const output = query('GET /v1/models');
+    assert.match(output, /^# partial: lazy feature registry LazyFeature entries unresolved \(app\/_lazy_features\.py:\d+\)$/m, output);
+    assert.doesNotMatch(output, /^# complete|get_v1_resource|registered lazily/m, output);
+    edit('app/_lazy_features.py', content => content.replace(variant, plain));
+  }
+  // The loader may skip an entry under a condition of its own (a per-feature flag, a setting): the routes it would
+  // register are not certain to exist. A once-only "already loaded" guard and the scope type are fine.
+  const test = 'if feat.matches(scope["path"]):';
+  const loaded = 'if feat.name not in self._loaded and feat.matches(scope["path"]):\n                    self._loaded.add(feat.name)';
+  edit('app/_lazy_features.py', content => content.replace(test, loaded));
+  const once = query('GET /v1/things');
+  assert.match(once, /^# registered lazily via app\/_lazy_features\.py:\d+ LazyFeature "gateway" /m, once);
+  assert.match(once, /^# complete/m, once);
+  edit('app/_lazy_features.py', content => content.replace(loaded, test));
+  for (const variant of [
+    'if feat.enabled and feat.matches(scope["path"]):',
+    'if os.getenv("ENABLE_LAZY") == "true" and feat.matches(scope["path"]):'
+  ]) {
+    edit('app/_lazy_features.py', content => content.replace(test, variant));
+    const output = query('GET /v1/things');
+    assert.match(output, /^# partial: lazy feature registry LazyFeature loads under an unmodeled condition \(.+\) \(app\/_lazy_features\.py:\d+\)$/m, output);
+    assert.doesNotMatch(output, /^# complete|get_v1_resource|registered lazily/m, output);
+    edit('app/_lazy_features.py', content => content.replace(variant, test));
+  }
+  // An early skip in a helper the middleware calls counts too.
+  const helper = '                    feat.register_fn(self._fastapi_app, importlib.import_module(feat.module_path))';
+  edit('app/_lazy_features.py', content => content.replace(helper, '                    _load(self._fastapi_app, feat)') +
+    '\n\ndef _load(app, feat):\n    if not feat.enabled:\n        return\n    feat.register_fn(app, importlib.import_module(feat.module_path))\n');
+  const skipped = query('GET /v1/things');
+  assert.match(skipped, /^# partial: lazy feature registry LazyFeature loads under an unmodeled condition \(not feat\.enabled\)/m, skipped);
+  assert.doesNotMatch(skipped, /^# complete|get_v1_resource/m, skipped);
+});
+
+test('FastAPI keeps a lazy registry partial when entry load order depends on earlier requests, __init__ filters the entries, or add_middleware passes unpacked arguments', t => {
+  const { query, edit } = lazyRegistryProject(t);
+  const none = /^# complete/m;
+  // Entries register in the order of the first request each matches. With models under /v1/models and gateway under
+  // /v1/, any earlier /v1/<x> request loads gateway first, and its /v1/{resource} then answers GET /v1/models.
+  edit('app/_lazy_features.py', content => content.replace('path_prefixes=("/v1/models/",)', 'path_prefixes=("/v1/models",)'));
+  const overlap = query('GET /v1/models');
+  assert.match(overlap, /^# partial: lazy registration order depends on request history \(app\/features\/gateway\.py:\d+\)$/m, overlap);
+  assert.doesNotMatch(overlap, none, overlap);
+  // A route of an entry this request does not match exists after an earlier request loaded it.
+  edit('app/_lazy_features.py', content => content.replace('path_prefixes=("/v1/models",)', 'path_prefixes=("/v1/models/",)'));
+  const dormant = query('GET /v1/models');
+  assert.match(dormant, /^# partial: lazy registration order depends on request history \(app\/features\/models\.py:\d+\)$/m, dormant);
+  assert.doesNotMatch(dormant, none, dormant);
+  // No other entry's route matches: complete as before.
+  assert.match(query('GET /v1/things'), none);
+  // A startup filter of the entries in __init__ may drop the entry.
+  const assign = 'self.app, self._fastapi_app, self._features = app, fastapi_app, features';
+  const filter = assign.replace(/features$/, 'tuple(f for f in features if f.name != "gateway")');
+  edit('app/_lazy_features.py', content => content.replace(assign, filter));
+  const filtered = query('GET /v1/things');
+  assert.match(filtered, /^# partial: lazy feature registry LazyFeature loads under an unmodeled condition \(f\.name != "gateway"\)/m, filtered);
+  assert.doesNotMatch(filtered, /^# complete|get_v1_resource/m, filtered);
+  edit('app/_lazy_features.py', content => content.replace(filter, assign));
+  assert.match(query('GET /v1/things'), none);
+  // Unpacked or positional middleware arguments may replace the registry.
+  const add = 'app.add_middleware(LazyFeatureMiddleware, fastapi_app=app)';
+  for (const variant of ['app.add_middleware(LazyFeatureMiddleware, fastapi_app=app, **{"features": ()})', 'app.add_middleware(LazyFeatureMiddleware, app, ())']) {
+    edit('app/main.py', content => content.replace(add, variant));
+    const output = query('GET /v1/things');
+    assert.match(output, /^# partial: lazy feature registry of LazyFeatureMiddleware unresolved \(positional or unpacked middleware arguments\) \(app\/main\.py:\d+\)$/m, output);
+    assert.doesNotMatch(output, /^# complete|get_v1_resource/m, output);
+    edit('app/main.py', content => content.replace(variant, add));
+  }
+});
+
 test('Nest keeps an outer route partial when parameters face literals on both sides', t => {
   const { query, edit } = project(t, outerServer);
   edit('src/health/health.controller.ts', content => content.replace("  @Post('events')",
@@ -6654,4 +6792,113 @@ test('Nest keeps an outer route partial when parameters face literals on both si
   assert.doesNotMatch(output, /^# complete/m);
   // Different segment counts never meet.
   assert.doesNotMatch(query('GET /api/v1/health'), /outer server route depends on request/);
+});
+
+test('FastAPI follows a lazy feature registry: entries register after eager routes and only for requests they match', t => {
+  const { query, edit } = wasmProject(t, 'fastapi-lazy-features');
+  const users = query('GET /directory/v2/Users');
+  assert.match(users, /^# route: app\/features\/directory\/v2\.py:\d+ GET \/directory\/v2\/Users$/m, users);
+  assert.match(users, /^# registered lazily via app\/_lazy_features\.py:\d+ LazyFeature "directory" \(first request under \/directory\)$/m, users);
+  // The route whose whole path is unresolved (a docs page at a helper's path) is a partial, never the answer.
+  assert.match(users, /^# partial: a route with an unresolved path may also answer \(app\/docs_reference\.py:\d+\)$/m, users);
+  assert.doesNotMatch(users, /scalar_reference|^# complete/m, users);
+  const layers = users.split('\n').filter(line => /^\d+ /.test(line)).map(line => line.replace(/^\d+ \S+ /, ''));
+  assert.deepEqual(layers.map(line => /^(?:\S+ \S+?)(?=[\s(]|$)/.exec(line)[0]), [
+    'middleware TimingMiddleware', 'middleware RequestIdMiddleware', 'middleware SizeLimitMiddleware', 'middleware LazyFeatureMiddleware',
+    'route-middleware ErrorShapingRoute', 'dependency premium_check', 'dependency HTTPBearer', 'dependency require_auth', 'dependency set_content_type'
+  ], users);
+  assert.match(users, /route-middleware ErrorShapingRoute \[router; route_class=ErrorShapingRoute; get_route_handler; /, users);
+  assert.match(users, /dependency premium_check \[router; via router dependencies; /, users);
+  assert.match(users, /^handler app\/features\/directory\/v2\.py:\d+ get_users$/m, users);
+  // The default register_fn (default_factory=lambda: _include_router("router")) includes the module's `router`.
+  const report = query('GET /reports/x');
+  assert.match(report, /^handler app\/features\/reports\/endpoints\.py:\d+ get_report$/m, report);
+  assert.match(report, /^# registered lazily via app\/_lazy_features\.py:\d+ LazyFeature "reports" /m, report);
+  assert.match(query('GET /v1/reports/x'), /^handler app\/docs_reference\.py:\d+ scalar_reference$/m);
+  // A mount entry serves the mounted app under its prefix.
+  assert.match(query('GET /stream/events'), /^handler app\/features\/stream\/server\.py:\d+ events$/m);
+  // An eager route at the same path wins: the registry adds its routes after every eager one.
+  const eager = query('GET /reports/summary');
+  assert.match(eager, /^handler app\/server\.py:\d+ eager_summary$/m, eager);
+  assert.doesNotMatch(eager, /registered lazily|lazy_summary/, eager);
+  // A path no entry matches never gets lazy routes (`/{section}/here` would match it).
+  const other = query('GET /nothing/here');
+  assert.doesNotMatch(other, /section_here|registered lazily/, other);
+  assert.match(other, /^# route: app\/docs_reference\.py:\d+ GET \/<\?>$/m, other);
+  // A module path missing from the project, a non-literal attribute name and a registry built at runtime stay partial.
+  edit('app/_lazy_features.py', content => content.replace('module_path="app.features.directory.v2"', 'module_path="app.features.directory.v3"'));
+  const missing = query('GET /directory/v2/Users');
+  assert.match(missing, /^# partial: lazy feature LazyFeature "directory" module app\.features\.directory\.v3 not found in the project \(app\/_lazy_features\.py:\d+\)$/m, missing);
+  assert.doesNotMatch(missing, /^# complete|get_users/m, missing);
+  edit('app/_lazy_features.py', content => content.replace('directory.v3', 'directory.v2')
+    .replace('app.include_router(getattr(module, attr_name))', 'app.include_router(getattr(module, attr_name.strip()))'));
+  const attribute = query('GET /directory/v2/Users');
+  assert.match(attribute, /^# partial: lazy feature LazyFeature "directory" registration unresolved \(app\/_lazy_features\.py:\d+\)$/m, attribute);
+  assert.doesNotMatch(attribute, /^# complete|get_users/m, attribute);
+  edit('app/_lazy_features.py', content => content.replace('attr_name.strip()', 'attr_name')
+    .replace('LAZY_FEATURES: Final[tuple[LazyFeature, ...]] = (', 'LAZY_FEATURES: Final[tuple[LazyFeature, ...]] = tuple(feature for feature in ('));
+  edit('app/_lazy_features.py', content => content.replace('register_fn=_mount_app("/stream", attr_name="app")),\n)', 'register_fn=_mount_app("/stream", attr_name="app")),\n))'));
+  const dynamic = query('GET /directory/v2/Users');
+  assert.match(dynamic, /^# partial: lazy feature registry of LazyFeatureMiddleware unresolved \(app\/_lazy_features\.py:\d+\)$/m, dynamic);
+  assert.doesNotMatch(dynamic, /^# complete|get_users/m, dynamic);
+});
+
+test('FastAPI follows a lazy feature registry behind idempotent bookkeeping guards and reserved slots', t => {
+  const { query, edit } = wasmProject(t, 'fastapi-lazy-registry-guards');
+  const users = query('GET /directory/v2/Users');
+  assert.match(users, /^# wrappers GET \/directory\/v2\/Users : 12 layers/m, users);
+  assert.match(users, /^# route: app\/features\/directory\/v2\.py:\d+ GET \/directory\/v2\/Users$/m, users);
+  assert.match(users, /^# registered lazily via app\/_lazy_features\.py:\d+ LazyFeature "directory" \(first request under \/directory\)$/m, users);
+  // The hasattr state init, the loaded-set checks, the lock, the try/except and the root-path strip are bookkeeping.
+  assert.doesNotMatch(users, /unmodeled condition|docs_page|^# complete/m, users);
+  assert.match(users, /^# assumes SERVER_ROOT_PATH unset -> default "" \(app\/utils\.py:\d+; env may override\)$/m, users);
+  assert.match(users, /^# assumes APP_DISABLE_LAZY_ROUTES unset -> default "" /m, users);
+  // Route-table rewrites keep the modeled order, with one partial per site.
+  assert.match(users, /^# partial: route table reordered by _route_table \(app\/_lazy_features\.py:\d+\)$/m, users);
+  assert.match(users, /^# partial: route table reordered by hot_routes_first \(app\/server\.py:\d+\)$/m, users);
+  assert.doesNotMatch(users, /router mutation unresolved|reserved slot unresolved|registration unresolved/, users);
+  assert.match(users, /^# partial: a route with an unresolved path may also answer \(app\/docs_reference\.py:\d+\)$/m, users);
+  const layers = users.split('\n').filter(line => /^\d+ /.test(line)).map(line => line.replace(/^\d+ \S+ /, ''));
+  assert.deepEqual(layers.map(line => /^(?:\S+ \S+?)(?=[\s(]|$)/.exec(line)[0]), [
+    'middleware HeadersMiddleware', 'middleware SizeLimitMiddleware', 'middleware LazyFeatureMiddleware', 'middleware TracingMiddleware',
+    'middleware CompressionMiddleware', 'middleware TimingMiddleware', 'middleware RequestIdMiddleware',
+    'route-middleware ErrorShapingRoute', 'dependency premium_check', 'dependency HTTPBearer', 'dependency require_auth', 'dependency set_content_type'
+  ], users);
+  assert.match(users, /route-middleware ErrorShapingRoute \[router; route_class=ErrorShapingRoute; get_route_handler; def app\/features\/directory\/errors\.py:\d+\]/, users);
+  assert.match(users, /dependency HTTPBearer\(\) \[param; via route dependencies > require_auth\.credentials; /, users);
+  assert.match(users, /^handler app\/features\/directory\/v2\.py:\d+ get_users$/m, users);
+  // The default register_fn includes the module's `router` at the slot reserved after the routes registered so far.
+  const report = query('GET /reports/x');
+  assert.match(report, /^# registered lazily via app\/_lazy_features\.py:\d+ LazyFeature "reports" /m, report);
+  assert.match(report, /^handler app\/features\/reports\/endpoints\.py:\d+ get_report$/m, report);
+  // An eager route registered before reserve_lazy_slot at the same path answers; one registered after it does not.
+  const pinned = query('GET /reports/pinned');
+  assert.match(pinned, /^handler app\/eager\.py:\d+ pinned_report$/m, pinned);
+  assert.doesNotMatch(pinned, /registered lazily|lazy_pinned_report/, pinned);
+  const archive = query('GET /reports/archive');
+  assert.match(archive, /^handler app\/features\/reports\/endpoints\.py:\d+ lazy_archived_reports$/m, archive);
+  // A plain register function that calls a factory in place and includes a router it imports.
+  const hub = query('GET /hub/items');
+  assert.match(hub, /^# registered lazily via app\/_lazy_features\.py:\d+ LazyFeature "hub" /m, hub);
+  assert.match(hub, /^handler app\/features\/hub\/__init__\.py:\d+ list_hub_items$/m, hub);
+  assert.match(query('GET /hub/extra'), /^handler app\/features\/hub_extra\.py:\d+ hub_extra$/m);
+  // No entry matches: no lazy route (the reports module's `/{section}/here` would match).
+  const other = query('GET /nothing/here');
+  assert.doesNotMatch(other, /section_here|registered lazily/, other);
+  // An entry filter on another field, a missing module and a non-literal attribute stay partial.
+  const skip = '                if _eager_route_wins(self._fastapi_app, feat, scope):\n';
+  edit('app/_lazy_features.py', content => content.replace(skip, '                if not feat.persistent_stub:\n                    continue\n' + skip));
+  const filtered = query('GET /directory/v2/Users');
+  assert.match(filtered, /^# partial: lazy feature registry LazyFeature loads under an unmodeled condition \(not feat\.persistent_stub\) \(app\/_lazy_features\.py:\d+\)$/m, filtered);
+  assert.doesNotMatch(filtered, /^# complete|get_users|registered lazily/m, filtered);
+  edit('app/_lazy_features.py', content => content.replace('                if not feat.persistent_stub:\n                    continue\n', ''));
+  edit('app/_lazy_features.py', content => content.replace('module_path="app.features.directory.v2"', 'module_path="app.features.directory.v9"'));
+  const missing = query('GET /directory/v2/Users');
+  assert.match(missing, /^# partial: lazy feature LazyFeature "directory" module app\.features\.directory\.v9 not found in the project \(app\/_lazy_features\.py:\d+\)$/m, missing);
+  assert.doesNotMatch(missing, /^# complete|get_users/m, missing);
+  edit('app/_lazy_features.py', content => content.replace('directory.v9', 'directory.v2')
+    .replace('app.include_router(getattr(module, attr_name))', 'app.include_router(getattr(module, attr_name.strip()))'));
+  const attribute = query('GET /directory/v2/Users');
+  assert.match(attribute, /^# partial: lazy feature LazyFeature "directory" registration unresolved \(app\/_lazy_features\.py:\d+\)$/m, attribute);
+  assert.doesNotMatch(attribute, /^# complete|get_users/m, attribute);
 });
